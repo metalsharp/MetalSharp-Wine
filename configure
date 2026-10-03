@@ -1396,6 +1396,7 @@ enable_npptools
 enable_nsi
 enable_nsiproxy_sys
 enable_ntdll
+enable_nptunix
 enable_ntdsapi
 enable_ntoskrnl_exe
 enable_ntprint
@@ -13031,6 +13032,7 @@ enable_winemac_drv=${enable_winemac_drv:-no}
 case $host_os in
   linux*) ;;
   *)
+    enable_nptunix=${enable_nptunix:-no}
     enable_winesailover_drv=${enable_winesailover_drv:-no}
     ;;
 esac
@@ -22577,6 +22579,7 @@ wine_fn_config_makefile dlls/nsi enable_nsi
 wine_fn_config_makefile dlls/nsi/tests enable_tests
 wine_fn_config_makefile dlls/nsiproxy.sys enable_nsiproxy_sys
 wine_fn_config_makefile dlls/ntdll enable_ntdll
+wine_fn_config_makefile dlls/nptunix enable_nptunix
 wine_fn_config_makefile dlls/ntdll/tests enable_tests
 wine_fn_config_makefile dlls/ntdsapi enable_ntdsapi
 wine_fn_config_makefile dlls/ntdsapi/tests enable_tests
