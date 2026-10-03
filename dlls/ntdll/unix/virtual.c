@@ -4262,8 +4262,15 @@ struct thread_data *virtual_alloc_first_thread_data(void)
     if (probe != (void *)user_shared_data) status = STATUS_NO_MEMORY;
     else
 #endif
-    /* reserve space for shared user data */
+    /* reserve space for shared user data. Elsewhere than on arm64 macOS, the whole 64 KiB allocation granularity
+     * block, as on Windows: the page is later remapped MAP_SHARED, and no other allocation may share a host page
+     * with it (SailOver: hosts whose pages are larger than 4 KiB cannot give a shared page and a private one
+     * different protections). The syscall dispatcher pointer is in that block, at USD_SYSCALL_DISPATCHER_OFFSET. */
+#if defined(__APPLE__) && defined(__aarch64__)
     status = map_view( &view, user_shared_data, page_size, 0, VPROT_READ | VPROT_COMMITTED, 0, 0, 0 );
+#else
+    status = map_view( &view, user_shared_data, 0x10000, 0, VPROT_READ | VPROT_COMMITTED, 0, 0, 0 );
+#endif
 #if defined(__APPLE__) && defined(__aarch64__)
     if (status)
     {
@@ -4721,6 +4728,11 @@ void virtual_map_user_shared_data(void)
         ERR( "failed to open the USD section: %08x\n", status );
         exit(1);
     }
+    /* SailOver: with a host page larger than 4 KiB, mprotect_range() gave the whole host page the protection of
+     * the committed USD page; the other pages of that host page are reserved PAGE_NOACCESS, make them PROT_NONE
+     * again so that the host can map the 4 KiB shared page next to them. */
+    if (host_page_size > page_size)
+        anon_mmap_fixed( (char *)user_shared_data + page_size, host_page_size - page_size, PROT_NONE, 0 );
     if ((res = server_get_unix_fd( section, 0, &fd, &needs_close, NULL, NULL )) ||
         (user_shared_data != mmap( user_shared_data, page_size, PROT_READ, MAP_SHARED|MAP_FIXED, fd, 0 )))
     {
