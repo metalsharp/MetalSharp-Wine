@@ -8,7 +8,7 @@ EXTRADLLFLAGS = -Wl,--subsystem,native
 
 SOURCES = \
 	bus_iohid.c \
-	bus_sailover.c \
+	bus_obelisk.c \
 	bus_sdl.c \
 	bus_udev.c \
 	hid.c \
