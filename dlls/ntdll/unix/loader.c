@@ -2428,6 +2428,9 @@ static void start_main_thread(void)
     virtual_map_user_shared_data();
     init_cpu_info();
     init_files();
+#if defined(__linux__) && defined(__x86_64__)
+    set_thread_teb( teb );
+#endif
     init_startup_info();
     dbg_init();
     *(ULONG_PTR *)&peb->CloudFileFlags = get_image_address();
