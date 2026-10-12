@@ -12,6 +12,7 @@
 #include <FEXCore/fextl/vector.h>
 #include <FEXCore/fextl/memory_resource.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <span>
 #include <stddef.h>
@@ -272,6 +273,7 @@ public:
     const bool L2Enabled = !DisableL2Cache();
     LookupCacheEntry* L2Slot = nullptr;
 
+// refused_by: container_member · collision: `FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1P…` +1 more
     if (L2Enabled) [[unlikely]] {
       const auto PageIndex = (Address & (VirtualMemSize - 1)) >> 12;
       const auto PageOffset = Address & 0x0FFFU;
@@ -313,6 +315,7 @@ public:
         }
       }
 
+// refused_by: container_member · collision: `FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1P…` +1 more
       HostPtr = Entry.HostCode;
       FromL3 = true;
     }
@@ -488,6 +491,7 @@ public:
 
 private:
   void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
+// refused_by: container_member · collision: none (2 contested hunk(s), neither side deleted the other's lines)
     auto& L1Bucket = reinterpret_cast<L1Set*>(L1Pointer)[GuestAddress & L1PointerMask];
     if (L1Bucket.Ways[0].GuestCode == GuestAddress) {
       L1Bucket.Ways[0].HostCode = HostCode;
@@ -500,6 +504,7 @@ private:
       // Avoid duplicate entries if Way 0 was previously invalidated.
       L1Bucket.Ways[1].GuestCode = 0;
     }
+// refused_by: container_member · collision: none (2 contested hunk(s), neither side deleted the other's lines)
     L1Bucket.Ways[0].HostCode = HostCode;
     L1Bucket.Ways[0].GuestCode = GuestAddress;
   }
@@ -532,6 +537,7 @@ private:
           CacheBlockMapping(FullAddress, Entry, false, lk);
           return;
         }
+        CommitBackingMemory(reinterpret_cast<uintptr_t>(&Pointers[Address]), sizeof(uintptr_t));
         Pointers[Address] = NewPageBacking;
         LocalPagePointer = NewPageBacking;
       }
@@ -556,8 +562,37 @@ private:
     }
 
     AllocateOffset = NewEnd;
+    CommitBackingMemory(PageMemory + NewBase, SIZE_PER_PAGE);
     return PageMemory + NewBase;
   }
+  // The L1 and L2 tables are allocated uncommitted, so that we can commit on demand.
+  // CommittedGranules tracks what is already committed so redundant commits don't cost a syscall.
+  void CommitBackingMemory(uintptr_t Address, size_t Size) {
+    const auto Begin = FEXCore::AlignDown(Address - PagePointer, CACHE_COMMIT_SIZE) / CACHE_COMMIT_SIZE;
+    const auto End = FEXCore::AlignUp(Address + Size - PagePointer, CACHE_COMMIT_SIZE) / CACHE_COMMIT_SIZE;
+
+    for (auto Granule = Begin; Granule < End; ++Granule) {
+      if (CommittedGranules[Granule]) {
+        continue;
+      }
+
+      if (!FEXCore::Allocator::VirtualCommit(reinterpret_cast<void*>(PagePointer + Granule * CACHE_COMMIT_SIZE), CACHE_COMMIT_SIZE)) {
+        ERROR_AND_DIE_FMT("LookupCache: Failed to commit backing memory.");
+      }
+      CommittedGranules[Granule] = true;
+    }
+  }
+
+  void DecommitBackingMemory(uintptr_t Address, size_t Size) {
+    FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(Address), Size, false);
+
+    const auto Begin = FEXCore::AlignDown(Address - PagePointer, CACHE_COMMIT_SIZE) / CACHE_COMMIT_SIZE;
+    const auto End = FEXCore::AlignUp(Address + Size - PagePointer, CACHE_COMMIT_SIZE) / CACHE_COMMIT_SIZE;
+    std::fill(CommittedGranules.begin() + Begin, CommittedGranules.begin() + End, false);
+  }
+
+  // Bitmap to track which memory has been committed, so that we can avoid redundant syscalls.
+  fextl::vector<bool> CommittedGranules;
 
   // Maps from a page index to all blocks in the page that have at some point been fetched into L1/L2
   fextl::map<uint64_t, fextl::robin_set<uint64_t>> CachedCodePages;
@@ -578,6 +613,8 @@ private:
 
   constexpr static size_t CODE_SIZE = 128 * 1024 * 1024;
   constexpr static size_t SIZE_PER_PAGE = FEXCore::Utils::FEX_PAGE_SIZE * sizeof(LookupCacheEntry);
+  // 1MB commit size is a reasonable compromise between overcommitting, and syscall overhead.
+  constexpr static size_t CACHE_COMMIT_SIZE = 1024 * 1024;
   constexpr static size_t MAX_L1_SIZE = MAX_L1_ENTRIES * sizeof(LookupCacheEntry);
 
   size_t AllocateOffset {};

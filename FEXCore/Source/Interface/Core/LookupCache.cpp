@@ -40,6 +40,8 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
   // At 64GB of virtual memory this will allocate 128MB of virtual memory space
   PagePointer = reinterpret_cast<uintptr_t>(FEXCore::Allocator::VirtualAlloc(TotalCacheSize, false, false));
   LOGMAN_THROW_A_FMT(PagePointer != -1ULL, "Failed to allocate PagePointer");
+  LOGMAN_THROW_A_FMT((TotalCacheSize % CACHE_COMMIT_SIZE) == 0, "LookupCache size must be a multiple of CACHE_COMMIT_SIZE");
+  CommittedGranules.resize(TotalCacheSize / CACHE_COMMIT_SIZE);
 
   // Disable THP on the Lookup cache.
   FEXCore::Allocator::VirtualTHPControl(reinterpret_cast<const void*>(PagePointer), TotalCacheSize, FEXCore::Allocator::THPControl::Disable);
@@ -68,6 +70,8 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
     // Start at maximum instead.
     L1PointerMask = MAX_L1_SETS - 1;
   }
+
+  CommitBackingMemory(L1Pointer, (L1PointerMask + 1) * sizeof(LookupCacheEntry));
 }
 
 LookupCache::~LookupCache() {
@@ -81,8 +85,7 @@ LookupCache::~LookupCache() {
 void LookupCache::ClearL2Cache(const FEXCore::LookupCacheBaseLockToken& lk) {
   // Clear out the page memory
   // PagePointer and PageMemory are sequential with each other. Clear both at once.
-  FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer),
-                                      ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + CODE_SIZE, false);
+  DecommitBackingMemory(PagePointer, ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + CODE_SIZE);
   AllocateOffset = 0;
 }
 
@@ -130,10 +133,11 @@ void LookupCache::UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Threa
   if (AveragePerSecond >= DynamicL1CacheIncreaseCountHeuristic()) {
     if (CurrentL1Entries < MAX_L1_ENTRIES) {
       // Entries whose address has the new mask bit set would be unreachable by InvalidateCache
-      FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1Pointer), CurrentL1Entries * sizeof(LookupCacheEntry), false);
+      DecommitBackingMemory(L1Pointer, CurrentL1Entries * sizeof(LookupCacheEntry));
 
       CurrentL1Entries <<= 1;
       L1PointerMask = (CurrentL1Entries / L1_WAYS) - 1;
+      CommitBackingMemory(L1Pointer, CurrentL1Entries * sizeof(LookupCacheEntry));
 
       // Update the thread's L1 pointer mask to increase how much cache it uses.
       // Since we're in C-code, this is safe to update here.
@@ -150,7 +154,7 @@ void LookupCache::UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Threa
       // Madvise the entries that we are dropping. Gives the memory back to the OS.
       LookupCacheEntry* FirstZeroL1Entry = &reinterpret_cast<LookupCacheEntry*>(L1Pointer)[CurrentL1Entries];
       size_t ZeroMemorySize = (MAX_L1_ENTRIES - CurrentL1Entries) * sizeof(LookupCacheEntry);
-      FEXCore::Allocator::VirtualDontNeed(FirstZeroL1Entry, ZeroMemorySize, false);
+      DecommitBackingMemory(reinterpret_cast<uintptr_t>(FirstZeroL1Entry), ZeroMemorySize);
 
       // Update the thread's L1 pointer mask to decrease how much cache it uses.
       // Since we're in C-code, this is safe to update here.
@@ -164,7 +168,8 @@ void LookupCache::UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Threa
 void LookupCache::ClearThreadLocalCaches(const LookupCacheWriteLockToken&) {
   // TODO: Preserve code cache entries?
   // Clear L1 and L2 by clearing the full cache.
-  FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer), TotalCacheSize, false);
+  DecommitBackingMemory(PagePointer, TotalCacheSize);
+  CommitBackingMemory(L1Pointer, (L1PointerMask + 1) * sizeof(LookupCacheEntry));
 
   // TODO: Rename this member to avoid confusion with code caching
   CachedCodePages.clear();
