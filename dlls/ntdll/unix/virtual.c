@@ -4303,6 +4303,14 @@ struct thread_data *virtual_alloc_first_thread_data(void)
         if (!status) WARN( "shared user data relocated to %p\n", user_shared_data );
     }
 #endif
+#ifdef __x86_64__
+    /* Obelisk: commit the syscall dispatcher page read-write, for signal_init_process() and
+     * set_process_instrumentation_callback(). Left read-only in the view, the first mprotect_range() over it
+     * (virtual_set_force_exec() when a 32-bit module lacks NX_COMPAT) took it from under every 64-bit syscall stub. */
+    if (!status)
+        set_vprot( view, (char *)user_shared_data + USD_SYSCALL_DISPATCHER_OFFSET, page_size,
+                   VPROT_READ | VPROT_WRITE | VPROT_COMMITTED );
+#endif
     if (status)
     {
         ERR( "wine: failed to map the shared user data: %08x\n", status );
