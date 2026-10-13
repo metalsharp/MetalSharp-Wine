@@ -504,13 +504,6 @@ static inline struct thread_data *get_current_thread_data(void)
     return (struct thread_data *)(rsp & ~signal_stack_mask);
 }
 
-/* The syscall stubs of include/wine/asm.h call through this address. It used to be the page right after
- * KUSER_SHARED_DATA (7ffe1000); that page is MAP_SHARED with the wineserver while the pointer page is private
- * and writable, and hosts with pages larger than 4 KiB cannot protect them differently inside one host page.
- * The offset is therefore a multiple of the largest host page size (16 KiB) and lies inside the 64 KiB block
- * that virtual_alloc_first_teb() reserves at user_shared_data. */
-#define USD_SYSCALL_DISPATCHER_OFFSET 0x4000
-
 extern void __wine_syscall_dispatcher_instrumentation(void);
 static void *instrumentation_callback;
 static pthread_mutex_t instrumentation_callback_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -2776,9 +2769,9 @@ void signal_init_process( TEB *teb )
     frame_size = offsetof( struct syscall_frame, xstate ) + xstate_size;
     xstate_extended_features = user_shared_data->XState.EnabledFeatures & ~(UINT64)3;
 
-    /* sneak in a syscall dispatcher pointer at a fixed address (7ffe4000, see USD_SYSCALL_DISPATCHER_OFFSET) */
+    /* sneak in a syscall dispatcher pointer at a fixed address (7ffe4000, see USD_SYSCALL_DISPATCHER_OFFSET),
+     * in the page that virtual_alloc_first_teb() committed read-write */
     ptr = (char *)user_shared_data + USD_SYSCALL_DISPATCHER_OFFSET;
-    anon_mmap_fixed( ptr, page_size, PROT_READ | PROT_WRITE, 0 );
     *(void **)ptr = __wine_syscall_dispatcher;
 
     __asm__( "movw %%cs,%0" : "=m" (cs64_sel) );
