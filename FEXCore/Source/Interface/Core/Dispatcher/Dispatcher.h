@@ -90,6 +90,7 @@ private:
   uint64_t GuestSignal_SIGILL {};
   uint64_t GuestSignal_SIGTRAP {};
   uint64_t GuestSignal_SIGSEGV {};
+  uint64_t GuestSignal_SynchronousFault {};
 #ifdef ARCHITECTURE_arm64ec
   Arm64ECFastLeafAddresses Arm64ECFastLeaves {};
 #endif
