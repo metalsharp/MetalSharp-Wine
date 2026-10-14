@@ -106,11 +106,13 @@ struct HostFeatures {
   uint32_t SupportsAPFLG : 1 {};
   // ARM64EC lazy FEAT_AFP codegen (blocks guard FPCR.NEP|AH on demand).
   uint32_t LazyAFP : 1 {};
+  // The frontend handles a synchronous fault from the JIT without faulting first (Pointers.SynchronousExceptionHandler).
+  uint32_t SupportsFaultFreeSynchronousFaults : 1 {};
   // Flag if this is InstCountCI
   uint32_t IsInstCountCI : 1 {};  // [36]
   uint32_t SupportsSHA3        : 1 {};  // [37]
   uint32_t SupportsHardwareTSO : 1 {};  // [38]
-  uint32_t pad                 : 21 {}; // [63:43]
+  uint32_t pad                 : 20 {}; // [63:44]
 
   // This affects codegen, but it isn't machine state
   HostTypeEnum HostType {};

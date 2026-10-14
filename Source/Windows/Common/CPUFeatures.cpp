@@ -197,6 +197,10 @@ CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostFeatures::HostTypeEnum 
       HostFeatures.KUSERSharedDataDelta = reinterpret_cast<uint64_t>(*SharedData) - 0x7ffe0000;
     }
   }
+  // Both frontends raise a synchronous fault from the JIT without a double-fault dance: ARM64EC, and WOW64 since
+  // FEX-Emu/FEX#6154 (upstream's 5b5ac681f98).
+  HostFeatures.SupportsFaultFreeSynchronousFaults = true;
+
   return HostFeatures;
 }
 
