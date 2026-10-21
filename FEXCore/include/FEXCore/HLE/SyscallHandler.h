@@ -24,6 +24,8 @@ struct ExecutableRangeInfo {
   // MetalSharp: the range may change without a write FEX can trap (another view of its section is written), so its
   // code is checked against its bytes before each instruction.
   bool Validate {};
+  // Writes to the range are not trapped, so code decoded from it must validate itself before running.
+  bool NeedsInlineSMCChecks {};
 };
 
 class SyscallHandler;

@@ -156,6 +156,9 @@ private:
   uint64_t ExecutableRangeEnd {};
   bool ExecutableRangeWritable {};
   bool ExecutableRangeValidate {};
+  bool ExecutableRangeNeedsInlineSMCChecks {};
+  // Set when any byte of the current instruction came from a range that needs inline SMC checks
+  bool HitInlineSMCCheckRange {};
   bool HitNonExecutableRange {};
   bool HitBadRelocation {};
 
