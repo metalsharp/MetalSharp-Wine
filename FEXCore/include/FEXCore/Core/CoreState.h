@@ -214,6 +214,8 @@ struct alignas(64) CPUState {
   // Reserved exclusively for REPE/REPNE CMPS to carry Src1/Src2 across the
   // loop/post-loop boundary when PF/AF registers are unavailable under APFLG.
   uint64_t CmpsLoopOperands[2] {};
+  uint64_t FIP {};
+
   // PF/AF are statically mapped as-if they were r16/r17 (which do not exist in
   // x86 otherwise). This allows a straightforward mapping for SRA.
   static constexpr uint8_t PF_AS_GREG = 16;
