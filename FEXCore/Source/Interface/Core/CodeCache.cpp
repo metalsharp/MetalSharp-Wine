@@ -51,7 +51,7 @@ MappedCodeCacheFile::~MappedCodeCacheFile() {
   if (!CodeBuffer.empty()) {
     FEXCore::Allocator::munmap(CodeBuffer.data(), CodeBuffer.size_bytes());
   }
-#elif defined(_M_ARM64EC)
+#else
   if (!CodeBuffer.empty()) {
     FEXCore::Allocator::VirtualFree(CodeBuffer.data(), CodeBuffer.size_bytes());
   }
@@ -771,11 +771,12 @@ CodeCache::LoadCache(std::span<std::byte> CacheFile, const ExecutableFileInfo& F
     return nullptr;
   }
   auto CodeBuffer = std::span {static_cast<std::byte*>(CodeBufferAllocation), header.CodeBufferSize};
-#elif defined(_M_ARM64EC)
+#else
   // TODO: Implement lazy mapping on Windows
-  // NOTE: The executed code must have MEM_EXTENDED_PARAMETER_EC_CODE set, so we can't operate on the mapped cache file directly
+  // NOTE: The cache file is mapped read-only, so relocations must be applied to a separate buffer.
+  //       On ARM64EC, the executed code must also have MEM_EXTENDED_PARAMETER_EC_CODE set.
   constexpr size_t PMDSize16K = 32ULL * 1024 * 1024;
-  constexpr size_t PMDSize4K = 2ULL * 1024 * 1024;
+  constexpr size_t PMDSize4K = 2ULL * 1024 * 1024 * 2;
   const size_t Align =
     header.CodeBufferSize >= PMDSize16K ? PMDSize16K : (header.CodeBufferSize >= PMDSize4K ? PMDSize4K : Utils::FEX_PAGE_SIZE);
   void* CodeBufferAllocation = Allocator::VirtualAllocAligned(header.CodeBufferSize, Align, true);
@@ -785,9 +786,6 @@ CodeCache::LoadCache(std::span<std::byte> CacheFile, const ExecutableFileInfo& F
   }
   Allocator::VirtualTHPControl(CodeBufferAllocation, header.CodeBufferSize, Allocator::THPControl::Enable);
   auto CodeBuffer = std::span {reinterpret_cast<std::byte*>(CodeBufferAllocation), header.CodeBufferSize};
-#else // WoW64
-  // TODO: Implement lazy mapping on Windows
-  auto CodeBuffer = CodeDataInFile;
 #endif
 
   // Group relocations by page
@@ -1055,12 +1053,10 @@ void CodeCache::FinalizeCodePages(MappedCodeCacheFile& Code, std::span<std::byte
   Allocator::VirtualDontNeed(Code.CodeBufferInFile.data() + StartOffset, Size);
 #else
   // TODO: Implement lazy mapping on Windows
-#ifdef _M_ARM64EC
   {
     FEXCore::Allocator::ScopedJITWrite JITWrite;
     memcpy(Code.CodeBuffer.data() + StartOffset, Code.CodeBufferInFile.data() + StartOffset, Size);
   }
-#endif
   for (size_t i = StartPage; i < EndPage; ++i) {
     auto PageRelocations = SpanPageRelocations(Code, i);
     (void)ApplyCodeRelocations(Code.GuestBase, Code.CodeBuffer, PageRelocations, false);
