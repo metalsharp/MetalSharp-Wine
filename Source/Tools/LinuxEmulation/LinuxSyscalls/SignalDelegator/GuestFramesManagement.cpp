@@ -117,7 +117,8 @@ static void SetXStateInfo(T* xstate, bool is_avx_enabled) {
   fpstate->sw_reserved.xstate_size = fpstate->sw_reserved.extended_size;
 
   if (is_avx_enabled) {
-    xstate->xstate_hdr.xfeatures = 0;
+    // The frame carries every saved component, so an XSAVE reader must not take them for the init state.
+    xstate->xstate_hdr.xfeatures = fpstate->sw_reserved.xfeatures;
     xstate->magic2.magic = FEXCore::x86_64::fpx_sw_bytes::FP_XSTATE_MAGIC_2;
   }
 }
@@ -182,7 +183,7 @@ void SignalDelegator::RestoreFrame_x64(FEXCore::Core::InternalThreadState* Threa
 
     // Technically if mxcsr contains invalid bits then rt_sigreturn should return -EINVAL.
     // TODO: FEX doesn't support this today.
-    Frame->State.mxcsr = fpstate->mxcsr & 0xFFC0;
+    Frame->State.mxcsr = fpstate->mxcsr & 0xFFFF;
 
     // FCW store default
     Frame->State.FCW = fpstate->fcw;
@@ -259,7 +260,7 @@ void SignalDelegator::RestoreFrame_ia32(FEXCore::Core::InternalThreadState* Thre
     }
 
     // Invalid bits are silently masked off in 32-bit.
-    Frame->State.mxcsr = fpstate->mxcsr & 0xFFC0;
+    Frame->State.mxcsr = fpstate->mxcsr & 0xFFFF;
 
     // FCW store default
     Frame->State.FCW = fpstate->fcw;
@@ -338,7 +339,7 @@ void SignalDelegator::RestoreRTFrame_ia32(FEXCore::Core::InternalThreadState* Th
     }
 
     // Invalid bits are silently masked off in 32-bit.
-    Frame->State.mxcsr = fpstate->mxcsr & 0xFFC0;
+    Frame->State.mxcsr = fpstate->mxcsr & 0xFFFF;
 
     // FCW store default
     Frame->State.FCW = fpstate->fcw;
@@ -483,7 +484,7 @@ uint64_t SignalDelegator::SetupFrame_x64(FEXCore::Core::InternalThreadState* Thr
 
   // Save mxcsr and the default mask.
   fpstate->mxcsr = Frame->State.mxcsr;
-  fpstate->mxcsr_mask = 0xFFC0;
+  fpstate->mxcsr_mask = 0xFFFF;
 
   // FCW store default
   fpstate->fcw = Frame->State.FCW;
