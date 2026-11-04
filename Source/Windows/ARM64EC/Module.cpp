@@ -1042,6 +1042,8 @@ void NotifyUnmapViewOfSection(void* Address, BOOL After, NTSTATUS Status) {
       HandleImageUnmap(Start, Size);
     }
     InvalidationTracker->HandleDataSectionUnmap(reinterpret_cast<uint64_t>(Address));
+  } else {
+    InvalidationTracker->EndSectionUnmap();
   }
 }
 
