@@ -4404,8 +4404,16 @@ NTSTATUS virtual_alloc_teb( struct thread_data *data )
         }
         ptr = ((char *)teb_block + --teb_block_pos * teb_block_size);
         size = teb_block_size;
-        NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&ptr, 0, &size,
-                                 MEM_COMMIT, PAGE_READWRITE );
+        if ((status = NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&ptr, 0, &size,
+                                               MEM_COMMIT, PAGE_READWRITE )))
+        {
+            /* fail the thread creation instead of letting init_teb() write to an uncommitted page,
+             * and give the slot back so that the next thread retries it */
+            ERR( "failed to commit TEB block %p: %08x\n", ptr, status );
+            teb_block_pos++;
+            server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+            return status;
+        }
     }
     init_teb( data, ptr );
 
