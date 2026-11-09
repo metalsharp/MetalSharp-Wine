@@ -1,0 +1,46 @@
+From 3efc5ecca9137e69a8b37e5f36c23fb37b311c76 Mon Sep 17 00:00:00 2001
+From: ke7in-zz <1529349+ke7in-zz@users.noreply.github.com>
+Date: Mon, 9 Nov 2026 12:59:02 +0100
+Subject: [PATCH 259/259] wineobelisk: Give the key window to the foreground window
+ shown without activation. (#5)
+
+OBELISK_ActivateWindow gives wsd the key window (WSD_WINDOW_FOCUS) only for a window that wsd has created and
+shows. A window that Wine activates, or keeps active, while wsd does not show it (hidden, with an empty
+visible rect, or too large for wsd) gets nothing then, and when it is shown later with SWP_NOACTIVATE or
+WS_EX_NOACTIVATE, WSD_WINDOW_SHOW asks wsd to leave the key window where it is. The window is then Wine's
+foreground window but not the Mac's key window, and its keyboard input only comes once the user clicks it.
+
+On such a show, the driver now sends WSD_WINDOW_FOCUS after WSD_WINDOW_SHOW when the window is still the
+foreground window. winex11.drv does the same when it maps a window: it forces the activation of the foreground
+window (window_set_wm_state). winemac.drv's show_window gives the Cocoa window the focus (set_focus) when the
+window has its thread's focus. A window shown without activation that is not the foreground window, such as a
+menu or a tooltip, still leaves the key window where it is, and wsd still never makes a WS_EX_NOACTIVATE
+window key.
+
+Once wsd has been active, this takes nothing from another Mac app in front: the foreground window is then the
+desktop, or with WINE_OBELISK_KEEP_FOREGROUND a fullscreen game, and wsd only makes the window key once it is
+active again. At the game's start, before wsd was ever active, wsd activates itself for this window, as it
+does for an activating show. A relative mouse that waits for the window to be key starts with it.
+
+(cherry picked from commit 8adf21125f70fbca6e606c8bcc6b16386a796b08)
+(cherry picked from commit 48b8380ad636f85a7b405813cecf06bc3f139c51)
+---
+ dlls/wineobelisk.drv/obelisk.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+index 7f5eabdd399..6230865da8e 100644
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -569,6 +569,11 @@ static void OBELISK_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_h
+         UINT show = !visible ? 0 : (swp_flags & SWP_NOACTIVATE) || (ex_style & WS_EX_NOACTIVATE) ? 2 : 1;
+         wsd_send( WSD_WINDOW_SHOW, &(struct wsd_window_flag){ win_id( win ), show }, sizeof(struct wsd_window_flag), NULL, 0, -1 );
+         win->shown = visible;
++        /* but the foreground window becomes the key window all the same: Wine activated it, or kept it active, while
++         * wsd did not show it (hidden, empty or too large), and OBELISK_ActivateWindow only gives the key window to a
++         * shown window; winex11.drv likewise activates the foreground window it maps (window_set_wm_state) */
++        if (show == 2 && hwnd == NtUserGetForegroundWindow())
++            wsd_send( WSD_WINDOW_FOCUS, &(struct wsd_window){ win_id( win ) }, sizeof(struct wsd_window), NULL, 0, -1 );
+     }
+     if (win->created && visible && fullscreen != win->fullscreen)
+     {
