@@ -1,0 +1,110 @@
+From 6394034f9bbcfa774f48cb87b10323a197c1224f Mon Sep 17 00:00:00 2001
+From: Zagrios <40181755+Zagrios@users.noreply.github.com>
+Date: Sat, 3 Oct 2026 11:23:17 +0200
+Subject: [PATCH 225/225] ntdll: Keep the syscall dispatcher pointer out of the shared
+ user data's host page.
+
+The x86-64 syscall stubs call through a pointer at 7ffe1000, the page
+right after KUSER_SHARED_DATA. That page is private and writable while
+KUSER_SHARED_DATA is a MAP_SHARED view of wineserver's section, and a
+host whose pages are 16 KiB cannot give two 4 KiB pages of one hardware
+page different protections. The pointer moves to 7ffe4000, inside the
+64 KiB block that is now reserved for the shared user data as on Windows
+(only its first page is committed).
+
+The address is part of the PE stubs (include/wine/asm.h), so it changes
+for every host; nothing outside Wine's own stubs reads it.
+
+(cherry picked from commit 3bfa9eee20766f0f0ad6fc077684342fe04f4be0)
+(cherry picked from commit 01bc556dbb21f323c2f269752ccf7427732ab44d)
+---
+ dlls/ntdll/unix/signal_x86_64.c | 13 ++++++++++---
+ dlls/ntdll/unix/virtual.c       | 14 +++++++++++++-
+ include/wine/asm.h              |  4 ++--
+ 3 files changed, 25 insertions(+), 6 deletions(-)
+
+diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
+index 7bff70baaae..08933dc235f 100644
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -504,13 +504,20 @@ static inline struct thread_data *get_current_thread_data(void)
+     return (struct thread_data *)(rsp & ~signal_stack_mask);
+ }
+ 
++/* The syscall stubs of include/wine/asm.h call through this address. It used to be the page right after
++ * KUSER_SHARED_DATA (7ffe1000); that page is MAP_SHARED with the wineserver while the pointer page is private
++ * and writable, and hosts with pages larger than 4 KiB cannot protect them differently inside one host page.
++ * The offset is therefore a multiple of the largest host page size (16 KiB) and lies inside the 64 KiB block
++ * that virtual_alloc_first_teb() reserves at user_shared_data. */
++#define USD_SYSCALL_DISPATCHER_OFFSET 0x4000
++
+ extern void __wine_syscall_dispatcher_instrumentation(void);
+ static void *instrumentation_callback;
+ static pthread_mutex_t instrumentation_callback_mutex = PTHREAD_MUTEX_INITIALIZER;
+ 
+ void set_process_instrumentation_callback( void *callback )
+ {
+-    void *ptr = (char *)user_shared_data + page_size;
++    void *ptr = (char *)user_shared_data + USD_SYSCALL_DISPATCHER_OFFSET;
+     sigset_t sigset;
+     void *old;
+ 
+@@ -2769,8 +2776,8 @@ void signal_init_process( TEB *teb )
+     frame_size = offsetof( struct syscall_frame, xstate ) + xstate_size;
+     xstate_extended_features = user_shared_data->XState.EnabledFeatures & ~(UINT64)3;
+ 
+-    /* sneak in a syscall dispatcher pointer at a fixed address (7ffe1000) */
+-    ptr = (char *)user_shared_data + page_size;
++    /* sneak in a syscall dispatcher pointer at a fixed address (7ffe4000, see USD_SYSCALL_DISPATCHER_OFFSET) */
++    ptr = (char *)user_shared_data + USD_SYSCALL_DISPATCHER_OFFSET;
+     anon_mmap_fixed( ptr, page_size, PROT_READ | PROT_WRITE, 0 );
+     *(void **)ptr = __wine_syscall_dispatcher;
+ 
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index b80f21274c1..72b153529a8 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -4262,8 +4262,15 @@ struct thread_data *virtual_alloc_first_thread_data(void)
+     if (probe != (void *)user_shared_data) status = STATUS_NO_MEMORY;
+     else
+ #endif
+-    /* reserve space for shared user data */
++    /* reserve space for shared user data. Elsewhere than on arm64 macOS, the whole 64 KiB allocation granularity
++     * block, as on Windows: the page is later remapped MAP_SHARED, and no other allocation may share a host page
++     * with it (SailOver: hosts whose pages are larger than 4 KiB cannot give a shared page and a private one
++     * different protections). The syscall dispatcher pointer is in that block, at USD_SYSCALL_DISPATCHER_OFFSET. */
++#if defined(__APPLE__) && defined(__aarch64__)
+     status = map_view( &view, user_shared_data, page_size, 0, VPROT_READ | VPROT_COMMITTED, 0, 0, 0 );
++#else
++    status = map_view( &view, user_shared_data, 0x10000, 0, VPROT_READ | VPROT_COMMITTED, 0, 0, 0 );
++#endif
+ #if defined(__APPLE__) && defined(__aarch64__)
+     if (status)
+     {
+@@ -4721,6 +4728,11 @@ void virtual_map_user_shared_data(void)
+         ERR( "failed to open the USD section: %08x\n", status );
+         exit(1);
+     }
++    /* SailOver: with a host page larger than 4 KiB, mprotect_range() gave the whole host page the protection of
++     * the committed USD page; the other pages of that host page are reserved PAGE_NOACCESS, make them PROT_NONE
++     * again so that the host can map the 4 KiB shared page next to them. */
++    if (host_page_size > page_size)
++        anon_mmap_fixed( (char *)user_shared_data + page_size, host_page_size - page_size, PROT_NONE, 0 );
+     if ((res = server_get_unix_fd( section, 0, &fd, &needs_close, NULL, NULL )) ||
+         (user_shared_data != mmap( user_shared_data, page_size, PROT_READ, MAP_SHARED|MAP_FIXED, fd, 0 )))
+     {
+diff --git a/include/wine/asm.h b/include/wine/asm.h
+index 3cb21255fce..b0db10c0007 100644
+--- a/include/wine/asm.h
++++ b/include/wine/asm.h
+@@ -299,8 +299,8 @@
+                        ".byte 0xc3\n\t"           /* 14: ret */ \
+                        ".byte 0xeb,0x01\n\t"      /* 15: jmp 18 */ \
+                        ".byte 0xc3\n\t"           /* 17: ret */ \
+-                       ".byte 0xff,0x14,0x25\n\t" /* 18: callq *(0x7ffe1000) */ \
+-                       ".long 0x7ffe1000\n\t" \
++                       ".byte 0xff,0x14,0x25\n\t" /* 18: callq *(0x7ffe4000) */ \
++                       ".long 0x7ffe4000\n\t" \
+                        ".byte 0xc3" )             /* 1f: ret */
+ #elif defined __arm__
+ # define __ASM_SYSCALL_FUNC(id,name,args) \

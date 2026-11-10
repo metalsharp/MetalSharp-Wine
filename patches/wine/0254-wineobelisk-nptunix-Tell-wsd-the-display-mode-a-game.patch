@@ -1,0 +1,292 @@
+From 0fc31b9344f44545d8912b7ee8fff94904c8e554 Mon Sep 17 00:00:00 2001
+From: Zagrios <40181755+Zagrios@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 23:30:54 +0100
+Subject: [PATCH 254/254] wineobelisk, nptunix: Tell wsd the display mode a game
+ chooses, and list the modes of the native screen.
+
+The Mac driver had no ChangeDisplaySettings: the null driver said success, then every UpdateDisplayDevices wrote the screen's size as the current mode again, so a game that switched to 720p kept a desktop at the screen's size and its pointer came in those pixels.
+
+pChangeDisplaySettings sends the mode to wsd (WSD_SET_DISPLAY_MODE) and waits up to a second for the EV_DISPLAY that answers, so that Wine reads the displays again with the game's mode as the current one. A wsd from before the request rejects it, which ends the wait too. The Win32 and DXGI mode lists are made from the native size wsd reports, so a game that switched down can switch back up, and a current mode that is none of the listed ones is added.
+
+wsd_protocol.h follows wsd's.
+
+(cherry picked from commit c73715a9189dcdbf406201ff3a15c00e1d41997b)
+(cherry picked from commit 3210318098b9eb8460ec758a3882c85c21b7a57c)
+---
+ dlls/nptunix/npt_display_wsd.c      | 21 +++++--
+ dlls/wineobelisk.drv/obelisk.c      | 92 +++++++++++++++++++++++++++--
+ dlls/wineobelisk.drv/wsd_protocol.h | 23 ++++++--
+ 3 files changed, 121 insertions(+), 15 deletions(-)
+
+diff --git a/dlls/nptunix/npt_display_wsd.c b/dlls/nptunix/npt_display_wsd.c
+index fcc368f191a..9e14b97dfb4 100644
+--- a/dlls/nptunix/npt_display_wsd.c
++++ b/dlls/nptunix/npt_display_wsd.c
+@@ -20,24 +20,37 @@ bool npt_enumerate_outputs(struct npt_output_list *list, bool expose_all_modes)
+    static const struct { uint32_t w, h; } extra[] = { {640,480}, {800,600}, {1024,768}, {1280,720}, {1280,800},
+                                                       {1600,900}, {1920,1080}, {2560,1440} };
+    int (*get_display)(unsigned int *, unsigned int *, unsigned int *);
+-   unsigned int width, height, hz;
++   int (*get_native)(unsigned int *, unsigned int *);
++   unsigned int width, height, hz, native_width, native_height;
+    struct npt_output_info *o;
+    void *h;
+ 
+    (void)expose_all_modes;
+    if (!(h = dlopen("wineobelisk.so", RTLD_NOW | RTLD_NOLOAD))) return false;
+    if (!(get_display = dlsym(h, "obelisk_wsd_get_display")) || !get_display(&width, &height, &hz)) return false;
++   /* The modes are those of the screen without the display mode a game chose (the current mode is one of them): a game
++    * that switched to 1280x720 can switch back. A wineobelisk.so from before it has only the current screen. */
++   native_width = width;
++   native_height = height;
++   if ((get_native = dlsym(h, "obelisk_wsd_get_native_display"))) get_native(&native_width, &native_height);
+ 
+    o = &list->outputs[0];
+    memset(o, 0, sizeof(*o));
+    snprintf(o->name, sizeof(o->name), "wsd-1");
+    o->current_width = width;
+    o->current_height = height;
+-   o->modes[o->num_modes++] = (struct npt_display_mode){ width, height, hz, 1, 32, true, false };
++   o->modes[o->num_modes++] = (struct npt_display_mode){ native_width, native_height, hz, 1, 32, width == native_width && height == native_height, false };
+    for (unsigned int i = 0; i < sizeof(extra) / sizeof(extra[0]) && o->num_modes < NPT_DISPLAY_MAX_MODES; i++) {
+       /* The same filter as wineobelisk.drv's OBELISK_UpdateDisplayDevices: the DXGI and Win32 mode lists must match. */
+-      if (extra[i].w > width || extra[i].h > height || (extra[i].w == width && extra[i].h == height)) continue;
+-      o->modes[o->num_modes++] = (struct npt_display_mode){ extra[i].w, extra[i].h, hz, 1, 32, false, false };
++      if (extra[i].w > native_width || extra[i].h > native_height ||
++          (extra[i].w == native_width && extra[i].h == native_height)) continue;
++      o->modes[o->num_modes++] = (struct npt_display_mode){ extra[i].w, extra[i].h, hz, 1, 32, extra[i].w == width && extra[i].h == height, false };
++   }
++   if ((width != native_width || height != native_height) && o->num_modes < NPT_DISPLAY_MAX_MODES) {
++      unsigned int i;
++      for (i = 0; i < o->num_modes; i++) if (o->modes[i].width == width && o->modes[i].height == height) break;
++      if (i == o->num_modes) /* a desktop wsd held above 640x480 */
++         o->modes[o->num_modes++] = (struct npt_display_mode){ width, height, hz, 1, 32, true, false };
+    }
+    list->num_outputs = 1;
+    return true;
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+index de39091b0b8..6510d962aa1 100644
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -100,6 +100,8 @@ static UINT next_buffer_id = 1;
+ static UINT64 present_serial;
+ static pthread_mutex_t display_lock = PTHREAD_MUTEX_INITIALIZER;
+ static struct wsd_hello_reply hello;  /* display_lock held: the screen, from EV_HELLO then EV_DISPLAY */
++static pthread_cond_t display_cond = PTHREAD_COND_INITIALIZER; /* display_lock held: display_serial moved */
++static UINT64 display_serial;  /* display_lock held: counts the EV_DISPLAY, and the rejections of SET_DISPLAY_MODE */
+ static BOOL cursor_visible = TRUE;
+ static const WCHAR obelisk_window_propW[] = {'_','_','w','i','n','e','_','o','b','e','l','i','s','k','_','w','i','n','d','o','w',0};
+ static void (*release_listener)( UINT buffer_id, UINT shown, UINT64 serial );
+@@ -931,13 +933,17 @@ static UINT OBELISK_UpdateDisplayDevices( const struct gdi_device_manager *manag
+                                                      {1600,900}, {1920,1080}, {2560,1440} };
+     struct pci_id pci_id = { 0 };
+     struct gdi_monitor monitor = { 0 };
+-    DEVMODEW current = { .dmSize = sizeof(current) }, modes[ARRAY_SIZE(extra) + 1];
+-    UINT i, count = 0, hz, width, height;
++    DEVMODEW current = { .dmSize = sizeof(current) }, modes[ARRAY_SIZE(extra) + 2];
++    UINT i, count = 0, hz, width, height, native_width, native_height;
+ 
+     pthread_mutex_lock( &display_lock );
+     hz = hello.max_refresh_hz ? hello.max_refresh_hz : 60;
+     width = hello.display_width_px;
+     height = hello.display_height_px;
++    /* The modes are those of the screen as it is without the mode a game chose (OBELISK_ChangeDisplaySettings); a wsd
++     * from before the display mode tells no native size, its screen is always that one. */
++    native_width = hello.native_width_px ? hello.native_width_px : width;
++    native_height = hello.native_height_px ? hello.native_height_px : height;
+     pthread_mutex_unlock( &display_lock );
+ 
+     if (!width || !height) return STATUS_NOT_IMPLEMENTED;
+@@ -959,21 +965,70 @@ static UINT OBELISK_UpdateDisplayDevices( const struct gdi_device_manager *manag
+     current.dmPelsHeight = height;
+     current.dmDisplayFrequency = hz;
+     modes[count] = current;
+-    modes[count++].dmFields &= ~DM_POSITION;
++    modes[count].dmFields &= ~DM_POSITION;
++    modes[count].dmPelsWidth = native_width;
++    modes[count++].dmPelsHeight = native_height;
+     for (i = 0; i < ARRAY_SIZE(extra); i++)
+     {
+-        /* Only modes the desktop can hold: wsd's display is smaller than the screen under a lower render percent, and a
++        /* Only modes the screen can hold: wsd's display is smaller than the screen under a lower render percent, and a
+          * mode larger than it in one dimension (1600x900 on a 1512x982 desktop) would let a game pick a size it cannot
+-         * show. The desktop's own size is already the first mode. */
+-        if (extra[i].w > width || extra[i].h > height || (extra[i].w == width && extra[i].h == height)) continue;
++         * show. The screen's own size is already the first mode. */
++        if (extra[i].w > native_width || extra[i].h > native_height ||
++            (extra[i].w == native_width && extra[i].h == native_height)) continue;
+         modes[count] = modes[0];
+         modes[count].dmPelsWidth = extra[i].w;
+         modes[count++].dmPelsHeight = extra[i].h;
+     }
++    /* The mode a game chose is the current one, even when it is none of those (wsd keeps a desktop above 640x480). */
++    for (i = 0; i < count; i++) if (modes[i].dmPelsWidth == width && modes[i].dmPelsHeight == height) break;
++    if (i == count)
++    {
++        modes[count] = modes[0];
++        modes[count].dmPelsWidth = width;
++        modes[count++].dmPelsHeight = height;
++    }
+     manager->add_modes( &current, count, modes, param );
+     return STATUS_SUCCESS;
+ }
+ 
++/***********************************************************************
++ *           OBELISK_ChangeDisplaySettings
++ *
++ * A game that switches the display to a smaller mode (Direct3D exclusive fullscreen, SetFullscreenState with a mode
++ * switch) draws its picture in the pixels of that mode and reads the pointer in them, as on Windows. wsd has no display
++ * mode to switch: it lowers the scale it converts pixels and points with, so the desktop, the windows and the pointer
++ * are in the pixels of the mode and the picture is stretched to the screen (WSD_SET_DISPLAY_MODE, like a render
++ * percent). A mode of the screen's size or more, or the restorer asking for the registry's, gives the screen back.
++ * wsd answers with the screen as it is (EV_DISPLAY), which Wine then reads again (UpdateDisplayDevices) to give the
++ * game its mode.
++ */
++static LONG OBELISK_ChangeDisplaySettings( LPDEVMODEW displays, LPCWSTR primary_name, HWND hwnd, DWORD flags, LPVOID lparam )
++{
++    struct wsd_display_mode mode = { 0 };
++    struct timespec until;
++    UINT64 serial;
++
++    if (displays && displays->dmPelsWidth && displays->dmPelsHeight)
++    {
++        mode.width_px = displays->dmPelsWidth;
++        mode.height_px = displays->dmPelsHeight;
++    }
++    TRACE( "display mode %ux%u flags %#x\n", mode.width_px, mode.height_px, (int)flags );
++
++    pthread_mutex_lock( &display_lock );
++    serial = display_serial;
++    pthread_mutex_unlock( &display_lock );
++    if (!wsd_send( WSD_SET_DISPLAY_MODE, &mode, sizeof(mode), NULL, 0, -1 )) return DISP_CHANGE_SUCCESSFUL;
++
++    clock_gettime( CLOCK_REALTIME, &until );
++    until.tv_sec += 1;
++    pthread_mutex_lock( &display_lock );
++    while (display_serial == serial)
++        if (pthread_cond_timedwait( &display_cond, &display_lock, &until )) break;
++    pthread_mutex_unlock( &display_lock );
++    return DISP_CHANGE_SUCCESSFUL;
++}
++
+ /***********************************************************************
+  *           input
+  */
+@@ -1225,6 +1280,8 @@ static void handle_event( const struct wsd_hdr *hdr, const char *payload )
+         memcpy( &display, payload, min( hdr->len, sizeof(display) ));
+         pthread_mutex_lock( &display_lock );
+         hello = display;
++        display_serial++;
++        pthread_cond_broadcast( &display_cond );
+         pthread_mutex_unlock( &display_lock );
+         TRACE( "display now %ux%u @%u Hz\n", display.display_width_px, display.display_height_px, display.max_refresh_hz );
+         /* Each process keeps the new size; the desktop's tells Wine, which asks UpdateDisplayDevices again
+@@ -1237,6 +1294,13 @@ static void handle_event( const struct wsd_hdr *hdr, const char *payload )
+     {
+         const struct wsd_ev_error *ev = (const void *)payload;
+         ERR( "wsd rejected request %u: %d\n", ev->request_type, ev->code );
++        if (ev->request_type == WSD_SET_DISPLAY_MODE) /* a wsd from before the display mode: nothing to wait for */
++        {
++            pthread_mutex_lock( &display_lock );
++            display_serial++;
++            pthread_cond_broadcast( &display_cond );
++            pthread_mutex_unlock( &display_lock );
++        }
+         break;
+     }
+     default:
+@@ -1308,6 +1372,21 @@ OBELISK_EXPORT BOOL obelisk_wsd_get_display( UINT *width, UINT *height, UINT *re
+     return ret;
+ }
+ 
++/* The screen as it is without the display mode a game chose, for the modes DXGI lists. */
++OBELISK_EXPORT BOOL obelisk_wsd_get_native_display( UINT *width, UINT *height )
++{
++    BOOL ret;
++
++    pthread_mutex_lock( &display_lock );
++    if ((ret = hello.display_width_px != 0))
++    {
++        *width = hello.native_width_px ? hello.native_width_px : hello.display_width_px;
++        *height = hello.native_height_px ? hello.native_height_px : hello.display_height_px;
++    }
++    pthread_mutex_unlock( &display_lock );
++    return ret;
++}
++
+ OBELISK_EXPORT UINT64 obelisk_wsd_next_serial(void)
+ {
+     return __atomic_add_fetch( &present_serial, 1, __ATOMIC_SEQ_CST );
+@@ -1319,6 +1398,7 @@ OBELISK_EXPORT UINT64 obelisk_wsd_next_serial(void)
+ static const struct user_driver_funcs obeliskdrv_funcs =
+ {
+     .pActivateWindow = OBELISK_ActivateWindow,
++    .pChangeDisplaySettings = OBELISK_ChangeDisplaySettings,
+     .pClipCursor = OBELISK_ClipCursor,
+     .pCreateWindowSurface = OBELISK_CreateWindowSurface,
+     .pDestroyCursorIcon = OBELISK_DestroyCursorIcon,
+diff --git a/dlls/wineobelisk.drv/wsd_protocol.h b/dlls/wineobelisk.drv/wsd_protocol.h
+index c6e1fdd9f7e..cba08c8c427 100644
+--- a/dlls/wineobelisk.drv/wsd_protocol.h
++++ b/dlls/wineobelisk.drv/wsd_protocol.h
+@@ -56,6 +56,8 @@ enum {
+   WSD_CURSOR_SET = 31,     /* wsd_cursor_set: the cursor shown over the server's windows */
+   WSD_WINDOW_FOCUS = 32,   /* wsd_window: the client activated this window, which becomes the key window */
+   WSD_SCREEN_SAVER = 33,   /* wsd_window_flag (window ignored, value: 1 the display may sleep, 0 it stays on) */
++  WSD_AUDIO_OPEN_INPUT = 34, /* wsd_audio_open + 1 fd: an input stream (the default microphone) writing a shared ring */
++  WSD_SET_DISPLAY_MODE = 35, /* wsd_display_mode: the size the client's game switched the display to, see PROTOCOL.md */
+ };
+ 
+ /* server -> client */
+@@ -100,12 +102,17 @@ enum { WSD_KEY_DOWN = 1u << 0, WSD_KEY_REPEAT = 1u << 1, WSD_KEY_ISO = 1u << 2,
+ struct wsd_hello { uint32_t version, client_pid; };
+ struct wsd_hello_reply {
+   uint32_t version, server_pid;
+-  uint32_t display_width_px, display_height_px; /* main screen, backing pixels */
++  uint32_t display_width_px, display_height_px; /* main screen, pixels at the effective scale */
+   uint32_t max_refresh_hz;                      /* NSScreen.maximumFramesPerSecond */
+-  uint32_t backing_scale_x1000;
+-  int32_t work_x, work_y;                       /* main screen without the menu bar and the Dock, backing pixels, */
++  uint32_t backing_scale_x1000;                 /* the effective scale, see PROTOCOL.md (Render percent) */
++  int32_t work_x, work_y;                       /* main screen without the menu bar and the Dock, same pixels, */
+   uint32_t work_width, work_height;             /* origin top-left of the main screen (0x0 from older servers) */
++  uint32_t native_width_px, native_height_px;   /* the screen as it is without a game's display mode (SET_DISPLAY_MODE), */
++                                                /* at the effective scale of the render percent (0x0 from older servers) */
+ };
++/* The display mode a game chose: width and height in pixels of the screen it wants. A side of the native screen or
++ * more is not lowered; 0x0 restores the native one. */
++struct wsd_display_mode { uint32_t width_px, height_px; };
+ struct wsd_window_create {
+   uint32_t window_id; /* chosen by the client, nonzero */
+   uint32_t width_px, height_px;
+@@ -162,7 +169,11 @@ struct wsd_present_region {
+ /* Audio output (PCM, interleaved, little-endian). The client writes frames at ring frame (write_frames % ring_frames)
+  * and then publishes write_frames (release); the server's audio callback reads from read_frames and publishes it
+  * (release). Both counters only grow (64-bit frame counts); unread = write_frames - read_frames <= ring_frames.
+- * The ring data follows the 64-byte header at `offset` in the fd. */
++ * The ring data follows the 64-byte header at `offset` in the fd.
++ * An input stream (WSD_AUDIO_OPEN_INPUT) swaps the roles: the server writes write_frames and the client publishes
++ * read_frames; underrun_frames counts the frames the server dropped because the ring was full. The client resets
++ * the stream itself (read_frames = write_frames), WSD_AUDIO_RESET is refused. START, STOP and CLOSE work as for output;
++ * the frames are converted to the open request's format, rate and channels. */
+ enum { WSD_AUDIO_S16 = 1, WSD_AUDIO_S24 = 2, WSD_AUDIO_S32 = 3, WSD_AUDIO_F32 = 4, WSD_AUDIO_U8 = 5 };
+ struct wsd_audio_ring {
+   uint64_t write_frames;  /* client */
+@@ -222,6 +233,7 @@ struct wsd_ev_button {
+ struct wsd_ev_motion { uint32_t window_id; uint32_t flags; float x, y; uint64_t time_ns; };
+ struct wsd_ev_relative { uint32_t window_id; uint32_t flags; float dx, dy; uint64_t time_ns; };
+ struct wsd_ev_wheel { uint32_t window_id; uint32_t precise; float dx, dy; uint64_t time_ns; };
++/* backing_scale_x1000: the effective scale, see PROTOCOL.md (Render percent) */
+ struct wsd_ev_resize { uint32_t window_id; uint32_t width_px, height_px; uint32_t backing_scale_x1000; };
+ struct wsd_ev_presented {
+   uint32_t window_id, buffer_id;
+@@ -244,7 +256,8 @@ struct wsd_ev_error { uint32_t request_type; int32_t code; };
+ #define WSD_ASSERT_SIZE(t, n)
+ #endif
+ WSD_ASSERT_SIZE(wsd_hdr, 8);
+-WSD_ASSERT_SIZE(wsd_hello_reply, 40);
++WSD_ASSERT_SIZE(wsd_hello_reply, 48);
++WSD_ASSERT_SIZE(wsd_display_mode, 8);
+ WSD_ASSERT_SIZE(wsd_window_create, 16);
+ WSD_ASSERT_SIZE(wsd_cursor_clip, 24);
+ WSD_ASSERT_SIZE(wsd_buffer_attach, 40);

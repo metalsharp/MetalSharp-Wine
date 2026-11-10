@@ -1,0 +1,32 @@
+From 7a79de2735814d95b9f36310758933bd600ada8b Mon Sep 17 00:00:00 2001
+From: Zagrios <40181755+Zagrios@users.noreply.github.com>
+Date: Sat, 3 Oct 2026 21:15:36 +0200
+Subject: [PATCH 236/236] ntdll: Skip the directory listing for 8.3 names in
+ case-insensitive directories.
+
+A case-insensitive directory finds every name by itself, except the hashed short names Wine makes up
+(XXXX~YYY.EXT). On Linux every legal 8.3 name that was missing still listed the whole directory, even in a casefolded
+directory; macOS builds already limit the listing to hashed short names.
+
+(cherry picked from commit 87a1c39b77f03f72ae4b265366e2f0b7132a1fab)
+(cherry picked from commit 9f851d67278e2282d7a45940173c3528b335d13c)
+---
+ dlls/ntdll/unix/file.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index cb9699d0d4f..b317aba7738 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -2708,7 +2708,10 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
+     is_name_8_dot_3 = is_name_8_dot_3 && length >= 8 && name[4] == '~';
+ #endif
+ 
+-    if (!is_name_8_dot_3 && !get_dir_case_sensitivity( root_fd, unix_name )) goto not_found;
++    /* A case-insensitive directory finds every name by itself, except the hashed short names Wine makes up
++     * (XXXX~YYY.EXT): other 8.3 names do not need the listing either. */
++    if (!(is_name_8_dot_3 && length >= 8 && name[4] == '~') && !get_dir_case_sensitivity( root_fd, unix_name ))
++        goto not_found;
+ 
+     /* now look for it through the directory */
+ 

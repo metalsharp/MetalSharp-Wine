@@ -1,0 +1,47 @@
+From 9baa07e78ea817ca55bac33717dbc88fd31b27bb Mon Sep 17 00:00:00 2001
+From: Zagrios <40181755+Zagrios@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 21:20:59 +0100
+Subject: [PATCH 253/253] wineobelisk, nptunix: List only the modes the desktop can
+ hold.
+
+The extra display modes were skipped only when they were at least as large as the desktop in both dimensions, so a mode larger in one of them stayed in the list. Under a lower render percent wsd's desktop is smaller than the screen, and a game could pick 1600x900 on a 1512x982 desktop. Any mode that exceeds the desktop in either dimension is skipped now, in the Win32 mode list and in the DXGI one.
+
+The list changes on other desktops too, even without a render percent: a 1366x768 desktop loses 1280x800, and a 1728x1117 one loses 1920x1080. A Retina panel at its default size keeps its list.
+
+(cherry picked from commit 75794fb8f418884aca477de3e96d30c1cf3aaddd)
+(cherry picked from commit a98a03c5b2a4213ed6cf5506b0e4e6db8ee582b6)
+---
+ dlls/nptunix/npt_display_wsd.c | 3 ++-
+ dlls/wineobelisk.drv/obelisk.c | 5 ++++-
+ 2 files changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/nptunix/npt_display_wsd.c b/dlls/nptunix/npt_display_wsd.c
+index 99645ea84e5..fcc368f191a 100644
+--- a/dlls/nptunix/npt_display_wsd.c
++++ b/dlls/nptunix/npt_display_wsd.c
+@@ -35,7 +35,8 @@ bool npt_enumerate_outputs(struct npt_output_list *list, bool expose_all_modes)
+    o->current_height = height;
+    o->modes[o->num_modes++] = (struct npt_display_mode){ width, height, hz, 1, 32, true, false };
+    for (unsigned int i = 0; i < sizeof(extra) / sizeof(extra[0]) && o->num_modes < NPT_DISPLAY_MAX_MODES; i++) {
+-      if (extra[i].w >= width && extra[i].h >= height) continue;
++      /* The same filter as wineobelisk.drv's OBELISK_UpdateDisplayDevices: the DXGI and Win32 mode lists must match. */
++      if (extra[i].w > width || extra[i].h > height || (extra[i].w == width && extra[i].h == height)) continue;
+       o->modes[o->num_modes++] = (struct npt_display_mode){ extra[i].w, extra[i].h, hz, 1, 32, false, false };
+    }
+    list->num_outputs = 1;
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+index a987ba7b6fc..de39091b0b8 100644
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -962,7 +962,10 @@ static UINT OBELISK_UpdateDisplayDevices( const struct gdi_device_manager *manag
+     modes[count++].dmFields &= ~DM_POSITION;
+     for (i = 0; i < ARRAY_SIZE(extra); i++)
+     {
+-        if (extra[i].w >= width && extra[i].h >= height) continue;
++        /* Only modes the desktop can hold: wsd's display is smaller than the screen under a lower render percent, and a
++         * mode larger than it in one dimension (1600x900 on a 1512x982 desktop) would let a game pick a size it cannot
++         * show. The desktop's own size is already the first mode. */
++        if (extra[i].w > width || extra[i].h > height || (extra[i].w == width && extra[i].h == height)) continue;
+         modes[count] = modes[0];
+         modes[count].dmPelsWidth = extra[i].w;
+         modes[count++].dmPelsHeight = extra[i].h;

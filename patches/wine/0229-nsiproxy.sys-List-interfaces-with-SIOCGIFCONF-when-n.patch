@@ -1,0 +1,66 @@
+From 22413786dcabbed16ef08f7436a850d5b0afa99b Mon Sep 17 00:00:00 2001
+From: Zagrios <40181755+Zagrios@users.noreply.github.com>
+Date: Sat, 3 Oct 2026 11:23:18 +0200
+Subject: [PATCH 229/229] nsiproxy.sys: List interfaces with SIOCGIFCONF when netlink
+ is missing.
+
+glibc's if_nameindex() needs AF_NETLINK and returns NULL without it. The
+NULL dereference killed the calling thread while it held if_list_lock,
+and every later caller, gethostbyname() of the own host name for one,
+blocked forever. Fall back to SIOCGIFCONF and SIOCGIFINDEX.
+
+(cherry picked from commit dd2316d858977efbec5096480a622a379c5e355f)
+(cherry picked from commit 2a6e42dcf84edc1a9f05be17ea7b233c9db38ad6)
+---
+ dlls/nsiproxy.sys/ndis.c | 29 +++++++++++++++++++++++++++--
+ 1 file changed, 27 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/nsiproxy.sys/ndis.c b/dlls/nsiproxy.sys/ndis.c
+index 5dde17244d9..aeabf21dfe1 100644
+--- a/dlls/nsiproxy.sys/ndis.c
++++ b/dlls/nsiproxy.sys/ndis.c
+@@ -25,6 +25,8 @@
+ #include "config.h"
+ 
+ #include <stdarg.h>
++#include <errno.h>
++#include <string.h>
+ #include <sys/types.h>
+ #include <sys/socket.h>
+ #include <sys/ioctl.h>
+@@ -313,10 +315,33 @@ static unsigned int update_if_table( void )
+     unsigned int append_count = 0;
+ 
+     indices = if_nameindex();
++    /* if_nameindex() fails (NULL) when the kernel has no AF_NETLINK (glibc builds the list from netlink); the
++     * NULL dereference used to kill the calling thread with if_list_lock held, and every later caller (for
++     * example gethostbyname() of the own host name) blocked forever. */
+     if (!indices)
+     {
+-        ERR( "if_nameindex failed, errno %d.\n", errno );
+-        return 0;
++        /* fallback without netlink: SIOCGIFCONF lists the configured interfaces, SIOCGIFINDEX gives their index */
++        struct ifconf ifc;
++        struct ifreq reqs[32];
++        int fd, i;
++
++        WARN( "if_nameindex failed: %s, trying SIOCGIFCONF\n", strerror( errno ));
++        if ((fd = socket( PF_INET, SOCK_DGRAM, 0 )) == -1) return 0;
++        ifc.ifc_len = sizeof(reqs);
++        ifc.ifc_req = reqs;
++        if (!ioctl( fd, SIOCGIFCONF, &ifc ))
++        {
++            for (i = 0; i < ifc.ifc_len / sizeof(reqs[0]); i++)
++            {
++                struct ifreq req = reqs[i];
++                if (ioctl( fd, SIOCGIFINDEX, &req ) || !req.ifr_ifindex) continue;
++                if (!find_entry_from_index( req.ifr_ifindex ) && add_entry( req.ifr_ifindex, req.ifr_name ))
++                    ++append_count;
++            }
++        }
++        else WARN( "SIOCGIFCONF failed: %s\n", strerror( errno ));
++        close( fd );
++        return append_count;
+     }
+ 
+     for (entry = indices; entry->if_index; entry++)

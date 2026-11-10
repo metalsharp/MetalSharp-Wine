@@ -1,0 +1,72 @@
+From 4f53084305011e9e17b1e84c27b197cc81652843 Mon Sep 17 00:00:00 2001
+From: Zagrios <40181755+Zagrios@users.noreply.github.com>
+Date: Thu, 22 Oct 2026 18:57:41 +0200
+Subject: [PATCH 248/248] nptunix: Give wsd a 10-bit swapchain image as RGB10A2, not
+ BGRA8.
+
+Neptune now exports an R10G10B10A2_UNORM swapchain as virgl format 8. wsd
+takes it as WSD_FMT_RGB10A2 (3), added to every copy of the protocol header
+as voile-lkd's copy has it.
+
+(cherry picked from commit 8f86ea3589448d8dc53127ad318b39bfbb67089a)
+(cherry picked from commit fade8a375243619468269a1e98089822a1b31020)
+---
+ dlls/nptunix/npt_unix_wsi_wsd.c          | 3 ++-
+ dlls/nptunix/wsd_protocol.h              | 2 +-
+ dlls/wineobelisk.drv/wsd_protocol.h      | 2 +-
+ dlls/wineobeliskaudio.drv/wsd_protocol.h | 2 +-
+ 4 files changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/nptunix/npt_unix_wsi_wsd.c b/dlls/nptunix/npt_unix_wsi_wsd.c
+index 8e9639d7657..a916d4c0521 100644
+--- a/dlls/nptunix/npt_unix_wsi_wsd.c
++++ b/dlls/nptunix/npt_unix_wsi_wsd.c
+@@ -124,7 +124,8 @@ static uint32_t wsd_format(uint32_t virgl_format)
+ {
+    switch (virgl_format) {
+    case 67: return WSD_FMT_RGBA8;    /* R8G8B8A8_UNORM */
+-   case 1:                           /* B8G8R8A8_UNORM */
++   case 8: return WSD_FMT_RGB10A2;   /* R10G10B10A2_UNORM */
++   case 1:                          /* B8G8R8A8_UNORM */
+    case 2:                           /* B8G8R8X8_UNORM: wsd presents opaque */
+    default: return WSD_FMT_BGRA8;
+    }
+diff --git a/dlls/nptunix/wsd_protocol.h b/dlls/nptunix/wsd_protocol.h
+index 5076f5e8748..59157eab1b0 100644
+--- a/dlls/nptunix/wsd_protocol.h
++++ b/dlls/nptunix/wsd_protocol.h
+@@ -66,7 +66,7 @@ enum {
+   WSD_EV_ERROR = 113,      /* wsd_ev_error */
+ };
+ 
+-enum { WSD_FMT_BGRA8 = 1, WSD_FMT_RGBA8 = 2 };
++enum { WSD_FMT_BGRA8 = 1, WSD_FMT_RGBA8 = 2, WSD_FMT_RGB10A2 = 3 };
+ 
+ enum {
+   WSD_STYLE_TITLED = 1u << 0,
+diff --git a/dlls/wineobelisk.drv/wsd_protocol.h b/dlls/wineobelisk.drv/wsd_protocol.h
+index 8f55e79fcea..3ed7d0d751f 100644
+--- a/dlls/wineobelisk.drv/wsd_protocol.h
++++ b/dlls/wineobelisk.drv/wsd_protocol.h
+@@ -73,7 +73,7 @@ enum {
+   WSD_EV_ZOOM = 116,       /* wsd_window: the user pressed the zoom (green) button */
+ };
+ 
+-enum { WSD_FMT_BGRA8 = 1, WSD_FMT_RGBA8 = 2 };
++enum { WSD_FMT_BGRA8 = 1, WSD_FMT_RGBA8 = 2, WSD_FMT_RGB10A2 = 3 };
+ 
+ enum {
+   WSD_STYLE_TITLED = 1u << 0,
+diff --git a/dlls/wineobeliskaudio.drv/wsd_protocol.h b/dlls/wineobeliskaudio.drv/wsd_protocol.h
+index 5076f5e8748..59157eab1b0 100644
+--- a/dlls/wineobeliskaudio.drv/wsd_protocol.h
++++ b/dlls/wineobeliskaudio.drv/wsd_protocol.h
+@@ -66,7 +66,7 @@ enum {
+   WSD_EV_ERROR = 113,      /* wsd_ev_error */
+ };
+ 
+-enum { WSD_FMT_BGRA8 = 1, WSD_FMT_RGBA8 = 2 };
++enum { WSD_FMT_BGRA8 = 1, WSD_FMT_RGBA8 = 2, WSD_FMT_RGB10A2 = 3 };
+ 
+ enum {
+   WSD_STYLE_TITLED = 1u << 0,

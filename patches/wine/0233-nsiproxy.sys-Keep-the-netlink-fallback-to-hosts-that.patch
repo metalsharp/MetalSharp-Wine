@@ -1,0 +1,39 @@
+From dcb735fda23905d6717cc1e6ad868a1e6d3b7c53 Mon Sep 17 00:00:00 2001
+From: Zagrios <40181755+Zagrios@users.noreply.github.com>
+Date: Sat, 3 Oct 2026 13:03:42 +0200
+Subject: [PATCH 233/233] nsiproxy.sys: Keep the netlink fallback to hosts that have
+ SIOCGIFINDEX.
+
+macOS has neither SIOCGIFINDEX nor ifr_ifindex, so the fallback broke the
+Mac build. There, a failed if_nameindex() now leaves the table empty
+instead of dereferencing NULL.
+
+(cherry picked from commit aede7b7a10e8a943869e98561822e65038161769)
+(cherry picked from commit cb2b5b4afa19ca24913ff2ebeba2cb682cb66acd)
+---
+ dlls/nsiproxy.sys/ndis.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/dlls/nsiproxy.sys/ndis.c b/dlls/nsiproxy.sys/ndis.c
+index aeabf21dfe1..e0e49e1170f 100644
+--- a/dlls/nsiproxy.sys/ndis.c
++++ b/dlls/nsiproxy.sys/ndis.c
+@@ -320,6 +320,7 @@ static unsigned int update_if_table( void )
+      * example gethostbyname() of the own host name) blocked forever. */
+     if (!indices)
+     {
++#ifdef SIOCGIFINDEX
+         /* fallback without netlink: SIOCGIFCONF lists the configured interfaces, SIOCGIFINDEX gives their index */
+         struct ifconf ifc;
+         struct ifreq reqs[32];
+@@ -342,6 +343,10 @@ static unsigned int update_if_table( void )
+         else WARN( "SIOCGIFCONF failed: %s\n", strerror( errno ));
+         close( fd );
+         return append_count;
++#else
++        WARN( "if_nameindex failed: %s\n", strerror( errno ));
++        return 0;
++#endif
+     }
+ 
+     for (entry = indices; entry->if_index; entry++)

@@ -1,0 +1,34 @@
+From 06a45797e35980b90bdae0217bd78ed0fe6d9995 Mon Sep 17 00:00:00 2001
+From: Zagrios <40181755+Zagrios@users.noreply.github.com>
+Date: Sat, 3 Oct 2026 19:20:28 +0200
+Subject: [PATCH 235/235] winesailover.drv: Keep the whole screen as the work area.
+
+Rocket League places its borderless window from the work area: under a
+30 px menu bar it put it at y 60, where it no longer covered the screen
+and was not fullscreen. AppKit already keeps a title bar below the menu
+bar, and the window follows it.
+
+(cherry picked from commit 3dfa884cc8a705b92fc2e303b223609a4e4745f6)
+(cherry picked from commit 24d93057af2c1e8f36bf78d26b5e72c70a449c25)
+---
+ dlls/winesailover.drv/sailover.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/winesailover.drv/sailover.c b/dlls/winesailover.drv/sailover.c
+index 87ab0b6b6f6..e4d66db319f 100644
+--- a/dlls/winesailover.drv/sailover.c
++++ b/dlls/winesailover.drv/sailover.c
+@@ -680,10 +680,10 @@ static UINT SAIL_UpdateDisplayDevices( const struct gdi_device_manager *manager,
+     manager->add_source( "wsd", DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE,
+                          NtUserGetSystemDpiForProcess( NULL ), param );
+     SetRect( &monitor.rc_monitor, 0, 0, width, height );
++    /* The whole screen, not wsd's work area: Rocket League places its borderless window from the work area (at y 60
++     * under a 30 px menu bar), which then no longer covers the screen and is not fullscreen. AppKit keeps a title
++     * bar below the menu bar by itself (WSD_EV_FRAME). */
+     monitor.rc_work = monitor.rc_monitor;
+-    if (hello.work_width && hello.work_height)  /* without the menu bar and the Dock */
+-        SetRect( &monitor.rc_work, hello.work_x, hello.work_y, hello.work_x + hello.work_width,
+-                 hello.work_y + hello.work_height );
+     manager->add_monitor( &monitor, param );
+ 
+     current.dmFields = DM_DISPLAYORIENTATION | DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT |

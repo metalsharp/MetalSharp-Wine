@@ -1,0 +1,34 @@
+From 16bdccd9c7fb0a30635fd6b35a512571dd352fe9 Mon Sep 17 00:00:00 2001
+From: Zagrios <40181755+Zagrios@users.noreply.github.com>
+Date: Sat, 10 Oct 2026 23:05:15 +0200
+Subject: [PATCH 244/244] wineobeliskaudio: Hand rendered frames to wsd when the client
+ releases them.
+
+The driver copied what the client had written into wsd's ring only at its next timer tick, up to one period later,
+so the ring held about one period less than the client had queued. CoreAudio pulls 512 frames at a time and found the
+ring short several times a second: ELDEN RING crackled all the time (5.6 short reads a second, 6.3 ms of silence a
+second), and more when its menus opened. ReleaseBuffer now writes the frames to the ring at once; the timer still
+tops it up. Same game and menus: no short read in 146 seconds.
+
+(cherry picked from commit f04f2bbccf318df902321972c31955e18b1f0df3)
+(cherry picked from commit dbbcf381ec9293cd813f72845333baabebd80acf)
+---
+ dlls/wineobeliskaudio.drv/obeliskaudio.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/dlls/wineobeliskaudio.drv/obeliskaudio.c b/dlls/wineobeliskaudio.drv/obeliskaudio.c
+index efb8087f260..92300447c70 100644
+--- a/dlls/wineobeliskaudio.drv/obeliskaudio.c
++++ b/dlls/wineobeliskaudio.drv/obeliskaudio.c
+@@ -909,6 +909,11 @@ static NTSTATUS obelisk_release_render_buffer(void *args)
+     stream->written_frames += written_frames;
+     stream->getbuf_last = 0;
+ 
++    /* Hand the frames to wsd now, not at the next timer tick: until then the ring held about one period less than
++     * the client had written, and wsd ran short several times a second (crackles). */
++    if(stream->playing)
++        obelisk_write_data(stream);
++
+     return obelisk_unlock_result(stream, &params->result, S_OK);
+ }
+ 

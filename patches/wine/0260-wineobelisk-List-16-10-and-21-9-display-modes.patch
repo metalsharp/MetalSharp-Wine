@@ -1,0 +1,32 @@
+From 368ef4bf2bb5576da6e6b20b0ca83d265c9c2de5 Mon Sep 17 00:00:00 2001
+From: Zagrios <40181755+Zagrios@users.noreply.github.com>
+Date: Tue, 10 Nov 2026 12:29:55 +0100
+Subject: [PATCH 260/260] wineobelisk: List 16:10 and 21:9 display modes.
+
+A game on a MacBook's 16:10 screen or on an ultrawide monitor only found
+4:3 and 16:9 modes below the screen's own, so a lower resolution was
+stretched to the screen (Zagrios/Obelisk#48).
+
+(cherry picked from commit 803742d9cca06bae1151ab88c81ac4df061868bf)
+(cherry picked from commit b9c35c202cdd540c81490d0dc246d881aa5f5eac)
+---
+ dlls/wineobelisk.drv/obelisk.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+index 6230865da8e..4bf96772f1e 100644
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -965,8 +965,11 @@ static BOOL OBELISK_SystemParametersInfo( UINT action, UINT int_param, void *ptr
+  */
+ static UINT OBELISK_UpdateDisplayDevices( const struct gdi_device_manager *manager, void *param )
+ {
++    /* Smaller modes in the shape of each usual screen, 4:3, 16:9, 16:10 as a MacBook's and 21:9 as an ultrawide
++     * monitor's, so a game finds one that fills the screen it is on without stretching. */
+     static const struct { UINT w, h; } extra[] = { {640,480}, {800,600}, {1024,768}, {1280,720}, {1280,800},
+-                                                     {1600,900}, {1920,1080}, {2560,1440} };
++                                                     {1440,900}, {1600,900}, {1680,1050}, {1920,1080}, {1920,1200},
++                                                     {2560,1080}, {2560,1440}, {2560,1600}, {3440,1440} };
+     struct pci_id pci_id = { 0 };
+     struct gdi_monitor monitor = { 0 };
+     DEVMODEW current = { .dmSize = sizeof(current) }, modes[ARRAY_SIZE(extra) + 2];

@@ -1,0 +1,544 @@
+From 985b723d3bc370df6f611527ad1fa8a06da0c528 Mon Sep 17 00:00:00 2001
+From: Zagrios <40181755+Zagrios@users.noreply.github.com>
+Date: Sat, 3 Oct 2026 19:10:09 +0200
+Subject: [PATCH 234/234] winesailover.drv: Use macOS title bars, and follow the user's
+ moves.
+
+A top-level window with a caption gets a titled wsd window, like winemac.drv
+does: GetWindowStyleMasks leaves the caption and the borders out of the
+visible rect, and the macOS title bar and buttons replace them. Other
+windows stay borderless and Wine draws their frame.
+
+Moves and resizes made on the macOS window are applied to the Win32 window
+by its own thread through a posted driver message; the Dock and the zoom
+button become SC_MINIMIZE, SC_RESTORE and SC_MAXIMIZE, and a minimized
+window goes into the Dock. The monitor's work area leaves out the menu bar
+and the Dock. The program's icon (not Wine's own programs') becomes the
+Dock and Cmd-Tab icon.
+
+(cherry picked from commit aefce3039c7184c7d5528c1accdd23bddde0610a)
+(cherry picked from commit 56278200d0aa4434c28222b5bb31a5c4007cdc8e)
+---
+ dlls/winesailover.drv/Makefile.in    |   2 +-
+ dlls/winesailover.drv/dllmain.c      |  68 +++++++++-
+ dlls/winesailover.drv/sailover.c     | 187 +++++++++++++++++++++++++--
+ dlls/winesailover.drv/unixlib.h      |   8 ++
+ dlls/winesailover.drv/wsd_protocol.h |  28 +++-
+ 5 files changed, 280 insertions(+), 13 deletions(-)
+
+diff --git a/dlls/winesailover.drv/Makefile.in b/dlls/winesailover.drv/Makefile.in
+index 51f6befe5d7..b8f744ba8c3 100644
+--- a/dlls/winesailover.drv/Makefile.in
++++ b/dlls/winesailover.drv/Makefile.in
+@@ -1,7 +1,7 @@
+ MODULE = winesailover.drv
+ UNIXLIB = winesailover.so
+ UNIX_LIBS = -lwin32u $(PTHREAD_LIBS)
+-IMPORTS = user32 win32u
++IMPORTS = user32 gdi32 win32u
+ 
+ SOURCES = \
+ 	dllmain.c \
+diff --git a/dlls/winesailover.drv/dllmain.c b/dlls/winesailover.drv/dllmain.c
+index 7c0361c04e8..0cee197b930 100644
+--- a/dlls/winesailover.drv/dllmain.c
++++ b/dlls/winesailover.drv/dllmain.c
+@@ -2,7 +2,7 @@
+  * winesailover.drv entry points (PE side)
+  *
+  * The display driver of SailOver: windows live in the native window server wsd (macOS), reached
+- * through an AF_UNIX socket. See EXP/src/wsd/PROTOCOL.md.
++ * through an AF_UNIX socket. See voile-lkd wsd/PROTOCOL.md.
+  *
+  * This library is free software; you can redistribute it and/or
+  * modify it under the terms of the GNU Lesser General Public
+@@ -20,16 +20,82 @@
+  */
+ 
+ #include <stdarg.h>
++#include <stdlib.h>
++#include <wchar.h>
+ #include "windef.h"
+ #include "winbase.h"
++#include "wingdi.h"
++#include "winuser.h"
+ #include "unixlib.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(sailover);
+ 
++static BOOL CALLBACK load_first_icon( HMODULE module, LPCWSTR type, LPWSTR name, LONG_PTR param )
++{
++    *(HICON *)param = LoadImageW( module, name, IMAGE_ICON, 256, 256, LR_DEFAULTCOLOR );
++    return FALSE;  /* the first icon group is the program's icon */
++}
++
++/* Gives wsd the program's icon for the Dock and Cmd-Tab. Wine's own programs (explorer, services, ...) do not:
++ * the icon is the game's. */
++static void send_app_icon(void)
++{
++    struct sailoverdrv_app_icon_params params;
++    WCHAR path[MAX_PATH], windows[MAX_PATH];
++    BITMAPINFO info = {{ sizeof(BITMAPINFOHEADER) }};
++    UINT len = GetWindowsDirectoryW( windows, ARRAY_SIZE(windows) ), count, i;
++    DWORD *bits = NULL, *mask = NULL;
++    ICONINFO icon_info;
++    HICON icon = NULL;
++    BOOL has_alpha = FALSE;
++    BITMAP bm;
++    HDC hdc;
++
++    if (!len || !GetModuleFileNameW( NULL, path, ARRAY_SIZE(path) ) || !_wcsnicmp( path, windows, len )) return;
++    EnumResourceNamesW( GetModuleHandleW( NULL ), (LPCWSTR)RT_GROUP_ICON, load_first_icon, (LONG_PTR)&icon );
++    if (!icon) return;
++    if (!GetIconInfo( icon, &icon_info ))
++    {
++        DestroyIcon( icon );
++        return;
++    }
++    if (icon_info.hbmColor && GetObjectW( icon_info.hbmColor, sizeof(bm), &bm ))
++    {
++        info.bmiHeader.biWidth = bm.bmWidth;
++        info.bmiHeader.biHeight = -bm.bmHeight;  /* top-down */
++        info.bmiHeader.biPlanes = 1;
++        info.bmiHeader.biBitCount = 32;
++        info.bmiHeader.biCompression = BI_RGB;
++        count = bm.bmWidth * bm.bmHeight;
++        bits = malloc( count * 4 );
++        mask = malloc( count * 4 );
++        hdc = CreateCompatibleDC( 0 );
++        if (bits && mask && GetDIBits( hdc, icon_info.hbmColor, 0, bm.bmHeight, bits, &info, DIB_RGB_COLORS ))
++        {
++            for (i = 0; i < count && !has_alpha; i++) has_alpha = (bits[i] >> 24) != 0;
++            /* an icon without alpha: transparent where its mask is set */
++            if (!has_alpha && GetDIBits( hdc, icon_info.hbmMask, 0, bm.bmHeight, mask, &info, DIB_RGB_COLORS ))
++                for (i = 0; i < count; i++) bits[i] = (bits[i] & 0xffffff) | ((mask[i] & 0xffffff) ? 0 : 0xff000000);
++            params.width = bm.bmWidth;
++            params.height = bm.bmHeight;
++            params.bits = bits;
++            if (WINE_UNIX_CALL( sailoverdrv_unix_func_set_app_icon, &params ))
++                WARN( "the window server refused the program's icon\n" );
++        }
++        DeleteDC( hdc );
++        free( bits );
++        free( mask );
++    }
++    if (icon_info.hbmColor) DeleteObject( icon_info.hbmColor );
++    DeleteObject( icon_info.hbmMask );
++    DestroyIcon( icon );
++}
++
+ /* Reads wsd events and injects input; runs until the connection breaks. */
+ static DWORD WINAPI read_events_thread( void *arg )
+ {
++    send_app_icon();
+     WINE_UNIX_CALL( sailoverdrv_unix_func_read_events, NULL );
+     ERR( "lost the connection to the window server wsd\n" );
+     return 0;
+diff --git a/dlls/winesailover.drv/sailover.c b/dlls/winesailover.drv/sailover.c
+index a3451ad17c9..87ab0b6b6f6 100644
+--- a/dlls/winesailover.drv/sailover.c
++++ b/dlls/winesailover.drv/sailover.c
+@@ -1,10 +1,12 @@
+ /*
+  * winesailover.drv unix side: user driver backed by the SailOver window server wsd
+  *
+- * One AF_UNIX connection per process. Top-level visible windows get a borderless wsd window (Wine draws
+- * the non-client area itself); their window surface is copied into a shared memory buffer (memfd sent
+- * with SCM_RIGHTS) and presented. A Win32 thread created by the PE side reads the wsd events and
+- * injects keyboard and mouse input with NtUserSendHardwareInput.
++ * One AF_UNIX connection per process. Top-level visible windows get a wsd window: a macOS titled window
++ * (title bar and buttons drawn by macOS, like winemac.drv) when the Win32 window has a caption, a borderless
++ * one otherwise (Wine draws any frame itself). Their window surface is copied into a shared memory buffer
++ * (memfd sent with SCM_RIGHTS) and presented. A Win32 thread created by the PE side reads the wsd events and
++ * injects keyboard and mouse input with NtUserSendHardwareInput; moves, resizes and minimizes made by the user
++ * on the macOS window are applied to the Win32 window by its own thread (a posted driver message).
+  *
+  * This library is free software; you can redistribute it and/or
+  * modify it under the terms of the GNU Lesser General Public
+@@ -72,14 +74,22 @@ struct sail_win
+     BOOL  created;   /* wsd window exists */
+     BOOL  shown;
+     BOOL  fullscreen;
++    BOOL  minimized; /* in the Dock */
+     BOOL  external;  /* a D3D swapchain (nptunix) presents into this window, GDI flushes are not shown */
++    UINT  style;     /* WSD_STYLE_* frame of the wsd window */
+     UINT  width, height;
+     int   x, y;      /* last position sent to wsd */
++    RECT  window;    /* window rect in screen coordinates */
+     RECT  visible;   /* visible rect in screen coordinates */
+     RECT  client;    /* client rect relative to the visible rect (window pixels) */
++    BOOL  frame_pending;
++    RECT  pending;   /* visible rect the user gave the macOS window, applied by the window's thread */
+     struct sail_buffer buffers[NB_BUFFERS];
+ };
+ 
++/* driver messages, handled by SAIL_WindowMessage in the window's thread */
++enum { WM_SAIL_APPLY_FRAME = WM_WINE_FIRST_DRIVER_MSG };
++
+ static int wsd_fd = -1;
+ static pthread_mutex_t write_lock = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_mutex_t win_lock = PTHREAD_MUTEX_INITIALIZER;
+@@ -254,6 +264,19 @@ static BOOL is_toplevel( HWND hwnd )
+     return hwnd != NtUserGetDesktopWindow() && NtUserGetAncestor( hwnd, GA_PARENT ) == NtUserGetDesktopWindow();
+ }
+ 
++/* The wsd frame of a Win32 window: a window with a caption gets the macOS title bar and the buttons its system
++ * menu, minimize box and sizing border ask for (the same rule as winemac.drv); any other one is borderless. */
++static UINT frame_style( UINT style, UINT ex_style )
++{
++    UINT ret = WSD_STYLE_TITLED;
++
++    if ((style & WS_CAPTION) != WS_CAPTION || (ex_style & WS_EX_LAYERED)) return WSD_STYLE_BORDERLESS;
++    if (style & WS_SYSMENU) ret |= WSD_STYLE_CLOSABLE;
++    if (style & WS_MINIMIZEBOX) ret |= WSD_STYLE_MINIATURIZABLE;
++    if (style & WS_THICKFRAME) ret |= WSD_STYLE_RESIZABLE;
++    return ret;
++}
++
+ /* creates a shared memory buffer and attaches it in wsd */
+ static BOOL alloc_buffer( struct sail_buffer *buf, UINT width, UINT height )
+ {
+@@ -322,7 +345,7 @@ static BOOL sail_surface_flush( struct window_surface *surface, const RECT *rect
+ 
+     pthread_mutex_lock( &win_lock );
+     if (!(win = get_win( surface->hwnd )) || !win->created) goto done;  /* stays dirty until shown */
+-    if (win->external) { ret = TRUE; goto done; }
++    if (win->external || win->minimized) { ret = TRUE; goto done; }  /* nothing to show */
+ 
+     /* The surface is usually larger than the window (Wine rounds it up); present exactly the visible window:
+      * rect is the surface position relative to the visible rect, so the window starts at (-left, -top). */
+@@ -407,13 +430,24 @@ static BOOL SAIL_WindowPosChanging( HWND hwnd, UINT swp_flags, BOOL shaped, cons
+     return is_toplevel( hwnd );  /* top-level windows get a driver surface */
+ }
+ 
++/* The caption and borders macOS draws for a titled window: win32u leaves them out of the visible rect. */
++static BOOL SAIL_GetWindowStyleMasks( HWND hwnd, UINT style, UINT ex_style, UINT *style_mask, UINT *ex_style_mask )
++{
++    if (!(frame_style( style, ex_style ) & WSD_STYLE_TITLED)) return FALSE;
++    *style_mask = WS_CAPTION | WS_DLGFRAME | WS_THICKFRAME;
++    *ex_style_mask = WS_EX_TOOLWINDOW | WS_EX_DLGMODALFRAME;
++    return TRUE;
++}
++
+ static void SAIL_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
+                                    const struct window_rects *rects, struct window_surface *surface )
+ {
+-    DWORD style = NtUserGetWindowLongW( hwnd, GWL_STYLE );
++    DWORD style = NtUserGetWindowLongW( hwnd, GWL_STYLE ), ex_style = NtUserGetWindowLongW( hwnd, GWL_EXSTYLE );
+     BOOL visible = (style & WS_VISIBLE) && !(style & WS_MINIMIZE) && !IsRectEmpty( &rects->visible );
++    BOOL minimized = (style & WS_VISIBLE) && (style & WS_MINIMIZE);
+     BOOL fullscreen = !!(swp_flags & WINE_SWP_FULLSCREEN);
+     UINT width = rects->visible.right - rects->visible.left, height = rects->visible.bottom - rects->visible.top;
++    UINT frame = frame_style( style, ex_style );
+     struct sail_win *win;
+ 
+     if (!is_toplevel( hwnd )) return;
+@@ -425,6 +459,25 @@ static void SAIL_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint
+     {
+         if (!visible || !(win = alloc_win( hwnd ))) goto done;
+     }
++    if (minimized && win->created && win->shown && (win->style & WSD_STYLE_MINIATURIZABLE))
++    {
++        /* into the Dock; Wine's minimized position (off screen) is not given to wsd */
++        if (!win->minimized)
++            wsd_send( WSD_WINDOW_MINIMIZE, &(struct wsd_window_flag){ win_id( win ), 1 }, sizeof(struct wsd_window_flag), NULL, 0, -1 );
++        win->minimized = TRUE;
++        goto done;
++    }
++    if (win->minimized && !minimized)
++    {
++        wsd_send( WSD_WINDOW_MINIMIZE, &(struct wsd_window_flag){ win_id( win ), 0 }, sizeof(struct wsd_window_flag), NULL, 0, -1 );
++        win->minimized = FALSE;
++    }
++    if (win->created && frame != win->style)
++    {
++        wsd_send( WSD_WINDOW_SET_STYLE, &(struct wsd_window_flag){ win_id( win ), frame }, sizeof(struct wsd_window_flag), NULL, 0, -1 );
++        win->style = frame;
++    }
++    win->window = rects->window;
+     win->visible = rects->visible;
+     win->client = rects->client;
+     OffsetRect( &win->client, -rects->visible.left, -rects->visible.top );
+@@ -448,16 +501,17 @@ static void SAIL_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint
+     }
+     if (visible && !win->created)
+     {
+-        struct wsd_window_create create = { win_id( win ), width, height, WSD_STYLE_BORDERLESS };
++        struct wsd_window_create create = { win_id( win ), width, height, frame };
+         WCHAR textW[256];
+         char title[256 * 3];
+         DWORD len = 0;
+         INT n = NtUserInternalGetWindowText( hwnd, textW, ARRAY_SIZE(textW) );
+ 
+         if (n > 0) RtlUnicodeToUTF8N( title, sizeof(title), &len, textW, n * sizeof(WCHAR) );
+-        if (NtUserGetWindowLongW( hwnd, GWL_EXSTYLE ) & WS_EX_TOPMOST) create.style |= WSD_STYLE_TOPMOST;
++        if (ex_style & WS_EX_TOPMOST) create.style |= WSD_STYLE_TOPMOST;
+         if (!wsd_send( WSD_WINDOW_CREATE, &create, sizeof(create), title, len, -1 )) goto done;
+         win->created = TRUE;
++        win->style = frame;
+         /* nptunix (Neptune D3D presentation) finds the wsd window of a HWND through this property */
+         NtUserSetProp( hwnd, sailover_window_propW, ULongToHandle( win_id( win ) ));
+         win->width = width;
+@@ -483,6 +537,51 @@ static void SAIL_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint
+     pthread_mutex_unlock( &win_lock );
+ }
+ 
++/* Applies in the window's thread the frame the user gave the macOS window (WSD_EV_FRAME). */
++static void apply_frame( HWND hwnd )
++{
++    UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
++    struct sail_win *win;
++    RECT rect;
++
++    pthread_mutex_lock( &win_lock );
++    if (!(win = get_win( hwnd )) || !win->frame_pending || win->minimized || win->fullscreen)
++    {
++        if (win) win->frame_pending = FALSE;
++        pthread_mutex_unlock( &win_lock );
++        return;
++    }
++    win->frame_pending = FALSE;
++    /* the window rect around the new visible rect, with the same non-client margins */
++    rect.left   = win->pending.left - (win->visible.left - win->window.left);
++    rect.top    = win->pending.top - (win->visible.top - win->window.top);
++    rect.right  = win->pending.right + (win->window.right - win->visible.right);
++    rect.bottom = win->pending.bottom + (win->window.bottom - win->visible.bottom);
++    if (rect.right - rect.left == win->window.right - win->window.left &&
++        rect.bottom - rect.top == win->window.bottom - win->window.top) flags |= SWP_NOSIZE;
++    /* wsd already shows this frame: WindowPosChanged must not send it back */
++    win->x = win->pending.left;
++    win->y = win->pending.top;
++    win->width = win->pending.right - win->pending.left;
++    win->height = win->pending.bottom - win->pending.top;
++    pthread_mutex_unlock( &win_lock );
++
++    TRACE( "hwnd %p moved by the user to %s\n", hwnd, wine_dbgstr_rect( &rect ));
++    NtUserSetWindowPos( hwnd, 0, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, flags );
++}
++
++static LRESULT SAIL_WindowMessage( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
++{
++    switch (msg)
++    {
++    case WM_SAIL_APPLY_FRAME:
++        apply_frame( hwnd );
++        return 0;
++    }
++    FIXME( "unknown driver message %#x hwnd %p\n", msg, hwnd );
++    return 0;
++}
++
+ static void SAIL_DestroyWindow( HWND hwnd )
+ {
+     struct sail_win *win;
+@@ -582,6 +681,9 @@ static UINT SAIL_UpdateDisplayDevices( const struct gdi_device_manager *manager,
+                          NtUserGetSystemDpiForProcess( NULL ), param );
+     SetRect( &monitor.rc_monitor, 0, 0, width, height );
+     monitor.rc_work = monitor.rc_monitor;
++    if (hello.work_width && hello.work_height)  /* without the menu bar and the Dock */
++        SetRect( &monitor.rc_work, hello.work_x, hello.work_y, hello.work_x + hello.work_width,
++                 hello.work_y + hello.work_height );
+     manager->add_monitor( &monitor, param );
+ 
+     current.dmFields = DM_DISPLAYORIENTATION | DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT |
+@@ -761,6 +863,43 @@ static void handle_event( const struct wsd_hdr *hdr, const char *payload )
+     case WSD_EV_CLOSE:
+         if (hwnd) NtUserPostMessage( hwnd, WM_SYSCOMMAND, SC_CLOSE, 0 );
+         break;
++    case WSD_EV_FRAME:
++    {
++        const struct wsd_window_frame *ev = (const void *)payload;
++        BOOL post = FALSE;
++        pthread_mutex_lock( &win_lock );
++        if ((win = get_win_by_id( ev->window_id )) && win->hwnd == hwnd)
++        {
++            SetRect( &win->pending, ev->x, ev->y, ev->x + (int)ev->width, ev->y + (int)ev->height );
++            post = !win->frame_pending;  /* one message for a burst of moves */
++            win->frame_pending = TRUE;
++        }
++        pthread_mutex_unlock( &win_lock );
++        if (hwnd && post) NtUserPostMessage( hwnd, WM_SAIL_APPLY_FRAME, 0, 0 );
++        break;
++    }
++    case WSD_EV_MINIMIZE:
++    {
++        const struct wsd_window_flag *ev = (const void *)payload;
++        BOOL changed = FALSE;
++        pthread_mutex_lock( &win_lock );
++        if ((win = get_win_by_id( ev->window_id )) && win->hwnd == hwnd && win->minimized != !!ev->value)
++        {
++            win->minimized = !!ev->value;
++            changed = TRUE;
++        }
++        pthread_mutex_unlock( &win_lock );
++        TRACE( "hwnd %p minimized %u by the user (changed %u)\n", hwnd, ev->value, changed );
++        if (hwnd && changed) NtUserPostMessage( hwnd, WM_SYSCOMMAND, ev->value ? SC_MINIMIZE : SC_RESTORE, 0 );
++        break;
++    }
++    case WSD_EV_ZOOM:
++    {
++        DWORD style = hwnd ? NtUserGetWindowLongW( hwnd, GWL_STYLE ) : 0;
++        if (style & WS_MAXIMIZEBOX)
++            NtUserPostMessage( hwnd, WM_SYSCOMMAND, (style & WS_MAXIMIZE) ? SC_RESTORE : SC_MAXIMIZE, 0 );
++        break;
++    }
+     case WSD_EV_RESIZE:
+     {
+         const struct wsd_ev_resize *ev = (const void *)payload;
+@@ -849,9 +988,11 @@ static const struct user_driver_funcs sailoverdrv_funcs =
+     .pClipCursor = SAIL_ClipCursor,
+     .pCreateWindowSurface = SAIL_CreateWindowSurface,
+     .pDestroyWindow = SAIL_DestroyWindow,
++    .pGetWindowStyleMasks = SAIL_GetWindowStyleMasks,
+     .pSetCursor = SAIL_SetCursor,
+     .pSetWindowText = SAIL_SetWindowText,
+     .pUpdateDisplayDevices = SAIL_UpdateDisplayDevices,
++    .pWindowMessage = SAIL_WindowMessage,
+     .pWindowPosChanged = SAIL_WindowPosChanged,
+     .pWindowPosChanging = SAIL_WindowPosChanging,
+ };
+@@ -901,10 +1042,40 @@ static NTSTATUS sailoverdrv_read_events( void *arg )
+     return STATUS_UNSUCCESSFUL;
+ }
+ 
++/* the program's icon becomes the Dock and Cmd-Tab icon */
++static NTSTATUS sailoverdrv_set_app_icon( void *arg )
++{
++    const struct sailoverdrv_app_icon_params *params = arg;
++    struct wsd_app_icon icon = { params->width, params->height, params->width * 4 };
++    size_t size = (size_t)icon.stride * icon.height;
++    size_t map_size = (size + SHM_ALIGN - 1) & ~(size_t)(SHM_ALIGN - 1);
++    void *bits;
++    BOOL ret;
++    int fd;
++
++    if (!params->width || !params->height || params->width > 1024 || params->height > 1024)
++        return STATUS_INVALID_PARAMETER;
++    if ((fd = syscall( __NR_memfd_create, "wsd-icon", 1 /* MFD_CLOEXEC */ )) < 0) return STATUS_UNSUCCESSFUL;
++    if (ftruncate( fd, map_size ) < 0 ||
++        (bits = mmap( NULL, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 )) == MAP_FAILED)
++    {
++        close( fd );
++        return STATUS_UNSUCCESSFUL;
++    }
++    memcpy( bits, params->bits, size );
++    munmap( bits, map_size );
++    icon.size = size;
++    ret = wsd_send( WSD_APP_ICON, &icon, sizeof(icon), NULL, 0, fd );
++    close( fd );
++    TRACE( "icon %ux%u -> %d\n", params->width, params->height, ret );
++    return ret ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
++}
++
+ const unixlib_entry_t __wine_unix_call_funcs[] =
+ {
+     sailoverdrv_init,
+     sailoverdrv_read_events,
++    sailoverdrv_set_app_icon,
+ };
+ 
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == sailoverdrv_unix_func_count );
+diff --git a/dlls/winesailover.drv/unixlib.h b/dlls/winesailover.drv/unixlib.h
+index 95a0f5acbab..c47c63f2ff3 100644
+--- a/dlls/winesailover.drv/unixlib.h
++++ b/dlls/winesailover.drv/unixlib.h
+@@ -25,7 +25,15 @@ enum sailoverdrv_unix_func
+ {
+     sailoverdrv_unix_func_init,
+     sailoverdrv_unix_func_read_events,
++    sailoverdrv_unix_func_set_app_icon,
+     sailoverdrv_unix_func_count,
+ };
+ 
++/* sailoverdrv_unix_func_set_app_icon */
++struct sailoverdrv_app_icon_params
++{
++    UINT        width, height;
++    const void *bits;  /* top-down BGRA, straight alpha, width * 4 bytes per row */
++};
++
+ #endif
+diff --git a/dlls/winesailover.drv/wsd_protocol.h b/dlls/winesailover.drv/wsd_protocol.h
+index 349afdde9e0..7785f41a705 100644
+--- a/dlls/winesailover.drv/wsd_protocol.h
++++ b/dlls/winesailover.drv/wsd_protocol.h
+@@ -47,6 +47,9 @@ enum {
+   WSD_AUDIO_STOP = 22,     /* wsd_audio_stream: pause, unread frames stay in the ring */
+   WSD_AUDIO_RESET = 23,    /* wsd_audio_stream: (stopped) drop unread frames: read position = write position */
+   WSD_AUDIO_CLOSE = 24,    /* wsd_audio_stream */
++  WSD_WINDOW_SET_STYLE = 25, /* wsd_window_flag (value: WSD_STYLE_*): the content keeps its place on screen */
++  WSD_WINDOW_MINIMIZE = 26, /* wsd_window_flag (value: 1 into the Dock, 0 back) */
++  WSD_APP_ICON = 27,       /* wsd_app_icon + 1 fd: the Dock and Cmd-Tab icon */
+ };
+ 
+ /* server -> client */
+@@ -64,6 +67,9 @@ enum {
+   WSD_EV_RELEASE = 111,    /* wsd_ev_release (server no longer reads the buffer) */
+   WSD_EV_PONG = 112,       /* wsd_ping */
+   WSD_EV_ERROR = 113,      /* wsd_ev_error */
++  WSD_EV_FRAME = 114,      /* wsd_window_frame: the user moved or resized the window (MOVE and SIZE flags set) */
++  WSD_EV_MINIMIZE = 115,   /* wsd_window_flag (value: 1 the user sent the window to the Dock, 0 it came back) */
++  WSD_EV_ZOOM = 116,       /* wsd_window: the user pressed the zoom (green) button */
+ };
+ 
+ enum { WSD_FMT_BGRA8 = 1, WSD_FMT_RGBA8 = 2 };
+@@ -86,6 +92,8 @@ struct wsd_hello_reply {
+   uint32_t display_width_px, display_height_px; /* main screen, backing pixels */
+   uint32_t max_refresh_hz;                      /* NSScreen.maximumFramesPerSecond */
+   uint32_t backing_scale_x1000;
++  int32_t work_x, work_y;                       /* main screen without the menu bar and the Dock, backing pixels, */
++  uint32_t work_width, work_height;             /* origin top-left of the main screen (0x0 from older servers) */
+ };
+ struct wsd_window_create {
+   uint32_t window_id; /* chosen by the client, nonzero */
+@@ -124,10 +132,16 @@ struct wsd_present {
+ };
+ struct wsd_ping { uint64_t token; uint64_t time_ns; };
+ struct wsd_debug_input {
+-  uint32_t kind;   /* 1 key (a = mac keycode, b = 1 down / 0 up), 2 left click at window pixels (a, b) */
++  uint32_t kind;   /* 1 key (a = mac keycode, b = 1 down / 0 up), 2 left click at window pixels (a, b),
++                      3 raw motion, 4 window action as the user does it (a = WSD_DEBUG_WINDOW_*) */
+   uint32_t a, b;
+-  uint32_t reserved;
++  uint32_t reserved; /* kind 4: second coordinate */
+ };
++/* wsd_debug_input kind 4: MOVE puts the frame's top-left at (b, reserved) screen points, SIZE gives the content
++ * b x reserved points; the others act like the title bar buttons, the application menu and the Dock */
++enum { WSD_DEBUG_WINDOW_MOVE = 1, WSD_DEBUG_WINDOW_SIZE = 2, WSD_DEBUG_WINDOW_MINIMIZE = 3,
++       WSD_DEBUG_WINDOW_RESTORE = 4, WSD_DEBUG_WINDOW_ZOOM = 5, WSD_DEBUG_WINDOW_CLOSE = 6,
++       WSD_DEBUG_APP_QUIT = 7 /* Quit from the application menu or the Dock */ };
+ struct wsd_present_region {
+   struct wsd_present present;
+   int32_t x, y;            /* overlay rectangle in window pixels, top-left origin */
+@@ -156,6 +170,13 @@ struct wsd_audio_open {
+   uint64_t size;          /* 64 + ring_frames * frame_bytes */
+ };
+ struct wsd_audio_stream { uint32_t stream_id; uint32_t reserved; };
++struct wsd_app_icon {
++  uint32_t width, height;  /* at most 1024x1024 */
++  uint32_t stride;         /* bytes per row */
++  uint32_t reserved;
++  uint64_t offset;         /* byte offset of the first row within the fd */
++  uint64_t size;           /* stride * height; pixels are BGRA8 with straight (not premultiplied) alpha */
++};
+ 
+ struct wsd_ev_key {
+   uint32_t window_id;
+@@ -197,7 +218,7 @@ struct wsd_ev_error { uint32_t request_type; int32_t code; };
+ #define WSD_ASSERT_SIZE(t, n)
+ #endif
+ WSD_ASSERT_SIZE(wsd_hdr, 8);
+-WSD_ASSERT_SIZE(wsd_hello_reply, 24);
++WSD_ASSERT_SIZE(wsd_hello_reply, 40);
+ WSD_ASSERT_SIZE(wsd_window_create, 16);
+ WSD_ASSERT_SIZE(wsd_cursor_clip, 24);
+ WSD_ASSERT_SIZE(wsd_buffer_attach, 40);
+@@ -207,6 +228,7 @@ WSD_ASSERT_SIZE(wsd_present_region, 40);
+ WSD_ASSERT_SIZE(wsd_debug_input, 16);
+ WSD_ASSERT_SIZE(wsd_audio_ring, 64);
+ WSD_ASSERT_SIZE(wsd_audio_open, 40);
++WSD_ASSERT_SIZE(wsd_app_icon, 32);
+ WSD_ASSERT_SIZE(wsd_ev_key, 24);
+ WSD_ASSERT_SIZE(wsd_ev_button, 32);
+ WSD_ASSERT_SIZE(wsd_ev_motion, 24);

@@ -1,0 +1,94 @@
+From 37079c977b55d0e2be1fe02739c1a2dba3a01909 Mon Sep 17 00:00:00 2001
+From: Zagrios <40181755+Zagrios@users.noreply.github.com>
+Date: Tue, 13 Oct 2026 12:28:25 +0200
+Subject: [PATCH 245/245] ntdll: Commit the syscall dispatcher page so forced exec does
+ not take it away.
+
+signal_init_process() mapped the x86-64 syscall dispatcher pointer page
+(7ffe4000) by hand inside the 64 KiB block that virtual_alloc_first_teb()
+reserves at user_shared_data, but the view still recorded that page as
+reserved, PAGE_NOACCESS. When a 32-bit module without NX_COMPAT loads,
+virtual_set_force_exec() runs mprotect_range() over the view and applied
+that protection: the page became PROT_NONE under every 64-bit syscall
+stub, and the next syscall died with "stack overflow" on the WoW64 stack.
+The Escapists crashed this way, and Infested Lands spun at 98% CPU.
+
+virtual_alloc_first_teb() now commits the page read-write on x86-64, so
+the view and the host agree, and signal_init_process() only writes the
+pointer. USD_SYSCALL_DISPATCHER_OFFSET moves to unix_private.h for both.
+
+(cherry picked from commit 7923f79ba772d15c74e51b5f5bb4531c3dc6de24)
+(cherry picked from commit 305fec7e94482d25c4044c3cf4a60e101d0d685e)
+---
+ dlls/ntdll/unix/signal_x86_64.c | 11 ++---------
+ dlls/ntdll/unix/unix_private.h  |  7 +++++++
+ dlls/ntdll/unix/virtual.c       |  8 ++++++++
+ 3 files changed, 17 insertions(+), 9 deletions(-)
+
+diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
+index 70c586e7a79..aae80bbabf2 100644
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -504,13 +504,6 @@ static inline struct thread_data *get_current_thread_data(void)
+     return (struct thread_data *)(rsp & ~signal_stack_mask);
+ }
+ 
+-/* The syscall stubs of include/wine/asm.h call through this address. It used to be the page right after
+- * KUSER_SHARED_DATA (7ffe1000); that page is MAP_SHARED with the wineserver while the pointer page is private
+- * and writable, and hosts with pages larger than 4 KiB cannot protect them differently inside one host page.
+- * The offset is therefore a multiple of the largest host page size (16 KiB) and lies inside the 64 KiB block
+- * that virtual_alloc_first_teb() reserves at user_shared_data. */
+-#define USD_SYSCALL_DISPATCHER_OFFSET 0x4000
+-
+ extern void __wine_syscall_dispatcher_instrumentation(void);
+ static void *instrumentation_callback;
+ static pthread_mutex_t instrumentation_callback_mutex = PTHREAD_MUTEX_INITIALIZER;
+@@ -2776,9 +2769,9 @@ void signal_init_process( TEB *teb )
+     frame_size = offsetof( struct syscall_frame, xstate ) + xstate_size;
+     xstate_extended_features = user_shared_data->XState.EnabledFeatures & ~(UINT64)3;
+ 
+-    /* sneak in a syscall dispatcher pointer at a fixed address (7ffe4000, see USD_SYSCALL_DISPATCHER_OFFSET) */
++    /* sneak in a syscall dispatcher pointer at a fixed address (7ffe4000, see USD_SYSCALL_DISPATCHER_OFFSET),
++     * in the page that virtual_alloc_first_teb() committed read-write */
+     ptr = (char *)user_shared_data + USD_SYSCALL_DISPATCHER_OFFSET;
+-    anon_mmap_fixed( ptr, page_size, PROT_READ | PROT_WRITE, 0 );
+     *(void **)ptr = __wine_syscall_dispatcher;
+ 
+     __asm__( "movw %%cs,%0" : "=m" (cs64_sel) );
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 4e05d680ba6..607f494949c 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -300,6 +300,13 @@ static inline void set_context_exception_reporting_flags( DWORD *context_flags,
+ extern unsigned int xstate_get_size( UINT64 compaction_mask, UINT64 mask );
+ extern void copy_xstate( XSAVE_AREA_HEADER *dst, XSAVE_AREA_HEADER *src, UINT64 mask );
+ 
++/* The x86-64 syscall stubs of include/wine/asm.h call through a pointer at this offset from user_shared_data
++ * (7ffe4000). It used to be the page right after KUSER_SHARED_DATA (7ffe1000); that page is MAP_SHARED with the
++ * wineserver while the pointer page is private and writable, and hosts with pages larger than 4 KiB cannot protect
++ * them differently inside one host page. The offset is therefore a multiple of the largest host page size (16 KiB)
++ * and lies inside the 64 KiB block that virtual_alloc_first_teb() reserves at user_shared_data. */
++#define USD_SYSCALL_DISPATCHER_OFFSET 0x4000
++
+ extern void set_process_instrumentation_callback( void *callback );
+ 
+ extern void *get_cpu_area( struct thread_data *data, USHORT machine );
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 643fbf7aa8d..ce2aa047003 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -4302,6 +4302,14 @@ struct thread_data *virtual_alloc_first_thread_data(void)
+         status = map_view( &view, user_shared_data, page_size, 0, VPROT_READ | VPROT_COMMITTED, 0, 0, 0 );
+         if (!status) WARN( "shared user data relocated to %p\n", user_shared_data );
+     }
++#endif
++#ifdef __x86_64__
++    /* Obelisk: commit the syscall dispatcher page read-write, for signal_init_process() and
++     * set_process_instrumentation_callback(). Left read-only in the view, the first mprotect_range() over it
++     * (virtual_set_force_exec() when a 32-bit module lacks NX_COMPAT) took it from under every 64-bit syscall stub. */
++    if (!status)
++        set_vprot( view, (char *)user_shared_data + USD_SYSCALL_DISPATCHER_OFFSET, page_size,
++                   VPROT_READ | VPROT_WRITE | VPROT_COMMITTED );
+ #endif
+     if (status)
+     {
