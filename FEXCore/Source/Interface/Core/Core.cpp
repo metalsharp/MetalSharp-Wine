@@ -658,6 +658,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
 #endif
 
       bool BlockInForceTSOValidRange = false;
+      bool BlockInTSODisabledRange = false;
       auto InstForceTSOIt = ForceTSOInstructions.end();
       if (!SupportsHardwareTSO && ForceTSOValidRanges.Contains({Block.Entry, Block.Entry + Block.Size})) {
         // The metadata covers this block, so only its listed instructions need TSO. A block with none of them
@@ -666,6 +667,10 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
         if (auto It = ForceTSOInstructions.lower_bound(Block.Entry); It != ForceTSOInstructions.end() && *It < Block.Entry + Block.Size) {
           InstForceTSOIt = It;
         }
+      }
+      if (!SupportsHardwareTSO && !BlockInForceTSOValidRange && TSODisabledRanges.Contains({Block.Entry, Block.Entry + Block.Size})) {
+        InstForceTSOIt = ForceTSOInstructions.lower_bound(Block.Entry);
+        BlockInTSODisabledRange = true;
       }
 
       // Set the block entry point
@@ -879,6 +884,13 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
               } else {
                 ForceTSO = IR::ForceTSOMode::ForceDisabled;
               }
+            } else if (!SupportsHardwareTSO && BlockInTSODisabledRange) {
+              if ((InstForceTSOIt != ForceTSOInstructions.end() && *InstForceTSOIt == InstAddress) ||
+                  (DecodedInfo->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO)) {
+                ForceTSO = IR::ForceTSOMode::ForceEnabled;
+              } else {
+                ForceTSO = IR::ForceTSOMode::ForceDisabledGPR;
+              }
             }
 
             Thread->OpDispatcher->SetForceTSO(ForceTSO);
@@ -999,6 +1011,12 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
     .Length = Thread->FrontendDecoder->DecodedMaxAddress - Thread->FrontendDecoder->DecodedMinAddress,
     .NeedsAddGuestCodeRanges = !HasCustomIR,
   };
+
+void ContextImpl::AddTSODisabledRanges(const IntervalList<uint64_t>& Ranges) {
+  LogMan::Throw::AFmt(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
+  TSODisabledRanges.Insert(Ranges);
+}
+
 }
 
 ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst) {
@@ -1574,6 +1592,7 @@ void ContextImpl::RemoveForceTSOInformation(uint64_t Address, uint64_t Size) {
   LogMan::Throw::AFmt(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
 
   ForceTSOValidRanges.Remove({Address, Address + Size});
+  TSODisabledRanges.Remove({Address, Address + Size});
   ForceTSOInstructions.erase(ForceTSOInstructions.lower_bound(Address), ForceTSOInstructions.upper_bound(Address + Size));
 }
 
