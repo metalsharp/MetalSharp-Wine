@@ -129,6 +129,13 @@ FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostF
   }
 
   HostFeatures.HostType = HostType;
+  FEX_CONFIG_OPT(HostFeaturesOpt, HOSTFEATURES);
+  const bool DisableAPFLG = (HostFeaturesOpt() & FEXCore::Config::HostFeatures::DISABLEAPFLG) != 0;
+  if (IsWine && !DisableAPFLG && HostFeatures.SupportsFlagM && FEX::Windows::UnixLib::TryEnableAPFLG()) {
+    HostFeatures.SupportsAPFLG = true;
+  } else {
+    HostFeatures.SupportsAPFLG = false;
+  }
   HostFeatures.ProcessPID = ProcessPID;
 
   if (IsWine) {

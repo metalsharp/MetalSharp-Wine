@@ -233,4 +233,12 @@ bool ProbeCPUIndexInTPIDR(uint32_t NumCPUs) {
   return Available() && Call(FEXUnixLibFunctions::ProbeCPUIndexInTPIDR, &Args) == STATUS_SUCCESS;
 }
 
+bool TryEnableAPFLG() {
+  if (!Available()) {
+    return false;
+  }
+
+  return Call(FEXUnixLibFunctions::EnableAPFLG, nullptr) == STATUS_SUCCESS;
+}
+
 } // namespace FEX::Windows::UnixLib

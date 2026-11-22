@@ -60,4 +60,7 @@ void JITWriteProtect(bool Enable);
 // Whether the unix side confirmed, for NumCPUs processors, that TPIDR_EL0's low 12 bits hold the processor number.
 bool ProbeCPUIndexInTPIDR(uint32_t NumCPUs);
 
+// Probes HWCAP3_APPLE_APFLG and enables PR_AURORA_SET_X86_FLAGS on the current thread.
+bool TryEnableAPFLG();
+
 } // namespace FEX::Windows::UnixLib

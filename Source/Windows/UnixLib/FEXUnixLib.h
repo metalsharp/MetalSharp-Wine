@@ -15,6 +15,7 @@ enum class FEXUnixLibFunctions : uint32_t {
   EnableMapJit,
   JITWriteProtect,
   ProbeCPUIndexInTPIDR,
+  EnableAPFLG,
   MAX,
 };
 
