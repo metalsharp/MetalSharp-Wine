@@ -225,6 +225,7 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
     XIntervals.Remove({SectionBase, SectionBase + SectionSize});
     RWXIntervals.Remove({SectionBase, SectionBase + SectionSize});
     InlineSMCIntervals.Remove({SectionBase, SectionBase + SectionSize});
+    DEPPromotedIntervals.Remove({SectionBase, SectionBase + SectionSize});
     UnmappingSection = {SectionBase, SectionBase + SectionSize};
   }
   InvalidateIntervalInternalLocked(SectionBase, SectionSize);
