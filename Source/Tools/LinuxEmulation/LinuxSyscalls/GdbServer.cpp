@@ -111,7 +111,9 @@ GdbServer::GdbServer(FEXCore::Context::Context* ctx, FEX::HLE::SignalDelegator* 
         ThreadObject->GdbInfo = {};
         ThreadObject->GdbInfo->Signal = Signal;
 
-        this->SignalDelegation->SpillSRA(Thread, ucontext, Thread->CurrentFrame->InSyscallInfo);
+        if ((Thread->CurrentFrame->InSyscallInfo & FEXCore::Core::CpuStateFrame::IN_THUNK_CALL) == 0) {
+          this->SignalDelegation->SpillSRA(Thread, ucontext, Thread->CurrentFrame->InSyscallInfo);
+        }
 
         // Let GDB know that we have a signal
         this->Break(Thread, Signal);
