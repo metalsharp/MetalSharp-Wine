@@ -1,0 +1,66 @@
+From 872843685df8645635e0516345aefce11ca1297b Mon Sep 17 00:00:00 2001
+From: k33bs <30292003+k33bs@users.noreply.github.com>
+Date: Sat, 7 Nov 2026 17:13:27 +0100
+Subject: [PATCH 256/256] wineobelisk: Let a fullscreen game keep the foreground when
+ another Mac app comes forward, on request. (#12)
+
+On the Linux engine, a Cmd-Tab to another Mac app gives the foreground to the desktop, as winemac.drv's macdrv_app_deactivated does, and the game gets WM_ACTIVATEAPP(0). HELLDIVERS 2 answers by minimizing itself and calling ResizeBuffers on the way out and again on the way back: half a second without a frame and a second at 10 fps per switch.
+
+With WINE_OBELISK_KEEP_FOREGROUND set (to anything but an empty value or one starting with 0), a fullscreen window (WINE_SWP_FULLSCREEN) that has the foreground keeps it, and keeps its cursor clip, when another Mac app comes forward. The game is not told it lost the foreground (no WM_ACTIVATEAPP/WM_ACTIVATE). wsd still suspends the relative mouse and releases the held keys when the window resigns key. The window table is read under win_lock. Without the variable, or for a window that is not fullscreen, the driver still releases the clip and sends the foreground to the desktop as before. The variable is meant to be set by a game's Obelisk profile and is off by default.
+
+(cherry picked from commit f020fcd9f1f5ee66ed9d84aea26badd9445e2153)
+(cherry picked from commit b7cefcd6ecca8513fbbf974326c915426ce5000b)
+---
+ dlls/wineobelisk.drv/obelisk.c | 20 +++++++++++++++++++-
+ 1 file changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+index 6510d962aa1..33dc8099b99 100644
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -128,6 +128,7 @@ static void update_relative_mouse( UINT window_id )
+ }  /* WINE_OBELISK_DEBUG_INJECT already sent */
+ 
+ static BOOL latency_trace;
++static BOOL keep_foreground;  /* WINE_OBELISK_KEEP_FOREGROUND, see WSD_EV_APP_DEACTIVATED */
+ 
+ static UINT64 now_ns(void)
+ {
+@@ -1264,10 +1265,25 @@ static void handle_event( const struct wsd_hdr *hdr, const char *payload )
+     {
+         HWND foreground = NtUserGetForegroundWindow();
+         DWORD pid = 0;
++        BOOL keep = FALSE;
+         /* Another Mac app is in front: the game goes to the background as winemac.drv sends it there
+          * (macdrv_app_deactivated), the desktop taking the foreground, and gets WM_ACTIVATEAPP. The process that has
+-         * the foreground does it. */
++         * the foreground does it. A game that minimizes itself and resizes its buffers on WM_ACTIVATEAPP(0) can be
++         * given WINE_OBELISK_KEEP_FOREGROUND by its Obelisk profile: its fullscreen window then keeps the foreground,
++         * and the game is not told it lost the foreground (no WM_ACTIVATEAPP/WM_ACTIVATE). wsd still suspends the
++         * relative mouse and releases the held keys as the window resigns key. */
+         if (!foreground || !NtUserGetWindowThread( foreground, &pid ) || pid != GetCurrentProcessId()) break;
++        if (keep_foreground)
++        {
++            pthread_mutex_lock( &win_lock );
++            if ((win = get_win( foreground )) && win->fullscreen) keep = TRUE;
++            pthread_mutex_unlock( &win_lock );
++        }
++        if (keep)
++        {
++            TRACE( "app deactivated, fullscreen %p kept in the foreground\n", foreground );
++            break;
++        }
+         TRACE( "app deactivated, foreground %p to the desktop\n", foreground );
+         NtUserClipCursor( NULL );
+         NtUserSetForegroundWindowInternal( NtUserGetDesktopWindow() );
+@@ -1452,8 +1468,10 @@ static NTSTATUS obeliskdrv_read_events( void *arg )
+ {
+     char payload[WSD_MAX_PAYLOAD];
+     struct wsd_hdr hdr;
++    const char *env = getenv( "WINE_OBELISK_KEEP_FOREGROUND" );
+ 
+     latency_trace = getenv( "WINE_OBELISK_LATENCY" ) != NULL;
++    keep_foreground = env && *env && *env != '0';
+ 
+     while (wsd_read( &hdr, payload )) handle_event( &hdr, payload );
+     return STATUS_UNSUCCESSFUL;
