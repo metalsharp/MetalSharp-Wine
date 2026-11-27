@@ -245,54 +245,114 @@ public:
     return HostPtr;
   }
 
-  void UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestAddress, uint64_t HostCode) {
-    // If host pointer was found in L2 or L3, then add it to the counter.
-    // Keeping track not L1 misses, but specifically L2/L3 hits.
-    ++L2L3CacheHits;
+  // Fast, non-blocking, zero-allocation L1/L2/L3 lookup for NoFP/NoSIMD dispatcher paths.
+  // Returns 0 whenever slow-path handling is required (lock contention, cache miss, first-time
+  // CachedCodePages/L2-page allocation, or DynamicL1Cache 1-second resize tick).
+  // Marked always_inline + flatten so template helpers (e.g. BlockList.find) cannot resolve
+  // via COMDAT/LTO to a +fp,+neon instantiation from another translation unit.
+#if defined(__clang__) || defined(__GNUC__)
+  __attribute__((always_inline, flatten))
+#endif
+  uintptr_t TryFindBlockNoFP(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
+    // Try 2-way L1, no lock needed (rare here since NoBlock is entered after an L1 miss).
+    auto& L1Bucket = reinterpret_cast<L1Set*>(L1Pointer)[Address & L1PointerMask];
+    if (L1Bucket.Ways[0].GuestCode == Address) [[unlikely]] {
+      return L1Bucket.Ways[0].HostCode;
+    }
+    if (L1Bucket.Ways[1].GuestCode == Address) [[unlikely]] {
+      return L1Bucket.Ways[1].HostCode;
+    }
 
-    const auto CurrentTime = std::chrono::system_clock::now();
-    const auto Period = CurrentTime - LastPeriod;
-    if (Period >= SamplePeriod) {
-      // If larger than the sample period then check if we need to increase L1 cache size.
-      const double AveragePerSecond = static_cast<double>(L2L3CacheHits) /
-                                      static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(Period).count()) * 1000.0;
+    if (!Shared->Lock.TryLockSharedNoFP()) [[unlikely]] {
+      return 0;
+    }
 
-      if (AveragePerSecond >= DynamicL1CacheIncreaseCountHeuristic()) {
-        if (CurrentL1Entries < MAX_L1_ENTRIES) {
-          // Entries whose address has the new mask bit set would be unreachable by InvalidateCache
-          FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1Pointer), CurrentL1Entries * sizeof(LookupCacheEntry), false);
+    uintptr_t HostPtr {};
+    bool FromL3 = false;
+    const bool L2Enabled = !DisableL2Cache();
+    LookupCacheEntry* L2Slot = nullptr;
 
-          CurrentL1Entries <<= 1;
-          L1PointerMask = (CurrentL1Entries / L1_WAYS) - 1;
-
-          // Update the thread's L1 pointer mask to increase how much cache it uses.
-          // Since we're in C-code, this is safe to update here.
-          Thread->CurrentFrame->State.L1Mask = GetScaledL1PointerMask();
-
-          // If L1 was just shrunk, then we just removed our cached entry. Add it back.
-          AddL1Entry(GuestAddress, HostCode);
+    if (L2Enabled) [[unlikely]] {
+      const auto PageIndex = (Address & (VirtualMemSize - 1)) >> 12;
+      const auto PageOffset = Address & 0x0FFFU;
+      const auto Pointers = reinterpret_cast<uintptr_t*>(PagePointer);
+      const auto LocalPagePointer = Pointers[PageIndex];
+      if (LocalPagePointer) {
+        auto* BlockPointers = reinterpret_cast<LookupCacheEntry*>(LocalPagePointer);
+        L2Slot = &BlockPointers[PageOffset];
+        if (L2Slot->GuestCode == Address) {
+          HostPtr = L2Slot->HostCode;
         }
-      } else if (AveragePerSecond < DynamicL1CacheDecreaseCountHeuristic()) {
-        if (CurrentL1Entries > MIN_L1_ENTRIES) {
-          CurrentL1Entries >>= 1;
-          L1PointerMask = (CurrentL1Entries / L1_WAYS) - 1;
+      }
+    }
 
-          // Madvise the entries that we are dropping. Gives the memory back to the OS.
-          LookupCacheEntry* FirstZeroL1Entry = &reinterpret_cast<LookupCacheEntry*>(L1Pointer)[CurrentL1Entries];
-          size_t ZeroMemorySize = (MAX_L1_ENTRIES - CurrentL1Entries) * sizeof(LookupCacheEntry);
-          FEXCore::Allocator::VirtualDontNeed(FirstZeroL1Entry, ZeroMemorySize, false);
+    if (!HostPtr) [[likely]] {
+      // Try L3 (shared GuestToHostMap::BlockList)
+      auto It = Shared->BlockList.find(Address);
+      if (It == Shared->BlockList.end()) {
+        Shared->Lock.UnlockSharedNoFP();
+        return 0;
+      }
 
-          // Update the thread's L1 pointer mask to increase how much cache it uses.
-          // Since we're in C-code, this is safe to update here.
-          Thread->CurrentFrame->State.L1Mask = GetScaledL1PointerMask();
+      const auto& Entry = It->second;
+      // Require an existing L2 page backing when L2 is enabled; otherwise fall back once
+      // so CacheBlockMapping can allocate or clear L2 cleanly.
+      if (!Entry.HostCode || (L2Enabled && !L2Slot)) {
+        Shared->Lock.UnlockSharedNoFP();
+        return 0;
+      }
+
+      // Require every guest code page of this block to already be tracked in this thread's
+      // CachedCodePages so this path performs zero heap allocations. First-time blocks fall
+      // back once to CompileBlock -> FindBlock -> CacheBlockMapping.
+      for (const auto CodePage : Entry.CodePages) {
+        auto PageIt = CachedCodePages.find(CodePage >> 12);
+        if (PageIt == CachedCodePages.end() || !PageIt->second.contains(Address)) {
+          Shared->Lock.UnlockSharedNoFP();
+          return 0;
         }
       }
 
-      // Update Last period to start again.
-      LastPeriod = CurrentTime;
-      L2L3CacheHits = 0;
+      HostPtr = Entry.HostCode;
+      FromL3 = true;
     }
+
+    // Check the 1-second DynamicL1Cache resize tick BEFORE mutating L1/L2/L2L3CacheHits so
+    // the full FP heuristic and VirtualDontNeed resize run once per second via CompileBlock.
+    const bool TrackDynamicL1 = DynamicL1Cache();
+    uint64_t NextHits = 0;
+    if (TrackDynamicL1) {
+      NextHits = L2L3CacheHits + 1;
+      if ((NextHits & (SAMPLE_CHECK_STRIDE - 1)) == 0) {
+#ifdef ARCHITECTURE_arm64
+        const uint64_t Freq = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency;
+        if (Freq != 0 && (ReadSampleCounter() - LastPeriodTicks) >= (Freq * SamplePeriodSeconds)) {
+          Shared->Lock.UnlockSharedNoFP();
+          return 0;
+        }
+#else
+        Shared->Lock.UnlockSharedNoFP();
+        return 0;
+#endif
+      }
+    }
+
+    if (FromL3 && L2Slot) {
+      L2Slot->GuestCode = Address;
+      L2Slot->HostCode = HostPtr;
+    }
+
+    AddL1Entry(Address, HostPtr);
+    if (TrackDynamicL1) {
+      L2L3CacheHits = NextHits;
+    }
+    Shared->Lock.UnlockSharedNoFP();
+
+    FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedCacheMissCount, 1);
+    return HostPtr;
   }
+
+  void UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestAddress, uint64_t HostCode);
 
   GuestToHostMap* Shared = nullptr;
 
@@ -527,7 +587,23 @@ private:
 
   size_t CurrentL1Entries = MIN_L1_ENTRIES;
   uint64_t L2L3CacheHits {};
-  std::chrono::time_point<std::chrono::system_clock> LastPeriod {};
+  constexpr static uint64_t SAMPLE_CHECK_STRIDE = 32; // Must be a power of 2
+  static_assert((SAMPLE_CHECK_STRIDE & (SAMPLE_CHECK_STRIDE - 1)) == 0, "SAMPLE_CHECK_STRIDE must be a power of 2");
+#ifdef ARCHITECTURE_arm64
+  static inline uint64_t ReadSampleCounter() {
+    uint64_t Result {};
+    // An unsynchronized CNTVCT_EL0 read avoids an ISB pipeline flush; a few cycles of
+    // reordering jitter is negligible over a 1-second sampling window.
+    __asm volatile("mrs %[Res], CNTVCT_EL0;" : [Res] "=r"(Result));
+    return Result;
+  }
+
+  uint64_t LastPeriodTicks {};
+  constexpr static uint64_t SamplePeriodSeconds {1};
+#else
+  std::chrono::steady_clock::time_point LastPeriod {};
+  constexpr static std::chrono::seconds SamplePeriod {1};
+#endif
   constexpr static std::chrono::seconds SamplePeriod {1};
   FEX_CONFIG_OPT(DynamicL1CacheIncreaseCountHeuristic, DYNAMICL1CACHEINCREASECOUNTHEURISTIC);
   FEX_CONFIG_OPT(DynamicL1CacheDecreaseCountHeuristic, DYNAMICL1CACHEDECREASECOUNTHEURISTIC);
