@@ -78,6 +78,11 @@ bool isRgtcStorage(Storage storage);
 void encodeRgtc(Storage storage, const float* rgba, int width, int height, int depth, uint8_t* blocks);
 void decodeRgtc(Storage storage, const uint8_t* blocks, int width, int height, int depth, float* rgba);
 
+// S3TC (BC1-BC3, linear and sRGB) blocks to RGBA float texels, as the GPU
+// samples them (sRGB values stay encoded). Encoding is block_encode.h's.
+bool isS3tcStorage(Storage storage);
+void decodeS3tc(Storage storage, const uint8_t* blocks, int width, int height, int depth, float* rgba);
+
 float halfToFloat(uint16_t h);
 uint16_t floatToHalf(float f);
 

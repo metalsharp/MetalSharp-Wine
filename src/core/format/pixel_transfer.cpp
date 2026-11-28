@@ -1146,4 +1146,68 @@ void decodeRgtc(Storage storage, const uint8_t* blocks, int width, int height, i
                 }
 }
 
+// -------------------------------------------------------------- S3TC
+
+bool isS3tcStorage(Storage storage) {
+    return storage >= Storage::BC1_RGBA && storage <= Storage::BC3_RGBA_sRGB;
+}
+
+namespace {
+
+// A BC1 colour block to 16 RGBA texels. BC2 and BC3 colour blocks always
+// use four colours; BC1 uses three and transparent black when colour0 <=
+// colour1 (D3D's and Metal's decoding, and the S3TC extension's for RGBA).
+void decodeBc1Colors(const uint8_t* in, bool fourColors, float out[16][4]) {
+    const int c0 = in[0] | in[1] << 8, c1 = in[2] | in[3] << 8;
+    float palette[4][4];
+    for (int i = 0; i < 2; ++i) {
+        const int c = i ? c1 : c0;
+        palette[i][0] = static_cast<float>((c >> 11) & 31) / 31.0f;
+        palette[i][1] = static_cast<float>((c >> 5) & 63) / 63.0f;
+        palette[i][2] = static_cast<float>(c & 31) / 31.0f;
+        palette[i][3] = 1.0f;
+    }
+    for (int k = 0; k < 4; ++k) {
+        if (fourColors || c0 > c1) {
+            palette[2][k] = (2.0f * palette[0][k] + palette[1][k]) / 3.0f;
+            palette[3][k] = (palette[0][k] + 2.0f * palette[1][k]) / 3.0f;
+        } else {
+            palette[2][k] = (palette[0][k] + palette[1][k]) / 2.0f;
+            palette[3][k] = 0.0f;
+        }
+    }
+    const uint32_t bits = in[4] | in[5] << 8 | in[6] << 16 | static_cast<uint32_t>(in[7]) << 24;
+    for (int i = 0; i < 16; ++i) std::copy(palette[(bits >> (2 * i)) & 3], palette[(bits >> (2 * i)) & 3] + 4, out[i]);
+}
+
+}  // namespace
+
+void decodeS3tc(Storage storage, const uint8_t* blocks, int width, int height, int depth, float* rgba) {
+    const bool bc1 = storage == Storage::BC1_RGBA || storage == Storage::BC1_RGBA_sRGB;
+    const bool bc2 = storage == Storage::BC2_RGBA || storage == Storage::BC2_RGBA_sRGB;
+    const int bw = (width + 3) / 4, bh = (height + 3) / 4;
+    for (int z = 0; z < depth; ++z)
+        for (int by = 0; by < bh; ++by)
+            for (int bx = 0; bx < bw; ++bx) {
+                float texels[16][4];
+                decodeBc1Colors(bc1 ? blocks : blocks + 8, !bc1, texels);
+                if (bc2) {
+                    for (int i = 0; i < 16; ++i)
+                        texels[i][3] = static_cast<float>((blocks[i / 2] >> (4 * (i % 2))) & 15) / 15.0f;
+                } else if (!bc1) {
+                    float alpha[16];
+                    decodeBc4(blocks, false, alpha);
+                    for (int i = 0; i < 16; ++i) texels[i][3] = alpha[i];
+                }
+                blocks += bc1 ? 8 : 16;
+                for (int y = 0; y < 4; ++y)
+                    for (int x = 0; x < 4; ++x) {
+                        const int dx = bx * 4 + x, dy = by * 4 + y;
+                        if (dx >= width || dy >= height) continue;
+                        std::copy(texels[y * 4 + x], texels[y * 4 + x] + 4,
+                                  rgba + ((static_cast<size_t>(z) * height + dy) * width + dx) * 4);
+                    }
+            }
+}
+
 }  // namespace wmgl
