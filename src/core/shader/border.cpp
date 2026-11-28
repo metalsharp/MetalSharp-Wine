@@ -538,6 +538,28 @@ uint16_t borderVariantId(const std::string& definitions) {
     return id;
 }
 
+uint16_t borderVariantIdFor(const std::vector<BorderSlot>& slots, bool fragment) {
+    // The slots' fields, packed (BorderSlot has padding), and the stage.
+    std::string key(1, fragment ? 'f' : 'v');
+    key.reserve(1 + slots.size() * 64);
+    const auto put = [&key](const auto& field) { key.append(reinterpret_cast<const char*>(&field), sizeof(field)); };
+    for (const BorderSlot& s : slots) {
+        put(s.texture), put(s.kind), put(s.axes), put(s.wrap), put(s.magLinear), put(s.minLinear), put(s.mip), put(s.rect);
+        put(s.minLod), put(s.maxLod), put(s.lodBias), put(s.compare), put(s.always), put(s.border), put(s.emulate);
+        put(s.clampReference);
+    }
+    static std::mutex mutex;
+    static std::unordered_map<std::string, uint16_t> ids;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (auto it = ids.find(key); it != ids.end()) return it->second;
+    }
+    const uint16_t id = borderVariantId(borderDefinitions(slots, fragment));
+    std::lock_guard<std::mutex> lock(mutex);
+    if (ids.size() < 0x10000) ids.emplace(std::move(key), id);
+    return id;
+}
+
 std::string borderVariantDefinitions(uint16_t id) {
     std::lock_guard<std::mutex> lock(variantsMutex);
     return id && id <= variants.size() ? variants[id - 1] : std::string();

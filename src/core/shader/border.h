@@ -80,5 +80,10 @@ std::string mslWithBorders(const std::string& msl, const std::string& definition
 // the number); 0 is none.
 uint16_t borderVariantId(const std::string& definitions);
 std::string borderVariantDefinitions(uint16_t id);
+// borderVariantId(borderDefinitions(slots, fragment)), remembered by the
+// slots themselves: draws that sample such textures ask every time, and
+// writing the definitions out cost more than the rest of the draw's sampler
+// setup (Counter-Strike: Global Offensive's shadow maps).
+uint16_t borderVariantIdFor(const std::vector<BorderSlot>& slots, bool fragment);
 
 }  // namespace wmgl::shader
