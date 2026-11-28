@@ -1666,8 +1666,7 @@ uint16_t DrawState::borderVariant(LinkedProgram& program, int stage) {
         border.texture = static_cast<uint32_t>(index);
         slots.push_back(border);
     }
-    return slots.empty() ? 0
-                         : shader::borderVariantId(shader::borderDefinitions(slots, stage == static_cast<int>(Stage::Fragment)));
+    return slots.empty() ? 0 : shader::borderVariantIdFor(slots, stage == static_cast<int>(Stage::Fragment));
 }
 
 void DrawState::prepareSamplerStorage(LinkedProgram& program) {
