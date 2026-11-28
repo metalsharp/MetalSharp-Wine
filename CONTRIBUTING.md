@@ -50,11 +50,12 @@ affected Khronos CTS lists, in `mustpass.xml` configurations 1 to 4.
   Failures the core does not fix need a reason in
   `tests/cts/known-failures.json`; NotSupported cases need one in
   `tests/cts/notsupported.json`.
-- **Checksums.** After adding, removing or changing tracked files, run
-  `scripts/update-checksums.sh` so `MANIFEST.txt` and `SHA256SUMS` match.
-  `README.md` is not checked at all (not checksummed, not compared with
-  `scripts/docs/generate.py`'s output, not scanned by `scripts/verify-source.sh`),
-  so it can be edited on GitHub. Running the generator still refreshes its
+- **No checksum files in the tree.** Git already hashes every tracked file;
+  a list of them all made every pair of pull requests conflict. Releases carry
+  their own checksums (`SHA256SUMS` in each staged package, `SHA256SUMS.txt`
+  among a release's assets, docs/release.md).
+  `README.md` is not compared with `scripts/docs/generate.py`'s output nor
+  scanned by `scripts/verify-source.sh`, so it can be edited on GitHub. Running the generator still refreshes its
   conformance totals while the `GENERATED` markers are there.
 - **No Apple OpenGL.** The core must not link OpenGL.framework, and it exports
   only the driver ABI in `include/winemetalgl/driver.h`.
