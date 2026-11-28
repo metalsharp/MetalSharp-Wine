@@ -156,6 +156,21 @@ kernel void wmgl_decode_texels(texture2d<float> source [[texture(0)]], device fl
     out[id.y * size.x + id.x] = source.sample(nearest, (float2(id) + 0.5) / float2(size), level(0));
 }
 
+// An occlusion query's result written into a query buffer in command order
+// (glGetQueryObject* GL_QUERY_RESULT with a GL_QUERY_BUFFER bound): the sum
+// of its visibility slots (copied to `slots`), params.x of them, as a
+// boolean if params.w, saturated to `limit`, into out[params.y] (and
+// out[params.y + 1] for a 64-bit result, params.z).
+kernel void wmgl_query_result(device const ulong* slots [[buffer(0)]], device uint* out [[buffer(1)]],
+                              constant uint4& params [[buffer(2)]], constant ulong& limit [[buffer(3)]]) {
+    ulong sum = 0;
+    for (uint i = 0; i < params.x; ++i) sum += slots[i];
+    if (params.w != 0u) sum = sum != 0ul ? 1ul : 0ul;
+    sum = min(sum, limit);
+    out[params.y] = uint(sum);
+    if (params.z != 0u) out[params.y + 1u] = uint(sum >> 32);
+}
+
 // glReadPixels of RGBA8 (unsigned normalized) texels as GL_BGRA bytes into a
 // pack buffer, in command order: params.xy = the region's origin, params.zw
 // = its size; rowWords = the destination's row stride in 4-byte words.
