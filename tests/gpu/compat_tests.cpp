@@ -1693,3 +1693,57 @@ COMPAT_TEST(compat_bench_fixed_state_draws) {
     glDeleteProgram(p);
     CHECK_GL();
 }
+
+// Mipmaps of S3TC textures uploaded with one level, by glGenerateMipmap and
+// by GL_GENERATE_MIPMAP: OpenSceneGraph builds those of DDS files that have
+// none either way. Generation was refused for compressed formats, the
+// texture stayed incomplete and sampled black: OpenMW's smoke, rain and
+// waterfalls (issue #99). A 16x16 image, its left half white and its right
+// half black: every level is defined, and the last filters to grey.
+COMPAT_TEST(compat_compressed_mipmaps) {
+    GLuint p = gpu::program("#version 120\nvoid main() { gl_Position = gl_Vertex; }\n",
+                            "#version 130\nuniform sampler2D t;\nuniform float lod;\nout vec4 o;\n"
+                            "void main() { o = textureLod(t, vec2(0.25, 0.5), lod); }\n");
+    glUseProgram(p);
+    const GLint lod = glGetUniformLocation(p, "lod");
+    // DXT1 blocks of one colour (colour0 = colour1, indices 0); DXT5 adds an
+    // opaque alpha block in front.
+    const uint8_t white[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0}, black[8] = {0, 0, 0, 0, 0, 0, 0, 0},
+                  opaque[8] = {255, 255, 0, 0, 0, 0, 0, 0};
+    const GLenum formats[] = {GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT};
+    for (const GLenum format : formats)
+        for (const bool legacy : {false, true}) {
+            std::vector<uint8_t> blocks;
+            for (int b = 0; b < 16; ++b) {
+                if (format == GL_COMPRESSED_RGBA_S3TC_DXT5_EXT) blocks.insert(blocks.end(), opaque, opaque + 8);
+                const uint8_t* colour = b % 4 < 2 ? white : black;
+                blocks.insert(blocks.end(), colour, colour + 8);
+            }
+            GLuint tex = 0;
+            glGenTextures(1, &tex);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+            if (legacy) glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, GL_TRUE);
+            glCompressedTexImage2D(GL_TEXTURE_2D, 0, format, 16, 16, 0, static_cast<GLsizei>(blocks.size()), blocks.data());
+            if (!legacy) glGenerateMipmap(GL_TEXTURE_2D);
+            CHECK_GL();
+            // Sampled in the left half: white down to 2x2, grey at 1x1.
+            const uint8_t want[5][4] = {{255, 255, 255, 255}, {255, 255, 255, 255}, {255, 255, 255, 255},
+                                        {255, 255, 255, 255}, {128, 128, 128, 255}};
+            for (int level = 0; level < 5; ++level) {
+                glUniform1f(lod, static_cast<float>(level));
+                clear();
+                glBegin(GL_TRIANGLE_STRIP);
+                glVertex2f(-1, -1);
+                glVertex2f(1, -1);
+                glVertex2f(-1, 1);
+                glVertex2f(1, 1);
+                glEnd();
+                // Block encoding rounds the grey to the nearest representable colour.
+                CHECK(pixel(32, 32, want[level], 6));
+            }
+            glDeleteTextures(1, &tex);
+        }
+    glDeleteProgram(p);
+    CHECK_GL();
+}
