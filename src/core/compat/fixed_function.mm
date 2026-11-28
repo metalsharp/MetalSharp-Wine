@@ -19,9 +19,13 @@ namespace {
 
 // Appends values with std140 alignment, in the declaration order of
 // wmgl_FixedFunction (shader/glsl_upgrade.cpp).
+// std140 packing into `data`, which keeps its capacity between packings
+// (the fixed-function block's tail is packed for most draws of a
+// fixed-function or ARB-program game).
 class Std140 {
 public:
-    std::vector<uint8_t> data;
+    explicit Std140(std::vector<uint8_t>& out) : data(out) { data.clear(); }
+    std::vector<uint8_t>& data;
     void align(size_t a) { data.resize((data.size() + a - 1) / a * a, 0); }
     void scalar(float v) {
         align(4);
@@ -53,8 +57,9 @@ public:
 
 private:
     void append(const void* p, size_t n) {
-        const auto* b = static_cast<const uint8_t*>(p);
-        data.insert(data.end(), b, b + n);
+        const size_t at = data.size();
+        data.resize(at + n);
+        std::memcpy(data.data() + at, p, n);
     }
 };
 
@@ -76,12 +81,15 @@ constexpr size_t kTailOffset = kTexIT + kTex;
 void putMat4(std::vector<uint8_t>& data, size_t offset, const Mat4& m) { std::memcpy(data.data() + offset, m.m, kMat4); }
 
 // Recomputes the matrix section for the matrices that changed.
-void packMatrices(const FixedState& f, Context::FixedFunctionBlockCache& cache) {
+// Returns whether any matrix of the section changed (and was rewritten).
+bool packMatrices(const FixedState& f, Context::FixedFunctionBlockCache& cache) {
     const Mat4& mv = f.modelview.back();
     const Mat4& proj = f.projection.back();
     std::vector<uint8_t>& d = cache.data;
     const bool same = cache.matricesValid;
+    bool changed = false;
     if (!same || std::memcmp(mv.m, cache.modelview.m, kMat4) || std::memcmp(proj.m, cache.projection.m, kMat4)) {
+        changed = true;
         const Mat4 mvp = proj * mv;
         const Mat4 mvInv = mv.inverse(), projInv = proj.inverse(), mvpInv = mvp.inverse();
         putMat4(d, kMV, mv);
@@ -108,6 +116,7 @@ void packMatrices(const FixedState& f, Context::FixedFunctionBlockCache& cache) 
     for (int u = 0; u < FixedState::kTextureUnits; ++u) {
         const Mat4& tex = f.texture[static_cast<size_t>(u)].back();
         if (same && !std::memcmp(tex.m, cache.texture[u].m, kMat4)) continue;
+        changed = true;
         const Mat4 inv = tex.inverse();
         putMat4(d, kTexM + u * kMat4, tex);
         putMat4(d, kTexInv + u * kMat4, inv);
@@ -116,6 +125,7 @@ void packMatrices(const FixedState& f, Context::FixedFunctionBlockCache& cache) 
         cache.texture[u] = tex;
     }
     cache.matricesValid = true;
+    return changed;
 }
 
 // gl_NormalScale, the tail's first value: 1 / length of the third row of
@@ -125,10 +135,10 @@ float normalScale(const Mat4& mvInv) {
     return row > 0.0f ? 1.0f / row : 1.0f;
 }
 
-// The block from gl_NormalScale on.
-std::vector<uint8_t> packTail(const ContextState& st, const Mat4& mvInv) {
+// The block from gl_NormalScale on, into `out`.
+void packTail(const ContextState& st, const Mat4& mvInv, std::vector<uint8_t>& out) {
     const FixedState& f = st.fixed;
-    Std140 b;
+    Std140 b(out);
     b.scalar(normalScale(mvInv));
     for (const auto& plane : f.clipPlanes) b.vec4(plane);
     b.beginStruct();  // gl_Point
@@ -216,7 +226,6 @@ std::vector<uint8_t> packTail(const ContextState& st, const Mat4& mvInv) {
         b.vec4(row);
     }
     b.align(16);
-    return b.data;
 }
 
 // ------------------------------------------------------------ state key
@@ -731,25 +740,36 @@ const std::vector<uint8_t>& fixedFunctionBlock(Context& ctx, uint64_t& generatio
     if (!cache.generation || cache.version != st.fixed.version || cache.pointSize != st.pointSize ||
         cache.fade != st.pointFadeThresholdSize || cache.lineWidth != st.lineWidth ||
         !std::equal(st.viewports[0], st.viewports[0] + 4, cache.viewport)) {
-        if (cache.data.size() < kTailOffset) cache.data.assign(kTailOffset, 0);
-        packMatrices(st.fixed, cache);
-        const std::vector<uint8_t> tail = packTail(st, cache.modelviewInverse);
-        cache.data.resize(kTailOffset + tail.size());
-        std::memcpy(cache.data.data() + kTailOffset, tail.data(), tail.size());
+        // The state version moves on every fixed-function call, changed
+        // or not (City of Heroes enables and disables its ARB programs and
+        // texture targets between draws, issue #94): a new generation, and
+        // with it a new copy of the block for the GPU, only when its bytes
+        // changed.
+        const bool first = cache.data.size() < kTailOffset;
+        if (first) cache.data.assign(kTailOffset, 0);
+        bool changed = packMatrices(st.fixed, cache) || first || !cache.generation;
+        packTail(st, cache.modelviewInverse, cache.tail);
+        if (cache.data.size() != kTailOffset + cache.tail.size() ||
+            std::memcmp(cache.data.data() + kTailOffset, cache.tail.data(), cache.tail.size())) {
+            cache.data.resize(kTailOffset + cache.tail.size());
+            std::memcpy(cache.data.data() + kTailOffset, cache.tail.data(), cache.tail.size());
+            changed = true;
+        }
         cache.version = st.fixed.version;
         cache.matrixVersion = st.fixed.matrixVersion;
         cache.pointSize = st.pointSize;
         cache.fade = st.pointFadeThresholdSize;
         cache.lineWidth = st.lineWidth;
         std::copy(st.viewports[0], st.viewports[0] + 4, cache.viewport);
-        cache.generation = ++generations;
+        if (changed) cache.generation = ++generations;
     } else if (cache.matrixVersion != st.fixed.matrixVersion) {
         // Only matrices changed: their section and gl_NormalScale.
-        packMatrices(st.fixed, cache);
-        const float scale = normalScale(cache.modelviewInverse);
-        std::memcpy(cache.data.data() + kTailOffset, &scale, sizeof(scale));
+        if (packMatrices(st.fixed, cache)) {
+            const float scale = normalScale(cache.modelviewInverse);
+            std::memcpy(cache.data.data() + kTailOffset, &scale, sizeof(scale));
+            cache.generation = ++generations;
+        }
         cache.matrixVersion = st.fixed.matrixVersion;
-        cache.generation = ++generations;
     }
     generation = cache.generation;
     return cache.data;

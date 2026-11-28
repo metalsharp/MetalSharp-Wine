@@ -115,7 +115,11 @@ GLenum completeness(Context& ctx, Framebuffer* fb) {
         bool fixedLocations = true;
         const FormatInfo* f = attachmentFormat(a, w, h, s, fixedLocations);
         if (!f || w <= 0 || h <= 0) return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
-        if (kind == 0 && !f->colorRenderable) return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
+        // Compatibility contexts also render to one-channel luminance and
+        // intensity textures, as desktop drivers do (FormatInfo).
+        if (kind == 0 && !f->colorRenderable &&
+            !(ctx.isCompat() && a.type == GL_TEXTURE && f->legacyColorRenderable()))
+            return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
         // OpenGL ES's color-renderable formats are fewer (no RGB32F, RGB9_E5,
         // luminance or RGB8_SNORM).
         if (kind == 0 && ctx.isEs() && !es::colorRenderable(f->internalFormat)) return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT;

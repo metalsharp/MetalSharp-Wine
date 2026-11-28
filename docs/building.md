@@ -186,6 +186,10 @@ Applications.
   - SpaceEngine (`winemac.so`) and Wolfenstein: The New Order
     (`xaudio2_7.dll`): installed into MetalSharp's Wine 11.17, the Wine they
     were built from, and nowhere else.
+  - City of Heroes (Homecoming, `bin\win64\live\cityofheroes.exe`):
+    `-useARBassembly 1` in the Homecoming launcher's extra launch parameters
+    for its live profile, which unlocks bloom, depth of field, desaturation
+    and shader quality, once no Homecoming launcher runs.
 
   **Arm64 Fixes**, off by default, a switch per game: native games on the
   arm64 core, outside Wine, through the glue the app carries prebuilt
