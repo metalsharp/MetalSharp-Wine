@@ -1,5 +1,9 @@
 #include "core/format/pixel_transfer.h"
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -857,7 +861,16 @@ void unpackPixels(const void* src, GLenum format, GLenum type, int width, int he
         for (int z = 0; z < depth; ++z)
             for (int y = 0; y < height; ++y) {
                 const uint8_t* row = rowAt(z, y);
-                for (int x = 0; x < width; ++x, row += 4, dst += 4) {
+                int x = 0;
+#if defined(__ARM_NEON)
+                // 16 texels a step: the channels deinterleaved, blue and red swapped.
+                for (; x + 16 <= width; x += 16, row += 64, dst += 64) {
+                    uint8x16x4_t v = vld4q_u8(row);
+                    std::swap(v.val[0], v.val[2]);
+                    vst4q_u8(dst, v);
+                }
+#endif
+                for (; x < width; ++x, row += 4, dst += 4) {
                     uint32_t v;
                     std::memcpy(&v, row, 4);
                     v = (v & 0xff00ff00u) | ((v >> 16) & 0xffu) | ((v & 0xffu) << 16);
@@ -896,10 +909,32 @@ void unpackPixels(const void* src, GLenum format, GLenum type, int width, int he
         // none or the internal format drops it.
         int8_t map[4];
         if (byteShuffle(format, type, info.storedAlphaIsOne, map) && l.groupBytes == groupBytes(format, type)) {
+            const size_t group = l.groupBytes;
+#if defined(__ARM_NEON)
+            // Four texels a step as one table lookup (tbl): each output byte
+            // the index of its source byte in the four groups, or past the
+            // table (zero) for a constant channel, which `ones` then sets.
+            uint8_t index[16], one[16];
+            for (int t = 0; t < 4; ++t)
+                for (int c = 0; c < 4; ++c) {
+                    index[t * 4 + c] = map[c] < 0 ? 0xff : static_cast<uint8_t>(t * group + static_cast<size_t>(map[c]));
+                    one[t * 4 + c] = map[c] == kShuffleOne ? 0xff : 0;
+                }
+            const uint8x16_t indices = vld1q_u8(index), ones = vld1q_u8(one);
+            // A step reads 16 bytes, past the four groups when they are
+            // smaller: only while the row has them.
+            const size_t groupRow = static_cast<size_t>(width) * group;
+            const long last = groupRow >= 16 ? static_cast<long>((groupRow - 16) / group) : -1;
+#endif
             for (int z = 0; z < depth; ++z)
                 for (int y = 0; y < height; ++y) {
                     const uint8_t* row = rowAt(z, y);
-                    for (int x = 0; x < width; ++x, row += l.groupBytes, dst += 4)
+                    int x = 0;
+#if defined(__ARM_NEON)
+                    for (; x + 4 <= width && x <= last; x += 4, row += 4 * group, dst += 16)
+                        vst1q_u8(dst, vorrq_u8(vqtbl1q_u8(vld1q_u8(row), indices), ones));
+#endif
+                    for (; x < width; ++x, row += group, dst += 4)
                         for (int c = 0; c < 4; ++c) dst[c] = map[c] < 0 ? (map[c] == kShuffleOne ? 0xff : 0) : row[map[c]];
                 }
             return;
@@ -1000,11 +1035,45 @@ void packPixels(const void* storage, const FormatInfo& info, int width, int heig
         for (int z = 0; z < depth; ++z)
             for (int y = 0; y < height; ++y) {
                 uint8_t* row = rowAt(z, y);
-                for (int x = 0; x < width; ++x, row += 4, src += 4) {
+                int x = 0;
+#if defined(__ARM_NEON)
+                for (; x + 16 <= width; x += 16, row += 64, src += 64) {
+                    uint8x16x4_t v = vld4q_u8(src);
+                    std::swap(v.val[0], v.val[2]);
+                    vst4q_u8(row, v);
+                }
+#endif
+                for (; x < width; ++x, row += 4, src += 4) {
                     uint32_t v;
                     std::memcpy(&v, src, 4);
                     v = (v & 0xff00ff00u) | ((v >> 16) & 0xffu) | ((v & 0xffu) << 16);
                     std::memcpy(row, &v, 4);
+                }
+            }
+        return;
+    }
+    // RGBA8 texels read as RGB or BGR bytes: the colour bytes as stored
+    // (8-bit normalized values convert exactly), 16 texels a step with NEON.
+    if (!swap && (format == GL_RGB || format == GL_BGR) && type == GL_UNSIGNED_BYTE && l.groupBytes == 3 &&
+        (info.baseFormat == GL_RGBA || info.baseFormat == GL_RGB) &&
+        (info.storage == Storage::RGBA8Unorm || info.storage == Storage::RGBA8Unorm_sRGB)) {
+        const bool bgr = format == GL_BGR;
+        for (int z = 0; z < depth; ++z)
+            for (int y = 0; y < height; ++y) {
+                uint8_t* row = rowAt(z, y);
+                int x = 0;
+#if defined(__ARM_NEON)
+                for (; x + 16 <= width; x += 16, row += 48, src += 64) {
+                    const uint8x16x4_t v = vld4q_u8(src);
+                    uint8x16x3_t rgb = {{v.val[0], v.val[1], v.val[2]}};
+                    if (bgr) std::swap(rgb.val[0], rgb.val[2]);
+                    vst3q_u8(row, rgb);
+                }
+#endif
+                for (; x < width; ++x, row += 3, src += 4) {
+                    row[0] = src[bgr ? 2 : 0];
+                    row[1] = src[1];
+                    row[2] = src[bgr ? 0 : 2];
                 }
             }
         return;
