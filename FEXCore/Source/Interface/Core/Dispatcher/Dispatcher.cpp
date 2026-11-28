@@ -130,6 +130,7 @@ void Dispatcher::EmitDispatcher() {
   // using the call-ret stack to avoid unbalancing it.
   ARMEmitter::ForwardLabel l_NotReturn;
   ARMEmitter::ForwardLabel l_ReturnToNative;
+  ARMEmitter::ForwardLabel l_CallRetMiss;
   ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, REG_CALLRET_SP);
   // EC_CALL_CHECKER_PC_REG is REG_PF which isn't touched by any of the above
   sub(ARMEmitter::Size::i64Bit, TMP1, EC_CALL_CHECKER_PC_REG, TMP1);
@@ -148,7 +149,7 @@ void Dispatcher::EmitDispatcher() {
   (void)Bind(&l_NotReturn);
   ldr(TMP1, StaticRegisters[X86State::REG_RSP], 0);
   sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, ARMEmitter::XReg::x30);
-  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
+  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &l_CallRetMiss);
   (void)adr(TMP2, &l_ReturnToNative);
   stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::x30, TMP2, REG_CALLRET_SP, -0x10);
   // bl, not b: the guest's ret returns through the entry with a host ret, which predicts from the return stack, so
@@ -161,6 +162,11 @@ void Dispatcher::EmitDispatcher() {
   ldur(TMP1, REG_CALLRET_SP, -0x10);
   str(TMP1, STATE_PTR(CpuStateFrame, State.rip));
   (void)b(&LoopTop);
+  (void)Bind(&l_CallRetMiss);
+  // State.rip was just stored from EC_CALL_CHECKER_PC_REG; move directly into RipReg while
+  // keeping the PEB->EcCodeBitMap check because ExitToX64 enters without check_target_ec.
+  mov(RipReg, EC_CALL_CHECKER_PC_REG);
+  (void)b(&LoopTopECCheck);
 
   // Enter JIT
 #endif
@@ -175,6 +181,7 @@ void Dispatcher::EmitDispatcher() {
   ldr(RipReg, STATE_PTR(CpuStateFrame, State.rip));
 
 #ifdef ARCHITECTURE_arm64ec
+  (void)Bind(&LoopTopECCheck);
   // Clobbers TMP1/2
   // Check the EC code bitmap incase we need to exit the JIT to call into native code.
   ARMEmitter::ForwardLabel l_NotECCode;
