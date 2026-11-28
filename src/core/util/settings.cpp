@@ -1,9 +1,14 @@
 #include "core/util/settings.h"
 
+#include <mutex>
+#include <set>
+
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <sstream>
+
+#include "core/util/log.h"
 
 namespace wmgl {
 
@@ -42,26 +47,45 @@ bool listed(const std::string& list, const std::string& name) {
     return ("," + list + ",").find("," + name + ",") != std::string::npos;
 }
 
+// The names this process took from its game's winemetalgl.conf. The settings
+// file read again in the process (the logger reads it when it first logs)
+// keeps them: they are the game's, over the file's. A child process inherits
+// them in the applied list and reads both files again.
+std::mutex gameNamesMutex;
+std::set<std::string>& gameNames() {
+    static std::set<std::string> names;
+    return names;
+}
+
 }  // namespace
 
 void applySettingsFile() {
     // Variables an earlier process took from the file (a launcher, Steam)
     // reach its children as environment: they are the file's, not the
     // user's, so the file is read again rather than its old values winning.
-    if (const char* applied = std::getenv(kApplied)) {
-        std::string names = applied;
+    std::set<std::string> game;
+    {
+        std::lock_guard<std::mutex> lock(gameNamesMutex);
+        game = gameNames();
+    }
+    std::string applied;
+    for (const std::string& name : game) applied += (applied.empty() ? "" : ",") + name;
+    if (const char* inherited = std::getenv(kApplied)) {
+        std::string names = inherited;
         for (size_t start = 0; start < names.size();) {
             const size_t end = names.find(',', start) == std::string::npos ? names.size() : names.find(',', start);
             const std::string name = names.substr(start, end - start);
-            if (name.rfind("WINEMETALGL_", 0) == 0) unsetenv(name.c_str());
+            if (name.rfind("WINEMETALGL_", 0) == 0 && !game.count(name)) unsetenv(name.c_str());
             start = end + 1;
         }
         unsetenv(kApplied);
     }
     const std::string path = settingsPath();
-    if (path.empty()) return;
+    if (path.empty()) {
+        if (!applied.empty()) setenv(kApplied, applied.c_str(), 1);
+        return;
+    }
     std::ifstream file(path);
-    std::string applied;
     forEachSetting(file, [&](const std::string& name, const std::string& value) {
         if (std::getenv(name.c_str())) return;  // the environment wins
         setenv(name.c_str(), value.c_str(), 1);
@@ -75,10 +99,18 @@ void applyGameSettings(const std::string& text) {
     const char* current = std::getenv(kApplied);
     std::string applied = current ? current : "";
     forEachSetting(lines, [&](const std::string& name, const std::string& value) {
-        // Over the settings file's value, never over the environment's.
-        if (std::getenv(name.c_str()) && !listed(applied, name)) return;
+        // Over the settings file's value, never over the environment's: say
+        // so, as the game's own setting is then not what it runs with.
+        if (const char* current = std::getenv(name.c_str()); current && !listed(applied, name)) {
+            if (value != current)
+                WMGL_WARN(General, "winemetalgl.conf: %s=%s not applied, the environment sets %s=%s", name.c_str(),
+                          value.c_str(), name.c_str(), current);
+            return;
+        }
         setenv(name.c_str(), value.c_str(), 1);
         if (!listed(applied, name)) applied += (applied.empty() ? "" : ",") + name;
+        std::lock_guard<std::mutex> lock(gameNamesMutex);
+        gameNames().insert(name);
     });
     if (!applied.empty()) setenv(kApplied, applied.c_str(), 1);
 }
