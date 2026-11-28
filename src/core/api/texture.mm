@@ -112,7 +112,10 @@ struct ImageTarget {
     bool proxy = false;
 };
 
-void generateMipmapsAfterChange(Context& ctx, const ImageTarget& t, GLint level);
+// `baseBlocks`: the compressed blocks of the whole level just uploaded, if
+// the upload covered it (compressed mipmaps are then built without reading
+// the level back).
+void generateMipmapsAfterChange(Context& ctx, const ImageTarget& t, GLint level, const uint8_t* baseBlocks = nullptr);
 void runPendingMipmapsOf(Context& ctx, const Texture* tex);
 
 // dims: 1, 2 or 3 (TexImage1D/2D/3D); generates GL_INVALID_ENUM for targets
@@ -467,6 +470,18 @@ void uploadCompressed(Context& ctx, Texture& tex, int face, int level, int x, in
 // Specific compressed formats that uncompressed uploads are encoded into.
 bool encodable(Storage storage) { return isRgtcStorage(storage) || blockEncodable(storage); }
 
+// RGBA float texels (w x h x d) encoded into `info`'s compressed format;
+// `texels` is left in the format's stored channels.
+std::vector<uint8_t> encodeTexels(const FormatInfo& info, std::vector<float>& texels, int w, int h, int d) {
+    std::vector<uint8_t> blocks(compressedSize(info, w, h, d));
+    if (isRgtcStorage(info.storage)) {
+        mapRgbaToStored(info, texels.data(), texels.size() / 4);
+        encodeRgtc(info.storage, texels.data(), w, h, d, blocks.data());
+    }
+    else encodeBlocks(info.storage, texels.data(), w, h, d, blocks.data());
+    return blocks;
+}
+
 // Encodes client pixels into the image's compressed format (RGTC or
 // block_encode.h) and uploads the blocks.
 void uploadRgtcRegion(Context& ctx, Texture& tex, int face, int level, int x, int y, int z, int w, int h, int d,
@@ -476,12 +491,7 @@ void uploadRgtcRegion(Context& ctx, Texture& tex, int face, int level, int x, in
     const FormatInfo* rgba = formatInfo(GL_RGBA32F);
     std::vector<float> texels(static_cast<size_t>(w) * h * d * 4);
     unpackPixels(src, format, type, w, h, d, pixelStoreParams(ctx.state.unpack, threeDTarget(tex.target)), *rgba, texels.data());
-    std::vector<uint8_t> blocks(compressedSize(*image.format, w, h, d));
-    if (isRgtcStorage(image.format->storage)) {
-        mapRgbaToStored(*image.format, texels.data(), texels.size() / 4);
-        encodeRgtc(image.format->storage, texels.data(), w, h, d, blocks.data());
-    }
-    else encodeBlocks(image.format->storage, texels.data(), w, h, d, blocks.data());
+    const std::vector<uint8_t> blocks = encodeTexels(*image.format, texels, w, h, d);
     metalRegion(tex, x, y, z, w, h, d);
     uploadCompressed(ctx, tex, face, level, x, y, z, w, h, d, blocks.data());
 }
@@ -585,8 +595,10 @@ void texImage(Context& ctx, int dims, GLenum target, GLint level, GLint internal
     defineImage(ctx, *t.tex, t.face, level, requested, info, width, height, depth);
     if (info->compressed) {
         // Uncompressed data is compressed on the CPU (RGTC, S3TC, BPTC, ETC2/EAC).
-        if (encodable(info->storage) && imageHasStorage(ctx, *t.tex, t.face, level))
+        if (encodable(info->storage) && imageHasStorage(ctx, *t.tex, t.face, level)) {
             uploadRgtcRegion(ctx, *t.tex, t.face, level, 0, 0, 0, width, height, depth, format, type, src);
+            generateMipmapsAfterChange(ctx, t, level);
+        }
         return;
     }
     uploadRegion(ctx, *t.tex, t.face, level, 0, 0, 0, width, height, depth, format, type, src);
@@ -627,7 +639,10 @@ void texSubImage(Context& ctx, int dims, GLenum target, GLint level, GLint x, GL
     const uint8_t* src = nullptr;
     if (!unpackSource(ctx, pixels, w && h && d ? layout.bytesNeeded : 0, typeSize(type), src)) return;
     if (rgtc) {
-        if (imageHasStorage(ctx, *t.tex, t.face, level)) uploadRgtcRegion(ctx, *t.tex, t.face, level, x, y, z, w, h, d, format, type, src);
+        if (imageHasStorage(ctx, *t.tex, t.face, level)) {
+            uploadRgtcRegion(ctx, *t.tex, t.face, level, x, y, z, w, h, d, format, type, src);
+            generateMipmapsAfterChange(ctx, t, level);
+        }
         return;
     }
     uploadRegion(ctx, *t.tex, t.face, level, x, y, z, w, h, d, format, type, src);
@@ -670,6 +685,7 @@ void compressedTexImage(Context& ctx, int dims, GLenum target, GLint level, GLen
     int x = 0, y = 0, z = 0, w = width, h = height, d = depth;
     metalRegion(*t.tex, x, y, z, w, h, d);
     uploadCompressed(ctx, *t.tex, t.face, level, x, y, z, w, h, d, src);
+    generateMipmapsAfterChange(ctx, t, level, src);
 }
 
 void compressedTexSubImage(Context& ctx, int dims, GLenum target, GLint level, GLint x, GLint y, GLint z, GLsizei w,
@@ -704,8 +720,10 @@ void compressedTexSubImage(Context& ctx, int dims, GLenum target, GLint level, G
         gathered = gatherBlocks(layout, src);
         src = gathered.data();
     }
+    const bool whole = x == 0 && y == 0 && z == 0 && w == image.width && h == image.height && d == image.depth;
     metalRegion(*t.tex, x, y, z, w, h, d);
     uploadCompressed(ctx, *t.tex, t.face, level, x, y, z, w, h, d, src);
+    generateMipmapsAfterChange(ctx, t, level, whole ? src : nullptr);
 }
 
 // ------------------------------------------------------------ copies
@@ -2074,7 +2092,7 @@ namespace {
 // the levels, then queues the GPU work: GL_GENERATE_MIPMAP), or the queued
 // GPU work (the levels are defined).
 enum class MipmapMode { Now, Defer, Encode };
-void generateMipmaps(Context& ctx, Texture* tex, GLenum target, MipmapMode mode);
+void generateMipmaps(Context& ctx, Texture* tex, GLenum target, MipmapMode mode, const uint8_t* baseBlocks = nullptr);
 
 // Encodes the GL_GENERATE_MIPMAP regenerations deferred since the last one.
 void runPendingMipmaps(Context& ctx) {
@@ -2093,6 +2111,73 @@ void runPendingMipmapsOf(Context& ctx, const Texture* tex) {
     if (tex && tex->mipmapsPending) ctx.stream().runDeferred();
 }
 
+std::vector<float> decodedSlice(Context& ctx, Texture& tex, const FormatInfo& info, int level, uint32_t slice, int width,
+                                int height);
+
+// Whether WineMetalGL builds the mipmaps of compressed `info` on `target`:
+// Metal generates none for block-compressed formats, so the levels are
+// filtered from the base level's texels and encoded again, as desktop drivers
+// do (OpenSceneGraph builds the mipmaps of DDS files that have none this way:
+// OpenMW's smoke, rain and waterfalls sampled their incomplete textures as
+// black, issue #99). Formats it can encode; not 3D textures.
+bool compressedMipmaps(const FormatInfo& info, GLenum target) {
+    return info.compressed && encodable(info.storage) && target != GL_TEXTURE_3D;
+}
+
+// RGBA float texels (w x h) box-filtered to the next level, w and h halved
+// (at least 1).
+std::vector<float> halveTexels(const std::vector<float>& in, int& w, int& h) {
+    const int ow = std::max(1, w / 2), oh = std::max(1, h / 2);
+    std::vector<float> out(static_cast<size_t>(ow) * oh * 4);
+    for (int y = 0; y < oh; ++y)
+        for (int x = 0; x < ow; ++x)
+            for (int c = 0; c < 4; ++c) {
+                float sum = 0.0f;
+                for (int dy = 0; dy < 2; ++dy)
+                    for (int dx = 0; dx < 2; ++dx) {
+                        const int sx = std::min(2 * x + dx, w - 1), sy = std::min(2 * y + dy, h - 1);
+                        sum += in[(static_cast<size_t>(sy) * w + sx) * 4 + c];
+                    }
+                out[(static_cast<size_t>(y) * ow + x) * 4 + c] = sum / 4.0f;
+            }
+    w = ow;
+    h = oh;
+    return out;
+}
+
+// Levels base + 1 to last of a compressed texture (compressedMipmaps), image
+// by image (cube faces, array layers). The base level's texels come from
+// `baseBlocks`, the level just uploaded, where they are S3TC or RGTC and the
+// texture has that one image; otherwise they are read back from the GPU.
+void generateCompressedMipmaps(Context& ctx, Texture& tex, int base, int last, const uint8_t* baseBlocks) {
+    const TextureImage& baseImage = tex.image(0, base);
+    const FormatInfo& info = *baseImage.format;
+    for (int face = 0; face < tex.faceCount(); ++face)
+        for (int layer = 0; layer < baseImage.depth; ++layer) {
+            int w = baseImage.width, h = baseImage.height;
+            std::vector<float> texels;
+            if (baseBlocks && isS3tcStorage(info.storage)) {
+                texels.resize(static_cast<size_t>(w) * h * 4);
+                decodeS3tc(info.storage, baseBlocks, w, h, 1, texels.data());
+            } else if (baseBlocks && isRgtcStorage(info.storage)) {
+                texels.resize(static_cast<size_t>(w) * h * 4);
+                decodeRgtc(info.storage, baseBlocks, w, h, 1, texels.data());
+                mapStoredToRgba(info, texels.data(), texels.size() / 4);
+            } else {
+                const uint32_t slice = static_cast<uint32_t>(tex.faceCount() == 6 ? face : layer);  // never 3D
+                texels = decodedSlice(ctx, tex, info, base, slice, w, h);
+            }
+            for (int level = base + 1; level <= last; ++level) {
+                texels = halveTexels(texels, w, h);
+                std::vector<float> encoded = texels;
+                const std::vector<uint8_t> blocks = encodeTexels(info, encoded, w, h, 1);
+                int x = 0, y = 0, z = layer, rw = w, rh = h, rd = 1;
+                metalRegion(tex, x, y, z, rw, rh, rd);
+                uploadCompressed(ctx, tex, face, level, x, y, z, rw, rh, rd, blocks.data());
+            }
+        }
+}
+
 }  // namespace
 
 void GenerateMipmap(Context& ctx, GLenum target) {
@@ -2109,7 +2194,7 @@ void GenerateMipmap(Context& ctx, GLenum target) {
 
 namespace {
 
-void generateMipmaps(Context& ctx, Texture* tex, GLenum target, MipmapMode mode) {
+void generateMipmaps(Context& ctx, Texture* tex, GLenum target, MipmapMode mode, const uint8_t* baseBlocks) {
     // An immutable texture's levels are fixed by TexStorage: the base level is
     // clamped to them and generation stops at the last one.
     const int levelEnd = tex->immutable ? std::max<int>(1, tex->immutableLevels) : Texture::kMaxLevels;
@@ -2126,8 +2211,10 @@ void generateMipmaps(Context& ctx, Texture* tex, GLenum target, MipmapMode mode)
         }
     }
     const FormatInfo* info = baseImage.format;
-    // Desktop GL generates depth mipmaps too (stencil-only formats cannot).
-    if (info->compressed || info->isInteger() || (info->isDepthOrStencil() && !info->depthBits))
+    // Desktop GL generates depth mipmaps too (stencil-only formats cannot),
+    // and those of the compressed formats WineMetalGL encodes.
+    if ((info->compressed && !compressedMipmaps(*info, target)) || info->isInteger() ||
+        (info->isDepthOrStencil() && !info->depthBits))
         return ctx.setError(GL_INVALID_OPERATION);
     // OpenGL ES 3.2 section 8.14.4: an unsized format, or one both
     // color-renderable and filterable.
@@ -2160,6 +2247,12 @@ void generateMipmaps(Context& ctx, Texture* tex, GLenum target, MipmapMode mode)
         last = level;
     }
     if (last == base || !ensureTextureStorage(ctx, *tex)) return;
+    if (info->compressed) {
+        // Built now, on the CPU: no GPU work to defer.
+        if (imageHasStorage(ctx, *tex, 0, base) && imageHasStorage(ctx, *tex, 0, last))
+            generateCompressedMipmaps(ctx, *tex, base, last, baseBlocks);
+        return;
+    }
     if (mode == MipmapMode::Defer) {
         // The GPU work runs before the next command that may read the levels,
         // so a run of uploads to the base level regenerates them once.
@@ -2194,7 +2287,7 @@ void generateMipmaps(Context& ctx, Texture* tex, GLenum target, MipmapMode mode)
 // GL_GENERATE_MIPMAP: a change to the base level of a texture that has it
 // regenerates the levels below, as glGenerateMipmap would, without errors
 // for textures it cannot (compatibility profile, GL 2.1 section 3.8.8).
-void generateMipmapsAfterChange(Context& ctx, const ImageTarget& t, GLint level) {
+void generateMipmapsAfterChange(Context& ctx, const ImageTarget& t, GLint level, const uint8_t* baseBlocks) {
     Texture& tex = *t.tex;
     if (!ctx.isCompat() || !tex.generateMipmap || level != tex.baseLevel) return;
     switch (t.target) {
@@ -2203,8 +2296,8 @@ void generateMipmapsAfterChange(Context& ctx, const ImageTarget& t, GLint level)
     default: return;
     }
     const TextureImage& base = tex.image(t.face, level);
-    if (!base.defined() || !base.format || base.format->compressed || base.format->isInteger() ||
-        (base.format->isDepthOrStencil() && !base.format->depthBits))
+    if (!base.defined() || !base.format || (base.format->compressed && !compressedMipmaps(*base.format, t.target)) ||
+        base.format->isInteger() || (base.format->isDepthOrStencil() && !base.format->depthBits))
         return;
     if (t.target == GL_TEXTURE_CUBE_MAP)
         for (int face = 0; face < 6; ++face) {
@@ -2213,7 +2306,9 @@ void generateMipmapsAfterChange(Context& ctx, const ImageTarget& t, GLint level)
                 image.internalFormat != base.internalFormat || image.width != image.height)
                 return;
         }
-    generateMipmaps(ctx, &tex, t.target, MipmapMode::Defer);
+    // The uploaded blocks are the base level's only when it is the one image.
+    const bool oneImage = tex.faceCount() == 1 && base.depth == 1;
+    generateMipmaps(ctx, &tex, t.target, MipmapMode::Defer, oneImage ? baseBlocks : nullptr);
 }
 
 }  // namespace
