@@ -140,6 +140,16 @@ fragment void wmgl_blit_stencil_bit_fs(ClearOut in [[stage_in]], texture2d<uint>
     uint v = values.read(uint2(int2(in.position.xy) - int2(p.xy))).r;
     if (v > 0xffu || (p.z != 0u && (v & p.z) == 0u)) discard_fragment();
 }
+// Stencil blits drawn: the source's stencil (a stencil view) at the blit's
+// source texel; outside the source the target keeps its value. p.z as in
+// wmgl_blit_stencil_bit_fs.
+fragment void wmgl_blit_stencil_fs(ClearOut in [[stage_in]], texture2d<uint> source [[texture(0)]],
+                                   constant uint4& p [[buffer(0)]], constant BlitParams& b [[buffer(1)]]) {
+    int2 c = int2(floor(wmgl_blit_source(in.position.xy, b)));
+    if (any(c < 0) || any(c >= int2(b.srcSize.xy))) discard_fragment();
+    uint v = source.read(uint2(c)).r;
+    if (p.z != 0u && (v & p.z) == 0u) discard_fragment();
+}
 fragment BlitDepthOut wmgl_blit_depth_ms_fs(ClearOut in [[stage_in]], depth2d_ms<float> source [[texture(0)]],
                                             constant BlitParams& b [[buffer(0)]]) {
     int2 c = int2(floor(wmgl_blit_source(in.position.xy, b)));

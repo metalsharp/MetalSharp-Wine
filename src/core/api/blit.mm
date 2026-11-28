@@ -225,21 +225,15 @@ RenderTargetDesc::Target resolveDepthStencil(Context& ctx, const RenderTargetDes
     return out;
 }
 
-// Writes per-pixel stencil `values` (0x100: keep) over `clip` of a
-// multisampled target: a zeroing pass, then one stencil-replace pass per bit.
-void writeStencilMultisample(Context& ctx, const RenderTargetDesc::Target& dst, MTLPixelFormat depthFormat,
-                             uint32_t samples, uint32_t dstW, uint32_t dstH, const Rect& clip,
-                             const std::vector<uint16_t>& values) {
+// Stencil written over `clip` of `dst` bit by bit, as Metal has no stencil
+// output: a zeroing pass, then one stencil-replace pass per bit, `shader`
+// discarding the pixels to keep (and, past the zeroing pass, those without
+// the bit). `texture` is the shader's texture(0); `params`, if any, its
+// buffer(1).
+void drawStencilBits(Context& ctx, const RenderTargetDesc::Target& dst, MTLPixelFormat depthFormat, uint32_t samples,
+                     uint32_t dstW, uint32_t dstH, const Rect& clip, NSString* shader, id<MTLTexture> texture,
+                     const BlitParams* params) {
     const int w = clip.x1 - clip.x0, h = clip.y1 - clip.y0;
-    MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Uint
-                                                                                    width:static_cast<NSUInteger>(w)
-                                                                                   height:static_cast<NSUInteger>(h)
-                                                                                mipmapped:NO];
-    desc.storageMode = MTLStorageModeShared;
-    desc.usage = MTLTextureUsageShaderRead;
-    id<MTLTexture> texture = [Device::get().mtl() newTextureWithDescriptor:desc];
-    [texture replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:values.data()
-               bytesPerRow:static_cast<NSUInteger>(w) * 2];
     RenderTargetDesc target;
     target.stencil = dst;
     const bool combined = dst.texture.pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
@@ -247,7 +241,7 @@ void writeStencilMultisample(Context& ctx, const RenderTargetDesc::Target& dst, 
     target.width = dstW;
     target.height = dstH;
     target.samples = samples;
-    id<MTLRenderPipelineState> pipeline = blitPipeline(@"wmgl_blit_stencil_bit_fs", MTLPixelFormatInvalid,
+    id<MTLRenderPipelineState> pipeline = blitPipeline(shader, MTLPixelFormatInvalid,
                                                        combined ? depthFormat : MTLPixelFormatInvalid,
                                                        dst.texture.pixelFormat, samples);
     if (!pipeline) return;
@@ -264,6 +258,7 @@ void writeStencilMultisample(Context& ctx, const RenderTargetDesc::Target& dst, 
     const float zero[4] = {};
     [encoder setVertexBytes:zero length:sizeof(zero) atIndex:0];
     [encoder setFragmentTexture:texture atIndex:0];
+    if (params) [encoder setFragmentBytes:params length:sizeof(*params) atIndex:1];
     for (int pass = 0; pass <= 8; ++pass) {
         DepthStencilKey ds;
         std::memset(&ds, 0, sizeof(ds));
@@ -285,7 +280,54 @@ void writeStencilMultisample(Context& ctx, const RenderTargetDesc::Target& dst, 
     ctx.stream().noteDraw();
 }
 
-// Stencil blit through the CPU (nearest filtering only, as GL requires).
+// Writes per-pixel stencil `values` (0x100: keep) over `clip` of a
+// multisampled target.
+void writeStencilMultisample(Context& ctx, const RenderTargetDesc::Target& dst, MTLPixelFormat depthFormat,
+                             uint32_t samples, uint32_t dstW, uint32_t dstH, const Rect& clip,
+                             const std::vector<uint16_t>& values) {
+    const int w = clip.x1 - clip.x0, h = clip.y1 - clip.y0;
+    MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Uint
+                                                                                    width:static_cast<NSUInteger>(w)
+                                                                                   height:static_cast<NSUInteger>(h)
+                                                                                mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> texture = [Device::get().mtl() newTextureWithDescriptor:desc];
+    [texture replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:values.data()
+               bytesPerRow:static_cast<NSUInteger>(w) * 2];
+    drawStencilBits(ctx, dst, depthFormat, samples, dstW, dstH, clip, @"wmgl_blit_stencil_bit_fs", texture, nullptr);
+}
+
+// The stencil of a single-sample source drawn into the target on the GPU, in
+// command order: no readback and no wait (wined3d blits depth/stencil
+// surfaces this way; through the CPU each blit waited for the GPU). False
+// where the CPU path must do it: a source the GPU cannot read, a 3D image,
+// or the target's own image.
+bool blitStencilGpu(Context& ctx, const RenderTargetDesc::Target& src, uint32_t srcW, uint32_t srcH,
+                    const RenderTargetDesc::Target& dst, MTLPixelFormat dstDepthFormat, uint32_t dstSamples, uint32_t dstW,
+                    uint32_t dstH, const Rect& clip, const GLint s[4], const GLint d[4]) {
+    id<MTLTexture> t = src.texture;
+    const MTLPixelFormat stencil = t.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? MTLPixelFormatX32_Stencil8
+                                   : t.pixelFormat == MTLPixelFormatStencil8             ? MTLPixelFormatStencil8
+                                                                                         : MTLPixelFormatInvalid;
+    if (stencil == MTLPixelFormatInvalid || t.sampleCount > 1 || t.textureType == MTLTextureType3D ||
+        !(t.usage & MTLTextureUsageShaderRead) || t == dst.texture || !(dst.texture.usage & MTLTextureUsageRenderTarget))
+        return false;
+    id<MTLTexture> view = [t newTextureViewWithPixelFormat:stencil
+                                               textureType:MTLTextureType2D
+                                                    levels:NSMakeRange(src.level, 1)
+                                                    slices:NSMakeRange(src.slice, 1)];
+    if (!view) return false;
+    const BlitParams params{
+        {static_cast<float>(d[0]), static_cast<float>(d[1]), static_cast<float>(d[2]), static_cast<float>(d[3])},
+        {static_cast<float>(s[0]), static_cast<float>(s[1]), static_cast<float>(s[2]), static_cast<float>(s[3])},
+        {static_cast<float>(srcW), static_cast<float>(srcH), 0.0f, 0.0f}};
+    drawStencilBits(ctx, dst, dstDepthFormat, dstSamples, dstW, dstH, clip, @"wmgl_blit_stencil_fs", view, &params);
+    return true;
+}
+
+// Stencil blit (nearest filtering only, as GL requires): drawn on the GPU
+// where it can be (blitStencilGpu), else through the CPU.
 void blitStencil(Context& ctx, const RenderTargetDesc::Target& source, uint32_t srcW, uint32_t srcH,
                  const RenderTargetDesc::Target& dst, MTLPixelFormat dstDepthFormat, uint32_t dstSamples, uint32_t dstW,
                  uint32_t dstH, const GLint s[4], const GLint d[4]) {
@@ -293,6 +335,7 @@ void blitStencil(Context& ctx, const RenderTargetDesc::Target& source, uint32_t 
         source.texture.sampleCount > 1 ? resolveDepthStencil(ctx, source, srcW, srcH) : source;
     const Rect clip = writableRect(ctx, normalized(d[0], d[1], d[2], d[3]), dstW, dstH);
     if (clip.empty()) return;
+    if (blitStencilGpu(ctx, src, srcW, srcH, dst, dstDepthFormat, dstSamples, dstW, dstH, clip, s, d)) return;
     const bool multisample = dst.texture.sampleCount > 1;
     auto option = [](id<MTLTexture> t) {
         return t.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? MTLBlitOptionStencilFromDepthStencil : MTLBlitOptionNone;
@@ -482,9 +525,17 @@ void BlitFramebuffer(Context& ctx, GLint srcX0, GLint srcY0, GLint srcX1, GLint 
         }
     }
     if (doDepth) {
-        // Copying a combined depth/stencil texture would also copy stencil.
+        // Copying a combined depth/stencil texture would also copy stencil:
+        // only when the blit takes both, from one image, which it then copies
+        // whole (wined3d's depth/stencil surface blits).
         const bool combined = dstFormats.depth == MTLPixelFormatDepth32Float_Stencil8;
-        if (combined || !tryCopy(ctx, srcDepth, depthW, depthH, dst.depth, dst.width, dst.height, srcRect, dstRect)) {
+        const auto sameImage = [](const RenderTargetDesc::Target& a, const RenderTargetDesc::Target& b) {
+            return a.texture == b.texture && a.level == b.level && a.slice == b.slice;
+        };
+        const bool both = combined && doStencil && sameImage(srcDepth, srcStencil) && sameImage(dst.depth, dst.stencil);
+        if (both && tryCopy(ctx, srcDepth, depthW, depthH, dst.depth, dst.width, dst.height, srcRect, dstRect)) {
+            doStencil = false;
+        } else if (combined || !tryCopy(ctx, srcDepth, depthW, depthH, dst.depth, dst.width, dst.height, srcRect, dstRect)) {
             id<MTLTexture> view = sourceView(ctx, srcDepth, depthW, depthH);
             RenderTargetDesc target;
             target.depth = dst.depth;
