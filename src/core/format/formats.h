@@ -66,6 +66,11 @@ struct FormatInfo {
     bool isStencil() const { return stencilBits != 0; }
     bool isDepthOrStencil() const { return depthBits || stencilBits; }
     bool isInteger() const { return type == ComponentType::Int || type == ComponentType::UnsignedInt; }
+    // Luminance and intensity images stored in one channel: not
+    // color-renderable in GL, but desktop compatibility drivers render to
+    // them (the fragment's red is the stored value), and programs written
+    // for them try these first (City of Heroes' SSAO buffers, issue #94).
+    bool legacyColorRenderable() const;
     bool isSignedInteger() const { return type == ComponentType::Int; }
     bool isFloat() const { return type == ComponentType::Float; }
 };
