@@ -227,6 +227,7 @@ src/core/version.mm
 src/settings-app/Arm64Fixes.swift
 src/settings-app/GamePatches.swift
 src/settings-app/Installations.swift
+src/settings-app/PerGameFrameLimits.swift
 src/settings-app/Updater.swift
 src/settings-app/WineMetalGL-plain.png
 src/settings-app/WineMetalGL.icon/Assets/winemetalgl-transparent.png

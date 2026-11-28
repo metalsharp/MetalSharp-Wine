@@ -239,7 +239,11 @@ A game can have settings of its own, as `dxvk.conf` and `dxmt.conf` do for
 DXVK and DXMT: a `winemetalgl.conf` beside its `.exe`, the same
 `NAME=value` lines, wins over `settings.conf` and loses to the environment.
 For example `WINEMETALGL_MAX_FRAME_RATE=100` for a game whose physics break
-past 105 fps, while other games keep the limit set in the app.
+past 105 fps, while other games keep the limit set in the app. The app writes
+these limits itself: Frame Rate Limit → Per-Game Limits → Add Game…, choosing
+the `.exe` that draws the game (not its launcher). A value the environment
+sets wins over the game's file, and the log says so (`winemetalgl.conf:
+NAME=value not applied, the environment sets ...`).
 
 ## Checking that a program uses the core
 

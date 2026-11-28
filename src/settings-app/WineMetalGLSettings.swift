@@ -189,6 +189,14 @@ final class SettingsStore: ObservableObject {
     }
 }
 
+// MARK: - The app's colour
+
+extension Color {
+    /// WineMetalGL Settings' accent, a baby purple, in place of the system's
+    /// blue: selected buttons, prominent buttons and switches.
+    static let wineMetalGL = Color(red: 0.69, green: 0.58, blue: 0.97)
+}
+
 // MARK: - Liquid Glass, simulated before macOS 26
 
 /// macOS 26's Liquid Glass, or before it a simulation of it: a translucent
@@ -238,7 +246,7 @@ struct SimulatedGlassButtonStyle: ButtonStyle {
             .foregroundStyle(prominent ? AnyShapeStyle(.white) : AnyShapeStyle(.primary))
             .padding(.horizontal, size == .large ? 14 : 10)
             .padding(.vertical, size == .large ? 7 : 4)
-            .modifier(SimulatedGlass(shape: Capsule(), tint: prominent ? .accentColor : nil, pressed: configuration.isPressed))
+            .modifier(SimulatedGlass(shape: Capsule(), tint: prominent ? .wineMetalGL : nil, pressed: configuration.isPressed))
             .contentShape(Capsule())
             .scaleEffect(configuration.isPressed ? 0.97 : 1)
             .opacity(enabled ? 1 : 0.5)
@@ -257,7 +265,9 @@ extension View {
 
     @ViewBuilder func glassButton(prominent: Bool) -> some View {
         if #available(macOS 26.0, *), !Glass.simulated {
-            if prominent { self.buttonStyle(.glassProminent) } else { self.buttonStyle(.glass) }
+            // Plain buttons stay neutral glass: the window's purple tint is
+            // for selected and prominent ones (and switches).
+            if prominent { self.buttonStyle(.glassProminent) } else { self.buttonStyle(.glass).tint(nil) }
         } else {
             self.buttonStyle(SimulatedGlassButtonStyle(prominent: prominent))
         }
@@ -269,7 +279,18 @@ extension View {
 /// A card whose title row opens and closes the rest of it; every card starts
 /// closed. The row keeps the card's switch (`accessory`) and, closed, a
 /// short summary.
+/// Cards laid out side by side (the window's grid) are always open: each
+/// shows its contents and fills its row's height.
+private struct CardsAlwaysOpenKey: EnvironmentKey { static let defaultValue = false }
+extension EnvironmentValues {
+    var cardsAlwaysOpen: Bool {
+        get { self[CardsAlwaysOpenKey.self] }
+        set { self[CardsAlwaysOpenKey.self] = newValue }
+    }
+}
+
 struct CollapsibleCard<Accessory: View, Content: View>: View {
+    @Environment(\.cardsAlwaysOpen) private var alwaysOpen
     let title: String
     let systemImage: String
     let summary: String
@@ -279,7 +300,7 @@ struct CollapsibleCard<Accessory: View, Content: View>: View {
     @StateObject private var state = Openness()
 
     final class Openness: ObservableObject { @Published var open = false }
-    private var open: Bool { state.open }
+    private var open: Bool { alwaysOpen || state.open }
 
     init(_ title: String, systemImage: String, summary: String = "",
          @ViewBuilder accessory: () -> Accessory, @ViewBuilder content: () -> Content) {
@@ -291,6 +312,24 @@ struct CollapsibleCard<Accessory: View, Content: View>: View {
     }
 
     var body: some View {
+        if alwaysOpen {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Label(title, systemImage: systemImage).font(.headline)
+                    Spacer(minLength: 0)
+                    accessory
+                }
+                content
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .glassCard()
+        } else {
+            collapsible
+        }
+    }
+
+    private var collapsible: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Button {
@@ -334,27 +373,66 @@ struct SettingsView: View {
     @StateObject private var fixes = GamePatches()
     @StateObject private var native = NativeFixes()
     @StateObject private var updater = Updater()
+    @StateObject private var perGameLimits = PerGameFrameLimits()
 
     private var version: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
     }
 
+    /// The window's height at most: the screen's, less room for the menu bar
+    /// and Dock; the cards scroll past it.
+    private var maxHeight: CGFloat {
+        max(620, (NSScreen.main?.visibleFrame.height ?? 900) - 40)
+    }
+
     var body: some View {
-        VStack(spacing: 14) {
-            VStack(spacing: 6) {
+        // The content fills the window: wider, the cards share the width in
+        // thirds; taller, their rows share the height. Smaller than the
+        // content, it scrolls.
+        GeometryReader { window in
+            ScrollView(.vertical) {
+                content(width: window.size.width).frame(minHeight: window.size.height, alignment: .top)
+            }
+        }
+        .scrollIndicators(.automatic)
+        // Never narrower than three cards fit (the WineMetalGL card's row of
+        // buttons the widest).
+        .frame(minWidth: 1100, idealWidth: 1120, maxWidth: .infinity)
+        // 1100 x 620: the smallest size that shows every card (and the
+        // footer) without scrolling.
+        .frame(minHeight: 620, idealHeight: min(860, maxHeight), maxHeight: maxHeight)
+        .tint(.wineMetalGL)
+        .task { await launched() }
+        .alert(item: $updater.report) { report in
+            Alert(title: Text(report.title), message: Text(report.text))
+        }
+    }
+
+    private static let padding: CGFloat = 20, spacing: CGFloat = 14
+
+    /// The window's content at its width: three cards a row, each a third of
+    /// it (text wraps inside them), and the two rows sharing any height the
+    /// window has beyond them.
+    private func content(width: CGFloat) -> some View {
+        let card = max(300, (width - 2 * Self.padding - 2 * Self.spacing) / 3)
+        return VStack(spacing: Self.spacing) {
+            // One line, the logo beside the name: the cards get the height.
+            HStack(spacing: 12) {
                 if let logo = Bundle.main.image(forResource: "WineMetalGLLogo") {
                     Image(nsImage: logo)
                         .resizable()
                         .interpolation(.high)
-                        .frame(width: 76, height: 76)
-                        .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
+                        .frame(width: 48, height: 48)
+                        .shadow(color: .black.opacity(0.25), radius: 6, y: 2)
                 }
-                Text("WineMetalGL").font(.title2.weight(.semibold))
-                Text(version.isEmpty ? "OpenGL on Metal" : "OpenGL on Metal · \(version)")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("WineMetalGL").font(.title2.weight(.semibold))
+                    Text(version.isEmpty ? "OpenGL on Metal" : "OpenGL on Metal · \(version)")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
             }
-            .padding(.top, 4)
+            .padding(.top, 8)
 
             if let status = updater.status {
                 HStack(spacing: 8) {
@@ -363,28 +441,54 @@ struct SettingsView: View {
                 }
             }
 
-            InstallationsCard(installations: installations)
+            Group {
+                HStack(alignment: .top, spacing: Self.spacing) {
+                    InstallationsCard(installations: installations).frame(width: card).frame(maxHeight: .infinity)
+                    GameFixesCard(fixes: fixes, native: native, installations: installations)
+                        .frame(width: card).frame(maxHeight: .infinity)
+                    upscaleCard.frame(width: card).frame(maxHeight: .infinity)
+                }
+                .frame(maxHeight: .infinity)
+                HStack(alignment: .top, spacing: Self.spacing) {
+                    frameRateCard.frame(width: card).frame(maxHeight: .infinity)
+                    x87Card.frame(width: card).frame(maxHeight: .infinity)
+                    loggingCard.frame(width: card).frame(maxHeight: .infinity)
+                }
+                .frame(maxHeight: .infinity)
+            }
+            .environment(\.cardsAlwaysOpen, true)
 
-            GameFixesCard(fixes: fixes, native: native, installations: installations)
+            Text("Changes apply to games started after them.")
+                .font(.footnote)
+                .foregroundStyle(.tertiary)
+        }
+        .padding(Self.padding)
+    }
 
+    private var upscaleCard: some View {
             CollapsibleCard("UpscaleGL", systemImage: "arrow.up.left.and.arrow.down.right", summary: store.upscale.title) {
                 EmptyView()
             } content: {
-                HStack(spacing: 6) {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 2), spacing: 6) {
                     ForEach(Upscale.allCases) { preset in
                         let selected = store.upscale == preset
                         Button {
                             store.upscale = preset
                         } label: {
-                            if selected {
-                                Label(preset.title, systemImage: "checkmark").fontWeight(.semibold)
-                            } else {
-                                Text(preset.title)
+                            // Each fills its cell, so the two columns line up.
+                            Group {
+                                if selected {
+                                    Label(preset.title, systemImage: "checkmark").fontWeight(.semibold)
+                                } else {
+                                    Text(preset.title)
+                                }
                             }
+                            .frame(maxWidth: .infinity)
                         }
                         .glassButton(prominent: selected)
-                        .tint(selected ? Color.accentColor : nil)
+                        .tint(selected ? Color.wineMetalGL : nil)
                         .controlSize(.large)
+                        .frame(maxWidth: .infinity)
                         .accessibilityAddTraits(selected ? .isSelected : [])
                     }
                 }
@@ -393,7 +497,9 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+    }
 
+    private var frameRateCard: some View {
             CollapsibleCard("Frame Rate Limit", systemImage: "speedometer",
                             summary: store.maxFrameRate.isEmpty ? "Off" : "\(store.maxFrameRate) fps") {
                 EmptyView()
@@ -415,7 +521,7 @@ struct SettingsView: View {
                             }
                         }
                         .glassButton(prominent: selected)
-                        .tint(selected ? Color.accentColor : nil)
+                        .tint(selected ? Color.wineMetalGL : nil)
                         .controlSize(.large)
                         .frame(maxWidth: .infinity)
                         .accessibilityLabel(fps == 0 ? "Off" : "\(fps) frames per second")
@@ -429,8 +535,11 @@ struct SettingsView: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                PerGameFrameLimitsSection(limits: perGameLimits, globalRate: store.maxFrameRate)
             }
+    }
 
+    private var x87Card: some View {
             CollapsibleCard("x87 Acceleration", systemImage: "bolt") {
                 Toggle("x87 Acceleration", isOn: $store.x87)
                     .toggleStyle(.switch)
@@ -443,7 +552,9 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+    }
 
+    private var loggingCard: some View {
             CollapsibleCard("Logging", systemImage: "text.alignleft") {
                 Toggle("Logging", isOn: $store.logging)
                     .toggleStyle(.switch)
@@ -461,17 +572,6 @@ struct SettingsView: View {
                 }
                 .glassButton(prominent: false)
             }
-
-            Text("Changes apply to games started after them.")
-                .font(.footnote)
-                .foregroundStyle(.tertiary)
-        }
-        .padding(20)
-        .frame(width: 470)
-        .task { await launched() }
-        .alert(item: $updater.report) { report in
-            Alert(title: Text(report.title), message: Text(report.text))
-        }
     }
 
     /// After an update, the new release goes into every Wine WineMetalGL is
@@ -503,6 +603,9 @@ struct WineMetalGLSettingsApp: App {
             }
         }
         .windowStyle(.hiddenTitleBar)
-        .windowResizability(.contentSize)
+        // Opens tall enough for both rows of cards without scrolling; a
+        // smaller screen gets the window it fits, and the cards scroll.
+        .defaultSize(width: 1120, height: 800)
+        .windowResizability(.contentMinSize)
     }
 }
