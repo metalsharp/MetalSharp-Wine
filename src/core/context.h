@@ -196,6 +196,7 @@ public:
         float pointSize = -1, fade = -1, lineWidth = -1;
         GLfloat viewport[4] = {};
         std::vector<uint8_t> data;
+        std::vector<uint8_t> tail;  // packTail's buffer (capacity kept): compared with the block's tail
         // The matrices the block's matrix section was computed from.
         bool matricesValid = false;
         Mat4 modelview, projection, modelviewInverse, texture[FixedState::kTextureUnits];

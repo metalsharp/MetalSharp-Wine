@@ -1663,3 +1663,33 @@ COMPAT_TEST(compat_luminance_intensity_render_targets) {
     CHECK_GL();
 }
 
+// Draw cost shaped like City of Heroes' (issue #94): legacy GLSL reading
+// fixed-function state, a new modelview per draw, and fixed-function
+// toggles between draws that leave the state as it was. Runs only with
+// WMGL_BENCH set; prints CPU microseconds per draw.
+COMPAT_TEST(compat_bench_fixed_state_draws) {
+    if (!std::getenv("WMGL_BENCH")) return;
+    GLuint p = gpu::program("#version 120\nvoid main() { gl_FrontColor = gl_FrontMaterial.diffuse * gl_LightSource[0].diffuse;\n"
+                            "  gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex; }\n",
+                            "#version 120\nvoid main() { gl_FragColor = gl_Color + gl_Fog.color * 0.0; }\n");
+    glUseProgram(p);
+    pixelProjection();
+    const int draws = 20000;
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < draws; ++i) {
+        glLoadIdentity();
+        glTranslatef(static_cast<float>(i % 32), 0, 0);
+        glEnable(GL_TEXTURE_2D);
+        glDisable(GL_TEXTURE_2D);
+        glEnable(GL_FOG);
+        glDisable(GL_FOG);
+        glBegin(GL_TRIANGLES);
+        glVertex2f(0, 0); glVertex2f(4, 0); glVertex2f(0, 4);
+        glEnd();
+    }
+    glFinish();
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / draws;
+    std::printf("  fixed-state draws: %.2f us per draw\n", us);
+    glDeleteProgram(p);
+    CHECK_GL();
+}
