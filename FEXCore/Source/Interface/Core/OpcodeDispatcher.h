@@ -923,6 +923,7 @@ public:
   void Insertq(OpcodeArgs);
 
   void BreakOp(OpcodeArgs, FEXCore::IR::BreakDefinition BreakDefinition);
+  void EmitDivideErrorBranch(FEXCore::X86Tables::DecodedOp Op, Ref FaultCond);
   void UnimplementedOp(OpcodeArgs);
   void PermissionRestrictedOp(OpcodeArgs);
 

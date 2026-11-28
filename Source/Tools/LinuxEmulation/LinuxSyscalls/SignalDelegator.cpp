@@ -677,6 +677,11 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
     return;
   }
 
+  if (Thread->CurrentFrame->SynchronousFaultData.FaultToTopAndGeneratedException &&
+      Thread->CurrentFrame->SynchronousFaultData.Signal == FEXCore::Core::FAULT_SIGFPE) {
+    Signal = SIGFPE;
+  }
+
   // Check for masked signals
   if (ThreadObject->SignalInfo.CurrentSignalMask.Val & (1ULL << (Signal - 1)) && IsAsyncSignal(&SigInfo, Signal)) {
     // This signal is masked, must defer until the guest updates the signal mask.
