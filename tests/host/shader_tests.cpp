@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <set>
 
+#include "core/shader/border.h"
 #include "core/shader/compiler.h"
 #include "core/shader/glsl_upgrade.h"
 #include "core/shader/link_file_cache.h"
@@ -1066,4 +1067,31 @@ TEST(shader_msl_function_names_as_variables) {
     CHECK(msl.find(" dfdy = dfdy(") == std::string::npos);
     CHECK(msl.find(" rsqrt = rsqrt(") == std::string::npos);
     if (msl.find(" dfdx = dfdx(") != std::string::npos) std::fprintf(stderr, "%s\n", msl.c_str());
+}
+
+// The border variant of a draw's slots, remembered by the slots: the same id
+// as the definitions it stands for, per stage, every time; other slots,
+// another id.
+TEST(shader_border_variant_cache) {
+    using wmgl::shader::BorderSlot;
+    BorderSlot shadow;
+    shadow.texture = 3;
+    shadow.compare = 0x0203;  // GL_LEQUAL
+    shadow.emulate = false;
+    shadow.clampReference = true;
+    BorderSlot clamp;
+    clamp.texture = 1;
+    clamp.axes = 3;
+    clamp.magLinear = clamp.minLinear = true;
+    clamp.border[0] = 0x3f800000;
+    const std::vector<BorderSlot> a{shadow}, b{shadow, clamp};
+    for (const bool fragment : {true, false}) {
+        for (const auto* slots : {&a, &b}) {
+            const uint16_t direct = wmgl::shader::borderVariantId(wmgl::shader::borderDefinitions(*slots, fragment));
+            CHECK(direct != 0);
+            CHECK_EQ(wmgl::shader::borderVariantIdFor(*slots, fragment), direct);
+            CHECK_EQ(wmgl::shader::borderVariantIdFor(*slots, fragment), direct);  // remembered
+        }
+    }
+    CHECK(wmgl::shader::borderVariantIdFor(a, true) != wmgl::shader::borderVariantIdFor(b, true));
 }

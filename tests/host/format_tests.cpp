@@ -316,3 +316,121 @@ TEST(format_unpack_rgb_rows) {
         CHECK(stored == want);
     }
 }
+
+// The byte shuffles into RGBA8 (NEON: 16 BGRA texels or 4 groups of any
+// size a step, then the rest one at a time) against a per-texel reference,
+// for every row width from 1 to 40 (vector body, tail and rows too short for
+// a step), padded rows (ROW_LENGTH), and internal formats that drop alpha.
+TEST(format_byte_shuffles_match_reference) {
+    struct Case { GLenum format, type, internal; int group; int8_t map[4]; };  // map: source byte, -1 zero, -2 one
+    const Case cases[] = {
+        {GL_BGRA, GL_UNSIGNED_BYTE, GL_RGBA8, 4, {2, 1, 0, 3}},
+        {GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, GL_RGBA8, 4, {2, 1, 0, 3}},
+        {GL_BGRA, GL_UNSIGNED_BYTE, GL_RGB8, 4, {2, 1, 0, -2}},
+        {GL_RGBA, GL_UNSIGNED_BYTE, GL_RGB8, 4, {0, 1, 2, -2}},
+        {GL_BGR, GL_UNSIGNED_BYTE, GL_RGBA8, 3, {2, 1, 0, -2}},
+        {GL_RGB, GL_UNSIGNED_BYTE, GL_RGBA8, 3, {0, 1, 2, -2}},
+        {GL_LUMINANCE, GL_UNSIGNED_BYTE, GL_RGBA8, 1, {0, 0, 0, -2}},
+        {GL_LUMINANCE_ALPHA, GL_UNSIGNED_BYTE, GL_RGBA8, 2, {0, 0, 0, 1}},
+        {GL_RGBA, GL_UNSIGNED_INT_8_8_8_8, GL_RGBA8, 4, {3, 2, 1, 0}},
+        {GL_BGRA, GL_UNSIGNED_INT_8_8_8_8, GL_RGBA8, 4, {1, 2, 3, 0}},
+    };
+    PixelStoreParams ps;
+    ps.alignment = 1;
+    int wrong = 0;
+    for (const Case& c : cases) {
+        const FormatInfo* info = formatInfo(c.internal);
+        CHECK(info != nullptr);
+        if (!info) continue;
+        for (int width = 1; width <= 40; ++width) {
+            const int height = 3, rowLength = width + 3;
+            ps.rowLength = rowLength;
+            std::vector<uint8_t> src(static_cast<size_t>(rowLength) * height * c.group);
+            for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<uint8_t>(i * 7 + 13);
+            std::vector<uint8_t> got(static_cast<size_t>(width) * height * 4, 0xcd);
+            unpackPixels(src.data(), c.format, c.type, width, height, 1, ps, *info, got.data());
+            for (int y = 0; y < height; ++y)
+                for (int x = 0; x < width; ++x)
+                    for (int k = 0; k < 4; ++k) {
+                        const int m = c.map[k];
+                        const uint8_t want = m == -2 ? 0xff : m == -1 ? 0 : src[(static_cast<size_t>(y) * rowLength + x) * c.group + m];
+                        const uint8_t have = got[(static_cast<size_t>(y) * width + x) * 4 + k];
+                        if (have != want && wrong++ < 4)
+                            std::printf("  format 0x%x type 0x%x width %d (%d,%d) channel %d: %d, want %d\n", c.format, c.type,
+                                        width, x, y, k, have, want);
+                    }
+        }
+    }
+    CHECK_EQ(wrong, 0);
+}
+
+// RGBA8 read back as BGRA, RGB and BGR bytes (NEON: 16 texels a step, then
+// the rest) against the stored bytes, every row width from 1 to 40, rows
+// padded to the default pack alignment of 4.
+TEST(format_readback_shuffles_match_reference) {
+    struct Case { GLenum format, internal; int group; int map[4]; };
+    const Case cases[] = {
+        {GL_BGRA, GL_RGBA8, 4, {2, 1, 0, 3}}, {GL_RGB, GL_RGBA8, 3, {0, 1, 2, -1}}, {GL_BGR, GL_RGBA8, 3, {2, 1, 0, -1}},
+        {GL_RGB, GL_RGB8, 3, {0, 1, 2, -1}},  {GL_BGR, GL_SRGB8_ALPHA8, 3, {2, 1, 0, -1}},
+    };
+    PixelStoreParams ps;  // alignment 4
+    int wrong = 0;
+    for (const Case& c : cases) {
+        const FormatInfo* info = formatInfo(c.internal);
+        CHECK(info != nullptr);
+        if (!info) continue;
+        for (int width = 1; width <= 40; ++width) {
+            const int height = 3;
+            const size_t rowStride = (static_cast<size_t>(width) * c.group + 3) & ~size_t(3);
+            std::vector<uint8_t> stored(static_cast<size_t>(width) * height * 4);
+            for (size_t i = 0; i < stored.size(); ++i) stored[i] = static_cast<uint8_t>(i * 5 + 3);
+            if (c.internal == GL_RGB8)
+                for (size_t i = 3; i < stored.size(); i += 4) stored[i] = 0xff;  // stored alpha of RGB8
+            std::vector<uint8_t> got(rowStride * height, 0xcd);
+            packPixels(stored.data(), *info, width, height, 1, c.format, GL_UNSIGNED_BYTE, ps, true, got.data());
+            for (int y = 0; y < height; ++y)
+                for (int x = 0; x < width; ++x)
+                    for (int k = 0; k < c.group; ++k) {
+                        const uint8_t want = stored[(static_cast<size_t>(y) * width + x) * 4 + c.map[k]];
+                        const uint8_t have = got[y * rowStride + static_cast<size_t>(x) * c.group + k];
+                        if (have != want && wrong++ < 4)
+                            std::printf("  format 0x%x width %d (%d,%d) byte %d: %d, want %d\n", c.format, width, x, y, k, have,
+                                        want);
+                    }
+        }
+    }
+    CHECK_EQ(wrong, 0);
+}
+
+// Upload conversion speed into RGBA8, 1024x1024: runs only with WMGL_BENCH
+// set; prints milliseconds per image.
+TEST(format_bench_unpack) {
+    if (!std::getenv("WMGL_BENCH")) return;
+    const int n = 1024;
+    std::vector<uint8_t> src(static_cast<size_t>(n) * n * 4, 0x5a), dst(static_cast<size_t>(n) * n * 4);
+    PixelStoreParams ps;
+    const struct { GLenum format, type, internal; const char* name; } cases[] = {
+        {GL_BGRA, GL_UNSIGNED_BYTE, GL_RGBA8, "BGRA bytes"},
+        {GL_BGR, GL_UNSIGNED_BYTE, GL_RGBA8, "BGR bytes"},
+        {GL_LUMINANCE_ALPHA, GL_UNSIGNED_BYTE, GL_RGBA8, "luminance alpha"},
+        {GL_RGBA, GL_UNSIGNED_BYTE, GL_RGB8, "RGBA into RGB8"},
+    };
+    for (const auto& c : cases) {
+        const FormatInfo* info = formatInfo(c.internal);
+        if (!info) continue;
+        const auto start = std::chrono::steady_clock::now();
+        const int runs = 50;
+        for (int i = 0; i < runs; ++i) unpackPixels(src.data(), c.format, c.type, n, n, 1, ps, *info, dst.data());
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() / runs;
+        std::printf("  %-16s %.3f ms\n", c.name, ms);
+    }
+    const struct { GLenum format; const char* name; } reads[] = {{GL_BGRA, "read BGRA"}, {GL_RGB, "read RGB"}};
+    const FormatInfo* rgba8 = formatInfo(GL_RGBA8);
+    for (const auto& r : reads) {
+        const auto start = std::chrono::steady_clock::now();
+        const int runs = 50;
+        for (int i = 0; i < runs; ++i) packPixels(src.data(), *rgba8, n, n, 1, r.format, GL_UNSIGNED_BYTE, ps, true, dst.data());
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() / runs;
+        std::printf("  %-16s %.3f ms\n", r.name, ms);
+    }
+}

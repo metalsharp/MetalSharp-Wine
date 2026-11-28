@@ -147,6 +147,79 @@ GPU_TEST_VERSION(gpu_gl44_query_buffer, 44) {
     glDeleteProgram(p);
 }
 
+// wined3d's occlusion queries (ARB_query_buffer_object): each result goes
+// into a persistently mapped query buffer (glGetQueryObjectui64v
+// GL_QUERY_RESULT at an offset) before the GPU has run the query, and is read
+// through the mapping after a fence. The GPU writes it in command order: the
+// calls neither commit a command buffer nor wait for the GPU (they did both,
+// twice per query, about a fifth of Counter-Strike: Global Offensive's render
+// thread). Hidden, visible and any-samples queries, 64-bit and 32-bit results.
+GPU_TEST_VERSION(gpu_gl44_query_buffer_persistent, 44) {
+    GLuint p = gpu::program("#version 440 core\nin vec2 position;\nuniform float depth;\n"
+                            "void main() { gl_Position = vec4(position, depth, 1.0); }\n",
+                            "#version 440 core\nout vec4 o;\nvoid main() { o = vec4(1.0); }\n");
+    glUseProgram(p);
+    const GLint depth = glGetUniformLocation(p, "depth");
+    GLuint vao = gpu::quad(), queries[3] = {}, buffer = 0;
+    glGenQueries(3, queries);
+    glGenBuffers(1, &buffer);
+    glBindBuffer(GL_QUERY_BUFFER, buffer);
+    const GLbitfield flags = GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+    glBufferStorage(GL_QUERY_BUFFER, 64, nullptr, flags);
+    auto* mapped = static_cast<volatile uint32_t*>(glMapBufferRange(GL_QUERY_BUFFER, 0, 64, flags));
+    CHECK(mapped != nullptr);
+    glBindBuffer(GL_QUERY_BUFFER, 0);
+    glEnable(GL_DEPTH_TEST);
+    glClearDepth(0.5);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    const struct { GLenum target; float depth; } runs[3] = {
+        {GL_SAMPLES_PASSED, 0.9f}, {GL_SAMPLES_PASSED, -0.9f}, {GL_ANY_SAMPLES_PASSED, -0.9f}};
+    glDepthFunc(GL_LEQUAL);
+    for (int i = 0; i < 3; ++i) {
+        glUniform1f(depth, runs[i].depth);
+        glBeginQuery(runs[i].target, queries[i]);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glEndQuery(runs[i].target);
+    }
+    unsigned long long waits = 0, commits = 0;
+    {
+        gpu::Counters counters;
+        glBindBuffer(GL_QUERY_BUFFER, buffer);
+        for (int i = 0; i < 3; ++i) {
+            const uintptr_t at = 16 * static_cast<uintptr_t>(i);
+            glGetQueryObjectui64v(queries[i], GL_QUERY_RESULT, reinterpret_cast<GLuint64*>(at));
+            glGetQueryObjectuiv(queries[i], GL_QUERY_RESULT, reinterpret_cast<GLuint*>(at + 8));
+        }
+        glBindBuffer(GL_QUERY_BUFFER, 0);
+        waits = counters["waits"];
+        commits = counters["commits"];
+    }
+    CHECK_EQ(waits, 0ull);    // no CPU wait for the GPU,
+    CHECK_EQ(commits, 0ull);  // nor a command buffer committed early
+    GLsync sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    CHECK_EQ(glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, 5000000000ull), static_cast<GLenum>(GL_CONDITION_SATISFIED));
+    glDeleteSync(sync);
+    const uint32_t want[3] = {0u, 64u * 64u, 1u};
+    for (int i = 0; i < 3 && mapped; ++i) {
+        CHECK_EQ(mapped[4 * i], want[i]);      // 64-bit, low word
+        CHECK_EQ(mapped[4 * i + 1], 0u);       // 64-bit, high word
+        CHECK_EQ(mapped[4 * i + 2], want[i]);  // 32-bit
+    }
+    GLuint64 direct = 0;
+    glGetQueryObjectui64v(queries[1], GL_QUERY_RESULT, &direct);  // the CPU result is unchanged
+    CHECK_EQ(direct, 64ull * 64ull);
+    glBindBuffer(GL_QUERY_BUFFER, buffer);
+    glUnmapBuffer(GL_QUERY_BUFFER);
+    glBindBuffer(GL_QUERY_BUFFER, 0);
+    glDeleteBuffers(1, &buffer);
+    glDeleteQueries(3, queries);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(p);
+    glDisable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    CHECK_GL();
+}
+
 // GL_ARB_texture_stencil8: a STENCIL_INDEX8 texture uploaded, read back and
 // sampled as unsigned integers; GL_MIRROR_CLAMP_TO_EDGE is a wrap mode.
 GPU_TEST_VERSION(gpu_gl44_stencil8_texture, 44) {
