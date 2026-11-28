@@ -4,3 +4,7 @@
 compile_commands.json
 /.cache/
 __pycache__/
+
+# Checksums are made for releases, not kept in the tree (CONTRIBUTING.md).
+/SHA256SUMS
+/MANIFEST.txt

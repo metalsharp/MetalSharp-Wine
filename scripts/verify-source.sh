@@ -5,18 +5,8 @@ project_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$project_root"
 
 git diff --check
-python3 - <<'PY'
-from pathlib import Path
-import subprocess
-manifest = set(Path('MANIFEST.txt').read_text().splitlines())
-tracked = subprocess.check_output(['git', 'ls-files'], text=True).splitlines()
-missing = [p for p in tracked if p not in manifest and p not in ('.gitignore', 'MANIFEST.txt')]
-if missing:
-    raise SystemExit('manifest missing: ' + ', '.join(missing))
-PY
 python3 -m json.tool docs/api-coverage.json >/dev/null
 python3 -I scripts/docs/generate.py --check --check-provenance
-shasum -a 256 -c SHA256SUMS >/dev/null
 if grep -i -n 'VKMT' scripts/build.sh scripts/stage-host-libs.sh scripts/stage-release.sh scripts/build-wine-module.sh scripts/install-wine-module.sh CMakeLists.txt || grep -R -i -n 'VKMT' tests; then
     printf '%s\n' 'standalone source contains VKMT-specific naming' >&2
     exit 1
