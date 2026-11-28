@@ -16,6 +16,7 @@ CMakePresets.json
 CODE_OF_CONDUCT.md
 CONTRIBUTING.md
 DEPENDENCIES.md
+Game Specific Patched Files/City of Heroes (Homecoming)/README.md
 Game Specific Patched Files/Minecraft (Java Edition)/README.md
 Game Specific Patched Files/Minecraft (Java Edition)/glue.m
 Game Specific Patched Files/Minecraft (Java Edition)/glue_glfw.m

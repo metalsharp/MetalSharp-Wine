@@ -9,6 +9,10 @@
 //   SpaceEngine: winemac.so, Wolfenstein: The New Order: xaudio2_7.dll, into
 //     MetalSharp's Wine 11.17, the Wine they were built from; elsewhere they
 //     are not applied.
+//   City of Heroes (Homecoming): -useARBassembly 1 in the Homecoming
+//     launcher's extra launch parameters of its live profile, which unlocks
+//     bloom, depth of field, desaturation and shader quality on a GL vendor
+//     the client does not know (issue #94); waits while the launcher runs.
 //
 // A fix that is in place already is left alone, so applying is done each time
 // the app opens; a file it replaces is first copied to
@@ -66,13 +70,14 @@ struct GamePatcher: Sendable {
     var backups: URL { home.appendingPathComponent("Library/Application Support/WineMetalGL/Backups", isDirectory: true) }
 
     enum Game: CaseIterable {
-        case quake4, spaceEngine, wolfenstein
+        case quake4, spaceEngine, wolfenstein, cityOfHeroes
 
         var title: String {
             switch self {
             case .quake4: "Quake 4"
             case .spaceEngine: "SpaceEngine"
             case .wolfenstein: "Wolfenstein: The New Order"
+            case .cityOfHeroes: "City of Heroes (Homecoming)"
             }
         }
 
@@ -81,22 +86,28 @@ struct GamePatcher: Sendable {
             case .quake4: "Quake 4"
             case .spaceEngine: "SpaceEngine"
             case .wolfenstein: "Wolfenstein The New Order"
+            case .cityOfHeroes: "City of Heroes (Homecoming)"
             }
         }
 
-        /// The program that says the game is there (in its folder, or up to two below).
+        /// The program that says the game is there (in its folder, or up to `depth` below).
         var executable: String {
             switch self {
             case .quake4: "quake4.exe"
             case .spaceEngine: "spaceengine.exe"
             case .wolfenstein: "wolfneworder_x64.exe"
+            case .cityOfHeroes: "cityofheroes.exe"
             }
         }
+
+        /// How far below a game folder the program may be: Homecoming keeps
+        /// its client in bin\win64\live (and bin\win32\live).
+        var depth: Int { self == .cityOfHeroes ? 3 : 2 }
 
         /// For a fix to a Wine: the file it replaces, under lib/wine.
         var wineFile: String? {
             switch self {
-            case .quake4: nil
+            case .quake4, .cityOfHeroes: nil
             case .spaceEngine: "x86_64-unix/winemac.so"
             case .wolfenstein: "x86_64-windows/xaudio2_7.dll"
             }
@@ -111,12 +122,15 @@ struct GamePatcher: Sendable {
             for game in Game.allCases {
                 for folder in found[game] ?? [] {
                     // A fix to a Wine is made (and shown) once, for the first prefix it was found in.
+                    // Homecoming's 32- and 64-bit clients are one install.
+                    let place = game == .cityOfHeroes ? Self.homecomingRoot(folder) : folder
                     let key = game.wineFile != nil ? "\(game.folder)\u{0}\(target.wine?.standardizedFileURL.path ?? target.id)"
-                                                   : "\(game.folder)\u{0}\(folder.path)"
+                                                   : "\(game.folder)\u{0}\(place.standardizedFileURL.path)"
                     guard seen.insert(key).inserted else { continue }
                     switch game {
                     case .quake4: results.append(quake4(target, folder))
                     case .spaceEngine, .wolfenstein: results.append(wineFix(game, target))
+                    case .cityOfHeroes: results.append(cityOfHeroes(target, folder))
                     }
                 }
             }
@@ -185,6 +199,58 @@ struct GamePatcher: Sendable {
         if waiting { detail.append("The display modes apply once the programs running in \(target.name) quit.") }
         detail += problems
         return GameFix(game: Game.quake4.title, place: target.name, state: state, detail: detail.joined(separator: " "))
+    }
+
+    // MARK: City of Heroes (Homecoming)
+
+    /// The client grants bloom, tonemapping, depth of field and desaturation
+    /// (and the shader quality levels built on them) only to GL vendors it
+    /// knows, NVIDIA and ATI, or with useARBassembly set: the Homecoming
+    /// launcher passes it with its live profile's "Extra launch parameters"
+    /// (settings.json, profiles.live.launchargs). Parameters the player has
+    /// are kept. The launcher writes settings.json as it quits, so the fix
+    /// waits while one runs.
+    static let cityOfHeroesSwitch = "-useARBassembly 1"
+
+    /// A Homecoming launcher (...\\bin\\win64\\launcher.exe or win32) runs.
+    static func homecomingLauncherRunning() -> Bool {
+        Installations.executeNow(URL(fileURLWithPath: "/usr/bin/pgrep"), ["-if", #"\\bin\\win(64|32)\\launcher\.exe"#]).0 == 0
+    }
+
+    /// The Homecoming folder of a client found in bin/win64/live.
+    static func homecomingRoot(_ client: URL) -> URL {
+        client.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    }
+
+    private func cityOfHeroes(_ target: WineTarget, _ client: URL) -> GameFix {
+        func result(_ state: GameFix.State, _ detail: String) -> GameFix {
+            GameFix(game: Game.cityOfHeroes.title, place: target.name, state: state, detail: detail)
+        }
+        let root = Self.homecomingRoot(client)
+        let launcher = root.appendingPathComponent("settings/launcher")
+        let settings = launcher.appendingPathComponent("settings.json")
+        guard let data = try? Data(contentsOf: settings),
+              var json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return result(.notApplicable, "No Homecoming launcher settings in \(root.lastPathComponent): run the launcher once.")
+        }
+        var profiles = json["profiles"] as? [String: Any] ?? [:]
+        var live = profiles["live"] as? [String: Any] ?? [:]
+        let arguments = (live["launchargs"] as? String ?? "").trimmingCharacters(in: .whitespaces)
+        if arguments.lowercased().contains("usearbassembly") { return result(.inPlace, "In place.") }
+        if Self.homecomingLauncherRunning() {
+            return result(.waiting, "Applies once the Homecoming launcher quits.")
+        }
+        live["launchargs"] = arguments.isEmpty ? Self.cityOfHeroesSwitch : arguments + " " + Self.cityOfHeroesSwitch
+        profiles["live"] = live
+        json["profiles"] = profiles
+        do {
+            try backUp(settings)
+            let out = try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys])
+            try out.write(to: settings, options: .atomic)
+            return result(.applied, "Added \(Self.cityOfHeroesSwitch) to the launcher's extra launch parameters.")
+        } catch {
+            return result(.failed, error.localizedDescription)
+        }
     }
 
     /// user.reg has [Software\\Wine\\X11 Driver] "EmulateModeset"="Y".
@@ -320,7 +386,8 @@ struct GameFinder {
         var found: [GamePatcher.Game: [URL]] = [:]
         var seen = Set<String>()
         for folder in gameFolders(target.prefix) {
-            for (game, at) in Self.look(in: folder, depth: 2) where seen.insert(game.folder + at.path).inserted {
+            for (game, at) in Self.look(in: folder, depth: 3)
+            where at.pathComponents.count - folder.pathComponents.count <= game.depth && seen.insert(game.folder + at.path).inserted {
                 found[game, default: []].append(at)
             }
         }
