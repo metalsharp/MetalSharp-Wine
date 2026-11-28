@@ -484,3 +484,57 @@ void main() { fragColor = fragment(delete); })");
     glDeleteProgram(p);
     CHECK_GL();
 }
+
+// Uniform arrays stored as given, a block at a time where the array is
+// tightly packed (vec4: wined3d's constants) and element by element where it
+// is not (float and int arrays, 16 bytes apart): set whole, then in part
+// from a later element, and read back.
+GPU_TEST(gpu_uniform_arrays_stored_as_given) {
+    auto uniform4fv = reinterpret_cast<PFN_glUniform4fv>(wmgl_get_proc_address("glUniform4fv"));
+    auto uniform1fv = reinterpret_cast<PFN_glUniform1fv>(wmgl_get_proc_address("glUniform1fv"));
+    auto uniform1iv = reinterpret_cast<PFN_glUniform1iv>(wmgl_get_proc_address("glUniform1iv"));
+    auto getUniformfv = reinterpret_cast<PFN_glGetUniformfv>(wmgl_get_proc_address("glGetUniformfv"));
+    auto getUniformiv = reinterpret_cast<PFN_glGetUniformiv>(wmgl_get_proc_address("glGetUniformiv"));
+    GLuint p = gpu::program("#version 330 core\nuniform vec4 c[8];\nuniform float f[4];\nuniform int k[4];\n"
+                            "void main() { gl_Position = c[gl_VertexID & 7] + vec4(f[gl_VertexID & 3] + float(k[gl_VertexID & 3])); }\n",
+                            "#version 330 core\nout vec4 o;\nvoid main() { o = vec4(1.0); }\n");
+    glUseProgram(p);
+    float all[32], part[8], floats[4] = {1.5f, -2.0f, 3.25f, 4.0f}, floatsPart[2] = {9.0f, 10.0f};
+    for (int i = 0; i < 32; ++i) all[i] = static_cast<float>(i) * 0.5f - 3.0f;
+    for (int i = 0; i < 8; ++i) part[i] = 100.0f + static_cast<float>(i);
+    const GLint ints[4] = {7, -8, 9, 10}, intsPart[1] = {-42};
+    uniform4fv(glGetUniformLocation(p, "c"), 8, all);
+    uniform4fv(glGetUniformLocation(p, "c[2]"), 2, part);  // elements 2 and 3
+    uniform1fv(glGetUniformLocation(p, "f"), 4, floats);
+    uniform1fv(glGetUniformLocation(p, "f[1]"), 2, floatsPart);
+    uniform1iv(glGetUniformLocation(p, "k"), 4, ints);
+    uniform1iv(glGetUniformLocation(p, "k[3]"), 1, intsPart);
+    CHECK_GL();
+    int wrong = 0;
+    for (int e = 0; e < 8; ++e) {
+        char name[16];
+        std::snprintf(name, sizeof(name), "c[%d]", e);
+        float got[4] = {};
+        getUniformfv(p, glGetUniformLocation(p, name), got);
+        for (int c = 0; c < 4; ++c) {
+            const float want = e == 2 || e == 3 ? part[(e - 2) * 4 + c] : all[e * 4 + c];
+            wrong += got[c] != want;
+        }
+    }
+    const float wantFloats[4] = {1.5f, 9.0f, 10.0f, 4.0f};
+    const GLint wantInts[4] = {7, -8, 9, -42};
+    for (int e = 0; e < 4; ++e) {
+        char name[16];
+        std::snprintf(name, sizeof(name), "f[%d]", e);
+        float f = 0;
+        getUniformfv(p, glGetUniformLocation(p, name), &f);
+        wrong += f != wantFloats[e];
+        std::snprintf(name, sizeof(name), "k[%d]", e);
+        GLint k = 0;
+        getUniformiv(p, glGetUniformLocation(p, name), &k);
+        wrong += k != wantInts[e];
+    }
+    CHECK_EQ(wrong, 0);
+    glDeleteProgram(p);
+    CHECK_GL();
+}
