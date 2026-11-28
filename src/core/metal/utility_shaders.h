@@ -140,6 +140,16 @@ fragment void wmgl_blit_stencil_bit_fs(ClearOut in [[stage_in]], texture2d<uint>
     uint v = values.read(uint2(int2(in.position.xy) - int2(p.xy))).r;
     if (v > 0xffu || (p.z != 0u && (v & p.z) == 0u)) discard_fragment();
 }
+// Stencil blits drawn: the source's stencil (a stencil view) at the blit's
+// source texel; outside the source the target keeps its value. p.z as in
+// wmgl_blit_stencil_bit_fs.
+fragment void wmgl_blit_stencil_fs(ClearOut in [[stage_in]], texture2d<uint> source [[texture(0)]],
+                                   constant uint4& p [[buffer(0)]], constant BlitParams& b [[buffer(1)]]) {
+    int2 c = int2(floor(wmgl_blit_source(in.position.xy, b)));
+    if (any(c < 0) || any(c >= int2(b.srcSize.xy))) discard_fragment();
+    uint v = source.read(uint2(c)).r;
+    if (p.z != 0u && (v & p.z) == 0u) discard_fragment();
+}
 fragment BlitDepthOut wmgl_blit_depth_ms_fs(ClearOut in [[stage_in]], depth2d_ms<float> source [[texture(0)]],
                                             constant BlitParams& b [[buffer(0)]]) {
     int2 c = int2(floor(wmgl_blit_source(in.position.xy, b)));
@@ -154,6 +164,21 @@ kernel void wmgl_decode_texels(texture2d<float> source [[texture(0)]], device fl
     if (id.x >= size.x || id.y >= size.y) return;
     constexpr sampler nearest(coord::normalized, filter::nearest, address::clamp_to_edge);
     out[id.y * size.x + id.x] = source.sample(nearest, (float2(id) + 0.5) / float2(size), level(0));
+}
+
+// An occlusion query's result written into a query buffer in command order
+// (glGetQueryObject* GL_QUERY_RESULT with a GL_QUERY_BUFFER bound): the sum
+// of its visibility slots (copied to `slots`), params.x of them, as a
+// boolean if params.w, saturated to `limit`, into out[params.y] (and
+// out[params.y + 1] for a 64-bit result, params.z).
+kernel void wmgl_query_result(device const ulong* slots [[buffer(0)]], device uint* out [[buffer(1)]],
+                              constant uint4& params [[buffer(2)]], constant ulong& limit [[buffer(3)]]) {
+    ulong sum = 0;
+    for (uint i = 0; i < params.x; ++i) sum += slots[i];
+    if (params.w != 0u) sum = sum != 0ul ? 1ul : 0ul;
+    sum = min(sum, limit);
+    out[params.y] = uint(sum);
+    if (params.z != 0u) out[params.y + 1u] = uint(sum >> 32);
 }
 
 // glReadPixels of RGBA8 (unsigned normalized) texels as GL_BGRA bytes into a

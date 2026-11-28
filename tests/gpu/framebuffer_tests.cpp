@@ -181,6 +181,89 @@ GPU_TEST(gpu_blit_depth_and_stencil) {
     CHECK_GL();
 }
 
+// Stencil blits on the GPU (no readback, no CPU wait): every pixel of a
+// 16x16 source holds its own value, blitted scaled, flipped and partly from
+// outside the source (where the target keeps its value); each target pixel
+// is GL's nearest source texel. Depth and stencil blitted 1:1 between
+// combined images are copied whole. Through the CPU each blit waited for the
+// GPU (wined3d's depth/stencil blits, Counter-Strike: Global Offensive).
+GPU_TEST(gpu_blit_stencil_pattern) {
+    const int n = 16;
+    GLuint rbs[2], fbs[2];
+    glGenRenderbuffers(2, rbs);
+    glGenFramebuffers(2, fbs);
+    for (int i = 0; i < 2; ++i) {
+        glBindRenderbuffer(GL_RENDERBUFFER, rbs[i]);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, n, n);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbs[i]);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rbs[i]);
+        glDrawBuffers(0, nullptr);
+        glReadBuffer(GL_NONE);
+        CHECK_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), static_cast<GLenum>(GL_FRAMEBUFFER_COMPLETE));
+    }
+    auto source = [](int x, int y) { return (x * 37 + y * 11 + 5) & 0xff; };
+    glBindFramebuffer(GL_FRAMEBUFFER, fbs[0]);
+    glEnable(GL_SCISSOR_TEST);
+    for (int y = 0; y < n; ++y)
+        for (int x = 0; x < n; ++x) {
+            glScissor(x, y, 1, 1);
+            glClearBufferfi(GL_DEPTH_STENCIL, 0, 0.5f, source(x, y));
+        }
+    glDisable(GL_SCISSOR_TEST);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbs[1]);
+    glClearBufferfi(GL_DEPTH_STENCIL, 0, 1.0f, 200);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbs[0]);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbs[1]);
+    const GLint s[4] = {12, 20, -4, 4}, d[4] = {0, 0, 16, 16};  // flipped in x, scaled in x, past both source edges
+    unsigned long long waits = 0;
+    {
+        gpu::Counters counters;
+        glBlitFramebuffer(s[0], s[1], s[2], s[3], d[0], d[1], d[2], d[3], GL_STENCIL_BUFFER_BIT, GL_NEAREST);
+        waits = counters["waits"];
+    }
+    CHECK_EQ(waits, 0ull);
+    CHECK_GL();
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbs[1]);
+    GLubyte got[n * n] = {};
+    glReadPixels(0, 0, n, n, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, got);
+    int wrong = 0;
+    const double sx = static_cast<double>(s[2] - s[0]) / (d[2] - d[0]), sy = static_cast<double>(s[3] - s[1]) / (d[3] - d[1]);
+    for (int y = 0; y < n; ++y)
+        for (int x = 0; x < n; ++x) {
+            const int px = static_cast<int>(std::floor(s[0] + (x + 0.5 - d[0]) * sx));
+            const int py = static_cast<int>(std::floor(s[1] + (y + 0.5 - d[1]) * sy));
+            const int want = px < 0 || py < 0 || px >= n || py >= n ? 200 : source(px, py);
+            if (got[y * n + x] != want && wrong++ < 4)
+                std::printf("  stencil (%d,%d) = %d, want %d\n", x, y, got[y * n + x], want);
+        }
+    CHECK_EQ(wrong, 0);
+    // 1:1 depth and stencil from one combined image: copied whole.
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbs[0]);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbs[1]);
+    unsigned long long draws = 0;
+    {
+        gpu::Counters counters;
+        glBlitFramebuffer(0, 0, n, n, 0, 0, n, n, GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, GL_NEAREST);
+        waits = counters["waits"];
+        draws = counters["passEnds.target"];
+    }
+    CHECK_EQ(waits, 0ull);
+    CHECK_EQ(draws, 0ull);  // a copy, not a drawn blit
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbs[1]);
+    glReadPixels(0, 0, n, n, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, got);
+    wrong = 0;
+    for (int y = 0; y < n; ++y)
+        for (int x = 0; x < n; ++x) wrong += got[y * n + x] != source(x, y);
+    CHECK_EQ(wrong, 0);
+    GLfloat depth = 0;
+    glReadPixels(3, 9, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
+    CHECK(std::abs(depth - 0.5f) < 1e-5f);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(2, fbs);
+    glDeleteRenderbuffers(2, rbs);
+    CHECK_GL();
+}
+
 GPU_TEST(gpu_copy_tex_image) {
     glClearColor(0.0f, 1.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);

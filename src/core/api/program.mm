@@ -222,6 +222,23 @@ void setUniform(Context& ctx, Program* p, GLint location, GLsizei count, char ki
         std::memcpy(dst, value, bytes);
         changed = true;
     };
+    // Values stored as given (float, int and uint into their own types):
+    // each element's components at once, and a tightly packed array (vec4
+    // arrays, wined3d's Direct3D constants, set by the hundred every draw)
+    // as one block; memcmp and memcpy compare and copy it with NEON.
+    if (sizeof(T) == 4 && info.base == kind && (kind == 'f' || kind == 'i' || kind == 'u')) {
+        const size_t bytes = static_cast<size_t>(components) * 4;
+        uint8_t* first = p->uniformData.data() + u->offset + static_cast<size_t>(element) * stride;
+        if (stride == bytes) {
+            store(first, values, bytes * static_cast<size_t>(n));
+        } else {
+            for (GLsizei i = 0; i < n; ++i) store(first + static_cast<size_t>(i) * stride, values + i * components, bytes);
+        }
+        if (!changed) return;
+        ++p->uniformVersion;
+        ctx.markDirty(kDirtyUniforms);
+        return;
+    }
     for (GLsizei i = 0; i < n; ++i) {
         uint8_t* dst = p->uniformData.data() + u->offset + (element + i) * stride;
         for (int c = 0; c < components; ++c) {
