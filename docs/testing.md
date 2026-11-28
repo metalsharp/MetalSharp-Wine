@@ -201,8 +201,7 @@ Results: [Game corpus](games.md) and [Performance](performance.md).
 ./scripts/check-forbidden-identifiers.sh
 ```
 
-`verify-source.sh` checks the file manifest and the checksums
-(`scripts/update-checksums.sh` refreshes both), that the generated docs match
+`verify-source.sh` checks for whitespace errors, that the generated docs match
 the committed evidence, that no evidence was recorded from a tree with
 uncommitted changes, that nothing uses Apple's OpenGL, and, once built, that
 the core targets macOS 15 and does not link OpenGL.framework.

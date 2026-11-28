@@ -16,5 +16,4 @@
 
 - [ ] No code that recognises Khronos CTS tests or shaders
 - [ ] Generated docs regenerated with `scripts/docs/generate.py`, not edited by hand
-- [ ] `scripts/update-checksums.sh` run after adding, removing or changing files
 - [ ] The Wine fixtures pass with the module, if `src/wine` changed
