@@ -3449,8 +3449,20 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
     }
     /* The image is relocated for the address the server chose only when it is mapped there: elsewhere it is mapped
      * as is, and the loader relocates it for where it is. The address can be out of reach: an emulated address
-     * space (the Linux engine's) ends below the top of a 47-bit one, where the server places exes. */
-    image_info->map_addr = 0;
+     * space (the Linux engine's) ends below the top of a 47-bit one, where the server places exes. Its own
+     * preferred base comes next, as on Windows without ASLR: Rocket League, at 0x10000 instead of 0x140000000,
+     * read a null pointer early in its start-up. */
+    if (image_info->map_addr)
+    {
+        image_info->map_addr = 0;
+        base = image_info->base;
+        if (base && (ULONG_PTR)base == base)
+        {
+            status = map_view( view_ret, wine_server_get_ptr( base ), size,
+                               alloc_type, vprot, limit_low, limit_high, 0 );
+            if (!status) return status;
+        }
+    }
 
     /* then some appropriate address range */
 
