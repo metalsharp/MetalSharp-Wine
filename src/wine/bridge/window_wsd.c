@@ -59,7 +59,7 @@ static void on_release( UINT buffer_id, UINT shown, UINT64 serial )
     unsigned int h = (buffer_id >> 4) & 0xff, i = buffer_id & 0xf;
     (void)shown;
     (void)serial;
-    if ((buffer_id & 0xf0000000) != 0x40000000 || i >= BUFFERS) return;
+    if ((buffer_id & 0xf0000000) != 0xc0000000 || i >= BUFFERS) return;
     pthread_mutex_lock( &lock );
     if (hosts[h] && hosts[h]->buffers[i].id == buffer_id)
     {
@@ -234,7 +234,8 @@ static BOOL ensure_buffers( struct wsd_host *host )
             return FALSE;
         }
         memset( &attach, 0, sizeof(attach) );
-        attach.buffer_id = 0x40000000u | (host->index << 4) | i;
+        /* wineobelisk passes the releases of ids with the top bit set to the listener; Neptune's stay below 0xc0000000 */
+        attach.buffer_id = 0xc0000000u | (host->index << 4) | i;
         attach.width = host->buffer_width;
         attach.height = host->buffer_height;
         attach.stride = host->stride;
