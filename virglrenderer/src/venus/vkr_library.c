@@ -6,6 +6,7 @@
 #include "vkr_common.h"
 
 #include <dlfcn.h>
+#include <stdlib.h>
 
 #include "vkr_library.h"
 
@@ -43,7 +44,16 @@ vkr_library_load(struct vulkan_library *lib)
       return true;
 
 #ifdef __APPLE__
-   lib->handle = dlopen("libvulkan.dylib", RTLD_NOW | RTLD_LOCAL);
+   /* VKR_VULKAN_LIBRARY names the Vulkan library by its path: under the hardened runtime macOS ignores
+    * DYLD_FALLBACK_LIBRARY_PATH, so a signed render server finds MetalSharp's MoltenVK only so */
+   const char *path = getenv("VKR_VULKAN_LIBRARY");
+   if (path && *path) {
+      lib->handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+      if (lib->handle == NULL)
+         vkr_log("failed to open %s: %s", path, dlerror());
+   }
+   if (lib->handle == NULL)
+      lib->handle = dlopen("libvulkan.dylib", RTLD_NOW | RTLD_LOCAL);
    if (lib->handle == NULL)
       lib->handle = dlopen("libvulkan.1.dylib", RTLD_NOW | RTLD_LOCAL);
    if (lib->handle == NULL)
