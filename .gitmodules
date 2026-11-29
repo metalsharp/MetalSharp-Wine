@@ -1,4 +1,4 @@
 [submodule "fex"]
 	path = fex
-	url = https://github.com/Zagrios/FEX.git
-	branch = main
+	url = https://github.com/metalsharp/MetalSharp-Wine.git
+	branch = source/fex-darwin
