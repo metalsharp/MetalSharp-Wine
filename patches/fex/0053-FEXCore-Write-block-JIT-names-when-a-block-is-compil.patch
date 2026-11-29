@@ -1,0 +1,111 @@
+From 91e29acefa53db44869bbcc0fc60ed43dfb83a51 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Sat, 28 Nov 2026 20:35:48 -0700
+Subject: [PATCH 53/53] FEXCore: Write block JIT names when a block is compiled, one
+ per guest instruction
+
+BlockJITNaming kept each thread's perf map lines in a page buffer and
+wrote it out only once it filled: the 100 ms flush compared LastWrite -
+Now, which is never positive. A thread that compiles a loop and then
+spins in it never compiles another block, so the lines for the loop,
+the ones a sample of a hung program needs, stayed in its buffer, and
+were lost with it when the process was killed.
+
+The lines also didn't say where in a block a host PC is: every subblock
+of a multiblock was named after the block's first instruction, with the
+whole block's size.
+
+Write the buffer out after each block, and name the host code of each
+guest instruction the block records (its entry points and every
+instruction with side effects) up to the next one. The time check now
+subtracts the right way round.
+
+x64 spin test under MetalSharp Wine 11.0 (pause loop and tpause loop):
+the sampled PCs were not in the map before; after, they resolve to the
+loop's je and to the instruction after tpause.
+---
+ FEXCore/Source/Common/JitSymbols.cpp   |  8 +++++++-
+ FEXCore/Source/Common/JitSymbols.h     |  2 ++
+ FEXCore/Source/Interface/Core/Core.cpp | 27 ++++++++++++++++++++++++--
+ 3 files changed, 34 insertions(+), 3 deletions(-)
+
+diff --git a/FEXCore/Source/Common/JitSymbols.cpp b/FEXCore/Source/Common/JitSymbols.cpp
+index e10a1cec05c..0efeec25a83 100644
+--- a/FEXCore/Source/Common/JitSymbols.cpp
++++ b/FEXCore/Source/Common/JitSymbols.cpp
+@@ -123,10 +123,16 @@ void JITSymbols::RegisterNamedRegion(FEXCore::JITSymbolBuffer* Buffer, const voi
+   WriteBuffer(Buffer);
+ }
+ 
++void JITSymbols::Flush(FEXCore::JITSymbolBuffer* Buffer) {
++  if (fd != -1 && Buffer->Offset) {
++    WriteBuffer(Buffer, true);
++  }
++}
++
+ void JITSymbols::WriteBuffer(FEXCore::JITSymbolBuffer* Buffer, bool ForceWrite) {
+   auto Now = std::chrono::steady_clock::now();
+   if (!ForceWrite) {
+-    if (((Buffer->LastWrite - Now) < Buffer->MAXIMUM_THRESHOLD) && Buffer->Offset < Buffer->NEEDS_WRITE_DISTANCE) {
++    if (((Now - Buffer->LastWrite) < Buffer->MAXIMUM_THRESHOLD) && Buffer->Offset < Buffer->NEEDS_WRITE_DISTANCE) {
+       // Still buffering, no need to write.
+       return;
+     }
+diff --git a/FEXCore/Source/Common/JitSymbols.h b/FEXCore/Source/Common/JitSymbols.h
+index 69e397c2375..bdf089765f2 100644
+--- a/FEXCore/Source/Common/JitSymbols.h
++++ b/FEXCore/Source/Common/JitSymbols.h
+@@ -47,6 +47,8 @@ class JITSymbols final {
+   void Register(FEXCore::JITSymbolBuffer* Buffer, const void* HostAddr, uint64_t GuestAddr, uint32_t CodeSize);
+   void Register(FEXCore::JITSymbolBuffer* Buffer, const void* HostAddr, uint32_t CodeSize, std::string_view Name, uintptr_t Offset);
+   void RegisterNamedRegion(FEXCore::JITSymbolBuffer* Buffer, const void* HostAddr, uint32_t CodeSize, std::string_view Name);
++  // Writes out what the buffer holds.
++  void Flush(FEXCore::JITSymbolBuffer* Buffer);
+ 
+ private:
+   int fd {-1};
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index b3c978820ab..ee3e87cc5e9 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -1015,8 +1015,29 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+     auto FragmentBasePtr = CompiledCode.BlockBegin;
+ 
+     auto GuestRIPLookup = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
+-
+-    if (DebugData->Subblocks.size()) {
++    const auto& Opcodes = DebugData->GuestOpcodes;
++
++    if (!Opcodes.empty()) {
++      // One line for each guest instruction the block records (its entry points and every instruction with side effects),
++      // covering the host code up to the next one, so a host PC sampled in a loop names the guest instruction it runs.
++      // A multiblock's subblocks would all be named after the block's first instruction.
++      const auto Register = [&](uint64_t HostStart, uint64_t HostEnd, uint64_t RIP) {
++        if (HostEnd <= HostStart) {
++          return;
++        }
++        if (GuestRIPLookup) {
++          Symbols.Register(Thread->SymbolBuffer.get(), FragmentBasePtr + HostStart, HostEnd - HostStart,
++                           GuestRIPLookup->FileInfo.Filename, RIP - GuestRIPLookup->FileStartVA);
++        } else {
++          Symbols.Register(Thread->SymbolBuffer.get(), FragmentBasePtr + HostStart, RIP, HostEnd - HostStart);
++        }
++      };
++      Register(0, Opcodes.front().HostEntryOffset, GuestRIP);
++      for (size_t i = 0; i < Opcodes.size(); i++) {
++        const uint64_t End = i + 1 < Opcodes.size() ? Opcodes[i + 1].HostEntryOffset : DebugData->HostCodeSize;
++        Register(Opcodes[i].HostEntryOffset, End, GuestRIP + Opcodes[i].GuestEntryOffset);
++      }
++    } else if (DebugData->Subblocks.size()) {
+       for (auto& Subblock : DebugData->Subblocks) {
+         auto BlockBasePtr = FragmentBasePtr + Subblock.HostCodeOffset;
+         if (GuestRIPLookup) {
+@@ -1034,6 +1055,8 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+         Symbols.Register(Thread->SymbolBuffer.get(), FragmentBasePtr, GuestRIP, CompiledCode.Size);
+       }
+     }
++    // Written out now: a thread that goes on to run this block forever (a hang) compiles nothing more that would.
++    Symbols.Flush(Thread->SymbolBuffer.get());
+   }
+ 
+   if (Config.LibraryJITNaming() || Config.GDBSymbols()) {
