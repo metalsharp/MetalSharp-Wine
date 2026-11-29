@@ -158,11 +158,15 @@ render=$(render_server "$runtime/graphics/libexec/virgl_render_server" mullion) 
 "$app/Contents/MacOS/wsd" --dir "$sockets" ${render_percent:+--render-percent "$render_percent"} &
 helpers+=($!)
 # Neptune draws the guest's Direct3D 11 and 12 with Mullion's native build. Its embedder API keeps DXMT's dxmt_
-# names, which is how Neptune tells the backend (NPT_BACKEND=dxmt).
+# names, which is how Neptune tells the backend (NPT_BACKEND=dxmt). Vulkan: --venus serves Mesa's Venus driver in the
+# guest on MetalSharp's MoltenVK (graphics/lib/libMoltenVK.dylib, found through DYLD_FALLBACK_LIBRARY_PATH);
+# --multi-clients: every Vulkan process of the session is a client at once (win32u's display code in explorer.exe
+# keeps an instance open), each context in a render worker of its own.
 mullion="$runtime/graphics/lib/libmullion-native.dylib"
 RENDER_SERVER_EXEC_PATH="$render" NPT_BACKEND=dxmt \
     NPT_D3D11_LIBRARY_PATH="$mullion" NPT_DXGI_LIBRARY_PATH="$mullion" NPT_D3D12_LIBRARY_PATH="$mullion" \
-    "$runtime/graphics/bin/virgl_test_server" --no-virgl --no-fork --socket-path "$sockets/vtest.sock" &
+    DYLD_FALLBACK_LIBRARY_PATH="$runtime/graphics/lib" \
+    "$runtime/graphics/bin/virgl_test_server" --no-virgl --venus --multi-clients --no-fork --socket-path "$sockets/vtest.sock" &
 helpers+=($!)
 # The input service gives the Mac's gamepads to Wine's Obelisk bus. A runtime without it starts the game without
 # gamepads.
@@ -179,6 +183,13 @@ for _ in $(seq 1 100); do
 done
 
 export FEXDARWIN_LKD=1 FEXDARWIN_ROOT="$runtime/root" FEXDARWIN_ROOT_RO=1 FEXDARWIN_SUPERVISOR_PID=$$
+# OpenGL: WineMetalGL's core runs natively in each game process. fexdarwin-run loads its bridge (opengl/), which the
+# guest's winemetalgl.so calls through FEX thunks.
+[ -f "$runtime/opengl/libwinemetalgl_bridge.dylib" ] && export FEXDARWIN_THUNKS="$runtime/opengl/libwinemetalgl_bridge.dylib"
+# Every guest process is a host fork of the engine (LKD), and a fork child that initializes an Objective-C class
+# (WineMetalGL's core starting Metal) is stopped by the runtime's fork check. The engine's parent never loads those
+# frameworks, so no class can be half-initialized in a child.
+export OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
 export FEXDARWIN_BIND="/opt/wine=$runtime/wine:ro;/home/user=$home;/opt/game=$install;/run/obelisk=$sockets_root/$sockets$binds"
 # wineserver writes the registry only when it exits: wait for it inside the guest before the game ends. Started
 # with -p0, it stops Wine's own processes as soon as the game's last process ends, instead of 3 seconds later.
