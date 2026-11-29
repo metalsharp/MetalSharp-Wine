@@ -411,6 +411,14 @@ extern BOOL vkd3d_graphics_backend_enabled(void);
 extern BOOL vkd3d_runtime_available(void);
 extern NTSTATUS load_builtin_unixlib_now( void *module );
 #endif
+#ifndef __APPLE__
+/* MetalSharp's per-game launch settings (saved_resolution.c), on every host */
+extern void metalsharp_init_trace( const char *exe );
+extern void fit_saved_resolution( const char *exe, const char *appdata, const char *localappdata,
+                                  const char *profile );
+extern int metalsharp_dlss_game(void);
+extern const char *metalsharp_launched_by(void);
+#endif
 extern NTSTATUS set_builtin_unixlib_name( void *module, const char *name );
 extern BOOL is_emulated_code( ULONG_PTR ptr );
 

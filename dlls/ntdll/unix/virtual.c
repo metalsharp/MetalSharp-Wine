@@ -2830,7 +2830,7 @@ static void *get_host_addr_space_limit(void)
         while (hi - lo > granularity_mask + 1)
         {
             UINT_PTR mid = ((lo + hi) / 2) & ~granularity_mask;
-            void *ret = mmap( (void *)mid, host_page_size, PROT_NONE, flags, -1, 0 );
+            void *ret = mmap( (void *)mid, host_page_size, PROT_NONE, MAP_FIXED_NOREPLACE | MAP_PRIVATE | MAP_ANON, -1, 0 );
             BOOL ok = FALSE;
             if (ret != MAP_FAILED)
             {

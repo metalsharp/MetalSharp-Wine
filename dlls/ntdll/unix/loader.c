@@ -2406,7 +2406,7 @@ static void start_main_thread(void)
     init_cpu_info();
     init_files();
 #if defined(__linux__) && defined(__x86_64__)
-    set_thread_teb( teb );
+    set_thread_teb( data->teb );
 #endif
     init_startup_info();
     dbg_init();
