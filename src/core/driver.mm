@@ -255,6 +255,23 @@ WMGL_EXPORT int wmgl_surface_swap(wmgl_surface* handle) {
     return surface->swap(stream) ? 1 : 0;
 }
 
+WMGL_EXPORT int wmgl_surface_present_bytes(wmgl_surface* handle, void* bytes, size_t length, size_t stride, int width,
+                                           int height) {
+    CallPool pool;  // see CallPool (context.h)
+    Surface* surface = asSurface(handle);
+    if (!surface) return 0;
+    Context* ctx = currentContext();
+    if (ctx && ctx->drawSurface() == surface) {
+        const bool presented = surface->presentToBytes(ctx->stream(), bytes, length, stride, width, height);
+        stats::endFrame();
+        captureFrameBoundary(ctx);
+        return presented ? 1 : 0;
+    }
+    static Queue* queue = new Queue();
+    CommandStream stream(*queue);
+    return surface->presentToBytes(stream, bytes, length, stride, width, height) ? 1 : 0;
+}
+
 WMGL_EXPORT wmgl_context* wmgl_context_create(int format, wmgl_context* share, const int* attribs, int* error) {
     CallPool pool;  // see CallPool (context.h)
     if (error) *error = WMGL_ERROR_NONE;
