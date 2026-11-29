@@ -2517,6 +2517,7 @@ NTSTATUS WINAPI NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const L
 
     TRACE( "handle %p, alertable %u, timeout %s\n", handle, alertable, debugstr_timeout(timeout) );
 
+#ifdef __linux__
     if (handle == NtCurrentProcess())
     {
         /* The process object signals when the process ends: until then the wait only times out or is interrupted
@@ -2526,6 +2527,7 @@ NTSTATUS WINAPI NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const L
         TRACE( "-> %#x\n", ret );
         return ret;
     }
+#endif
 
     if ((ret = msync_wait_event( handle, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
     {

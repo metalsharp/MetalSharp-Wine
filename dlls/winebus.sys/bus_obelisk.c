@@ -59,6 +59,9 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(hid);
 
+/* The engine's input service (obelisk-input) exists only for the Linux engine: elsewhere the bus is not started */
+#ifdef __linux__
+
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
 #endif
@@ -480,3 +483,23 @@ NTSTATUS obelisk_bus_stop(void *args)
     if (write(control_pipe[1], "q", 1) != 1) WARN("failed to stop the Obelisk bus: %s\n", strerror(errno));
     return STATUS_SUCCESS;
 }
+
+#else
+
+NTSTATUS obelisk_bus_init(void *args)
+{
+    TRACE("the Obelisk bus is for Linux hosts\n");
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+NTSTATUS obelisk_bus_wait(void *args)
+{
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+NTSTATUS obelisk_bus_stop(void *args)
+{
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+#endif /* __linux__ */

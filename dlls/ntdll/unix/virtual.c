@@ -3217,7 +3217,9 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
         if ((sec[i].Characteristics & IMAGE_SCN_MEM_SHARED) &&
             (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE))
         {
+#ifdef __linux__
             pos = sec[i].VirtualAddress;  /* Obelisk: the server stores each shared section at its RVA */
+#endif
             TRACE_(module)( "%s mapping shared section %.8s at %p off %x (%x) size %lx (%lx) flags %x\n",
                             debugstr_us(nt_name), sec[i].Name, ptr + sec[i].VirtualAddress,
                             sec[i].PointerToRawData, (int)pos, file_size, map_size,
@@ -3451,7 +3453,8 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
      * as is, and the loader relocates it for where it is. The address can be out of reach: an emulated address
      * space (the Linux engine's) ends below the top of a 47-bit one, where the server places exes. Its own
      * preferred base comes next, as on Windows without ASLR: Rocket League, at 0x10000 instead of 0x140000000,
-     * read a null pointer early in its start-up. */
+     * read a null pointer early in its start-up. Linux hosts only: macOS keeps the image relocated for map_addr. */
+#ifdef __linux__
     if (image_info->map_addr)
     {
         image_info->map_addr = 0;
@@ -3463,6 +3466,7 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
             if (!status) return status;
         }
     }
+#endif
 
     /* then some appropriate address range */
 
@@ -3782,11 +3786,13 @@ void virtual_init(void)
 
 #ifdef WINE_VARIABLE_HOST_PAGE
     host_page_size = sysconf( _SC_PAGESIZE );
+#ifdef __linux__
     {
         const char *env = getenv( "WINE_HOST_PAGE_SIZE" );
         UINT_PTR size = env ? strtoul( env, NULL, 0 ) : 0;
         if (size > host_page_size && size <= 0x10000 && !(size & (size - 1))) host_page_size = size;
     }
+#endif
     host_page_mask = host_page_size - 1;
     TRACE( "host page size: %uk\n", (UINT)host_page_size / 1024 );
 #endif
@@ -3972,7 +3978,9 @@ NTSTATUS virtual_map_main_module( HANDLE mapping, USHORT machine )
         /* away from the server's address the exe is mapped as is (see map_image_view()), its own preferred base
          * first: it is relocated for where it is, as a dll is. Left as a failure, the loader ran it through
          * start.exe, in a new process, which Easy Anti-Cheat's Linux module, put in this one, never saw. */
+#ifdef __linux__
         if (status == STATUS_IMAGE_NOT_AT_BASE) status = virtual_relocate_module( main_module );
+#endif
         virtual_fill_image_information( &pe_mapping->image, &main_image_info );
     }
     free_pe_mapping_info( pe_mapping );
@@ -4791,9 +4799,12 @@ void virtual_map_user_shared_data(void)
     }
     /* Obelisk: with a host page larger than 4 KiB, mprotect_range() gave the whole host page the protection of
      * the committed USD page; the other pages of that host page are reserved PAGE_NOACCESS, make them PROT_NONE
-     * again so that the host can map the 4 KiB shared page next to them. */
+     * again so that the host can map the 4 KiB shared page next to them. Linux hosts only: arm64 macOS maps the
+     * shared page alone, and its view is not host-page aligned. */
+#ifdef __linux__
     if (host_page_size > page_size)
         anon_mmap_fixed( (char *)user_shared_data + page_size, host_page_size - page_size, PROT_NONE, 0 );
+#endif
     if ((res = server_get_unix_fd( section, 0, &fd, &needs_close, NULL, NULL )) ||
         (user_shared_data != mmap( user_shared_data, page_size, PROT_READ, MAP_SHARED|MAP_FIXED, fd, 0 )))
     {
