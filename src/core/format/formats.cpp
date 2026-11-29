@@ -236,6 +236,20 @@ std::unordered_map<GLenum, FormatInfo> buildTable() {
     legacy(GL_LUMINANCE16_ALPHA16, GL_LUMINANCE_ALPHA, S::RG16Unorm, CT::UnsignedNormalized, 16, 16, 0, SwzR, SwzR, SwzR, SwzG, GL_LUMINANCE_ALPHA, US);
     legacy(GL_INTENSITY8, GL_INTENSITY, S::R8Unorm, CT::UnsignedNormalized, 0, 0, 8, SwzR, SwzR, SwzR, SwzR, GL_LUMINANCE, UB);
     legacy(GL_INTENSITY16, GL_INTENSITY, S::R16Unorm, CT::UnsignedNormalized, 0, 0, 16, SwzR, SwzR, SwzR, SwzR, GL_LUMINANCE, US);
+    // The other sizes GL 2.1 names (table 3.16) are requests the GL may
+    // store with more bits: 4 and 6 in 8, 12 in 16, as desktop drivers do.
+    // City of Heroes allocates LUMINANCE12 among its SSAO buffer candidates
+    // (issue #94).
+    legacy(GL_ALPHA4, GL_ALPHA, S::R8Unorm, CT::UnsignedNormalized, 0, 8, 0, SwzZero, SwzZero, SwzZero, SwzR, GL_ALPHA, UB);
+    legacy(GL_ALPHA12, GL_ALPHA, S::R16Unorm, CT::UnsignedNormalized, 0, 16, 0, SwzZero, SwzZero, SwzZero, SwzR, GL_ALPHA, US);
+    legacy(GL_LUMINANCE4, GL_LUMINANCE, S::R8Unorm, CT::UnsignedNormalized, 8, 0, 0, SwzR, SwzR, SwzR, SwzOne, GL_LUMINANCE, UB);
+    legacy(GL_LUMINANCE12, GL_LUMINANCE, S::R16Unorm, CT::UnsignedNormalized, 16, 0, 0, SwzR, SwzR, SwzR, SwzOne, GL_LUMINANCE, US);
+    legacy(GL_LUMINANCE4_ALPHA4, GL_LUMINANCE_ALPHA, S::RG8Unorm, CT::UnsignedNormalized, 8, 8, 0, SwzR, SwzR, SwzR, SwzG, GL_LUMINANCE_ALPHA, UB);
+    legacy(GL_LUMINANCE6_ALPHA2, GL_LUMINANCE_ALPHA, S::RG8Unorm, CT::UnsignedNormalized, 8, 8, 0, SwzR, SwzR, SwzR, SwzG, GL_LUMINANCE_ALPHA, UB);
+    legacy(GL_LUMINANCE12_ALPHA4, GL_LUMINANCE_ALPHA, S::RG16Unorm, CT::UnsignedNormalized, 16, 16, 0, SwzR, SwzR, SwzR, SwzG, GL_LUMINANCE_ALPHA, US);
+    legacy(GL_LUMINANCE12_ALPHA12, GL_LUMINANCE_ALPHA, S::RG16Unorm, CT::UnsignedNormalized, 16, 16, 0, SwzR, SwzR, SwzR, SwzG, GL_LUMINANCE_ALPHA, US);
+    legacy(GL_INTENSITY4, GL_INTENSITY, S::R8Unorm, CT::UnsignedNormalized, 0, 0, 8, SwzR, SwzR, SwzR, SwzR, GL_LUMINANCE, UB);
+    legacy(GL_INTENSITY12, GL_INTENSITY, S::R16Unorm, CT::UnsignedNormalized, 0, 0, 16, SwzR, SwzR, SwzR, SwzR, GL_LUMINANCE, US);
     legacy(GL_ALPHA32F_ARB, GL_ALPHA, S::R32Float, CT::Float, 0, 32, 0, SwzZero, SwzZero, SwzZero, SwzR, GL_ALPHA, F);
     legacy(GL_LUMINANCE32F_ARB, GL_LUMINANCE, S::R32Float, CT::Float, 32, 0, 0, SwzR, SwzR, SwzR, SwzOne, GL_LUMINANCE, F);
     legacy(GL_LUMINANCE_ALPHA32F_ARB, GL_LUMINANCE_ALPHA, S::RG32Float, CT::Float, 32, 32, 0, SwzR, SwzR, SwzR, SwzG, GL_LUMINANCE_ALPHA, F);
@@ -308,6 +322,14 @@ GLenum resolveInternalFormat(GLenum internalFormat, GLenum format, GLenum type) 
     case GL_UNSIGNED_INT_10F_11F_11F_REV: return n == 3 ? GL_R11F_G11F_B10F : f16[n - 1];
     case GL_UNSIGNED_INT_5_9_9_9_REV: return n == 3 ? GL_RGB9_E5 : f16[n - 1];
     default: return unorm8[n - 1];
+    }
+}
+
+bool FormatInfo::legacyColorRenderable() const {
+    if (baseFormat != GL_LUMINANCE && baseFormat != GL_INTENSITY) return false;
+    switch (storage) {
+    case S::R8Unorm: case S::R16Unorm: case S::R16Float: case S::R32Float: return true;
+    default: return false;
     }
 }
 

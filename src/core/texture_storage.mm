@@ -270,7 +270,8 @@ bool ensureTextureStorage(Context& ctx, Texture& tex) {
     desc.usage = MTLTextureUsageShaderRead | viewUsage | writeUsage;
     // Immutable storage can have views of another format, which may be
     // renderable when this one is not (GL_RGB9_E5 as GL_R32UI).
-    if ((format->colorRenderable || format->isDepthOrStencil() || format->storedAlphaIsOne || tex.immutable) &&
+    if ((format->colorRenderable || format->legacyColorRenderable() || format->isDepthOrStencil() ||
+         format->storedAlphaIsOne || tex.immutable) &&
         !format->compressed)
         desc.usage |= MTLTextureUsageRenderTarget;
     (void)cube;

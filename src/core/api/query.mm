@@ -617,6 +617,52 @@ void GetQueryIndexediv(Context& ctx, GLenum target, GLuint stream, GLenum pname,
 
 namespace {
 
+// GL_QUERY_RESULT of an occlusion query whose samples the GPU has yet to
+// count, into the bound query buffer at `params` (an offset): the slots are
+// copied after the work that writes them and summed by wmgl_query_result,
+// both in command order. False where the caller must collect the result on
+// the CPU instead (other targets, a final result, an unaligned offset).
+bool isOcclusionTarget(GLenum target) {
+    return target == GL_SAMPLES_PASSED || target == GL_ANY_SAMPLES_PASSED || target == GL_ANY_SAMPLES_PASSED_CONSERVATIVE;
+}
+
+template <class T>
+bool writeQueryResultOnGpu(Context& ctx, Query& q, Buffer& queryBuffer, T* params) {
+    const intptr_t offset = reinterpret_cast<intptr_t>(params);
+    if (!isOcclusionTarget(q.target) || q.resultFinal || q.visibilitySlots.empty() || offset % 4 || !queryBuffer.mtl) return false;
+    static id<MTLComputePipelineState> pipeline = [] {
+        NSError* error = nil;
+        id<MTLFunction> function = [Device::get().utilityLibrary() newFunctionWithName:@"wmgl_query_result"];
+        id<MTLComputePipelineState> state =
+            function ? [Device::get().mtl() newComputePipelineStateWithFunction:function error:&error] : nil;
+        if (!state) WMGL_ERR(Pipeline, "query result pipeline failed: %s", error.localizedDescription.UTF8String);
+        return state;
+    }();
+    if (!pipeline) return false;
+    const size_t bytes = q.visibilitySlots.size() * sizeof(uint64_t);
+    TransientAllocation slots = ctx.draw().transient().allocate(bytes, ctx.stream().serial(), 16);
+    if (!slots.buffer) return false;
+    // Ending the open render pass writes its visibility results first.
+    id<MTLBlitCommandEncoder> blit = ctx.stream().blit(true);
+    for (size_t i = 0; i < q.visibilitySlots.size(); ++i)
+        [blit copyFromBuffer:q.visibilitySlots[i].first sourceOffset:q.visibilitySlots[i].second toBuffer:slots.buffer
+              destinationOffset:slots.offset + i * sizeof(uint64_t) size:sizeof(uint64_t)];
+    const uint32_t parameters[4] = {static_cast<uint32_t>(q.visibilitySlots.size()), static_cast<uint32_t>(offset / 4),
+                                    sizeof(T) == 8 ? 1u : 0u, q.target == GL_SAMPLES_PASSED ? 0u : 1u};
+    const uint64_t limit = static_cast<uint64_t>(std::numeric_limits<T>::max());
+    id<MTLComputeCommandEncoder> encoder = ctx.stream().compute(true);
+    [encoder setComputePipelineState:pipeline];
+    [encoder setBuffer:slots.buffer offset:slots.offset atIndex:0];
+    [encoder setBuffer:queryBuffer.mtl offset:0 atIndex:1];
+    [encoder setBytes:parameters length:sizeof(parameters) atIndex:2];
+    [encoder setBytes:&limit length:sizeof(limit) atIndex:3];
+    [encoder dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    queryBuffer.lastUseSerial = queryBuffer.lastWriteSerial = ctx.stream().serial();
+    queryBuffer.shadowValid = false;
+    ++queryBuffer.version;
+    return true;
+}
+
 template <class T>
 void getQueryObject(Context& ctx, GLuint name, GLenum pname, T* params) {
     Query* q = ctx.queries.get(name);
@@ -633,6 +679,11 @@ void getQueryObject(Context& ctx, GLuint name, GLenum pname, T* params) {
         if (offset < 0) return ctx.setError(GL_INVALID_VALUE);
         if (static_cast<intptr_t>(sizeof(T)) > queryBuffer->size - offset) return ctx.setError(GL_INVALID_OPERATION);
     }
+    // An occlusion result still on the GPU goes into the query buffer by the
+    // GPU, in command order: the caller does not wait. wined3d asks for every
+    // occlusion query's result this way as soon as the query ends, and polls
+    // the buffer; waiting here stalled it for the GPU twice per query.
+    if (queryBuffer && pname == GL_QUERY_RESULT && writeQueryResultOnGpu<T>(ctx, *q, *queryBuffer, params)) return;
     uint64_t value = 0;
     switch (pname) {
     case GL_QUERY_RESULT:
@@ -646,7 +697,11 @@ void getQueryObject(Context& ctx, GLuint name, GLenum pname, T* params) {
         queryResultReady(ctx, *q, true);
         value = q->result;
         break;
-    case GL_QUERY_RESULT_AVAILABLE: value = queryResultReady(ctx, *q, false) ? 1 : 0; break;
+    case GL_QUERY_RESULT_AVAILABLE:
+        // Into a query buffer the value lands in command order, after the
+        // query's work: an occlusion result is available there.
+        value = (queryBuffer && isOcclusionTarget(q->target)) || queryResultReady(ctx, *q, false) ? 1 : 0;
+        break;
     case GL_QUERY_RESULT_NO_WAIT:
         if (ctx.version() < 44) return ctx.setError(GL_INVALID_ENUM);
         if (!queryResultReady(ctx, *q, false)) return;

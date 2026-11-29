@@ -93,3 +93,34 @@ TEST(settings_game_file_between_file_and_environment) {
         unsetenv(name);
     std::remove(path);
 }
+
+// The settings file read again in the same process (the logger reads it when
+// it first logs, which can come after the game's settings): the game's
+// values stay, over the file's, and stay listed for child processes. Read
+// again, they were unset with the file's and the file's put back: a game's
+// frame rate limit could be lost (issue #76).
+TEST(settings_game_file_survives_settings_file_again) {
+    char path[] = "/tmp/wmgl-settings-XXXXXX";
+    const int fd = mkstemp(path);
+    CHECK(fd >= 0);
+    const std::string text = "WINEMETALGL_MAX_FRAME_RATE=60\nWINEMETALGL_TEST_SETTING_A=from-file\n";
+    CHECK(write(fd, text.data(), text.size()) == static_cast<ssize_t>(text.size()));
+    close(fd);
+    setenv("WINEMETALGL_SETTINGS", path, 1);
+    for (const char* name : {"WINEMETALGL_SETTINGS_APPLIED", "WINEMETALGL_MAX_FRAME_RATE", "WINEMETALGL_TEST_SETTING_A",
+                             "WINEMETALGL_TEST_SETTING_C"})
+        unsetenv(name);
+    applySettingsFile();
+    applyGameSettings("WINEMETALGL_MAX_FRAME_RATE=30\nWINEMETALGL_TEST_SETTING_C=from-game\n");
+    applySettingsFile();
+    CHECK(std::getenv("WINEMETALGL_MAX_FRAME_RATE") && !std::strcmp(std::getenv("WINEMETALGL_MAX_FRAME_RATE"), "30"));
+    CHECK(std::getenv("WINEMETALGL_TEST_SETTING_C") && !std::strcmp(std::getenv("WINEMETALGL_TEST_SETTING_C"), "from-game"));
+    CHECK(std::getenv("WINEMETALGL_TEST_SETTING_A") && !std::strcmp(std::getenv("WINEMETALGL_TEST_SETTING_A"), "from-file"));
+    const char* applied = std::getenv("WINEMETALGL_SETTINGS_APPLIED");
+    CHECK(applied && std::string(applied).find("WINEMETALGL_TEST_SETTING_C") != std::string::npos);
+    CHECK(applied && std::string(applied).find("WINEMETALGL_MAX_FRAME_RATE") != std::string::npos);
+    for (const char* name : {"WINEMETALGL_SETTINGS", "WINEMETALGL_SETTINGS_APPLIED", "WINEMETALGL_MAX_FRAME_RATE",
+                             "WINEMETALGL_TEST_SETTING_A", "WINEMETALGL_TEST_SETTING_C"})
+        unsetenv(name);
+    std::remove(path);
+}

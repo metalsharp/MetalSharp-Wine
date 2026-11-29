@@ -166,9 +166,10 @@ Applications.
   download.
 - **UpscaleGL**: Off, Quality, Balanced or Performance (`WINEMETALGL_UPSCALE`).
 - **x87 Acceleration**: on (`WINEMETALGL_X87=1`) or off (`=0`). Until it
-  is switched, it is on only for the games known to need it (Quake 4, Doom 3
-  and Doom 3: BFG Edition: `Quake4.exe`, `Doom3.exe`, `Doom3BFG.exe`), and
-  off for the others.
+  is switched, it is on only for the games known to need it (Quake 4, Doom 3,
+  Doom 3: BFG Edition and Another Brick in the Mall: `Quake4.exe`,
+  `Doom3.exe`, `Doom3BFG.exe`, and `launch.exe` in an
+  `Another Brick in the Mall` folder), and off for the others.
 - **Logging**: everything (`WINEMETALGL_LOG=2`) or nothing, and a button that
   opens `~/Library/Logs/WineMetalGL`. Until it is switched, WineMetalGL logs
   warnings, as without the app.
@@ -185,6 +186,10 @@ Applications.
   - SpaceEngine (`winemac.so`) and Wolfenstein: The New Order
     (`xaudio2_7.dll`): installed into MetalSharp's Wine 11.17, the Wine they
     were built from, and nowhere else.
+  - City of Heroes (Homecoming, `bin\win64\live\cityofheroes.exe`):
+    `-useARBassembly 1` in the Homecoming launcher's extra launch parameters
+    for its live profile, which unlocks bloom, depth of field, desaturation
+    and shader quality, once no Homecoming launcher runs.
 
   **Arm64 Fixes**, off by default, a switch per game: native games on the
   arm64 core, outside Wine, through the glue the app carries prebuilt
@@ -239,7 +244,11 @@ A game can have settings of its own, as `dxvk.conf` and `dxmt.conf` do for
 DXVK and DXMT: a `winemetalgl.conf` beside its `.exe`, the same
 `NAME=value` lines, wins over `settings.conf` and loses to the environment.
 For example `WINEMETALGL_MAX_FRAME_RATE=100` for a game whose physics break
-past 105 fps, while other games keep the limit set in the app.
+past 105 fps, while other games keep the limit set in the app. The app writes
+these limits itself: Frame Rate Limit → Per-Game Limits → Add Game…, choosing
+the `.exe` that draws the game (not its launcher). A value the environment
+sets wins over the game's file, and the log says so (`winemetalgl.conf:
+NAME=value not applied, the environment sets ...`).
 
 ## Checking that a program uses the core
 

@@ -656,18 +656,21 @@ struct InstallationsCard: View {
                 }
                 .frame(height: min(CGFloat(installations.targets.count) * 40, 168))
             }
-            HStack(spacing: 8) {
-                crossoverButton
-                installButton
-                Button {
-                    installations.installCustom()
-                } label: {
-                    Label("Custom Install", systemImage: "folder.badge.gearshape")
+            // One row where the card is wide enough, else Custom Install below
+            // (the window's cards are a third of its width each).
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    crossoverButton
+                    installButton
+                    customInstallButton
                 }
-                .glassButton(prominent: false)
-                .fixedSize()
-                .disabled(installations.installer == nil || installations.busy != nil)
-                .help("Choose any Wine in Finder, then its prefix.")
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        crossoverButton
+                        installButton
+                    }
+                    customInstallButton
+                }
             }
             Text(installations.installer == nil ? "This build of WineMetalGL Settings cannot install WineMetalGL."
                  : installations.carriesRelease ? "Installs the WineMetalGL that comes with this app."
@@ -689,6 +692,18 @@ struct InstallationsCard: View {
     /// Install into CrossOver: the bottles found anywhere on the Mac (by copy
     /// of CrossOver when there are several), or one chosen in Finder, with or
     /// without a CrossOver app.
+    private var customInstallButton: some View {
+        Button {
+            installations.installCustom()
+        } label: {
+            Label("Custom Install", systemImage: "folder.badge.gearshape")
+        }
+        .glassButton(prominent: false)
+        .fixedSize()
+        .disabled(installations.installer == nil || installations.busy != nil)
+        .help("Choose any Wine in Finder, then its prefix.")
+    }
+
     private var crossoverButton: some View {
         Menu {
             if installations.crossovers.count > 1 {

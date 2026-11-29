@@ -1603,3 +1603,147 @@ COMPAT_TEST(gpu_compat_blend_src_dst) {
     CHECK_EQ(dst, GL_ONE_MINUS_SRC_ALPHA);
     CHECK_GL();
 }
+
+// Legacy luminance and intensity internal formats: every size GL 2.1 names
+// is accepted (City of Heroes allocates LUMINANCE12), and those stored in
+// one channel are render targets, as on desktop drivers: City of Heroes
+// tries LUMINANCE8/16 and INTENSITY8/16 for its SSAO buffers first and fell
+// back to RGB8 (issue #94). A draw writes the fragment's red; luminance then
+// samples as (v, v, v, 1), intensity as (v, v, v, v).
+COMPAT_TEST(compat_luminance_intensity_render_targets) {
+    for (GLenum format : {GL_ALPHA4, GL_ALPHA12, GL_LUMINANCE4, GL_LUMINANCE12, GL_LUMINANCE4_ALPHA4, GL_LUMINANCE6_ALPHA2,
+                          GL_LUMINANCE12_ALPHA4, GL_LUMINANCE12_ALPHA12, GL_INTENSITY4, GL_INTENSITY12}) {
+        GLuint t = 0;
+        glGenTextures(1, &t);
+        glBindTexture(GL_TEXTURE_2D, t);
+        glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(format), 8, 8, 0, GL_LUMINANCE, GL_UNSIGNED_BYTE, nullptr);
+        if (glGetError() != GL_NO_ERROR) std::printf("  internal format 0x%x refused\n", format);
+        glDeleteTextures(1, &t);
+    }
+    CHECK_GL();
+    GLuint draw = gpu::program("#version 120\nvoid main() { gl_Position = gl_Vertex; }\n",
+                               "#version 120\nvoid main() { gl_FragColor = vec4(0.6, 0.1, 0.2, 0.3); }\n");
+    GLuint sample = gpu::program("#version 120\nvoid main() { gl_Position = gl_Vertex; }\n",
+                                 "#version 120\nuniform sampler2D t;\nvoid main() { gl_FragColor = texture2D(t, vec2(0.5)); }\n");
+    const struct { GLenum format; bool intensity; } targets[] = {
+        {GL_LUMINANCE8, false}, {GL_LUMINANCE12, false}, {GL_LUMINANCE16, false},
+        {GL_INTENSITY8, true},  {GL_INTENSITY12, true},  {GL_INTENSITY16, true}};
+    for (const auto& target : targets) {
+        GLuint t = 0, fb = 0;
+        glGenTextures(1, &t);
+        glBindTexture(GL_TEXTURE_2D, t);
+        glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(target.format), 16, 16, 0, GL_LUMINANCE, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glGenFramebuffers(1, &fb);
+        glBindFramebuffer(GL_FRAMEBUFFER, fb);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t, 0);
+        const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        if (status != GL_FRAMEBUFFER_COMPLETE) std::printf("  format 0x%x: framebuffer 0x%x\n", target.format, status);
+        CHECK_EQ(status, static_cast<GLenum>(GL_FRAMEBUFFER_COMPLETE));
+        glViewport(0, 0, 16, 16);
+        glUseProgram(draw);
+        glBegin(GL_TRIANGLE_STRIP);
+        glVertex2f(-1, -1); glVertex2f(1, -1); glVertex2f(-1, 1); glVertex2f(1, 1);
+        glEnd();
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, 64, 64);
+        clear();
+        glUseProgram(sample);
+        glBindTexture(GL_TEXTURE_2D, t);
+        glBegin(GL_TRIANGLE_STRIP);
+        glVertex2f(-1, -1); glVertex2f(1, -1); glVertex2f(-1, 1); glVertex2f(1, 1);
+        glEnd();
+        const uint8_t want[4] = {153, 153, 153, static_cast<uint8_t>(target.intensity ? 153 : 255)};
+        CHECK(pixel(32, 32, want, 2));
+        glDeleteFramebuffers(1, &fb);
+        glDeleteTextures(1, &t);
+    }
+    glDeleteProgram(draw);
+    glDeleteProgram(sample);
+    CHECK_GL();
+}
+
+// Draw cost shaped like City of Heroes' (issue #94): legacy GLSL reading
+// fixed-function state, a new modelview per draw, and fixed-function
+// toggles between draws that leave the state as it was. Runs only with
+// WMGL_BENCH set; prints CPU microseconds per draw.
+COMPAT_TEST(compat_bench_fixed_state_draws) {
+    if (!std::getenv("WMGL_BENCH")) return;
+    GLuint p = gpu::program("#version 120\nvoid main() { gl_FrontColor = gl_FrontMaterial.diffuse * gl_LightSource[0].diffuse;\n"
+                            "  gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex; }\n",
+                            "#version 120\nvoid main() { gl_FragColor = gl_Color + gl_Fog.color * 0.0; }\n");
+    glUseProgram(p);
+    pixelProjection();
+    const int draws = 20000;
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < draws; ++i) {
+        glLoadIdentity();
+        glTranslatef(static_cast<float>(i % 32), 0, 0);
+        glEnable(GL_TEXTURE_2D);
+        glDisable(GL_TEXTURE_2D);
+        glEnable(GL_FOG);
+        glDisable(GL_FOG);
+        glBegin(GL_TRIANGLES);
+        glVertex2f(0, 0); glVertex2f(4, 0); glVertex2f(0, 4);
+        glEnd();
+    }
+    glFinish();
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / draws;
+    std::printf("  fixed-state draws: %.2f us per draw\n", us);
+    glDeleteProgram(p);
+    CHECK_GL();
+}
+
+// Mipmaps of S3TC textures uploaded with one level, by glGenerateMipmap and
+// by GL_GENERATE_MIPMAP: OpenSceneGraph builds those of DDS files that have
+// none either way. Generation was refused for compressed formats, the
+// texture stayed incomplete and sampled black: OpenMW's smoke, rain and
+// waterfalls (issue #99). A 16x16 image, its left half white and its right
+// half black: every level is defined, and the last filters to grey.
+COMPAT_TEST(compat_compressed_mipmaps) {
+    GLuint p = gpu::program("#version 120\nvoid main() { gl_Position = gl_Vertex; }\n",
+                            "#version 130\nuniform sampler2D t;\nuniform float lod;\nout vec4 o;\n"
+                            "void main() { o = textureLod(t, vec2(0.25, 0.5), lod); }\n");
+    glUseProgram(p);
+    const GLint lod = glGetUniformLocation(p, "lod");
+    // DXT1 blocks of one colour (colour0 = colour1, indices 0); DXT5 adds an
+    // opaque alpha block in front.
+    const uint8_t white[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0}, black[8] = {0, 0, 0, 0, 0, 0, 0, 0},
+                  opaque[8] = {255, 255, 0, 0, 0, 0, 0, 0};
+    const GLenum formats[] = {GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT};
+    for (const GLenum format : formats)
+        for (const bool legacy : {false, true}) {
+            std::vector<uint8_t> blocks;
+            for (int b = 0; b < 16; ++b) {
+                if (format == GL_COMPRESSED_RGBA_S3TC_DXT5_EXT) blocks.insert(blocks.end(), opaque, opaque + 8);
+                const uint8_t* colour = b % 4 < 2 ? white : black;
+                blocks.insert(blocks.end(), colour, colour + 8);
+            }
+            GLuint tex = 0;
+            glGenTextures(1, &tex);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+            if (legacy) glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, GL_TRUE);
+            glCompressedTexImage2D(GL_TEXTURE_2D, 0, format, 16, 16, 0, static_cast<GLsizei>(blocks.size()), blocks.data());
+            if (!legacy) glGenerateMipmap(GL_TEXTURE_2D);
+            CHECK_GL();
+            // Sampled in the left half: white down to 2x2, grey at 1x1.
+            const uint8_t want[5][4] = {{255, 255, 255, 255}, {255, 255, 255, 255}, {255, 255, 255, 255},
+                                        {255, 255, 255, 255}, {128, 128, 128, 255}};
+            for (int level = 0; level < 5; ++level) {
+                glUniform1f(lod, static_cast<float>(level));
+                clear();
+                glBegin(GL_TRIANGLE_STRIP);
+                glVertex2f(-1, -1);
+                glVertex2f(1, -1);
+                glVertex2f(-1, 1);
+                glVertex2f(1, 1);
+                glEnd();
+                // Block encoding rounds the grey to the nearest representable colour.
+                CHECK(pixel(32, 32, want[level], 6));
+            }
+            glDeleteTextures(1, &tex);
+        }
+    glDeleteProgram(p);
+    CHECK_GL();
+}
