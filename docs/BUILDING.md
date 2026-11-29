@@ -11,7 +11,6 @@ The modified sources are kept in this repository as branches, and `main` links t
 | `src/FEX` | [`source/fex`](https://github.com/metalsharp/MetalSharp-Wine/tree/source/fex) | FEX-2610 + MetalSharp (34 commits). It is not upstreamed |
 | `src/winemetalgl` | [`source/winemetalgl`](https://github.com/metalsharp/MetalSharp-Wine/tree/source/winemetalgl) | WineMetalGL's arm64 Wine module |
 | `src/wfdxcompat` | [`source/wfdxcompat`](https://github.com/metalsharp/MetalSharp-Wine/tree/source/wfdxcompat) | WineForge DXCompat, built ARM64EC for Mullion: the Rockstar launcher companion |
-| `src/linuxhost` | [`source/linuxhost`](https://github.com/metalsharp/MetalSharp-Wine/tree/source/linuxhost) | The Linux module host: runs the x86_64 Linux code Easy Anti-Cheat's EOS bootstrapper loads into itself. Developed in [metalsharp/Proton](https://github.com/metalsharp/Proton) (`darwin/linuxhost`) |
 | `src/mullion` | [aaf2tbz/mullion](https://github.com/aaf2tbz/mullion) `metalsharp-2.1-main` | Mullion (DXMT fork). Developed there and sent upstream to [dttdrv/mullion](https://github.com/dttdrv/mullion) as pull requests |
 | `src/metalvulkan` | [metalsharp/MetalVulkan](https://github.com/metalsharp/MetalVulkan) `main` | MetalVulkan: MetalSharp's MoltenVK (Vulkan 1.4 on Metal), and VKD3D-Proton (`GRAPHICS_BACKEND=vkd3d`, D3D12) and DXVK (`dxvk/`, with d7vk: DXGI and Direct3D 11 to 3) on it. VKD3D-Proton and MoltenVK are patches on the upstream projects; DXVK is in the repository, built as ARM64X and i386 for the dxvk lane and the vkd3d lane alike |
 | `src/metalvr` | [metalsharp/MetalVR](https://github.com/metalsharp/MetalVR) `main` | MetalVR: an OpenXR runtime for Windows VR games on Mullion's Direct3D 11 (`metalvr_openxr.dll`), and `metalvrd`, the native server that composes and encodes their frames and streams them to a headset through ALVR. `scripts/build-metalvr.sh` builds it with its own scripts and installs it ([its `docs/METALSHARP_WINE.md`](https://github.com/metalsharp/MetalVR/blob/main/docs/METALSHARP_WINE.md)). No release has carried it yet |
@@ -56,7 +55,7 @@ That builds `dist/MetalSharp-Wine.app`, with everything the release carries, in 
 1. The toolchain (llvm-mingw 20261020, `fetch-toolchain.sh`), the dependencies, and the ARM64X runtimes.
 2. Wine, then FEX.
 3. Mullion, with its NGX core and NVAPI.
-4. WineMetalGL, WFDXCompat, and the Linux module host.
+4. WineMetalGL and WFDXCompat.
 5. The VKD3D-Proton lane with MetalSharp's MoltenVK and the DXBC converter (`build-vkd3d-proton.sh`), and DXVK (`build-dxvk-macos.sh`), both from `src/metalvulkan`.
 6. The shader compilers, Mono and Gecko, the fonts, innoextract and cabextract.
 7. The MetalSharp app's payloads, KosmicKrisp, Zink and MetalVR.
@@ -80,7 +79,6 @@ Each step is also its own script:
 - `build-llvm15.sh` (which `build-mullion.sh` runs when needed) and `build-mullion.sh`
 - `build-winemetalgl.sh`
 - `build-wfdxcompat.sh` (after `build-mullion.sh`)
-- `build-linuxhost.sh`
 - `build-metalvr.sh`: VR. `metalvr-prefix.sh` then makes MetalVR a prefix's OpenXR runtime
 - `build-vkd3d-proton.sh`, which runs `src/metalvulkan`'s own scripts, then `stage-moltenvk.sh` and `stage-vkd3d-proton.sh`
 - `build-dxvk-macos.sh` then `stage-dxvk.sh`

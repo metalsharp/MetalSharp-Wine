@@ -80,7 +80,7 @@ Patches 0141–0143 and 0159–0161 come from the port of Valve's [Proton](https
 
 Patches 0144–0157 are fixes to MetalSharp Wine found by running Wine's test suite, 0158 set the version to 7.0, 0162 sets it to 6.5, the version that release ships as, 0163 fixes Steam's browser flags after Steam's November 2026 update, 0164 has Steam's web helper run SwiftShader for WebGL only, 0165 does the same for Ubisoft Connect's browser, 0166 for every Chromium browser, 0167 installs the Edge WebView2 Runtime for the programs that use it and keeps WebView2 off DirectComposition, and 0168 shows a child window drawn from another process than its parent's (Edge WebView2's) through a remote layer, leaving CrossOver's shared-memory surface (0091) for a child the driver gives none. 0169 adds the folders of a program's `AppDefaults` Mono key to the ones its assemblies are found in, 0170 moves Wine Mono to 11.3.99 (its main at `c019b64ba8`), and 0171 sets the version to 7.0.
 
-The Linux module host itself (`source/linuxhost`, built into `lib/linuxhost`) is written for the port and developed in metalsharp/Proton's `darwin/linuxhost`; the branch is that directory's history.
+The Linux module host (patches 0143 and 0160–0161, `source/linuxhost`, `lib/linuxhost`) and the Easy Anti-Cheat half of patch 0142 are removed again (reverted in later patches): Easy Anti-Cheat games move to MetalSharp's Linux engine. BattlEye's half of 0142 and the exports of 0159 stay.
 
 ## Other upstream projects
 

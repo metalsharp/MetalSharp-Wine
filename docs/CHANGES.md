@@ -4,6 +4,10 @@ The [release notes](https://github.com/metalsharp/MetalSharp-Wine/releases) have
 
 ## Unreleased
 
+arm64 build:
+
+- **The earlier Easy Anti-Cheat work is removed**, in favor of the Linux engine that runs EAC games with EAC enabled (`wine -linuxhost`, coming with the hybrid build): the Linux module host (`lib/linuxhost`, `source/linuxhost`), and Proton's EasyAntiCheat runtime support in Wine (`PROTON_EAC_RUNTIME`, the EAC bridge's load order, the EAC launcher marking, and Steam setting the runtime's path). BattlEye's support (`belauncher.exe`, `PROTON_BATTLEYE_RUNTIME`) stays.
+
 Both builds:
 
 - **MetalVR `2c1aecf9`** (from `c83d51fa`, metalsharp/MetalVR#14): smoother SteamVR games, and no more flashes of an old view. `metalvrd`'s frame pacer keeps the headset's refresh grid when a frame is late. Frames holding an old picture are left out so the headset reprojects the last good one. The SteamVR driver sends each frame one `Present` later, once the game has finished drawing it. That costs SteamVR games one refresh of latency (~14 ms at 72 Hz).
