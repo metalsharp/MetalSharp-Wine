@@ -332,9 +332,10 @@ vn_device_fix_create_info(const struct vn_device *dev,
       }
    }
 
-   /* see vn_queue_submission_count_batch_semaphores */
-   if (!app_exts->KHR_external_semaphore_fd && has_wsi) {
-      assert(physical_dev->renderer_sync_fd.semaphore_importable);
+   /* see vn_queue_submission_count_batch_semaphores; a renderer without sync fd import (MoltenVK) has none, and
+    * vn_AcquireNextImage2KHR then signals by an empty submit instead */
+   if (!app_exts->KHR_external_semaphore_fd && has_wsi &&
+       physical_dev->renderer_sync_fd.semaphore_importable) {
       extra_exts[extra_count++] = VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME;
    }
 

@@ -1,3 +1,5 @@
+#include <stdio.h>
+#include <stdlib.h>
 /*
  * Copyright © 2021 Intel Corporation
  *
@@ -330,6 +332,12 @@ __vk_errorv(const void *_obj, VkResult error,
     */
    if (format) {
       char *message = ralloc_vasprintf(NULL, format, va);
+
+      /* MESA_VK_ERRORS=1: every error a driver reports with a message goes to stderr too, without a debug
+       * messenger (release builds log nothing otherwise). */
+      static int print_errors = -1;
+      if (print_errors < 0) print_errors = getenv("MESA_VK_ERRORS") != NULL;
+      if (print_errors) fprintf(stderr, "vk error: %s (%s) at %s:%d\n", message, error_str, file, line);
 
       if (object) {
          __vk_log(VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,

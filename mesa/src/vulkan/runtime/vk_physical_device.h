@@ -53,6 +53,10 @@ struct vk_physical_device {
    /** Instance which is the parent of this physical device */
    struct vk_instance *instance;
 
+   /** A driver whose host implementation decides (Venus on MoltenVK): a device that enables a feature the physical
+    * device does not report is created anyway, with a warning, as the host driver itself would allow. */
+   bool relaxed_feature_check;
+
    /** Table of all supported device extensions
     *
     * This table is initialized from the `supported_extensions` parameter

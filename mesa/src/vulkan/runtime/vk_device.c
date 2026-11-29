@@ -22,6 +22,7 @@
  */
 
 #include "vk_device.h"
+#include "util/log.h"
 
 #include "vk_alloc.h"
 #include "vk_common_entrypoints.h"
@@ -185,8 +186,10 @@ vk_device_init(struct vk_device *device,
    VkResult result =
       vk_physical_device_check_device_features(physical_device,
                                                pCreateInfo);
-   if (result != VK_SUCCESS)
+   if (result != VK_SUCCESS && !physical_device->relaxed_feature_check)
       return result;
+   if (result != VK_SUCCESS)
+      mesa_logw("a device enables a feature the physical device does not report: left to the host driver");
 
    collect_enabled_features(device, pCreateInfo);
 

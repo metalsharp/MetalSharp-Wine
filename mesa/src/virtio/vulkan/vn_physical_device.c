@@ -518,6 +518,10 @@ vn_physical_device_sanitize_properties(struct vn_physical_device *physical_dev)
 
    /* store renderer driver info for implementation specific workarounds */
    physical_dev->renderer_driver_id = props->driverID;
+   /* MoltenVK takes features it does not report (DXVK enables geometryStreams with transform feedback whether or
+    * not it is there), and DXVK and VKD3D-Proton rely on it on macOS: venus lets the renderer decide, as a Wine on
+    * MoltenVK does. */
+   physical_dev->base.vk.relaxed_feature_check = props->driverID == VK_DRIVER_ID_MOLTENVK;
    physical_dev->renderer_driver_version = props->driverVersion;
 
    const uint32_t version_override = vk_get_version_override();
@@ -1227,6 +1231,12 @@ vn_physical_device_get_native_extensions(
 #endif /* VK_USE_PLATFORM_ANDROID_KHR */
 
 #ifdef VN_USE_WSI_PLATFORM
+   /* Without sync fd import on the renderer, vn_AcquireNextImage2KHR signals by an empty submit: the swapchain stays
+    * (the present timing extensions below need sync fds). */
+   if (!physical_dev->renderer_sync_fd.semaphore_importable) {
+      exts->KHR_swapchain = true;
+      exts->KHR_swapchain_mutable_format = true;
+   }
    if (physical_dev->renderer_sync_fd.semaphore_importable) {
       exts->KHR_incremental_present = true;
 #ifndef VK_USE_PLATFORM_WIN32_KHR
@@ -1283,7 +1293,9 @@ vn_physical_device_get_passthrough_extensions(
     * dropped by implementing external semaphore purely on the driver side
     * (aka no corresponding renderer side object).
     */
-   const bool can_sync2 = physical_dev->renderer_sync_fd.semaphore_importable;
+   /* ...or, on a renderer without sync fd import, the empty-submit acquire of vn_AcquireNextImage2KHR, which needs
+    * none */
+   const bool can_sync2 = true;
 #else
    static const bool can_sync2 = true;
 #endif

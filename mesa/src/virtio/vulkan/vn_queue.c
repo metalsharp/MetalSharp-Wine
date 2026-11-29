@@ -25,6 +25,15 @@
 #include "vn_renderer.h"
 #include "vn_wsi.h"
 
+#ifndef _WIN32
+/* Upstream Mesa's helper, which this tree lost: a Linux guest build (MetalSharp's Linux engine) uses it. */
+static inline bool
+is_fd_valid(int fd)
+{
+   return fd >= 0;
+}
+#endif
+
 #ifdef VK_USE_PLATFORM_WIN32_KHR
 #include <windows.h>
 static inline VkResult sync_wait_handle(void *handle, int timeout)

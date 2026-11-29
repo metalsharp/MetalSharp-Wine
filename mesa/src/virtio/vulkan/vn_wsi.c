@@ -918,6 +918,19 @@ vn_AcquireNextImage2KHR(VkDevice device,
    }
 
 #else
+   /* A renderer that cannot import sync fds (MoltenVK on macOS, MetalSharp's Linux engine): the acquired image is
+    * free (a present of the CPU-image path waits for its blit), so an empty submit signals what the application
+    * waits on, as WSI does without external semaphores. */
+   if (!dev->physical_device->renderer_sync_fd.semaphore_importable && dev->queue_count) {
+      const VkSubmitInfo signal = {
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .signalSemaphoreCount = pAcquireInfo->semaphore != VK_NULL_HANDLE ? 1 : 0,
+         .pSignalSemaphores = &pAcquireInfo->semaphore,
+      };
+      VkResult ret = vn_QueueSubmit(vn_queue_to_handle(&dev->queues[0]), 1, &signal, pAcquireInfo->fence);
+      return ret == VK_SUCCESS ? result : vn_error(dev->instance, ret);
+   }
+
    int sync_fd = -1;
    if (!dev->renderer->info.has_implicit_fencing) {
       VkDeviceMemory mem_handle =
