@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <set>
 
+#include "core/shader/border.h"
 #include "core/shader/compiler.h"
 #include "core/shader/glsl_upgrade.h"
 #include "core/shader/link_file_cache.h"
@@ -123,6 +124,34 @@ TEST(shader_legacy_glsl_110) {
     CHECK(r.ok);
     CHECK(findUniform(r, "m") != nullptr);
     CHECK(findAttrib(r, "pos") != nullptr);
+}
+
+// A legacy sampler named after a GLSL 1.30 texture function, read with
+// texture2D (Another Brick in the Mall's v3f-t2f-c4f.frag, issue #100): the
+// upgrade's texture() calls still reach the function, and the program
+// reports the uniform by its own name.
+TEST(shader_legacy_sampler_named_texture) {
+    LinkInput in;
+    in.shaders.push_back({Stage::Vertex, "void main() { gl_TexCoord[0] = gl_MultiTexCoord0; gl_FrontColor = gl_Color;\n"
+                                         "    gl_Position = ftransform(); }\n"});
+    in.shaders.push_back({Stage::Fragment,
+                          "uniform sampler2D texture;\nuniform sampler2D textureLod;\n"
+                          "void main() {\n"
+                          "    float a = texture2D(texture, gl_TexCoord[0].xy).r;\n"
+                          "    float b = texture2DLod(textureLod, gl_TexCoord[0].xy, 0.0).r;\n"
+                          "    gl_FragColor = vec4(gl_Color.rgb, gl_Color.a * a * b);\n"
+                          "}\n"});
+    LinkResult r = link(in);
+    if (!r.ok) std::fprintf(stderr, "%s\n", r.log.c_str());
+    CHECK(r.ok);
+    CHECK(findUniform(r, "texture") != nullptr);
+    CHECK(findUniform(r, "textureLod") != nullptr);
+    // texture() itself, called (GLSL 1.30) or named by a macro, stays the function.
+    CompileResult called = compile(Stage::Fragment, "#version 130\nuniform sampler2D t; in vec2 uv;\n"
+                                                    "#define TEX texture\n"
+                                                    "void main() { gl_FragColor = texture (t, uv) + TEX(t, uv); }\n");
+    if (!called.ok) std::fprintf(stderr, "%s\n", called.log.c_str());
+    CHECK(called.ok);
 }
 
 TEST(shader_legacy_macros) {
@@ -1038,4 +1067,31 @@ TEST(shader_msl_function_names_as_variables) {
     CHECK(msl.find(" dfdy = dfdy(") == std::string::npos);
     CHECK(msl.find(" rsqrt = rsqrt(") == std::string::npos);
     if (msl.find(" dfdx = dfdx(") != std::string::npos) std::fprintf(stderr, "%s\n", msl.c_str());
+}
+
+// The border variant of a draw's slots, remembered by the slots: the same id
+// as the definitions it stands for, per stage, every time; other slots,
+// another id.
+TEST(shader_border_variant_cache) {
+    using wmgl::shader::BorderSlot;
+    BorderSlot shadow;
+    shadow.texture = 3;
+    shadow.compare = 0x0203;  // GL_LEQUAL
+    shadow.emulate = false;
+    shadow.clampReference = true;
+    BorderSlot clamp;
+    clamp.texture = 1;
+    clamp.axes = 3;
+    clamp.magLinear = clamp.minLinear = true;
+    clamp.border[0] = 0x3f800000;
+    const std::vector<BorderSlot> a{shadow}, b{shadow, clamp};
+    for (const bool fragment : {true, false}) {
+        for (const auto* slots : {&a, &b}) {
+            const uint16_t direct = wmgl::shader::borderVariantId(wmgl::shader::borderDefinitions(*slots, fragment));
+            CHECK(direct != 0);
+            CHECK_EQ(wmgl::shader::borderVariantIdFor(*slots, fragment), direct);
+            CHECK_EQ(wmgl::shader::borderVariantIdFor(*slots, fragment), direct);  // remembered
+        }
+    }
+    CHECK(wmgl::shader::borderVariantIdFor(a, true) != wmgl::shader::borderVariantIdFor(b, true));
 }
