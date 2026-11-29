@@ -3447,6 +3447,10 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
                            alloc_type, vprot, limit_low, limit_high, 0 );
         if (!status) return status;
     }
+    /* The image is relocated for the address the server chose only when it is mapped there: elsewhere it is mapped
+     * as is, and the loader relocates it for where it is. The address can be out of reach: an emulated address
+     * space (the Linux engine's) ends below the top of a 47-bit one, where the server places exes. */
+    image_info->map_addr = 0;
 
     /* then some appropriate address range */
 
@@ -4291,7 +4295,10 @@ struct thread_data *virtual_alloc_first_thread_data(void)
 #if defined(__APPLE__) && defined(__aarch64__)
     status = map_view( &view, user_shared_data, page_size, 0, VPROT_READ | VPROT_COMMITTED, 0, 0, 0 );
 #else
-    status = map_view( &view, user_shared_data, 0x10000, 0, VPROT_READ | VPROT_COMMITTED, 0, 0, 0 );
+    /* reserved, with only its first page committed: a page of the block left accessible would share the shared
+     * page's host page */
+    status = map_view( &view, user_shared_data, 0x10000, 0, 0, 0, 0, 0 );
+    if (!status) set_vprot( view, user_shared_data, page_size, VPROT_READ | VPROT_COMMITTED );
 #endif
 #if defined(__APPLE__) && defined(__aarch64__)
     if (status)
