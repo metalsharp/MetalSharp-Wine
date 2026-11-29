@@ -3969,6 +3969,10 @@ NTSTATUS virtual_map_main_module( HANDLE mapping, USHORT machine )
     {
         status = virtual_map_image( mapping, &main_module, &size, 0, limit_high, 0,
                                     pe_mapping, machine, FALSE, 0 );
+        /* away from the server's address the exe is mapped as is (see map_image_view()), its own preferred base
+         * first: it is relocated for where it is, as a dll is. Left as a failure, the loader ran it through
+         * start.exe, in a new process, which Easy Anti-Cheat's Linux module, put in this one, never saw. */
+        if (status == STATUS_IMAGE_NOT_AT_BASE) status = virtual_relocate_module( main_module );
         virtual_fill_image_information( &pe_mapping->image, &main_image_info );
     }
     free_pe_mapping_info( pe_mapping );
