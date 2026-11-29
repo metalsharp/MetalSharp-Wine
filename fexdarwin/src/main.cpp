@@ -28,6 +28,7 @@
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <mach-o/dyld.h>
+#include "ThunkHost.h"
 #include <fstream>
 #include <vector>
 
@@ -297,6 +298,7 @@ int RunWithLkd(const Args& A, const HostOptions& Opt) {
   G->Signals = std::make_unique<DarwinSignalDelegator>();
   G->CTX->SetSignalDelegator(G->Signals.get());
   G->CTX->SetSyscallHandler(G->Syscalls.get());
+  if (auto* Thunks = FexdarwinLoadThunkPlugins()) G->CTX->SetThunkHandler(Thunks);
   if (!G->CTX->InitCore()) { fprintf(stderr, "[fexdarwin] FEXCore InitCore failed\n"); return 70; }
   G->Signals->Install();
   fexdarwin_lkd_register_cpuid();
@@ -431,6 +433,7 @@ int main(int argc, char** argv) {
   G->Signals = std::make_unique<DarwinSignalDelegator>();
   G->CTX->SetSignalDelegator(G->Signals.get());
   G->CTX->SetSyscallHandler(G->Syscalls.get());
+  if (auto* Thunks = FexdarwinLoadThunkPlugins()) G->CTX->SetThunkHandler(Thunks);
   if (!G->CTX->InitCore()) {
     fprintf(stderr, "[fexdarwin] FEXCore InitCore failed\n");
     return 70;
