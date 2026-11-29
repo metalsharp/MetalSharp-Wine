@@ -71,7 +71,8 @@ void OpDispatchBuilder::SyscallOp(OpcodeArgs, bool IsSyscallInst) {
 
 void OpDispatchBuilder::ThunkOp(OpcodeArgs) {
   const auto GPRSize = GetGPROpSize();
-  uint8_t* sha256 = (uint8_t*)(Op->PC + 2);
+  // Darwin port: the bytes of guest RIP live at GuestBase + RIP, as the decoder reads them.
+  uint8_t* sha256 = (uint8_t*)(FEXCore::GuestBase + Op->PC + 2);
 
   if (Is64BitMode) {
     // x86-64 ABI puts the function argument in RDI
