@@ -6,6 +6,7 @@ The [release notes](https://github.com/metalsharp/MetalSharp-Wine/releases) have
 
 Both builds:
 
+- **MetalVR `2c1aecf9`** (from `c83d51fa`, metalsharp/MetalVR#14): smoother SteamVR games, and no more flashes of an old view. `metalvrd`'s frame pacer keeps the headset's refresh grid when a frame is late. Frames holding an old picture are left out so the headset reprojects the last good one. The SteamVR driver sends each frame one `Present` later, once the game has finished drawing it. That costs SteamVR games one refresh of latency (~14 ms at 72 Hz).
 - **Mullion `f66d42ca`** (from `e2c7adc1`): **`threadrip.exe`**, a test tool that says where a hung game's threads are when no stack walk can: it stops each thread a moment, takes its context and prints the instruction as module+offset, the registers, the code around it and the return addresses on its stack, then lets it go on. It works on a game spinning in FEX's JIT (Phantom Blade Zero's save-load hang, #135), where `where.exe`'s walk and `lldb` cannot.
 
 ## 11.0
