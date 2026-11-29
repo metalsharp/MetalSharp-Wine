@@ -1015,8 +1015,29 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
     auto FragmentBasePtr = CompiledCode.BlockBegin;
 
     auto GuestRIPLookup = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
+    const auto& Opcodes = DebugData->GuestOpcodes;
 
-    if (DebugData->Subblocks.size()) {
+    if (!Opcodes.empty()) {
+      // One line for each guest instruction the block records (its entry points and every instruction with side effects),
+      // covering the host code up to the next one, so a host PC sampled in a loop names the guest instruction it runs.
+      // A multiblock's subblocks would all be named after the block's first instruction.
+      const auto Register = [&](uint64_t HostStart, uint64_t HostEnd, uint64_t RIP) {
+        if (HostEnd <= HostStart) {
+          return;
+        }
+        if (GuestRIPLookup) {
+          Symbols.Register(Thread->SymbolBuffer.get(), FragmentBasePtr + HostStart, HostEnd - HostStart,
+                           GuestRIPLookup->FileInfo.Filename, RIP - GuestRIPLookup->FileStartVA);
+        } else {
+          Symbols.Register(Thread->SymbolBuffer.get(), FragmentBasePtr + HostStart, RIP, HostEnd - HostStart);
+        }
+      };
+      Register(0, Opcodes.front().HostEntryOffset, GuestRIP);
+      for (size_t i = 0; i < Opcodes.size(); i++) {
+        const uint64_t End = i + 1 < Opcodes.size() ? Opcodes[i + 1].HostEntryOffset : DebugData->HostCodeSize;
+        Register(Opcodes[i].HostEntryOffset, End, GuestRIP + Opcodes[i].GuestEntryOffset);
+      }
+    } else if (DebugData->Subblocks.size()) {
       for (auto& Subblock : DebugData->Subblocks) {
         auto BlockBasePtr = FragmentBasePtr + Subblock.HostCodeOffset;
         if (GuestRIPLookup) {
@@ -1034,6 +1055,8 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
         Symbols.Register(Thread->SymbolBuffer.get(), FragmentBasePtr, GuestRIP, CompiledCode.Size);
       }
     }
+    // Written out now: a thread that goes on to run this block forever (a hang) compiles nothing more that would.
+    Symbols.Flush(Thread->SymbolBuffer.get());
   }
 
   if (Config.LibraryJITNaming() || Config.GDBSymbols()) {
