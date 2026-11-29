@@ -41,3 +41,11 @@
 	path = src/lkd
 	url = https://github.com/metalsharp/MetalSharp-Wine.git
 	branch = source/lkd
+[submodule "src/wine-linux"]
+	path = src/wine-linux
+	url = https://github.com/metalsharp/MetalSharp-Wine.git
+	branch = source/wine-linux
+[submodule "src/neptune"]
+	path = src/neptune
+	url = https://github.com/metalsharp/MetalSharp-Wine.git
+	branch = source/neptune

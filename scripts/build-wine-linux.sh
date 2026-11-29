@@ -25,16 +25,19 @@ TARGET=x86_64-linux-gnu.2.36
 export PATH="/opt/homebrew/opt/bison/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
 export ZIG_GLOBAL_CACHE_DIR="$LINUX/zig-cache" ZIG_LOCAL_CACHE_DIR="$LINUX/zig-cache-local"
 unset CFLAGS CXXFLAGS LDFLAGS CPPFLAGS CC CXX
-# What the guest Wine does without: no X11, no system audio or Vulkan (wsd, wineobeliskaudio and Neptune replace
-# them). i386 adds the PE modules of new WoW64, which runs 32-bit programs in 64-bit processes.
+# What the guest Wine does without: no X11 and no system audio (wsd and wineobeliskaudio replace them). Vulkan is the
+# Debian root's loader with Mesa's Venus driver (build-neptune.sh), which the render server serves on MetalSharp's
+# MoltenVK. i386 adds the PE modules of new WoW64, which runs 32-bit programs in 64-bit processes.
 WINE_OPTIONS=(--enable-win64 --enable-archs=i386,x86_64 --disable-tests --without-x --without-fontconfig
-    --with-gstreamer --without-pulse --without-alsa --without-cups --without-sdl --without-vulkan
+    --with-gstreamer --without-pulse --without-alsa --without-cups --without-sdl --with-vulkan
     --without-opengl --without-dbus --without-udev --without-usb --without-v4l2 --without-gphoto --without-sane
     --without-pcap --without-krb5 --without-oss --without-capi --without-netapi --without-unwind
     --without-wayland --without-inotify)
 # The engine's host pages are 16 KiB and the guest's 4 KiB: code and often-written data in one 16 KiB page make
 # every store fault and drop the code's translations. Each PT_LOAD of a Wine library starts on its own 16 KiB page.
-WINE_UNIX_LDFLAGS="-Wl,-z,max-page-size=16384"
+# The sysroot's libraries are linked, not shipped: the guest root has them, built against a newer glibc than zig's
+# target (2.36), so their symbols of later versions stay unresolved at link time.
+WINE_UNIX_LDFLAGS="-Wl,-z,max-page-size=16384 -L$SYSROOT/usr/lib/x86_64-linux-gnu -Wl,--allow-shlib-undefined"
 # Older EAC launcher modules (ELDEN RING's) start the game only from a loader named wine64-preloader beside a wine64.
 WINE_PRELOADER=wine64-preloader
 
@@ -138,7 +141,7 @@ build_sysroot() {
         ar p "$archive" "$member" | tar -xf - -C "$SYSROOT" "${paths[@]}"
     done
     for library in libfreetype.so.6 libgnutls.so.30 libgstreamer-1.0.so.0 libgstvideo-1.0.so.0 libgstaudio-1.0.so.0 \
-        libgsttag-1.0.so.0 libgobject-2.0.so.0 libglib-2.0.so.0; do
+        libgsttag-1.0.so.0 libgobject-2.0.so.0 libglib-2.0.so.0 libvulkan.so.1; do
         ln -sf "$LINUX/debian-root/root/usr/lib/x86_64-linux-gnu/$library" \
             "$SYSROOT/usr/lib/x86_64-linux-gnu/${library%.so.*}.so"
     done
@@ -207,8 +210,8 @@ build_wine() {
     stamp wine "$key"
 }
 
-# MetalSharp's fonts (fetch-fonts.sh: Liberation under the Windows names), which wine.inf's FontFiles copies into the
-# prefix: without them setupapi asks for the missing source as for a disk to insert, which nobody answers, and
+# MetalSharp's fonts and Wine's add-ons. The fonts (fetch-fonts.sh: Liberation under the Windows names), which
+# wine.inf's FontFiles copies into the prefix: without them setupapi asks for the missing source as for a disk to insert, which nobody answers, and
 # prefix creation never ends
 stage_fonts() {
     local fonts="$ROOT/install/share/wine/fonts"
@@ -216,6 +219,13 @@ stage_fonts() {
     mkdir -p "$STAGE/wine/share/wine/fonts" "$STAGE/wine/share/licenses"
     cp "$fonts"/*.ttf "$STAGE/wine/share/wine/fonts/"
     cp -R "$ROOT/install/share/licenses/liberation-fonts" "$STAGE/wine/share/licenses/"
+    # Wine Mono and Wine Gecko (fetch-addons.sh), which a new prefix installs: Rocket League starts from Psyonix's
+    # .NET Framework 4.8 Launcher.exe
+    local share="$ROOT/install/share/wine"
+    ls -d "$share"/mono/wine-mono-* >/dev/null 2>&1 || zsh "$ROOT/scripts/fetch-addons.sh"
+    rm -rf "$STAGE/wine/share/wine/mono" "$STAGE/wine/share/wine/gecko"
+    ditto "$share/mono" "$STAGE/wine/share/wine/mono"
+    ditto "$share/gecko" "$STAGE/wine/share/wine/gecko"
 }
 
 build_zig
