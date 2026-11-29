@@ -818,11 +818,8 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreateProcessInternalW( HANDLE token, const WCHAR 
         goto done;
     }
 
-    /* Set PROTON_EAC_LAUNCHER_PROCESS when launching the EAC launcher to let ntdll know to load the native EAC client library.
-      - We don't do this check in ntdll itself because it's harder to get the product name there
-      - we don't overwrite WINEDLLOVERRIDES because it's fetched from the unix environment */
-    if (orig_app_name || (product_name && !strcmp( product_name, "EasyAntiCheat Launcher" )) ||
-        GetEnvironmentVariableW( L"PROTON_EAC_LAUNCHER_PROCESS", NULL, 0 ))
+    /* Proton: BattlEye's launcher, replaced by belauncher.exe, keeps its original name in PROTON_ORIG_LAUNCHER_NAME */
+    if (orig_app_name)
     {
         UNICODE_STRING var, value;
         WCHAR *new_env = RtlAllocateHeap( GetProcessHeap(), 0, params->EnvironmentSize );
@@ -835,17 +832,9 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreateProcessInternalW( HANDLE token, const WCHAR 
         memcpy( new_env, params->Environment, params->EnvironmentSize );
         RtlDestroyProcessParameters( params );
 
-        RtlInitUnicodeString( &var, L"PROTON_EAC_LAUNCHER_PROCESS" );
-        RtlInitUnicodeString( &value, L"1" );
-        RtlSetEnvironmentVariable( &new_env, &var,
-                                   product_name && !strcmp( product_name, "EasyAntiCheat Launcher" ) ? &value : NULL );
-
-        if (orig_app_name)
-        {
-            RtlInitUnicodeString( &var, L"PROTON_ORIG_LAUNCHER_NAME" );
-            RtlInitUnicodeString( &value, orig_app_name );
-            RtlSetEnvironmentVariable( &new_env, &var, &value );
-        }
+        RtlInitUnicodeString( &var, L"PROTON_ORIG_LAUNCHER_NAME" );
+        RtlInitUnicodeString( &value, orig_app_name );
+        RtlSetEnvironmentVariable( &new_env, &var, &value );
 
         params = create_process_params( app_name, tidy_cmdline, cur_dir, new_env,
                                         flags | CREATE_UNICODE_ENVIRONMENT, startup_info );
