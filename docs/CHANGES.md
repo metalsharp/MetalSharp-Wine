@@ -14,6 +14,8 @@ Both builds:
 - **Mullion `f66d42ca`** (from `e2c7adc1`): **`threadrip.exe`**, a test tool that says where a hung game's threads are when no stack walk can: it stops each thread a moment, takes its context and prints the instruction as module+offset, the registers, the code around it and the return addresses on its stack, then lets it go on. It works on a game spinning in FEX's JIT (Phantom Blade Zero's save-load hang, #135), where `where.exe`'s walk and `lldb` cannot.
 - **WineMetalGL 4.2.0** (from 4.1.0): legacy CS:GO loads and plays faster (occlusion queries and depth and stencil blits on the GPU), OpenMW's rain, smoke and waterfalls draw (mipmaps of compressed textures), Another Brick in the Mall starts, City of Heroes offers all its graphics features, NEON uploads and readbacks, and per-game frame rate limits in WineMetalGL Settings.
 
+- **The Linux engine's source** (`src/lkd`): [voile-lkd](https://github.com/Zagrios/voile-lkd), Zagrios's engine for Obelisk, which runs x86-64 Linux programs in native arm64 processes with no virtual machine. LKD serves their Linux system calls and FEX translates their code. `scripts/build-lkd.sh` builds it and runs its x86-64 test programs. It is the first step towards games whose anti-cheat supports Linux; no release carries it yet.
+
 FEX build:
 
 - **`FEX_BLOCKJITNAMING=1` names every guest instruction** (#153). The map FEX writes for a profiler (`/tmp/perf-<pid>.map`) gets each block's lines when it is compiled, one per guest instruction, so a host PC from `sample` resolves to the game's own instruction. Before, a thread's lines waited in a buffer whose time check never passed: a thread spinning in its loop never wrote them, even when the process was killed.
