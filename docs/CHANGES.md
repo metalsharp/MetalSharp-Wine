@@ -8,6 +8,11 @@ Both builds:
 
 - **MetalVR `2c1aecf9`** (from `c83d51fa`, metalsharp/MetalVR#14): smoother SteamVR games, and no more flashes of an old view. `metalvrd`'s frame pacer keeps the headset's refresh grid when a frame is late. Frames holding an old picture are left out so the headset reprojects the last good one. The SteamVR driver sends each frame one `Present` later, once the game has finished drawing it. That costs SteamVR games one refresh of latency (~14 ms at 72 Hz).
 - **Mullion `f66d42ca`** (from `e2c7adc1`): **`threadrip.exe`**, a test tool that says where a hung game's threads are when no stack walk can: it stops each thread a moment, takes its context and prints the instruction as module+offset, the registers, the code around it and the return addresses on its stack, then lets it go on. It works on a game spinning in FEX's JIT (Phantom Blade Zero's save-load hang, #135), where `where.exe`'s walk and `lldb` cannot.
+- **WineMetalGL 4.2.0** (from 4.1.0): legacy CS:GO loads and plays faster (occlusion queries and depth and stencil blits on the GPU), OpenMW's rain, smoke and waterfalls draw (mipmaps of compressed textures), Another Brick in the Mall starts, City of Heroes offers all its graphics features, NEON uploads and readbacks, and per-game frame rate limits in WineMetalGL Settings.
+
+FEX build:
+
+- **`FEX_BLOCKJITNAMING=1` names every guest instruction** (#153). The map FEX writes for a profiler (`/tmp/perf-<pid>.map`) gets each block's lines when it is compiled, one per guest instruction, so a host PC from `sample` resolves to the game's own instruction. Before, a thread's lines waited in a buffer whose time check never passed: a thread spinning in its loop never wrote them, even when the process was killed.
 
 ## 11.0
 
