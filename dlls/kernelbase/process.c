@@ -38,6 +38,22 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(process);
 
+/* Proton on macOS only: whether Wine runs on a Darwin host, where Linux code needs the Linux module host. On a
+ * Linux host (the Linux engine) EAC's Linux module loads natively, and the host must not be asked for. */
+static BOOL host_is_darwin(void)
+{
+    static int darwin = -1;
+    if (darwin == -1)
+    {
+        void (CDECL *get_host_version)( const char **, const char ** ) =
+            (void *)GetProcAddress( GetModuleHandleW( L"ntdll.dll" ), "wine_get_host_version" );
+        const char *sysname = NULL, *release = NULL;
+        if (get_host_version) get_host_version( &sysname, &release );
+        darwin = sysname && !strcmp( sysname, "Darwin" );
+    }
+    return darwin;
+}
+
 static DWORD shutdown_flags = 0;
 static DWORD shutdown_priority = 0x280;
 
@@ -843,7 +859,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreateProcessInternalW( HANDLE token, const WCHAR 
 
         /* Proton on macOS: the EOS bootstrapper loads EAC's Linux module into itself, through the Linux module
          * host (ntdll's load_linux_host) */
-        if (product_name && !strcmp( product_name, "Easy Anti-Cheat Bootstrapper (EOS)" ))
+        if (product_name && !strcmp( product_name, "Easy Anti-Cheat Bootstrapper (EOS)" ) && host_is_darwin())
         {
             UNICODE_STRING set = { 0 };
 

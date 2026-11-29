@@ -4504,6 +4504,8 @@ PIMAGE_NT_HEADERS WINAPI RtlImageNtHeader(HMODULE hModule)
  * Otherwise the host is the one bundled with Wine, in LINUXHOST_RUNTIME_DIR (by default the bundle's
  * lib/linuxhost), or else linuxhost.dll wherever the search for a DLL finds it.
  */
+extern void CDECL wine_get_host_version( const char **sysname, const char **release );
+
 static void load_linux_host( CONTEXT *context )
 {
 #if defined(__x86_64__) || defined(__arm64ec__)
@@ -4517,6 +4519,12 @@ static void load_linux_host( CONTEXT *context )
     WCHAR *p;
 
     if (NtCurrentTeb()->WowTebOffset) return;
+    {
+        /* only a Darwin host needs it: on a Linux one (the Linux engine) the Linux code loads natively */
+        const char *sysname = NULL, *release = NULL;
+        wine_get_host_version( &sysname, &release );
+        if (!sysname || strcmp( sysname, "Darwin" )) return;
+    }
     value.Buffer = buffer;
     value.Length = 0;
     value.MaximumLength = sizeof(buffer) - sizeof(WCHAR);
