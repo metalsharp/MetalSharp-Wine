@@ -434,9 +434,10 @@ static void obelisk_surface_destroy( struct window_surface *surface )
 
 static const struct window_surface_funcs obelisk_surface_funcs =
 {
-    obelisk_surface_set_clip,
-    obelisk_surface_flush,
-    obelisk_surface_destroy
+    .size = sizeof(struct window_surface),
+    .set_clip = obelisk_surface_set_clip,
+    .flush = obelisk_surface_flush,
+    .destroy = obelisk_surface_destroy,
 };
 
 static BOOL OBELISK_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_rect, struct window_surface **surface )
@@ -458,7 +459,7 @@ static BOOL OBELISK_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *su
     info->bmiHeader.biBitCount    = 32;
     info->bmiHeader.biSizeImage   = width * height * 4;
     info->bmiHeader.biCompression = BI_RGB;
-    *surface = window_surface_create( sizeof(struct window_surface), &obelisk_surface_funcs, hwnd, surface_rect, info, 0 );
+    *surface = window_surface_create( &obelisk_surface_funcs, hwnd, surface_rect, info, 0 );
     TRACE( "hwnd %p rect %s surface %p\n", hwnd, wine_dbgstr_rect( surface_rect ), *surface );
     return TRUE;
 }

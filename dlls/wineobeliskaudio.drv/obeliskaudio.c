@@ -77,6 +77,7 @@ struct obelisk_stream
     UINT64 ring_read;    /* capture: frames taken from the ring (ring->read_frames) */
 
     BOOL playing, mute, please_quit;
+    HANDLE timer_thread;
     UINT64 written_frames, last_pos_frames;
     UINT32 period_frames, bufsize_frames, held_frames, tmp_buffer_frames, in_ring_frames;
     UINT32 lcl_offs_frames; /* offs into local_buffer where valid data starts */
@@ -329,10 +330,14 @@ static NTSTATUS obelisk_process_attach(void *args)
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS obelisk_main_loop(void *args)
+/* the streams' timer threads are the driver's own (obelisk_start): no main loop to run */
+static NTSTATUS obelisk_main_loop_start(void *args)
 {
-    struct main_loop_params *params = args;
-    NtSetEvent(params->event, NULL);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS obelisk_main_loop_stop(void *args)
+{
     return STATUS_SUCCESS;
 }
 
@@ -612,10 +617,10 @@ static NTSTATUS obelisk_release_stream(void *args)
     struct obelisk_stream *stream = handle_get_stream(params->stream);
     SIZE_T size;
 
-    if(params->timer_thread){
+    if(stream->timer_thread){
         stream->please_quit = TRUE;
-        NtWaitForSingleObject(params->timer_thread, FALSE, NULL);
-        NtClose(params->timer_thread);
+        NtWaitForSingleObject(stream->timer_thread, FALSE, NULL);
+        NtClose(stream->timer_thread);
     }
 
     stream_command(stream, WSD_AUDIO_CLOSE);
@@ -636,8 +641,11 @@ static NTSTATUS obelisk_release_stream(void *args)
     return STATUS_SUCCESS;
 }
 
+static void obelisk_timer_loop(void *args);
+
 static NTSTATUS obelisk_start(void *args)
 {
+    static const WCHAR name[] = {'o','b','e','l','i','s','k','_','t','i','m','e','r',0};
     struct start_params *params = args;
     struct obelisk_stream *stream = handle_get_stream(params->stream);
 
@@ -651,6 +659,8 @@ static NTSTATUS obelisk_start(void *args)
 
     stream->playing = TRUE;
     stream_command(stream, WSD_AUDIO_START);
+    if(!stream->timer_thread)
+        create_unix_thread(&stream->timer_thread, name, obelisk_timer_loop, stream);
 
     return obelisk_unlock_result(stream, &params->result, S_OK);
 }
@@ -806,10 +816,9 @@ static void obelisk_read_data(struct obelisk_stream *stream)
     atomic_store_explicit((_Atomic UINT64 *)&stream->ring->read_frames, stream->ring_read, memory_order_release);
 }
 
-static NTSTATUS obelisk_timer_loop(void *args)
+static void obelisk_timer_loop(void *args)
 {
-    struct timer_loop_params *params = args;
-    struct obelisk_stream *stream = handle_get_stream(params->stream);
+    struct obelisk_stream *stream = args;
     LARGE_INTEGER delay, now, next;
     int adjust;
 
@@ -844,8 +853,6 @@ static NTSTATUS obelisk_timer_loop(void *args)
     }
 
     obelisk_unlock(stream);
-
-    return STATUS_SUCCESS;
 }
 
 static NTSTATUS obelisk_get_render_buffer(void *args)
@@ -1309,14 +1316,14 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
 {
     obelisk_process_attach,
     obelisk_not_implemented,
-    obelisk_main_loop,
+    obelisk_main_loop_start,
+    obelisk_main_loop_stop,
     obelisk_get_endpoint_ids,
     obelisk_create_stream,
     obelisk_release_stream,
     obelisk_start,
     obelisk_stop,
     obelisk_reset,
-    obelisk_timer_loop,
     obelisk_get_render_buffer,
     obelisk_release_render_buffer,
     obelisk_get_capture_buffer,
@@ -1366,19 +1373,6 @@ static NTSTATUS obelisk_wow64_test_connect(void *args)
     obelisk_test_connect(&params);
     params32->priority = params.priority;
     return STATUS_SUCCESS;
-}
-
-static NTSTATUS obelisk_wow64_main_loop(void *args)
-{
-    struct
-    {
-        PTR32 event;
-    } *params32 = args;
-    struct main_loop_params params =
-    {
-        .event = ULongToHandle(params32->event)
-    };
-    return obelisk_main_loop(&params);
 }
 
 static NTSTATUS obelisk_wow64_get_endpoint_ids(void *args)
@@ -1445,13 +1439,11 @@ static NTSTATUS obelisk_wow64_release_stream(void *args)
     struct
     {
         stream_handle stream;
-        PTR32 timer_thread;
         HRESULT result;
     } *params32 = args;
     struct release_stream_params params =
     {
         .stream = params32->stream,
-        .timer_thread = ULongToHandle(params32->timer_thread)
     };
     obelisk_release_stream(&params);
     params32->result = params.result;
@@ -1874,14 +1866,14 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
 {
     obelisk_process_attach,
     obelisk_not_implemented,
-    obelisk_wow64_main_loop,
+    obelisk_main_loop_start,
+    obelisk_main_loop_stop,
     obelisk_wow64_get_endpoint_ids,
     obelisk_wow64_create_stream,
     obelisk_wow64_release_stream,
     obelisk_start,
     obelisk_stop,
     obelisk_reset,
-    obelisk_timer_loop,
     obelisk_wow64_get_render_buffer,
     obelisk_release_render_buffer,
     obelisk_wow64_get_capture_buffer,

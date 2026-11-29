@@ -257,8 +257,9 @@ static void obelisk_add_device(const struct si_ev_added *added)
         .vid = added->vendor,
         .pid = added->product,
         .version = added->version,
-        .input = -1,
-        .uid = added->gamepad_id,
+        .parent = {'/','b','u','s','/','o','b','e','l','i','s','k',0},
+        .index = added->gamepad_id,
+        .bus_id = -1,
         .is_gamepad = TRUE,
         .manufacturer = {'O','b','e','l','i','s','k',0},
     };
