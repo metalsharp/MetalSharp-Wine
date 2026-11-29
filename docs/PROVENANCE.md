@@ -82,6 +82,12 @@ Patches 0144–0157 are fixes to MetalSharp Wine found by running Wine's test su
 
 The Linux module host itself (`source/linuxhost`, built into `lib/linuxhost`) is written for the port and developed in metalsharp/Proton's `darwin/linuxhost`; the branch is that directory's history.
 
+## voile-lkd
+
+The Linux engine (`source/lkd`, `src/lkd`) is [Zagrios/voile-lkd](https://github.com/Zagrios/voile-lkd), Voile's Linux engine for [Obelisk](https://github.com/Zagrios/Obelisk), by Zagrios and its contributors, with its history up to `23911c4`. It is GPL-3.0; the parts it derives from keep their licenses, listed in its `NOTICE`: HyperLinux (Apache-2.0), FEX-Emu (MIT) and the Linux uapi headers (GPL-2.0 WITH Linux-syscall-note, as numeric ABI facts only). Our two commits on top only change its build: FEX's bundled fmt, and its FEX submodule's URL.
+
+Its FEX (`source/fex-darwin`) is [Zagrios/FEX](https://github.com/Zagrios/FEX) at `2a17283`: FEX-Emu with Zagrios's Darwin port, MIT. It is a separate tree from `source/fex`, which the ARM64EC and WoW64 builds use.
+
 ## Other upstream projects
 
 | Project | Authors | License | Source of what we ship |

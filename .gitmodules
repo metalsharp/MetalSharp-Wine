@@ -37,3 +37,7 @@
 	path = src/metalvr
 	url = https://github.com/metalsharp/MetalVR.git
 	branch = main
+[submodule "src/lkd"]
+	path = src/lkd
+	url = https://github.com/metalsharp/MetalSharp-Wine.git
+	branch = source/lkd

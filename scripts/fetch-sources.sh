@@ -7,6 +7,8 @@
 #   src/mullion      Mullion (DXMT fork, aaf2tbz/mullion); its work goes upstream as pull requests
 #   src/wfdxcompat   WFDXCompat + the ARM64EC launcher companion (branch source/wfdxcompat)
 #   src/linuxhost    the Linux module host for Easy Anti-Cheat (branch source/linuxhost, from metalsharp/Proton)
+#   src/lkd          the Linux engine, voile-lkd (branch source/lkd, from Zagrios/voile-lkd), with its FEX
+#                    (src/lkd/fex, branch source/fex-darwin, from Zagrios/FEX); build-lkd.sh builds it
 #   src/metalvulkan  MetalVulkan (metalsharp/MetalVulkan, branch main): MetalSharp's MoltenVK, and the
 #                    GRAPHICS_BACKEND=vkd3d and dxvk lanes. Its dxvk/ is DXVK (with d7vk's ddraw), built as ARM64X and
 #                    i386 by build-dxvk-macos.sh, with its submodules (dxbc-spirv, Vulkan and SPIR-V headers); its own
@@ -22,7 +24,7 @@
 set -e
 source ${0:A:h}/env.sh
 if [[ -f $ROOT/.gitmodules ]] && git -C $ROOT rev-parse --git-dir >/dev/null 2>&1; then
-  git -C $ROOT submodule update --init src/wine src/FEX src/winemetalgl src/mullion src/wfdxcompat src/linuxhost src/metalvulkan src/metalvr
+  git -C $ROOT submodule update --init src/wine src/FEX src/winemetalgl src/mullion src/wfdxcompat src/linuxhost src/lkd src/metalvulkan src/metalvr
   [[ ${1:-} = x86_64 ]] && git -C $ROOT submodule update --init src/wine-x86_64
 else
   REPO=${METALSHARP_WINE_REPO:-https://github.com/metalsharp/MetalSharp-Wine.git}
@@ -36,6 +38,7 @@ else
   clone winemetalgl $REPO source/winemetalgl
   clone wfdxcompat $REPO source/wfdxcompat
   clone linuxhost $REPO source/linuxhost
+  clone lkd $REPO source/lkd
   clone mullion https://github.com/aaf2tbz/mullion.git metalsharp-2.1-main
   clone metalvulkan https://github.com/metalsharp/MetalVulkan.git main
   clone metalvr https://github.com/metalsharp/MetalVR.git main
@@ -43,4 +46,5 @@ else
 fi
 git -C $ROOT/src/metalvulkan submodule update --init --recursive
 git -C $ROOT/src/FEX submodule update --init --recursive
+git -C $ROOT/src/lkd submodule update --init --recursive
 echo "sources ready in $ROOT/src"
