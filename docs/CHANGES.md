@@ -2,6 +2,12 @@
 
 The [release notes](https://github.com/metalsharp/MetalSharp-Wine/releases) have the full list for each release.
 
+## Unreleased
+
+Both builds:
+
+- **Mullion `f66d42ca`** (from `e2c7adc1`): **`threadrip.exe`**, a test tool that says where a hung game's threads are when no stack walk can: it stops each thread a moment, takes its context and prints the instruction as module+offset, the registers, the code around it and the return addresses on its stack, then lets it go on. It works on a game spinning in FEX's JIT (Phantom Blade Zero's save-load hang, #135), where `where.exe`'s walk and `lldb` cannot.
+
 ## 11.0
 
 Both builds:
