@@ -1,0 +1,91 @@
+#!/bin/bash
+# metalsharp-linux-engine: run a Windows program on the Linux engine (lib/linux-engine), MetalSharp's Wine built for
+# x86-64 Linux, which voile-lkd runs in native macOS arm64 processes: LKD serves its Linux system calls, FEX
+# translates its code. For games whose anti-cheat supports Linux (Easy Anti-Cheat in Rocket League). It stands where a
+# Wine would on a command line, so a launcher can name it as its Wine:
+#   legendary launch <app> --wine metalsharp-linux-engine --wine-prefix <folder>
+#   metalsharp-linux-engine <program.exe> [arguments...]
+# The prefix is WINEPREFIX's folder, or ~/.metalsharp/linux-engine/home/prefix: a Linux Wine's prefix, which can't
+# be a MetalSharp Wine one. The guest's home is the prefix's parent folder, so WINEPREFIX names a folder called prefix
+# (as legendary's --wine-prefix gets). Its first launch creates it through the engine (about a minute). The program's
+# install folder (its top, an Epic install's .egstore folder's parent) is the guest's /opt/game.
+# Environment: WINEDEBUG (default -all,err+all), METALSHARP_APP_NAME (the name in the menu bar and the Dock),
+# METALSHARP_LINUX_ENGINE_LOG (default ~/.metalsharp/logs/linux-engine), LC_ALL (the game's locale).
+set -u
+ENGINE="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+LOGS="${METALSHARP_LINUX_ENGINE_LOG:-$HOME/.metalsharp/logs/linux-engine}"
+fail() { echo "metalsharp-linux-engine: $*" >&2; exit 1; }
+[ $# -ge 1 ] || { echo "usage: $(basename "$0") <program.exe> [arguments...]" >&2; exit 2; }
+for f in engine/fexdarwin-run engine/wsd engine/run-with-timeout.sh graphics/bin/virgl_test_server \
+    graphics/lib/libmullion-native.dylib wine/bin/wine root/usr/bin windows/d3d11.dll windows/dxgi.dll windows/d3d12.dll \
+    wine/lib/wine/x86_64-windows/nptunix.dll bin/launch.sh; do
+    [ -e "$ENGINE/$f" ] || fail "$ENGINE/$f is missing: the Linux engine isn't installed whole"
+done
+
+prefix="${WINEPREFIX:-$HOME/.metalsharp/linux-engine/home/prefix}"
+[ "$(basename "$prefix")" = prefix ] || fail "WINEPREFIX must name a folder called prefix (the guest sees it at /home/user/prefix): $prefix"
+home="$(dirname "$prefix")"
+mkdir -p "$home" "$LOGS" && chmod 700 "$home" || fail "can't make $home"
+stamp=$(date +%Y%m%dT%H%M%S)
+
+guest_env=(HOME=/home/user USER=user LOGNAME=user PATH=/opt/wine/bin:/usr/bin:/bin LANG=en_US.UTF-8
+    WINEPREFIX=/home/user/prefix WINEARCH=win64 "WINEDEBUG=${WINEDEBUG:--all,err+all}"
+    "WINEDLLOVERRIDES=mscoree,mshtml=;winemenubuilder.exe=d;d3d11,dxgi,d3d12=n"
+    VTEST_SOCKET_NAME=/run/obelisk/vtest.sock NPT_DEBUG=force_vtest)
+[ -n "${LC_ALL:-}" ] && guest_env+=("LC_ALL=$LC_ALL")
+
+# The prefix, created through the engine the first time, under its supervisor
+if [ ! -f "$prefix/system.reg" ]; then
+    echo "metalsharp-linux-engine: creating the prefix $prefix (about a minute)" >&2
+    boot=()
+    for e in "${guest_env[@]}"; do boot+=(--env "$e"); done
+    env -i HOME="$HOME" FEXDARWIN_LKD=1 FEXDARWIN_ROOT="$ENGINE/root" FEXDARWIN_ROOT_RO=1 \
+        FEXDARWIN_BIND="/opt/wine=$ENGINE/wine:ro;/home/user=$home" \
+        "$ENGINE/engine/run-with-timeout.sh" 600 "$ENGINE/engine/fexdarwin-run" --cwd /home/user ${boot[@]+"${boot[@]}"} \
+        /bin/sh -c '/opt/wine/bin/wine wineboot --init; /opt/wine/bin/wineserver -w' > "$LOGS/$stamp-boot.log" 2>&1
+    [ -f "$prefix/system.reg" ] || fail "the prefix wasn't created: $LOGS/$stamp-boot.log"
+fi
+# Neptune's Direct3D replaces Wine's in the prefix before each launch, and nptunix.dll, which hands it to the render
+# server, needs its copy there too: Wine fills system32 once
+system32="$prefix/drive_c/windows/system32"
+for dll in d3d11 dxgi d3d12; do cmp -s "$ENGINE/windows/$dll.dll" "$system32/$dll.dll" || cp -f "$ENGINE/windows/$dll.dll" "$system32/"; done
+[ -e "$system32/nptunix.dll" ] || cp "$ENGINE/wine/lib/wine/x86_64-windows/nptunix.dll" "$system32/"
+
+# The program: a Mac path inside its install folder, which the guest sees at /opt/game
+program="$1"; shift
+case "$program" in
+/*) ;;
+*) program="$(pwd)/$program" ;;
+esac
+[ -f "$program" ] || fail "no program at $program"
+dir="$(cd "$(dirname "$program")" && pwd)"
+install="$dir"; probe="$dir"
+while [ "$probe" != / ]; do
+    [ -d "$probe/.egstore" ] && { install="$probe"; break; }
+    probe="$(dirname "$probe")"
+done
+file="$dir/$(basename "$program")"
+guest_program="/opt/game${file#"$install"}"
+guest_cwd="/opt/game${dir#"$install"}"
+# An argument that names a Mac file (Epic's ownership token, -epicovt=<path>) is copied into the prefix and named by
+# its Windows path: the guest sees none of the Mac's folders but its own
+args=()
+for a in "$@"; do
+    value="${a#*=}"
+    if [ "$value" != "$a" ] && [ "${value#/}" != "$value" ] && [ -f "$value" ]; then
+        mkdir -p "$prefix/drive_c/metalsharp"
+        cp -f "$value" "$prefix/drive_c/metalsharp/"
+        chmod 600 "$prefix/drive_c/metalsharp/$(basename "$value")"
+        a="${a%%=*}=C:\\metalsharp\\$(basename "$value")"
+    fi
+    args+=("$a")
+done
+
+launch=()
+for e in "${guest_env[@]}"; do launch+=(--env "$e"); done
+export METALSHARP_APP_NAME="${METALSHARP_APP_NAME:-$(basename "$program" .exe)}"
+"$ENGINE/bin/launch.sh" "$ENGINE" "$home" "$install" "$guest_cwd" ${launch[@]+"${launch[@]}"} -- "$guest_program" ${args[@]+"${args[@]}"} \
+    > "$LOGS/$stamp.log" 2>&1
+status=$?
+echo "metalsharp-linux-engine: $(basename "$program") ended with $status ($LOGS/$stamp.log)" >&2
+exit $status

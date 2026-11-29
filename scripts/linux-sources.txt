@@ -1,0 +1,10 @@
+# The Linux engine's pinned inputs (scripts/build-wine-linux.sh): name, URL, SHA-256, as Voile pins them
+# (Zagrios/voile sources.json). The FreeType headers come from Debian's snapshot archive: the pool dropped that version.
+zig https://ziglang.org/download/0.16.0/zig-aarch64-macos-0.16.0.tar.xz b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489
+debian-root https://github.com/Zagrios/voile/releases/download/debian-root-trixie-20261109/debian-root-trixie-20261109.tar.xz 3f5f6f40ff9143d2bcc59377e7d7be7f8edd14723c85d75e6b9c5b0c4320f037
+debian-freetype-dev https://snapshot.debian.org/file/b7ff724ca827deada828d009bcc7f9b7c18dd749#libfreetype-dev_2.13.3+dfsg-1+deb13u1_amd64.deb f58107859d9fa44206e64cf35bdbd4febdec66a33e456ce2e5e3712f01b6c895
+debian-gnutls-dev https://deb.debian.org/debian/pool/main/g/gnutls28/libgnutls28-dev_3.8.9-3+deb13u4_amd64.deb f7048cead574f6142449a3b4089b042a42372a6b76d900324156ae97dbeb08ed
+debian-x11proto-dev https://deb.debian.org/debian/pool/main/x/xorgproto/x11proto-dev_2024.1-1_all.deb 6a6764500eb8171d3cd6d793c09902974f8ea87bd20c68d9eac5f1eeaf3fc407
+debian-gstreamer-dev https://snapshot.debian.org/archive/debian/20250630T203427Z/pool/main/g/gstreamer1.0/libgstreamer1.0-dev_1.26.2-2_amd64.deb 40fbcf46c24fa453c96134bb868b1ad664c7815c0cb512cc0ba3c949371f1296
+debian-gst-plugins-base-dev https://snapshot.debian.org/archive/debian/20260319T144518Z/pool/main/g/gst-plugins-base1.0/libgstreamer-plugins-base1.0-dev_1.26.2-1+deb13u1_amd64.deb 1c2c423ad35de9a7bbe65eda47e4901c94ec92c78e16d679b41d1f81bb49517f
+debian-gio-dev https://snapshot.debian.org/archive/debian/20260831T204404Z/pool/main/g/glib2.0/libgio-2.0-dev_2.84.4-3~deb13u5_amd64.deb a9bbd748ddd40a08b336e8d6b1755e698957ac640d081ddc4c330b716c6b89c3
