@@ -33,6 +33,230 @@
 
 #include "drm-uapi/drm_fourcc.h"
 
+/* MetalSharp's Linux engine (Venus in a Linux Wine run by voile-lkd): there is no X11 or Wayland, and the window server,
+ * wsd, shows frames from shared memory. Wine's win32u creates a headless surface for a window and names the window's wsd
+ * window in a private struct of its pNext (WSI_WSD_SURFACE_INFO). A swapchain of such a surface renders into CPU
+ * images (the GPU blits each frame into host-visible memory, as the X11 and Wayland software paths do); a present waits
+ * for that blit, copies the frame into a memfd buffer attached to the wsd window and puts it in the window's overlay
+ * plane, through wineobelisk.so's exported wsd connection (as Neptune's nptunix and WineMetalGL do). */
+#ifdef __linux__
+#include <dlfcn.h>
+#include <pthread.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#define WSI_WSD_SURFACE_INFO ((VkStructureType)0x4f424c4b) /* "OBLK" */
+struct wsi_wsd_surface_info {
+   VkStructureType sType;
+   const void *pNext;
+   uint32_t window_id;
+};
+
+#define WSI_WSD_MAGIC 0x77736431u
+struct wsi_headless_surface {
+   VkIcdSurfaceHeadless base;
+   uint32_t magic;
+   uint32_t window_id;
+};
+
+/* wsd_protocol.h (voile-lkd), the parts used here */
+enum { WSD_BUFFER_ATTACH = 9, WSD_BUFFER_DETACH = 10, WSD_PRESENT_REGION = 18 };
+enum { WSD_FMT_BGRA8 = 1, WSD_FMT_RGBA8 = 2 };
+struct wsd_buffer { uint32_t buffer_id; };
+struct wsd_buffer_attach {
+   uint32_t buffer_id, width, height, stride, format, _pad;
+   uint64_t offset, size;
+};
+struct wsd_present { uint32_t window_id, buffer_id; uint64_t serial, client_time_ns; };
+struct wsd_present_region { struct wsd_present present; int32_t x, y; uint32_t width, height; };
+
+static int (*wsd_send)(unsigned type, const void *payload, unsigned len, int fd);
+static void (*wsd_set_release_listener)(void (*)(unsigned, unsigned, uint64_t));
+static uint64_t (*wsd_next_serial)(void);
+static int (*wsd_client_rect)(unsigned window_id, int *x, int *y, unsigned *w, unsigned *h);
+static pthread_mutex_t wsd_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t wsd_released = PTHREAD_COND_INITIALIZER;
+
+#define WSD_BUFFERS 3
+struct wsd_frame_buffer { int fd; void *memory; uint32_t id; int in_use; };
+struct wsd_chain_state {
+   uint32_t window_id, index, width, height, stride, format;
+   size_t size;
+   struct wsd_frame_buffer buffers[WSD_BUFFERS];
+   unsigned next;
+};
+static struct wsd_chain_state *wsd_chains[64];
+
+static void
+wsd_on_release(unsigned buffer_id, unsigned shown, uint64_t serial)
+{
+   unsigned c = (buffer_id >> 4) & 0x3f, i = buffer_id & 0xf;
+   (void)shown; (void)serial;
+   if ((buffer_id & 0xf0000000u) != 0xd0000000u || i >= WSD_BUFFERS) return;
+   pthread_mutex_lock(&wsd_lock);
+   if (wsd_chains[c] && wsd_chains[c]->buffers[i].id == buffer_id) {
+      wsd_chains[c]->buffers[i].in_use = 0;
+      pthread_cond_broadcast(&wsd_released);
+   }
+   pthread_mutex_unlock(&wsd_lock);
+}
+
+static bool
+wsd_bind(void)
+{
+   if (wsd_send) return true;
+   void *h = dlopen("wineobelisk.so", RTLD_NOW | RTLD_NOLOAD);
+   if (!h) return false;
+   wsd_set_release_listener = dlsym(h, "obelisk_wsd_set_release_listener");
+   wsd_next_serial = dlsym(h, "obelisk_wsd_next_serial");
+   wsd_client_rect = dlsym(h, "obelisk_wsd_client_rect");
+   wsd_send = dlsym(h, "obelisk_wsd_send");
+   if (!wsd_send || !wsd_set_release_listener || !wsd_next_serial || !wsd_client_rect) { wsd_send = NULL; return false; }
+   wsd_set_release_listener(wsd_on_release);
+   return true;
+}
+
+static void
+wsd_free_buffers(struct wsd_chain_state *w)
+{
+   for (unsigned i = 0; i < WSD_BUFFERS; i++) {
+      struct wsd_frame_buffer *b = &w->buffers[i];
+      if (b->id && wsd_send) {
+         struct wsd_buffer d = { b->id };
+         wsd_send(WSD_BUFFER_DETACH, &d, sizeof(d), -1);
+      }
+      if (b->memory) munmap(b->memory, w->size);
+      if (b->fd >= 0) close(b->fd);
+      memset(b, 0, sizeof(*b));
+      b->fd = -1;
+   }
+}
+
+static struct wsd_chain_state *
+wsd_chain_create(uint32_t window_id, uint32_t width, uint32_t height, VkFormat format)
+{
+   if (!wsd_bind()) return NULL;
+   struct wsd_chain_state *w = calloc(1, sizeof(*w));
+   if (!w) return NULL;
+   w->window_id = window_id;
+   w->width = width;
+   w->height = height;
+   w->format = format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_R8G8B8A8_SRGB ? WSD_FMT_RGBA8 : WSD_FMT_BGRA8;
+   w->stride = (width * 4 + 255) & ~255u;
+   w->size = ((size_t)w->stride * height + 16383) & ~(size_t)16383;
+   for (unsigned i = 0; i < WSD_BUFFERS; i++) w->buffers[i].fd = -1;
+   pthread_mutex_lock(&wsd_lock);
+   unsigned c;
+   for (c = 0; c < 64 && wsd_chains[c]; c++) {}
+   if (c == 64) { pthread_mutex_unlock(&wsd_lock); free(w); return NULL; }
+   w->index = c;
+   wsd_chains[c] = w;
+   pthread_mutex_unlock(&wsd_lock);
+   for (unsigned i = 0; i < WSD_BUFFERS; i++) {
+      struct wsd_frame_buffer *b = &w->buffers[i];
+      struct wsd_buffer_attach a;
+      if ((b->fd = memfd_create("venus-frame", MFD_CLOEXEC)) < 0 || ftruncate(b->fd, w->size) < 0 ||
+          (b->memory = mmap(NULL, w->size, PROT_READ | PROT_WRITE, MAP_SHARED, b->fd, 0)) == MAP_FAILED) {
+         b->memory = NULL;
+         goto fail;
+      }
+      memset(&a, 0, sizeof(a));
+      a.buffer_id = 0xd0000000u | (c << 4) | i;
+      a.width = width;
+      a.height = height;
+      a.stride = w->stride;
+      a.format = w->format;
+      a.size = (uint64_t)w->stride * height;
+      if (!wsd_send(WSD_BUFFER_ATTACH, &a, sizeof(a), b->fd)) goto fail;
+      b->id = a.buffer_id;
+   }
+   return w;
+fail:
+   pthread_mutex_lock(&wsd_lock);
+   wsd_chains[c] = NULL;
+   pthread_mutex_unlock(&wsd_lock);
+   wsd_free_buffers(w);
+   free(w);
+   return NULL;
+}
+
+static void
+wsd_chain_destroy(struct wsd_chain_state *w)
+{
+   if (!w) return;
+   pthread_mutex_lock(&wsd_lock);
+   wsd_chains[w->index] = NULL;
+   pthread_mutex_unlock(&wsd_lock);
+   wsd_free_buffers(w);
+   free(w);
+}
+
+static uint64_t
+wsd_now_ns(void)
+{
+   struct timespec ts;
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+}
+
+/* Copies a finished frame (CPU image) into a free buffer and shows it. */
+/* FIFO: as Neptune's "latch" pacing, the present returns once wsd has taken the frame at a display refresh (its
+ * EV_RELEASE), at most 100 ms later, which holds the application to the display rate. */
+static VkResult
+wsd_present(struct wsd_chain_state *w, const void *pixels, uint32_t row_pitch, bool fifo)
+{
+   struct wsd_frame_buffer *b = NULL;
+   struct timespec deadline;
+   clock_gettime(CLOCK_REALTIME, &deadline);
+   deadline.tv_nsec += 100000000;
+   if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
+   pthread_mutex_lock(&wsd_lock);
+   for (;;) {
+      for (unsigned i = 0; i < WSD_BUFFERS && !b; i++)
+         if (!w->buffers[(w->next + i) % WSD_BUFFERS].in_use) b = &w->buffers[(w->next + i) % WSD_BUFFERS];
+      if (b || pthread_cond_timedwait(&wsd_released, &wsd_lock, &deadline)) break;
+   }
+   if (!b) b = &w->buffers[w->next % WSD_BUFFERS];
+   w->next = (unsigned)(b - w->buffers) + 1;
+   b->in_use = 1;
+   pthread_mutex_unlock(&wsd_lock);
+   const uint8_t *src = pixels;
+   uint8_t *dst = b->memory;
+   if (row_pitch == w->stride) {
+      memcpy(dst, src, (size_t)w->stride * w->height);
+   } else {
+      for (uint32_t y = 0; y < w->height; y++)
+         memcpy(dst + (size_t)y * w->stride, src + (size_t)y * row_pitch, (size_t)w->width * 4);
+   }
+   struct wsd_present_region r;
+   int x = 0, y = 0;
+   unsigned cw = w->width, ch = w->height;
+   if (!wsd_client_rect(w->window_id, &x, &y, &cw, &ch)) { x = y = 0; cw = w->width; ch = w->height; }
+   memset(&r, 0, sizeof(r));
+   r.present.window_id = w->window_id;
+   r.present.buffer_id = b->id;
+   r.present.serial = wsd_next_serial();
+   r.present.client_time_ns = wsd_now_ns();
+   r.x = x;
+   r.y = y;
+   r.width = cw;
+   r.height = ch;
+   if (!wsd_send(WSD_PRESENT_REGION, &r, sizeof(r), -1)) {
+      b->in_use = 0;
+      return VK_ERROR_SURFACE_LOST_KHR;
+   }
+   if (fifo) {
+      clock_gettime(CLOCK_REALTIME, &deadline);
+      deadline.tv_nsec += 100000000;
+      if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
+      pthread_mutex_lock(&wsd_lock);
+      while (b->in_use && !pthread_cond_timedwait(&wsd_released, &wsd_lock, &deadline)) {}
+      pthread_mutex_unlock(&wsd_lock);
+   }
+   return VK_SUCCESS;
+}
+#endif /* __linux__ */
+
 struct wsi_headless {
    struct wsi_interface base;
 };
@@ -281,6 +505,9 @@ struct wsi_headless_image {
 
 struct wsi_headless_swapchain {
    struct wsi_swapchain base;
+#ifdef __linux__
+   struct wsd_chain_state *wsd;  /* shown in a wsd window (MetalSharp's Linux engine), else NULL */
+#endif
    struct wsi_headless_image images[0];
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(wsi_headless_swapchain, base.base, VkSwapchainKHR,
@@ -364,6 +591,20 @@ wsi_headless_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
 
    assert(image_index < chain->base.image_count);
 
+#ifdef __linux__
+   if (chain->wsd) {
+      /* the GPU blit of this frame into host memory is done once its fence is */
+      VkResult r = chain->base.wsi->WaitForFences(chain->base.device, 1, &chain->base.fences[image_index], true,
+                                                  UINT64_MAX);
+      if (r == VK_SUCCESS)
+         r = wsd_present(chain->wsd, chain->images[image_index].base.cpu_map,
+                         chain->images[image_index].base.row_pitches[0],
+                         chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR ||
+                            chain->base.present_mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR);
+      chain->images[image_index].busy_on_host = false;
+      return r;
+   }
+#endif
    chain->images[image_index].busy_on_host = false;
 
    return VK_SUCCESS;
@@ -382,6 +623,9 @@ wsi_headless_swapchain_destroy(struct wsi_swapchain *wsi_chain,
    }
 
    wsi_swapchain_finish(&chain->base);
+#ifdef __linux__
+   wsd_chain_destroy(chain->wsd);
+#endif
 
    vk_free(pAllocator, chain);
 
@@ -442,8 +686,15 @@ wsi_headless_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
       .modifiers = (const uint64_t **)&mods,
    };
 
+   struct wsi_base_image_params *image_params = &drm_params.base;
+#ifdef __linux__
+   struct wsi_headless_surface *headless = (struct wsi_headless_surface *)icd_surface;
+   struct wsi_cpu_image_params cpu_params = { .base.image_type = WSI_IMAGE_TYPE_CPU };
+   const bool wsd = headless->magic == WSI_WSD_MAGIC && headless->window_id;
+   if (wsd) image_params = &cpu_params.base;
+#endif
    result = wsi_swapchain_init(wsi_device, &chain->base, device,
-                               pCreateInfo, &drm_params.base, pAllocator);
+                               pCreateInfo, image_params, pAllocator);
 
    STACK_ARRAY_FINISH(mods);
    STACK_ARRAY_FINISH(mod_props);
@@ -474,6 +725,13 @@ wsi_headless_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
       chain->images[i].busy_on_device = false;
    }
 
+#ifdef __linux__
+   if (wsd && !(chain->wsd = wsd_chain_create(headless->window_id, pCreateInfo->imageExtent.width,
+                                              pCreateInfo->imageExtent.height, pCreateInfo->imageFormat))) {
+      result = VK_ERROR_SURFACE_LOST_KHR;
+      goto fail;
+   }
+#endif
    *swapchain_out = &chain->base;
 
    return VK_SUCCESS;
@@ -536,15 +794,31 @@ VkResult wsi_CreateHeadlessSurfaceEXT(
     VkSurfaceKHR*                               pSurface)
 {
    VK_FROM_HANDLE(vk_instance, instance, _instance);
+#ifdef __linux__
+   struct wsi_headless_surface *surface;
+#else
    VkIcdSurfaceHeadless *surface;
+#endif
 
    surface = vk_alloc2(&instance->alloc, pAllocator, sizeof *surface, 8,
                        VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
    if (surface == NULL)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
+#ifdef __linux__
+   memset(surface, 0, sizeof(*surface));
+   surface->base.base.platform = VK_ICD_WSI_PLATFORM_HEADLESS;
+   for (const VkBaseInStructure *ext = pCreateInfo->pNext; ext; ext = ext->pNext) {
+      if (ext->sType == WSI_WSD_SURFACE_INFO) {
+         surface->magic = WSI_WSD_MAGIC;
+         surface->window_id = ((const struct wsi_wsd_surface_info *)ext)->window_id;
+      }
+   }
+   *pSurface = VkIcdSurfaceBase_to_handle(&surface->base.base);
+#else
    surface->base.platform = VK_ICD_WSI_PLATFORM_HEADLESS;
 
    *pSurface = VkIcdSurfaceBase_to_handle(&surface->base);
+#endif
    return VK_SUCCESS;
 }
