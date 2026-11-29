@@ -123,10 +123,16 @@ void JITSymbols::RegisterNamedRegion(FEXCore::JITSymbolBuffer* Buffer, const voi
   WriteBuffer(Buffer);
 }
 
+void JITSymbols::Flush(FEXCore::JITSymbolBuffer* Buffer) {
+  if (fd != -1 && Buffer->Offset) {
+    WriteBuffer(Buffer, true);
+  }
+}
+
 void JITSymbols::WriteBuffer(FEXCore::JITSymbolBuffer* Buffer, bool ForceWrite) {
   auto Now = std::chrono::steady_clock::now();
   if (!ForceWrite) {
-    if (((Buffer->LastWrite - Now) < Buffer->MAXIMUM_THRESHOLD) && Buffer->Offset < Buffer->NEEDS_WRITE_DISTANCE) {
+    if (((Now - Buffer->LastWrite) < Buffer->MAXIMUM_THRESHOLD) && Buffer->Offset < Buffer->NEEDS_WRITE_DISTANCE) {
       // Still buffering, no need to write.
       return;
     }
