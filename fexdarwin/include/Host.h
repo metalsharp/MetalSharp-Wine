@@ -34,6 +34,9 @@ struct GuestThread {
   size_t HostAltStackSize {};
   void* CallRetAlloc {};
   std::atomic<bool> Exited {false};
+  // The first thread of a host re-exec's new image: lkd_exec_finish_reexec runs on it before the first instruction.
+  bool PendingExecFinish {};
+  int32_t ExecFinishOldTid {};
   int ExitCode {};
   uint64_t StartRip {};
   uint64_t StartRsp {};

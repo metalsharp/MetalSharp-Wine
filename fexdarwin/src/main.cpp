@@ -32,6 +32,9 @@
 #include <fstream>
 #include <vector>
 
+// The host options of this run (not the guest command line), which a host re-exec passes on (LkdGlue.cpp).
+std::vector<std::string> FexdarwinHostOptions;
+
 namespace {
 // Guest address space layout (identity mapping, see README and the report for why it sits this high).
 // Without a guest base (FEXDARWIN_GUEST_BASE unset or 0) guest address == host address and the guest window sits high.
@@ -97,6 +100,7 @@ struct Args {
   std::string ElfPath;
   std::vector<std::string> GuestArgv;
   std::string Cwd = "/"; // --cwd: guest working directory of the first process (LKD mode)
+  bool Reexec = false;   // --lkd-reexec: the new image of a guest execve (lkd/src/task/reexec.c)
 };
 
 // Development overrides without changing the launcher: fexdarwin.env next to the executable. "NAME=VALUE" sets a host
@@ -274,19 +278,39 @@ int RunWithLkd(const Args& A, const HostOptions& Opt) {
   }
 
   std::vector<std::string> Envp = A.Env;
-  std::vector<const char*> ArgvC, EnvC;
-  for (auto& S : A.GuestArgv) ArgvC.push_back(S.c_str());
-  ArgvC.push_back(nullptr);
-  for (auto& S : Envp) EnvC.push_back(S.c_str());
-  EnvC.push_back(nullptr);
-  lkd_main_spec Spec {};
-  Spec.size = sizeof Spec;
-  Spec.exe_path = A.ElfPath.c_str();
-  Spec.argv = ArgvC.data();
-  Spec.envp = EnvC.data();
-  Spec.cwd = A.Cwd.c_str();
-  lkd_task* Task = lkd_task_create_main(&Spec);
-  if (!Task) { fprintf(stderr, "[fexdarwin] lkd_task_create_main failed: %s\n", strerror(errno)); return 70; }
+  std::vector<std::string> GuestArgv = A.GuestArgv;
+  std::string ElfPath = A.ElfPath, ExecFn, Cwd = A.Cwd;
+  int32_t ExecOldTid = 0;
+  lkd_task* Task = nullptr;
+  if (A.Reexec) {
+    // The new image of a guest execve: the process carries on with its identity, descriptors and signal state.
+    lkd_reexec_info Info {};
+    Task = lkd_reexec_import(&Info);
+    if (!Task) { fprintf(stderr, "[fexdarwin] host re-exec: no handoff to start from: %s\n", strerror(errno)); return 70; }
+    ElfPath = Info.guest_path;
+    ExecFn = Info.original_path ? Info.original_path : "";
+    GuestArgv.clear();
+    for (char** V = Info.argv; V && *V; V++) GuestArgv.emplace_back(*V);
+    Envp.clear();
+    for (char** V = Info.envp; V && *V; V++) Envp.emplace_back(*V);
+    Cwd.clear(); // restored by the import
+    ExecOldTid = Info.old_tid;
+    lkd_reexec_info_free(&Info);
+  } else {
+    std::vector<const char*> ArgvC, EnvC;
+    for (auto& S : A.GuestArgv) ArgvC.push_back(S.c_str());
+    ArgvC.push_back(nullptr);
+    for (auto& S : Envp) EnvC.push_back(S.c_str());
+    EnvC.push_back(nullptr);
+    lkd_main_spec Spec {};
+    Spec.size = sizeof Spec;
+    Spec.exe_path = A.ElfPath.c_str();
+    Spec.argv = ArgvC.data();
+    Spec.envp = EnvC.data();
+    Spec.cwd = A.Cwd.c_str();
+    Task = lkd_task_create_main(&Spec);
+    if (!Task) { fprintf(stderr, "[fexdarwin] lkd_task_create_main failed: %s\n", strerror(errno)); return 70; }
+  }
   // The guest window is reserved with the first address space (lkd_mm_create), so the base is known only now. FEXCore
   // must be created after this point: the dispatcher embeds the base as a constant when InitCore generates it.
   FEXCore::GuestBase = lkd_guest_base;
@@ -309,14 +333,20 @@ int RunWithLkd(const Args& A, const HostOptions& Opt) {
   Main->Tid = lkd_task_tid(Task);
   lkd_task_set_engine_data(Task, Main);
   lkd_set_current(Task);
-  if (int E = fexdarwin_lkd_install_stdio(Task); E != 0) { fprintf(stderr, "[fexdarwin] guest stdio setup failed %d\n", E); return 70; }
+  if (!A.Reexec) {
+    if (int E = fexdarwin_lkd_install_stdio(Task); E != 0) { fprintf(stderr, "[fexdarwin] guest stdio setup failed %d\n", E); return 70; }
+  } else {
+    Main->PendingExecFinish = true;
+    Main->ExecFinishOldTid = ExecOldTid;
+  }
 
   LkdLoadRequest Req;
-  Req.GuestPath = A.ElfPath;
-  Req.Argv = A.GuestArgv;
+  Req.GuestPath = ElfPath;
+  Req.ExecFn = ExecFn;
+  Req.Argv = GuestArgv;
   Req.Envp = Envp;
   Req.StackTop = LkdStackTop;
-  Req.Cwd = A.Cwd;
+  Req.Cwd = Cwd;
   Req.HwCap = G->CTX->RunCPUIDFunction(1, 0).edx;
   std::string Err;
   if (!LkdLoadProgram(Main, Req, &Err)) { fprintf(stderr, "[fexdarwin] %s\n", Err.c_str()); return 126; }
@@ -347,12 +377,17 @@ int main(int argc, char** argv) {
     if (S == "--env" && I + 1 < argc) A.Env.push_back(argv[++I]);
     else if (S == "--inherit-env") A.InheritEnv = true;
     else if (S == "--cwd" && I + 1 < argc) A.Cwd = argv[++I];
-    else if (S == "--trace") Opt.Trace = true;
-    else if (S == "--trace-signals") Opt.TraceSignals = true;
+    else if (S == "--lkd-reexec") A.Reexec = true;
+    else if (S == "--trace") { Opt.Trace = true; FexdarwinHostOptions.push_back(S); }
+    else if (S == "--trace-signals") { Opt.TraceSignals = true; FexdarwinHostOptions.push_back(S); }
     else if (S == "--features") OnlyFeatures = true;
     else if (S == "--stats") A.Stats = true;
-    else if (S.rfind("--smc=", 0) == 0) Opt.SmcMode = S.substr(6);
-    else if (S == "--fex-config" && I + 1 < argc) Opt.ExtraConfig.push_back(argv[++I]);
+    else if (S.rfind("--smc=", 0) == 0) { Opt.SmcMode = S.substr(6); FexdarwinHostOptions.push_back(S); }
+    else if (S == "--fex-config" && I + 1 < argc) {
+      Opt.ExtraConfig.push_back(argv[++I]);
+      FexdarwinHostOptions.push_back(S);
+      FexdarwinHostOptions.push_back(argv[I]);
+    }
     else if (S == "-h" || S == "--help") { Usage(); return 0; }
     else if (!S.empty() && S[0] == '-') { fprintf(stderr, "unknown option %s\n", S.c_str()); Usage(); return 2; }
     else break;
@@ -363,7 +398,7 @@ int main(int argc, char** argv) {
     fprintf(stderr, "--smc must be none, mtrack or full\n");
     return 2;
   }
-  if (!OnlyFeatures) {
+  if (!OnlyFeatures && !A.Reexec) {
     if (I >= argc) { Usage(); return 2; }
     A.ElfPath = argv[I++];
     A.GuestArgv.push_back(A.ElfPath);

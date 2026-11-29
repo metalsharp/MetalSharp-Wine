@@ -379,6 +379,17 @@ void lkd_ptrace_task_init(lkd_task *child, lkd_task *parent, uint64_t clone_flag
     pt_sync_flags(child);
 }
 
+/* The new image of a host re-exec (task/reexec.c): the tracee link is the shared table's, under the same tid. */
+void lkd_ptrace_reexec_adopt(lkd_task *t)
+{
+    struct pt_local *L = pt_local_of(t, 1);
+    if (L) {
+        L->tid_seen = t->tid;
+        L->slot = -1;
+    }
+    if (pt_table_ready()) pt_sync_flags(t);
+}
+
 void lkd_ptrace_exec_commit(lkd_task *t)
 {
     /* A non-leader thread that execs takes the leader's tid (de_thread()): follow it in the table. */

@@ -322,6 +322,27 @@ int lkd_exec_prepare(lkd_task *t, const char *path, char *const argv[], char *co
  * installed the new context (the stop is reported from lkd_exec_finish). */
 void lkd_exec_commit(lkd_task *t, const lkd_exec_image *img);
 
+/* Host re-execution of the runtime at a guest execve (src/task/reexec.c). In ops->exec_image, after the point of
+ * no return: lkd_reexec_export writes what the new image needs into an inheritable handoff file (LKD_REEXEC_FD) and
+ * makes every other host descriptor close-on-exec; the engine then execs itself. Returns the file's descriptor or
+ * -errno (the engine then loads the image in place). In the new image, before anything else of LKD's but lkd_init:
+ * lkd_reexec_pending says whether this start is one; lkd_reexec_import creates the main task with the old identity,
+ * descriptors, signal state, cwd and ptrace link (it calls lkd_set_current) and fills *info with the image to load;
+ * once the image is loaded and the registers set, the engine calls lkd_exec_finish_reexec on the guest thread
+ * (PTRACE_EVENT_EXEC). */
+typedef struct lkd_reexec_info {
+    char *guest_path;     /* the image to load */
+    char *original_path;  /* AT_EXECFN */
+    char **argv, **envp;  /* NULL-terminated */
+    char *cwd;
+    int32_t old_tid;
+} lkd_reexec_info;
+int lkd_reexec_export(lkd_task *t, const lkd_exec_image *img);
+int lkd_reexec_pending(void);
+lkd_task *lkd_reexec_import(lkd_reexec_info *info);
+void lkd_reexec_info_free(lkd_reexec_info *info);
+void lkd_exec_finish_reexec(lkd_task *t, int32_t old_tid);
+
 /* Called after ops->exec_image() returned 0: the new image is in place. OWNER. Reports the
  * PTRACE_EVENT_EXEC stop (or the SIGTRAP after exec for a plain PTRACE_TRACEME tracee). */
 void lkd_exec_finish(lkd_task *t);

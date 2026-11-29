@@ -22,6 +22,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <mach/mach.h>
+#include <mach-o/dyld.h>
+#include <climits>
+#include <string>
+#include <vector>
 #include <mach/mach_vm.h>
 #include <os/os_sync_wait_on_address.h>
 #include <pthread.h>
@@ -29,6 +33,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
+
+// main.cpp: the host options a host re-exec passes on.
+extern std::vector<std::string> FexdarwinHostOptions;
 
 namespace X = FEXCore::X86State;
 using FEXCore::Core::CPUState;
@@ -574,8 +581,39 @@ int FrameRestore(lkd_task* t, uint64_t* SavedMask, struct lx_stack_t* SavedStack
 
 // execve after the point of no return: LKD has already torn down the address space and the other threads. Load the new
 // image in this host process and give the thread the register state of a fresh Linux process.
+// Host re-exec (lkd/src/task/reexec.c): every guest program gets a fresh host process, as Linux gives it a fresh image.
+// A process that is a host fork of the engine and never exec'd is refused by XPC (Metal's shader compiler) and by the
+// Objective-C runtime's fork check. FEXDARWIN_REEXEC=0 loads the image in place instead.
+static bool ReexecEnabled() {
+  const char* V = getenv("FEXDARWIN_REEXEC");
+  return !V || strcmp(V, "0") != 0;
+}
+
+static void ReexecHost(lkd_task* t, const struct lkd_exec_image* Img) {
+  char Exe[PATH_MAX];
+  uint32_t Size = sizeof Exe;
+  if (_NSGetExecutablePath(Exe, &Size) != 0) return;
+  int Fd = lkd_reexec_export(t, Img);
+  if (Fd < 0) {
+    fprintf(stderr, "[fexdarwin] execve %s: no handoff for a host re-exec (%d), loading in place\n", Img->guest_path, Fd);
+    return;
+  }
+  std::vector<char*> Argv;
+  Argv.push_back(Exe);
+  for (auto& O : ::FexdarwinHostOptions) Argv.push_back(const_cast<char*>(O.c_str()));
+  Argv.push_back(const_cast<char*>("--lkd-reexec"));
+  Argv.push_back(nullptr);
+  fflush(nullptr);
+  execv(Exe, Argv.data());
+  // Still here: the image is loaded in place after all.
+  fprintf(stderr, "[fexdarwin] execve %s: host re-exec failed (%s), loading in place\n", Img->guest_path, strerror(errno));
+  unsetenv("LKD_REEXEC_FD");
+  close(Fd);
+}
+
 int ExecImage(lkd_task* t, const struct lkd_exec_image* Img) {
   HitchLog::LogProfileNow("exec");
+  if (ReexecEnabled()) ReexecHost(t, Img);
   auto* T = GT(t);
   auto* Th = T->State;
   // Nothing translated from the old image may run again.

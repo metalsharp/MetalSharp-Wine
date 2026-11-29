@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <lkd/lkd.h>
 #include "DarwinSignalDelegator.h"
 #include "DarwinSyscallHandler.h"
 #include "HitchLog.h"
@@ -113,6 +114,11 @@ void RunGuestThread(GuestThread* T) {
   St.gregs[X::REG_RSP] = T->StartRsp;
   St.gregs[X::REG_RAX] = T->StartRax;
   if (T->StartFsBase) St.fs_cached = T->StartFsBase;
+  // A host re-exec's new image: PTRACE_EVENT_EXEC (or the legacy SIGTRAP), with the new image's registers in place.
+  if (T->PendingExecFinish && T->Task) {
+    T->PendingExecFinish = false;
+    lkd_exec_finish_reexec(T->Task, T->ExecFinishOldTid);
+  }
   G->CTX->ExecuteThread(T->State);
   // ExecuteThread returns when the thread is told to stop. The process-wide exit paths never get here.
 }

@@ -200,6 +200,34 @@ struct lkd_fsctx {
 /* One lock for every fsctx (rank LKD_RANK_VFS): operations are a few string copies. */
 static pthread_mutex_t g_fsctx_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* A host re-exec (task/reexec.c) carries cwd, root and umask to the new image. */
+int lkd_fsctx_snapshot(lkd_task *t, char **cwd, char **root, uint32_t *umask)
+{
+    lkd_fsctx *c = t->fsctx;
+    if (!c) return -LX_EINVAL;
+    pthread_mutex_lock(&g_fsctx_lock);
+    *cwd = c->cwd ? strdup(c->cwd) : NULL;
+    *root = c->root ? strdup(c->root) : NULL;
+    *umask = c->umask;
+    pthread_mutex_unlock(&g_fsctx_lock);
+    return 0;
+}
+
+int lkd_fsctx_restore(lkd_task *t, const char *cwd, const char *root, uint32_t umask)
+{
+    lkd_fsctx *c = t->fsctx;
+    char *nc = strdup(cwd), *nr = strdup(root);
+    if (!c || !nc || !nr) { free(nc); free(nr); return -LX_ENOMEM; }
+    pthread_mutex_lock(&g_fsctx_lock);
+    free(c->cwd);
+    free(c->root);
+    c->cwd = nc;
+    c->root = nr;
+    c->umask = umask & 0777;
+    pthread_mutex_unlock(&g_fsctx_lock);
+    return 0;
+}
+
 lkd_fsctx *lkd_fsctx_new(void)
 {
     lkd_fsctx *c = calloc(1, sizeof *c);

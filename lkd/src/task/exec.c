@@ -387,6 +387,19 @@ void lkd_task_exec_commit(lkd_task *t)
     lkd_registry_publish(t);
 }
 
+int32_t lkd_exec_old_tid(void)
+{
+    return g_exec_old_tid;
+}
+
+/* The new image of a host re-exec (reexec.c): the old tid comes from the handoff. */
+void lkd_exec_finish_reexec(lkd_task *t, int32_t old_tid)
+{
+    g_exec_old_tid = old_tid;
+    atomic_fetch_or(&t->flags, LKD_TF_EXEC);
+    lkd_exec_finish(t);
+}
+
 void lkd_exec_finish(lkd_task *t)
 {
     atomic_fetch_and(&t->flags, ~LKD_TF_EXEC);
