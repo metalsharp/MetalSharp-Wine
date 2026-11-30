@@ -206,6 +206,11 @@ export FEXDARWIN_BIND="/opt/wine=$runtime/wine:ro;/home/user=$home;/opt/game=$in
 # FEX options (LINUXHOST_FEX_CONFIG: K=V ..., such as HOSTFEATURES=disableavx), which every guest program keeps
 fex_config=()
 for kv in ${LINUXHOST_FEX_CONFIG:-}; do fex_config+=(--fex-config "$kv"); done
+# Full self-modifying code checks for the guest programs whose arguments contain LINUXHOST_SMC_FULL_MATCH, the others
+# keeping write tracking (fexdarwin's FEXDARWIN_SMC_FULL_MATCH). Default: Chromium's renderer processes (Steam's web
+# helper, other embedded browsers), whose V8 JIT code otherwise ran stale translations (Steam's UI crashed seconds
+# after it loaded). Empty turns it off.
+export FEXDARWIN_SMC_FULL_MATCH="${LINUXHOST_SMC_FULL_MATCH---type=renderer}"
 # FEX's self-modifying code tracking (LINUXHOST_FEX_SMC: mtrack, the default, or full)
 [ -n "${LINUXHOST_FEX_SMC:-}" ] && fex_config+=("--smc=$LINUXHOST_FEX_SMC")
 "$runtime/engine/fexdarwin-run" ${fex_config[@]+"${fex_config[@]}"} --cwd "$cwd" ${guest_env[@]+"${guest_env[@]}"} \
