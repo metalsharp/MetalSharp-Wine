@@ -213,6 +213,53 @@ bool ContextImpl::IsHostPCAtGuestInstructionBoundary(FEXCore::Core::InternalThre
   return false;
 }
 
+std::atomic<uint64_t> BlockEntryRejects {0};
+void (*CodeEventHook)(int Kind, uint64_t Rip, uint64_t Start, uint64_t Len) = nullptr;
+bool BlockRecordEnabled = false;
+int BlockRecordMode = 0;
+const IR::SHA256Sum BlockRecordHash = {{0xb1, 0x0c, 0x4e, 0xc0, 0x4d, 0xb1, 0x0c, 0x4e, 0xc0, 0x4d, 0xb1, 0x0c, 0x4e, 0xc0, 0x4d, 0xb1,
+                                        0x0c, 0x4e, 0xc0, 0x4d, 0xb1, 0x0c, 0x4e, 0xc0, 0x4d, 0xb1, 0x0c, 0x4e, 0xc0, 0x4d, 0xb1, 0x0c}};
+
+bool ContextImpl::IsHostPCAtGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t* RIP) {
+  uint64_t BoundaryRIP;
+  if (!IsHostPCAtGuestInstructionBoundary(Thread, HostPC, &BoundaryRIP)) {
+    return false;
+  }
+  // The guest instruction here starts a block of this compiled unit: its entry (the host code the lookup cache gives,
+  // which may run a few setup instructions before the guest instruction's own code) lies inside this unit, at or before
+  // HostPC. A guest address that is an entry of another unit only is not one here.
+  const uint64_t BlockBegin = Thread->CurrentFrame->State.InlineJITBlockHeader;
+  auto [InlineHeader, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
+  if (!InlineHeader) {
+    return false;
+  }
+  const uint64_t Entry = Thread->LookupCache->FindBlock(Thread, BoundaryRIP);
+  if (Entry == 0 || Entry < BlockBegin || Entry > HostPC || Entry >= BlockBegin + InlineTail->Size) {
+    return false;
+  }
+  // Every instruction boundary from the entry up to HostPC is this same guest instruction's: a guest address that starts
+  // one block of the unit can also be an instruction in the middle of another one laid out after it, where the register
+  // cache holds values.
+  auto RIPEntry = reinterpret_cast<const uint8_t*>(BlockBegin + InlineHeader->OffsetToBlockTail + InlineTail->OffsetToRIPEntries);
+  uint64_t EntryHostPC = BlockBegin;
+  uint64_t EntryGuestRIP = InlineTail->RIP;
+  for (uint32_t i = 0; i < InlineTail->NumberOfRIPEntries; ++i) {
+    auto Offset = FEXCore::Utils::vl64pair::Decode(RIPEntry);
+    RIPEntry += Offset.Size;
+    EntryHostPC += Offset.IntegerARMPC;
+    EntryGuestRIP += Offset.IntegerX86RIP;
+    if (EntryHostPC > HostPC) {
+      break;
+    }
+    if (EntryHostPC >= Entry && EntryGuestRIP != BoundaryRIP) {
+      BlockEntryRejects.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
+  }
+  *RIP = BoundaryRIP;
+  return true;
+}
+
 uint32_t ContextImpl::ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs,
                                                  uint64_t PSTATE) {
   const auto Frame = Thread->CurrentFrame;
@@ -642,6 +689,10 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
       // Reset any block-specific state
       Thread->OpDispatcher->StartNewBlock();
 
+      if (BlockRecordEnabled && Block.NumInstructions) {
+        Thread->OpDispatcher->Thunk(Thread->OpDispatcher->Constant(Block.Entry), BlockRecordHash);
+      }
+
       const uint64_t InstsInBlock = Block.NumInstructions;
       if (InstsInBlock == 0) {
         // Special case for an empty instruction block.
@@ -1017,6 +1068,15 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
       Executable = SyscallHandler->QueryGuestExecutableRange(Thread, Dead->CodePages[i]).Size != 0 &&
                    SyscallHandler->CanReadGuestCode(Dead->CodePages[i], FEXCore::Utils::FEX_PAGE_SIZE);
     }
+    // Write tracking first, then the bytes: a store between the check and the watch faulted nowhere and asked for no
+    // invalidation, and the revived translation kept running the old code for good (V8 rewrites its code on one
+    // thread while another enters it: Steam's web helper ran stale regexp code). Watched first, such a store faults,
+    // and its invalidation waits for this compilation (CodeInvalidationMutex) and then drops the revived unit.
+    if (Executable && Config.SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK) {
+      for (auto CodePage : Dead->CodePages) {
+        SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+      }
+    }
     if (Executable && HashGuestRanges(Thread, SyscallHandler, Dead->Ranges) == Dead->Hash) {
       for (auto CodePage : Dead->CodePages) {
         fextl::set<uint64_t> Entries;
@@ -1037,6 +1097,9 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
         }
       }
       Thread->LookupCache->AddBlockMappings(Thread, Entries, Dead->CodePages);
+      if (CodeEventHook) {
+        CodeEventHook(2, GuestRIP, Dead->CodePages.empty() ? 0 : Dead->CodePages.front(), Dead->CodePages.size() * FEXCore::Utils::FEX_PAGE_SIZE);
+      }
       if (HostCode) {
         return HostCode;
       }
@@ -1191,6 +1254,9 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
     }
   }
 
+  if (CodeEventHook) {
+    CodeEventHook(1, GuestRIP, StartAddr, Length);
+  }
   // Insert to lookup cache
   {
     fextl::vector<std::pair<uint64_t, void*>> Entries;

@@ -7,6 +7,7 @@
 #include <FEXCore/Core/CodeCache.h>
 #include <FEXCore/Core/CPUID.h>
 #include <FEXCore/IR/IR.h>
+#include <atomic>
 #include <FEXCore/Utils/CompilerDefs.h>
 #include <FEXCore/Utils/IntervalList.h>
 #include <FEXCore/fextl/memory.h>
@@ -45,6 +46,17 @@ using CodeRangeInvalidationFn = std::function<void(uint64_t start, uint64_t Leng
 using CustomIREntrypointHandler = std::function<void(uintptr_t Entrypoint, IR::IREmitter*)>;
 
 using ExitHandler = std::function<void(Core::InternalThreadState* Thread)>;
+
+// Darwin port, a diagnostic: when set before blocks are compiled, every guest block starts with a thunk call to the
+// function the thunk handler gives for BlockRecordHash, with the block's guest address as its argument. The guest state
+// is then in the context (FEX spills the static registers around a thunk; NZCV stays in the host flags).
+FEX_DEFAULT_VISIBILITY extern bool BlockRecordEnabled;
+// Darwin port, a diagnostic: told of each compiled unit (Kind 1: entry, decoded range) and each revived one (Kind 2).
+FEX_DEFAULT_VISIBILITY extern void (*CodeEventHook)(int Kind, uint64_t Rip, uint64_t Start, uint64_t Len);
+// IsHostPCAtGuestBlockEntry: host PCs it refused although the old check (entry in this unit at or before HostPC) took them.
+FEX_DEFAULT_VISIBILITY extern std::atomic<uint64_t> BlockEntryRejects;
+FEX_DEFAULT_VISIBILITY extern int BlockRecordMode;
+FEX_DEFAULT_VISIBILITY extern const IR::SHA256Sum BlockRecordHash;
 
 class Context {
 public:
@@ -90,6 +102,11 @@ public:
   // register-cache flush), i.e. the guest state held in the host registers and the context is that of an x86 instruction
   // boundary and *RIP is the address of that instruction. Only then may an asynchronous signal interrupt translated code.
   FEX_DEFAULT_VISIBILITY virtual bool IsHostPCAtGuestInstructionBoundary(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t* RIP) = 0;
+  // Darwin port: whether HostPC is the entry of a translated block (the host code the lookup cache gives for the guest
+  // instruction there). Only there is all of the guest state in the static registers and the context: inside a block
+  // the register cache may hold values not written back yet (the upper halves of AVX registers without SVE256), so a
+  // thread restarted from the context at a mid-block instruction boundary loses them.
+  FEX_DEFAULT_VISIBILITY virtual bool IsHostPCAtGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t* RIP) = 0;
   /**
    * @brief Reconstructs a compacted EFLAGS from FEX's internal EFLAG representation.
    *

@@ -2213,7 +2213,17 @@ private:
 
     RegCache.Value[Index] = Value;
     RegCache.Cached |= Bit;
-    RegCache.Written |= Bit;
+    if (Index >= AVXHigh0Index && Index <= AVXHigh15Index) {
+      // Darwin port: the upper halves of AVX registers (no SVE256) are written through to the context at once, not at the
+      // block's end. They are the guest state that lives only in the context, and fexdarwin restarts a thread from the
+      // context at instruction boundaries inside blocks (a guarded host page stepped, a guest fault resumed): an upper
+      // half still in the register cache went back to its older value there (Steam's web helper: Skia and V8 values).
+      // Later reads in the block still use the cached value.
+      StoreContextHelper(CacheIndexToOpSize(Index), CacheIndexClass(Index), Value, CacheIndexToContextOffset(Index));
+      RegCache.Written &= ~Bit;
+    } else {
+      RegCache.Written |= Bit;
+    }
     RegCache.PrevDef[Index] = RegCache.LastDef[Index];
     RegCache.PrevDefIndex[Index] = RegCache.LastDefIndex[Index];
     RegCache.LastDef[Index] = Value;
