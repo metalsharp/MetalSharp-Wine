@@ -15,8 +15,10 @@
 # the prefix at /home/user/prefix and its home folder at /home/user: the prefix's parent folder for a prefix named
 # "prefix" (as the lane made them), else a folder beside it (<prefix>.linuxhost-home).
 # Environment:
-#   GRAPHICS_BACKEND   neptune (default: Direct3D 11 and 12 on Mullion), dxvk (D3D8 to 11 on Venus), vkd3d (dxvk's,
-#                      and D3D12 through VKD3D-Proton)
+#   GRAPHICS_BACKEND   the lane, when the game's .metalsharp/launch.env doesn't name one (LINUXHOST_GRAPHICS_BACKEND
+#                      overrides both): neptune or dxmt (Direct3D 11 and 12 on Mullion, the default), dxvk (D3D8 to
+#                      11 on Venus), vkd3d (dxvk's, and D3D12 through VKD3D-Proton), wine (Wine's wined3d on
+#                      WineMetalGL, MetalSharp's OpenGL lane)
 #   WINEDEBUG (default -all,err+all), WINEDLLOVERRIDES (merged with the engine's own; a DLL named here wins), LC_ALL,
 #   and DXVK_*, VKD3D_*, MESA_*, VN_DEBUG are passed to the guest
 #   METALSHARP_APP_NAME (the name in the menu bar and the Dock), METALSHARP_INSTALL_DIR (the game's install folder,
@@ -84,6 +86,7 @@ prefix_machine() {
 # keeps its own
 if [ "${LINUXHOST_TWIN_PREFIX:-0}" = 1 ] && [ ! -f "$prefix/.linuxhost" ] &&
     ! { [ -f "$prefix/system.reg" ] && [ "$(prefix_machine "$prefix")" = 8664 ]; }; then
+    twin_of="$prefix"
     prefix="$prefix-linuxhost"
 fi
 if [ -f "$prefix/system.reg" ] && [ ! -f "$prefix/.linuxhost" ]; then
@@ -101,12 +104,97 @@ for shared in mono gecko fonts; do
         [ -z "$(ls -A "$ENGINE/wine/share/wine/$shared")" ] && binds="$binds;/opt/wine/share/wine/$shared=$CONTENTS/share/wine/$shared:ro"
 done
 
-# The graphics lane: DLLs the front end puts in the prefix, by architecture
-backend="${GRAPHICS_BACKEND:-neptune}"
-case "$backend" in neptune|dxvk|vkd3d) ;; *) fail "GRAPHICS_BACKEND=$backend: -linuxhost has neptune, dxvk and vkd3d" ;; esac
+# The game: the first argument that names a Windows program on the Mac, the program itself or a later argument
+# (MetalSharp's window-mode wrapper runs "explorer /desktop=... <game>.exe"). Its install folder is the guest's
+# /opt/game: METALSHARP_INSTALL_DIR when it holds the program (a launcher knows it), else the folder with Epic's
+# .egstore, else the one above Binaries/ (Unreal games read their content from ..\..\<Game>), else its own folder.
+game_index=-1 n=0
+for a in "$@"; do
+    case "$a" in
+    *.exe|*.EXE|*.Exe|*.msi|*.MSI|*.bat|*.BAT|*.cmd|*.lnk) [ -f "$a" ] && { game_index=$n; break; } ;;
+    esac
+    n=$((n + 1))
+done
+game_dir= install= guest_file=
+if [ "$game_index" -ge 0 ]; then
+    all=("$@")
+    file="${all[$game_index]}"
+    case "$file" in /*) ;; *) file="$(pwd)/$file" ;; esac
+    game_dir="$(cd "$(dirname "$file")" && pwd)"
+    install="$game_dir"
+    if [ -n "${METALSHARP_INSTALL_DIR:-}" ] && [ -d "$METALSHARP_INSTALL_DIR" ]; then
+        top="$(cd "$METALSHARP_INSTALL_DIR" && pwd)"
+        case "$game_dir/" in "$top"/*) install="$top" ;; esac
+    fi
+    if [ "$install" = "$game_dir" ]; then
+        probe="$game_dir"
+        while [ "$probe" != / ]; do
+            [ -d "$probe/.egstore" ] && { install="$probe"; break; }
+            probe="$(dirname "$probe")"
+        done
+    fi
+    if [ "$install" = "$game_dir" ]; then
+        case "$game_dir" in */Binaries/*) install="${game_dir%%/Binaries/*}" ;; esac
+    fi
+    file="$game_dir/$(basename "$file")"
+    guest_file="/opt/game${file#"$install"}"
+elif [ $# -ge 1 ] && { [[ "$1" == */* ]] || [[ "$1" == *\\* ]]; } && [[ "$1" != [A-Za-z]:* ]]; then
+    fail "no program at $1"
+fi
+
+# The game's MetalSharp settings: .metalsharp/launch.env beside it (or at its install folder's top), which MetalSharp
+# rewrites at each launch and the arm64 side's Wine applies, then the user's launch.local.env. The lane, its DLL
+# overrides, the Metal HUD and the DXVK_/VKD3D_ settings come from them; settings naming Mac paths don't reach the guest.
+env_lane= env_overrides= env_guest=()
+read_launch_env() {
+    local line name value
+    [ -f "$1" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in ''|'#'*|-*) continue ;; esac
+        name="${line%%=*}"; value="${line#*=}"
+        [ "$name" = "$line" ] && continue
+        case "$name" in
+        GRAPHICS_BACKEND) env_lane="$value" ;;
+        METALSHARP_PIPELINE) [ -n "$env_lane" ] || env_lane="$value" ;;
+        WINEDLLOVERRIDES) env_overrides="$value" ;;
+        MTL_HUD_ENABLED) export MTL_HUD_ENABLED="$value" ;;
+        DXVK_*|VKD3D_*|MESA_*) case "$value" in /*) ;; *) env_guest+=("$name=$value") ;; esac ;;
+        esac
+    done < "$1"
+}
+if [ -n "$game_dir" ]; then
+    for d in "$game_dir" "$install"; do
+        if [ -f "$d/.metalsharp/launch.env" ] || [ -f "$d/.metalsharp/launch.local.env" ]; then
+            read_launch_env "$d/.metalsharp/launch.env"
+            read_launch_env "$d/.metalsharp/launch.local.env"
+            break
+        fi
+    done
+fi
+
+# The graphics lane: LINUXHOST_GRAPHICS_BACKEND, else the game's launch.env, else GRAPHICS_BACKEND. MetalSharp's lanes
+# map to the engine's: Mullion (dxmt and the m9-m11 lanes) is Mullion through Neptune, with DXVK for Direct3D 9 and
+# older and for 32-bit programs; vkd3d is VKD3D-Proton with DXVK; dxvk is DXVK; the OpenGL lane (wine) is Wine's own
+# wined3d on WineMetalGL.
+lane="${LINUXHOST_GRAPHICS_BACKEND:-${env_lane:-${GRAPHICS_BACKEND:-neptune}}}"
+case "$lane" in
+dxvk) backend=dxvk ;;
+vkd3d) backend=vkd3d ;;
+wine|wine_bare|opengl|m32) backend=wine ;;
+*) backend=neptune ;;
+esac
 lane64=() lane32=()
 case "$backend" in
-neptune) lane64=(windows/d3d11.dll windows/dxgi.dll windows/d3d12.dll) ;;
+neptune)
+    # Neptune is Direct3D 10 to 12 for 64-bit programs; Direct3D 9 and older, and 32-bit programs, are DXVK's
+    lane64=(windows/d3d11.dll windows/dxgi.dll windows/d3d12.dll)
+    for d in ddraw d3d8 d3d9; do
+        [ -f "$ENGINE/windows/dxvk/x86_64-windows/$d.dll" ] && lane64+=("windows/dxvk/x86_64-windows/$d.dll")
+    done
+    for d in ddraw d3d8 d3d9 d3d10core d3d11 dxgi; do
+        [ -f "$ENGINE/windows/dxvk/i386-windows/$d.dll" ] && lane32+=("windows/dxvk/i386-windows/$d.dll")
+    done
+    ;;
 dxvk|vkd3d)
     for d in ddraw d3d8 d3d9 d3d10core d3d11 dxgi; do
         [ -f "$ENGINE/windows/dxvk/x86_64-windows/$d.dll" ] && lane64+=("windows/dxvk/x86_64-windows/$d.dll")
@@ -120,8 +208,9 @@ for f in ${lane64[@]+"${lane64[@]}"} ${lane32[@]+"${lane32[@]}"}; do
     d="$(basename "$f" .dll)"; case ",$lane_dlls," in *",$d,"*) ;; *) lane_dlls="${lane_dlls:+$lane_dlls,}$d" ;; esac
 done
 
-# The engine's DLL overrides, without those the caller names
+# The engine's DLL overrides, without those the caller or the game's launch.env names
 user_overrides="${WINEDLLOVERRIDES:-}"
+[ -n "$env_overrides" ] && user_overrides="${user_overrides:+$user_overrides;}$env_overrides"
 named=","
 IFS=';' read -r -a entries <<< "$user_overrides"
 for e in ${entries[@]+"${entries[@]}"}; do
@@ -136,7 +225,7 @@ add_override() {  # NAMES VALUE: the names the caller didn't name
     [ -n "$kept" ] && engine_overrides="${engine_overrides:+$engine_overrides;}$kept=$2"
 }
 add_override winemenubuilder.exe d
-add_override "$lane_dlls,opengl32" n
+add_override "$lane_dlls,opengl32" n,b
 overrides="$engine_overrides${user_overrides:+;$user_overrides}"
 
 guest_env=(HOME=/home/user USER=user LOGNAME=user PATH=/opt/wine/bin:/usr/bin:/bin LANG=en_US.UTF-8
@@ -144,7 +233,10 @@ guest_env=(HOME=/home/user USER=user LOGNAME=user PATH=/opt/wine/bin:/usr/bin:/b
     VTEST_SOCKET_NAME=/run/obelisk/vtest.sock NPT_DEBUG=force_vtest
     VK_DRIVER_FILES=/opt/wine/lib/vulkan/virtio_icd.x86_64.json "VN_DEBUG=${VN_DEBUG:-vtest}")
 # Graphics settings and diagnostics, passed to the guest when set
-for v in $(compgen -v | grep -E '^(DXVK|VKD3D|MESA)_'); do guest_env+=("$v=${!v}"); done
+for v in $(compgen -v | grep -E '^(DXVK|VKD3D|MESA)_'); do
+    case "${!v}" in /*) ;; *) guest_env+=("$v=${!v}") ;; esac
+done
+guest_env+=(${env_guest[@]+"${env_guest[@]}"})
 # Wine takes its Windows locale from the guest's LC_ALL alone: the Mac's, unless the caller chose one
 locale="${LC_ALL:-}"
 if [ -z "$locale" ]; then
@@ -179,18 +271,36 @@ if [ ! -f "$prefix/system.reg" ]; then
     [ -f "$prefix/system.reg" ] || fail "the prefix wasn't created: $LOGS/$stamp-boot.log"
     touch "$prefix/.linuxhost"
 fi
+# A twin has the programs installed in the prefix it stands for (Steam, the launchers, games installed into the
+# prefix), copied as APFS clones: the entries of Program Files, Program Files (x86) and ProgramData that Wine didn't
+# make. Saves and settings in the user's folders stay the arm64 side's.
+if [ -n "${twin_of:-}" ] && [ -d "$twin_of/drive_c" ]; then
+    for top in "Program Files" "Program Files (x86)" ProgramData; do
+        [ -d "$twin_of/drive_c/$top" ] || continue
+        mkdir -p "$prefix/drive_c/$top"
+        for entry in "$twin_of/drive_c/$top"/*; do
+            [ -e "$entry" ] || continue
+            [ -e "$prefix/drive_c/$top/$(basename "$entry")" ] && continue
+            cp -cR "$entry" "$prefix/drive_c/$top/" 2>/dev/null || cp -R "$entry" "$prefix/drive_c/$top/"
+        done
+    done
+fi
 
 # The lane's DLLs replace Wine's in the prefix before each launch; the other lanes' names get Wine's own back.
 # nptunix.dll, which hands Neptune's frames to the render server, needs its copy there too (Wine fills system32 once).
 system32="$prefix/drive_c/windows/system32"
 syswow64="$prefix/drive_c/windows/syswow64"
 place() { cmp -s "$1" "$2" || cp -f "$1" "$2"; }
+in_lane() {  # NAME FILE...: whether one of the lane's files is NAME.dll
+    local name=$1 f; shift
+    for f in "$@"; do [ "$(basename "$f")" = "$name.dll" ] && return 0; done
+    return 1
+}
 for d in ddraw d3d8 d3d9 d3d10core d3d11 dxgi d3d12 d3d12core; do
-    case ",$lane_dlls," in *",$d,"*) continue ;; esac
-    [ -f "$ENGINE/wine/lib/wine/x86_64-windows/$d.dll" ] && [ -f "$system32/$d.dll" ] &&
-        place "$ENGINE/wine/lib/wine/x86_64-windows/$d.dll" "$system32/$d.dll"
-    [ -d "$syswow64" ] && [ -f "$ENGINE/wine/lib/wine/i386-windows/$d.dll" ] && [ -f "$syswow64/$d.dll" ] &&
-        place "$ENGINE/wine/lib/wine/i386-windows/$d.dll" "$syswow64/$d.dll"
+    in_lane "$d" ${lane64[@]+"${lane64[@]}"} || { [ -f "$ENGINE/wine/lib/wine/x86_64-windows/$d.dll" ] && [ -f "$system32/$d.dll" ] &&
+        place "$ENGINE/wine/lib/wine/x86_64-windows/$d.dll" "$system32/$d.dll"; }
+    in_lane "$d" ${lane32[@]+"${lane32[@]}"} || { [ -d "$syswow64" ] && [ -f "$ENGINE/wine/lib/wine/i386-windows/$d.dll" ] &&
+        [ -f "$syswow64/$d.dll" ] && place "$ENGINE/wine/lib/wine/i386-windows/$d.dll" "$syswow64/$d.dll"; }
 done
 for f in ${lane64[@]+"${lane64[@]}"}; do place "$ENGINE/$f" "$system32/$(basename "$f")"; done
 [ -d "$syswow64" ] && for f in ${lane32[@]+"${lane32[@]}"}; do place "$ENGINE/$f" "$syswow64/$(basename "$f")"; done
@@ -209,49 +319,41 @@ fi
 # wineserver holds the registry. Neptune's and DXVK's names are native for every lane: each lane's copy, or Wine's own
 # (a builtin in system32 loads as builtin).
 reg="$prefix/user.reg"
-if ! awk '/^\[/{in_section=($0 ~ /^\[Software\\\\Wine\\\\DllOverrides\]/)} in_section && /^"opengl32"="native"/{found=1} END{exit !found}' "$reg"; then
+if ! awk '/^\[/{in_section=($0 ~ /^\[Software\\\\Wine\\\\DllOverrides\]/)} in_section && /^"opengl32"="native/{found=1} END{exit !found}' "$reg"; then
     awk 'BEGIN{done=0}
          {print}
-         /^\[Software\\\\Wine\\\\DllOverrides\]/ && !done {getline; print; print "\"d3d11\"=\"native\""; print "\"d3d12\"=\"native\""; print "\"dxgi\"=\"native\""; print "\"opengl32\"=\"native\""; done=1}
-         END{if (!done) {print ""; print "[Software\\\\Wine\\\\DllOverrides] 0"; print "\"d3d11\"=\"native\""; print "\"d3d12\"=\"native\""; print "\"dxgi\"=\"native\""; print "\"opengl32\"=\"native\""}}' \
+         /^\[Software\\\\Wine\\\\DllOverrides\]/ && !done {getline; print; print "\"d3d11\"=\"native,builtin\""; print "\"d3d12\"=\"native,builtin\""; print "\"dxgi\"=\"native,builtin\""; print "\"opengl32\"=\"native,builtin\""; done=1}
+         END{if (!done) {print ""; print "[Software\\\\Wine\\\\DllOverrides] 0"; print "\"d3d11\"=\"native,builtin\""; print "\"d3d12\"=\"native,builtin\""; print "\"dxgi\"=\"native,builtin\""; print "\"opengl32\"=\"native,builtin\""}}' \
         "$reg" > "$reg.metalsharp" && mv "$reg.metalsharp" "$reg"
 fi
+# native,builtin: the lane's DLL when it has one, else Wine's own back in system32 (the OpenGL lane's wined3d). Prefixes
+# made before this had them native only, which refused Wine's own
+sed -i '' -E 's/^"(d3d11|d3d12|dxgi|opengl32)"="native"$/"\1"="native,builtin"/' "$reg"
 
-# The program: a Wine command, or a Mac path inside its install folder, which the guest sees at /opt/game
-program="$1"; shift
+# The command line: the game's argument becomes its guest path. An argument that names a Mac file (Epic's ownership
+# token, -epicovt=<path>) is copied into the prefix and named by its Windows path: the guest sees none of the Mac's
+# folders but its own.
+# A program inside the prefix a twin stands for (Steam, a launcher, a game installed into the prefix) runs from the
+# twin's copy, by its Windows path
+in_twin=
+if [ -n "$game_dir" ] && [ -n "${twin_of:-}" ]; then
+    case "$file" in
+    "$twin_of/drive_c/"*)
+        relative="${file#"$twin_of/drive_c/"}"
+        if [ -f "$prefix/drive_c/$relative" ]; then
+            in_twin=1
+            guest_file="C:\\$(printf '%s' "$relative" | tr '/' '\\')"
+            guest_dir="${relative%/*}"
+        fi
+        ;;
+    esac
+fi
 args=()
-if [ ! -f "$program" ] && [[ "$program" != */* ]] && [[ "$program" != *\\* ]]; then
-    # a program of Wine's own (winecfg, regedit, reg, msiexec, cmd, start...), run from the prefix
-    install="$home"; guest_program="$program"; guest_cwd=/home/user
-    args=("$@")
-else
-    case "$program" in /*) ;; *) program="$(pwd)/$program" ;; esac
-    [ -f "$program" ] || fail "no program at $program"
-    dir="$(cd "$(dirname "$program")" && pwd)"
-    # The install folder: METALSHARP_INSTALL_DIR when it holds the program (a launcher knows it), else the folder
-    # with Epic's .egstore, else the one above Binaries/ (Unreal games read their content from ..\..\<Game>), else
-    # the program's own folder
-    install="$dir"
-    if [ -n "${METALSHARP_INSTALL_DIR:-}" ] && [ -d "$METALSHARP_INSTALL_DIR" ]; then
-        top="$(cd "$METALSHARP_INSTALL_DIR" && pwd)"
-        case "$dir/" in "$top"/*) install="$top" ;; esac
-    fi
-    if [ "$install" = "$dir" ]; then
-        probe="$dir"
-        while [ "$probe" != / ]; do
-            [ -d "$probe/.egstore" ] && { install="$probe"; break; }
-            probe="$(dirname "$probe")"
-        done
-    fi
-    if [ "$install" = "$dir" ]; then
-        case "$dir" in */Binaries/*) install="${dir%%/Binaries/*}" ;; esac
-    fi
-    file="$dir/$(basename "$program")"
-    guest_program="/opt/game${file#"$install"}"
-    guest_cwd="/opt/game${dir#"$install"}"
-    # An argument that names a Mac file (Epic's ownership token, -epicovt=<path>) is copied into the prefix and named
-    # by its Windows path: the guest sees none of the Mac's folders but its own
-    for a in "$@"; do
+n=0
+for a in "$@"; do
+    if [ "$n" = "$game_index" ]; then
+        a="$guest_file"
+    else
         value="${a#*=}"
         if [ "$value" != "$a" ] && [ "${value#/}" != "$value" ] && [ -f "$value" ]; then
             mkdir -p "$prefix/drive_c/metalsharp"
@@ -259,9 +361,23 @@ else
             chmod 600 "$prefix/drive_c/metalsharp/$(basename "$value")"
             a="${a%%=*}=C:\\metalsharp\\$(basename "$value")"
         fi
-        args+=("$a")
-    done
+    fi
+    args+=("$a")
+    n=$((n + 1))
+done
+program="$1"
+if [ -n "$in_twin" ]; then
+    install="$home"; guest_cwd="/home/user/prefix/drive_c/$guest_dir"
+    program="$file"
+elif [ -n "$game_dir" ]; then
+    guest_cwd="/opt/game${game_dir#"$install"}"
+    program="$file"
+else
+    # a program of Wine's own (winecfg, regedit, reg, msiexec, cmd, start...), run from the prefix
+    install="$home"; guest_cwd=/home/user
 fi
+guest_program="${args[0]}"
+args=("${args[@]:1}")
 
 launch=()
 IFS=';' read -r -a bind_list <<< "$binds"
