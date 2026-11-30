@@ -323,19 +323,30 @@ DEF_OP(ExitFunction) {
       return;
     }
 
-    // L1 Cache: probe inline and fall straight through on hit.
+    // 2-way set-associative L1 Cache: probe inline and fall straight through on hit.
     // DispatcherLoopTop miss fallback lives out-of-line in PendingL1ColdStubs.
+    ARMEmitter::ForwardLabel Way0Hit;
+    ARMEmitter::ForwardLabel L1Done;
     ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
 
-    // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
+    // Calculate (tmp1 + ((ripreg & L1_SETS_MASK) << 5)) for the 32-byte set.
     // L1Mask is pre-shifted.
-    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::L1Set)));
     add(TMP1, TMP1, TMP2);
 
-    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
+    // Probe Way 0 (MRU). Note: sub+cbz used over cmp+br to preserve flags.
+    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP3, TMP1, 0);
+    sub(TMP3, TMP3, RipReg.X());
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP3, &Way0Hit);
 
-    // Note: sub+cbnz used over cmp+br to preserve flags.
-    sub(TMP1, TMP1, RipReg.X());
+    // Probe Way 1 in the same 64-byte cache line on Way 0 miss.
+    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP3, TMP1, sizeof(LookupCache::LookupCacheEntry));
+    sub(TMP3, TMP3, RipReg.X());
+    b_OrRestart(&L1Done);
+
+    (void)Bind(&Way0Hit);
+    (void)Bind(&L1Done);
+    mov(ARMEmitter::Size::i64Bit, TMP1, TMP3);
 
     const bool IsCall = Op->Hint == IR::BranchHint::Call;
     PendingL1ColdStubs.emplace_back(PendingL1ColdStub {.RipReg = RipReg, .IsCall = IsCall});

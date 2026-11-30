@@ -276,15 +276,16 @@ void Dispatcher::EmitDispatcher() {
 
       // If we've made it here then we have a real compiled block
       {
-        // update L1 cache
+        // update 2-way L1 cache (Way 0 only here; lockless path must not copy Way 0 -> Way 1
+        // to avoid resurrecting an entry concurrently cleared by cross-thread InvalidateCache).
         ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
 
-        // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
+        // Calculate (tmp1 + ((ripreg & L1_SETS_MASK) << 5)) for the 32-byte set.
         // L1Mask is pre-shifted.
-        and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg.R(), ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+        and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg.R(), ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::L1Set)));
         add(TMP1, TMP1, TMP2);
 
-        stp<ARMEmitter::IndexType::OFFSET>(TMP4, RipReg, TMP1);
+        stp<ARMEmitter::IndexType::OFFSET>(TMP4, RipReg, TMP1, 0);
 
         // Jump to the block
         br(TMP4);
