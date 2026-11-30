@@ -5582,6 +5582,19 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
             if (status == STATUS_SUCCESS)
             {
                 base = view->base;
+#ifdef __aarch64__
+                /* In an x64 process, executable memory that isn't allocated as ARM64EC code holds x64 code, which
+                 * only the emulator runs: like x86 images, it gets no host PROT_EXEC. Writes to it then need no
+                 * W^X flip of the host page between RX and RW, which the kernel does by retyping the page, and a
+                 * program that keeps code and data together in RWX memory (an anti-tamper layer) did that on
+                 * nearly every store (Phantom Blade Zero hung at startup, issue #135). */
+                if (is_arm64ec() && !(attributes & MEM_EXTENDED_PARAMETER_EC_CODE) &&
+                    !(view->protect & VPROT_MAPJIT))
+                {
+                    view->protect |= VPROT_NOEXEC_HOST;
+                    set_page_vprot_bits( base, view->size, VPROT_NOEXEC_HOST, 0 );
+                }
+#endif
                 if ((vprot & VPROT_EXEC || force_exec_prot) && !(view->protect & VPROT_MAPJIT))
                     mprotect_range( base, size, 0, 0 );
             }
@@ -5614,6 +5627,13 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
     {
         commit_arm64ec_map( view );
         set_arm64ec_range( base, size );
+        /* ARM64EC code committed into a view reserved without it runs natively */
+        if (view->protect & VPROT_NOEXEC_HOST)
+        {
+            view->protect &= ~VPROT_NOEXEC_HOST;
+            set_page_vprot_bits( view->base, view->size, 0, VPROT_NOEXEC_HOST );
+            mprotect_range( view->base, view->size, 0, 0 );
+        }
     }
 
     if (!status) VIRTUAL_DEBUG_DUMP_VIEW( view );
