@@ -261,15 +261,35 @@ wineserver)
     guest /opt/wine/bin/wineserver "$@"; exit $? ;;
 esac
 
+# wineboot without Wine Mono: its installer crashes on the engine (INSTALLFAKEDLLS64), and showed its window and a
+# crash dialog for every new or updated prefix. mscoree is off only while wineboot runs.
+boot_env=()
+for e in "${guest_env[@]}"; do
+    case "$e" in WINEDLLOVERRIDES=*) e="$e;mscoree=d" ;; esac
+    boot_env+=(--env "$e")
+done
+wineboot() {  # ARGS: wineboot ARGS in the prefix, headless, under a time limit
+    env -i HOME="$HOME" FEXDARWIN_LKD=1 FEXDARWIN_ROOT="$root" FEXDARWIN_ROOT_RO=1 \
+        FEXDARWIN_BIND="/opt/wine=$ENGINE/wine:ro;/home/user=$home;$binds" \
+        "$ENGINE/engine/run-with-timeout.sh" 600 "$ENGINE/engine/fexdarwin-run" --cwd /home/user ${boot_env[@]+"${boot_env[@]}"} \
+        /bin/sh -c '/opt/wine/bin/wine wineboot "$@"; /opt/wine/bin/wineserver -w' sh "$@" > "$LOGS/$stamp-boot.log" 2>&1
+}
 # The prefix, created through the engine the first time
 if [ ! -f "$prefix/system.reg" ]; then
     echo "$me: creating the prefix $prefix (about a minute)" >&2
-    env -i HOME="$HOME" FEXDARWIN_LKD=1 FEXDARWIN_ROOT="$root" FEXDARWIN_ROOT_RO=1 \
-        FEXDARWIN_BIND="/opt/wine=$ENGINE/wine:ro;/home/user=$home;$binds" \
-        "$ENGINE/engine/run-with-timeout.sh" 600 "$ENGINE/engine/fexdarwin-run" --cwd /home/user ${env_args[@]+"${env_args[@]}"} \
-        /bin/sh -c '/opt/wine/bin/wine wineboot --init; /opt/wine/bin/wineserver -w' > "$LOGS/$stamp-boot.log" 2>&1
+    wineboot --init
     [ -f "$prefix/system.reg" ] || fail "the prefix wasn't created: $LOGS/$stamp-boot.log"
     touch "$prefix/.linuxhost"
+fi
+# ...and brought up to this Wine here, as wineboot would on the first start after an update (when wine.inf is newer
+# than the prefix's .update-timestamp), but headless and without Mono
+inf="$ENGINE/wine/share/wine/wine.inf"
+if [ -f "$inf" ] && [ -f "$prefix/system.reg" ]; then
+    have="$(head -1 "$prefix/.update-timestamp" 2>/dev/null | tr -d '\r' | cut -d' ' -f1)"  # Wine ends it with CRLF
+    if [ "$have" != disable ] && [ "$have" != "$(stat -f %m "$inf")" ]; then
+        echo "$me: updating the prefix $prefix to this Wine" >&2
+        wineboot -u
+    fi
 fi
 # A twin has the programs installed in the prefix it stands for (Steam, the launchers, games installed into the
 # prefix), copied as APFS clones: the entries of Program Files, Program Files (x86) and ProgramData that Wine didn't
@@ -333,13 +353,14 @@ sed -i '' -E 's/^"(d3d11|d3d12|dxgi|opengl32)"="native"$/"\1"="native,builtin"/'
 # The command line: the game's argument becomes its guest path. An argument that names a Mac file (Epic's ownership
 # token, -epicovt=<path>) is copied into the prefix and named by its Windows path: the guest sees none of the Mac's
 # folders but its own.
-# A program inside the prefix a twin stands for (Steam, a launcher, a game installed into the prefix) runs from the
-# twin's copy, by its Windows path
+# A program inside the prefix (or the one a twin stands for: Steam, a launcher, a game installed into the prefix) runs
+# from the prefix (the twin's copy), by its Windows path
 in_twin=
-if [ -n "$game_dir" ] && [ -n "${twin_of:-}" ]; then
+source_prefix="${twin_of:-$prefix}"
+if [ -n "$game_dir" ]; then
     case "$file" in
-    "$twin_of/drive_c/"*)
-        relative="${file#"$twin_of/drive_c/"}"
+    "$source_prefix/drive_c/"*)
+        relative="${file#"$source_prefix/drive_c/"}"
         if [ -f "$prefix/drive_c/$relative" ]; then
             in_twin=1
             guest_file="C:\\$(printf '%s' "$relative" | tr '/' '\\')"

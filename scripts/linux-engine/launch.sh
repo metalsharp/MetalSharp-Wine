@@ -203,7 +203,12 @@ export OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
 export FEXDARWIN_BIND="/opt/wine=$runtime/wine:ro;/home/user=$home;/opt/game=$install;/run/obelisk=$sockets_root/$sockets$binds"
 # wineserver writes the registry only when it exits: wait for it inside the guest before the game ends. Started
 # with -p0, it stops Wine's own processes as soon as the game's last process ends, instead of 3 seconds later.
-"$runtime/engine/fexdarwin-run" --cwd "$cwd" ${guest_env[@]+"${guest_env[@]}"} \
+# FEX options (LINUXHOST_FEX_CONFIG: K=V ..., such as HOSTFEATURES=disableavx), which every guest program keeps
+fex_config=()
+for kv in ${LINUXHOST_FEX_CONFIG:-}; do fex_config+=(--fex-config "$kv"); done
+# FEX's self-modifying code tracking (LINUXHOST_FEX_SMC: mtrack, the default, or full)
+[ -n "${LINUXHOST_FEX_SMC:-}" ] && fex_config+=("--smc=$LINUXHOST_FEX_SMC")
+"$runtime/engine/fexdarwin-run" ${fex_config[@]+"${fex_config[@]}"} --cwd "$cwd" ${guest_env[@]+"${guest_env[@]}"} \
     /bin/sh -c '/opt/wine/bin/wineserver -p0; /opt/wine/bin/wine "$@"; status=$?; /opt/wine/bin/wineserver -w; exit $status' sh "$@" &
 game=$!
 wait "$game"
