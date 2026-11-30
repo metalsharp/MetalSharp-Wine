@@ -6,6 +6,7 @@ The [release notes](https://github.com/metalsharp/MetalSharp-Wine/releases) have
 
 arm64 build:
 
+- **`wine -linuxhost`: games whose anti-cheat supports Linux, with the anti-cheat on.** The app carries a second Wine, MetalSharp Wine built for x86-64 Linux, which the Linux engine ([voile-lkd](https://github.com/Zagrios/voile-lkd), Zagrios's engine for Obelisk) runs in native arm64 processes with no virtual machine: LKD serves its Linux system calls and FEX translates its code. Rocket League (Epic) starts with Easy Anti-Cheat enabled. `wine -linuxhost <program>`, `wine-linuxhost` or `WINE_LINUXHOST=1` choose it; nothing else changes. Its graphics: Direct3D 11 and 12 through Neptune on Mullion's native build, OpenGL 4.6 through WineMetalGL (the arm64 core, reached through FEX thunks), Vulkan 1.4 through Venus on MetalSharp's MoltenVK, and DXVK and VKD3D-Proton (`GRAPHICS_BACKEND=dxvk`, `vkd3d`); 32-bit programs run with new WoW64. It keeps prefixes of its own (`docs/USAGE.md`). Steam games and audio on it are not done yet.
 - **The earlier Easy Anti-Cheat work is removed**, in favor of the Linux engine that runs EAC games with EAC enabled (`wine -linuxhost`, coming with the hybrid build): the Linux module host (`lib/linuxhost`, `source/linuxhost`), and Proton's EasyAntiCheat runtime support in Wine (`PROTON_EAC_RUNTIME`, the EAC bridge's load order, the EAC launcher marking, and Steam setting the runtime's path). BattlEye's support (`belauncher.exe`, `PROTON_BATTLEYE_RUNTIME`) stays.
 
 Both builds:
@@ -14,7 +15,6 @@ Both builds:
 - **Mullion `f66d42ca`** (from `e2c7adc1`): **`threadrip.exe`**, a test tool that says where a hung game's threads are when no stack walk can: it stops each thread a moment, takes its context and prints the instruction as module+offset, the registers, the code around it and the return addresses on its stack, then lets it go on. It works on a game spinning in FEX's JIT (Phantom Blade Zero's save-load hang, #135), where `where.exe`'s walk and `lldb` cannot.
 - **WineMetalGL 4.2.0** (from 4.1.0): legacy CS:GO loads and plays faster (occlusion queries and depth and stencil blits on the GPU), OpenMW's rain, smoke and waterfalls draw (mipmaps of compressed textures), Another Brick in the Mall starts, City of Heroes offers all its graphics features, NEON uploads and readbacks, and per-game frame rate limits in WineMetalGL Settings.
 
-- **The Linux engine's source** (`src/lkd`): [voile-lkd](https://github.com/Zagrios/voile-lkd), Zagrios's engine for Obelisk, which runs x86-64 Linux programs in native arm64 processes with no virtual machine. LKD serves their Linux system calls and FEX translates their code. `scripts/build-lkd.sh` builds it and runs its x86-64 test programs. It is the first step towards games whose anti-cheat supports Linux; no release carries it yet.
 
 FEX build:
 

@@ -86,7 +86,15 @@ The Linux module host (patches 0143 and 0160–0161, `source/linuxhost`, `lib/li
 
 The Linux engine (`source/lkd`, `src/lkd`) is [Zagrios/voile-lkd](https://github.com/Zagrios/voile-lkd), Voile's Linux engine for [Obelisk](https://github.com/Zagrios/Obelisk), by Zagrios and its contributors, with its history up to `23911c4`. It is GPL-3.0; the parts it derives from keep their licenses, listed in its `NOTICE`: HyperLinux (Apache-2.0), FEX-Emu (MIT) and the Linux uapi headers (GPL-2.0 WITH Linux-syscall-note, as numeric ABI facts only). Our two commits on top only change its build: FEX's bundled fmt, and its FEX submodule's URL.
 
-Its FEX (`source/fex-darwin`) is [Zagrios/FEX](https://github.com/Zagrios/FEX) at `2a17283`: FEX-Emu with Zagrios's Darwin port, MIT. It is a separate tree from `source/fex`, which the ARM64EC and WoW64 builds use.
+Its FEX (`source/fex-darwin`) is [Zagrios/FEX](https://github.com/Zagrios/FEX) at `2a17283`: FEX-Emu with Zagrios's Darwin port, MIT. It is a separate tree from `source/fex`, which the ARM64EC and WoW64 builds use. Our commits on it (a 32-bit RIP store, thunk calls at the guest window's base) are not sent upstream.
+
+`wine -linuxhost` also carries, in `lib/linuxhost`:
+
+- **The Linux Wine**: `source/wine` built for x86-64 Linux. Its Linux-only drivers come from [Zagrios/voile-wine](https://github.com/Zagrios/voile-wine), by Zagrios and its contributors (LGPL 2.1 or later, as Wine): `wineobelisk.drv` (display and input through voile-lkd's window server), `wineobeliskaudio.drv`, `nptunix` (Neptune's unix side), the Obelisk gamepad bus in `winebus.sys`, and its ntdll, server and nsiproxy changes for an x86-64 Linux host on 16 KiB pages. The commits keep their authors. configure builds the drivers on Linux hosts only, and the host-page changes are guarded to Linux hosts, so the arm64 macOS build is unchanged.
+- **Neptune** (`source/neptune`): [Zagrios/neptune](https://github.com/Zagrios/neptune), GPL-3.0, its guest DLLs and render server, with its trees of [Mesa](https://mesa3d.org) (Venus, `libvulkan_virtio.so`) and [virglrenderer](https://gitlab.freedesktop.org/virgl/virglrenderer), which keep their MIT licenses, and libepoxy (MIT). Our commits: Venus on MoltenVK (no sync file descriptors), the window server's present in Mesa's headless WSI, and the Vulkan library a signed render server opens.
+- **The session launcher** (`bin/launch.sh`): from [Zagrios/Obelisk](https://github.com/Zagrios/Obelisk)'s `launch.sh`, GPL-3.0.
+- **The Debian root** (`root.tar.zst`): Voile's Debian trixie root (`linux-sources.txt`), whose packages keep their own licenses (`usr/share/doc/*/copyright` inside it).
+- Mullion's native build, WineMetalGL's Linux engine module, and MetalVulkan's DXVK and VKD3D-Proton built as x86-64 and i386 PE: the same projects as the arm64 side's, under the same licenses.
 
 ## Other upstream projects
 

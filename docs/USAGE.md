@@ -24,6 +24,21 @@ cd ~/Games/my-prefix/drive_c/Program\ Files/MyGame && WINEPREFIX=~/Games/my-pref
 
 A new prefix (`wineboot -i`) takes a minute the first time. It comes with Wine Mono (.NET), Gecko and the core fonts already set up, and x86 programs run through FEX automatically.
 
+## The Linux engine (`-linuxhost`)
+
+Some games' anti-cheat runs only on Windows or Linux, not under Wine on macOS: Easy Anti-Cheat in Rocket League is one. `-linuxhost` runs such a game on MetalSharp Wine's Linux engine instead, a Wine built for x86-64 Linux that runs in native macOS processes, with no virtual machine. The anti-cheat then takes its Linux path, as under Proton.
+
+```bash
+WINEPREFIX=~/Games/rl-linux $WINE -linuxhost ~/Games/RocketLeague/Binaries/Win64/RocketLeague.exe
+```
+
+- It is the same app: `wine -linuxhost <program>`, a Wine named `wine-linuxhost` (`Contents/MacOS/wine-linuxhost`, for launchers that take only a Wine's path, like legendary's `--wine`), or `WINE_LINUXHOST=1`. Without them nothing changes.
+- **A prefix belongs to one side.** The Linux engine makes its own prefixes, and refuses one the arm64 side made (and the arm64 side's Wine must not be used on a Linux engine prefix). Use a separate `WINEPREFIX` for `-linuxhost`.
+- The first start unpacks the Linux root into `~/.metalsharp/linuxhost` (about a minute), and a new prefix takes another minute.
+- Graphics: `GRAPHICS_BACKEND=neptune` (the default: Direct3D 11 and 12 on Mullion), `dxvk` (Direct3D 8 to 11 on Vulkan) or `vkd3d` (and Direct3D 12 through VKD3D-Proton). OpenGL is WineMetalGL, Vulkan is Venus on MoltenVK.
+- Wine's own commands work through it: `$WINE -linuxhost winecfg`, `regedit`, `reg`, `wineboot -u`, `wineserver -k`.
+- `WINEDEBUG`, `WINEDLLOVERRIDES` (merged with the engine's own; a DLL you name wins), `LC_ALL` and the `DXVK_*`, `VKD3D_*` and `MESA_*` variables reach the game. Each session's log is in `~/.metalsharp/logs/linuxhost` (`LINUXHOST_LOG`).
+
 ## Switches
 
 Set these before the `$WINE` command, like `WINEPREFIX`.

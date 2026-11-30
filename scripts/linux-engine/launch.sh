@@ -9,7 +9,7 @@
 # this script (FEXDARWIN_SUPERVISOR_PID) and ends within half a second once it is gone.
 #
 # Usage: launch.sh RUNTIME HOME INSTALL CWD [OPTION]... -- EXECUTABLE [ARGUMENT]...
-#   RUNTIME     the Linux engine runtime (engine/, graphics/, wine/, root/)
+#   RUNTIME     the Linux engine runtime (engine/, graphics/, wine/, root/; LINUXHOST_ROOT names another root)
 #   HOME        the guest's /home/user; the prefix is its prefix folder
 #   INSTALL     the game's installation, seen as /opt/game
 #   CWD         the guest working directory
@@ -159,12 +159,14 @@ render=$(render_server "$runtime/graphics/libexec/virgl_render_server" mullion) 
 helpers+=($!)
 # Neptune draws the guest's Direct3D 11 and 12 with Mullion's native build. Its embedder API keeps DXMT's dxmt_
 # names, which is how Neptune tells the backend (NPT_BACKEND=dxmt). Vulkan: --venus serves Mesa's Venus driver in the
-# guest on MetalSharp's MoltenVK (graphics/lib/libMoltenVK.dylib, found through DYLD_FALLBACK_LIBRARY_PATH);
+# guest on MetalSharp's MoltenVK (LINUXHOST_MOLTENVK, else graphics/lib/libMoltenVK.dylib), which VKR_VULKAN_LIBRARY
+# names by its path (a signed render server ignores DYLD_FALLBACK_LIBRARY_PATH);
 # --multi-clients: every Vulkan process of the session is a client at once (win32u's display code in explorer.exe
 # keeps an instance open), each context in a render worker of its own.
 mullion="$runtime/graphics/lib/libmullion-native.dylib"
 RENDER_SERVER_EXEC_PATH="$render" NPT_BACKEND=dxmt \
     NPT_D3D11_LIBRARY_PATH="$mullion" NPT_DXGI_LIBRARY_PATH="$mullion" NPT_D3D12_LIBRARY_PATH="$mullion" \
+    VKR_VULKAN_LIBRARY="${LINUXHOST_MOLTENVK:-$runtime/graphics/lib/libMoltenVK.dylib}" \
     DYLD_FALLBACK_LIBRARY_PATH="$runtime/graphics/lib" \
     "$runtime/graphics/bin/virgl_test_server" --no-virgl --venus --multi-clients --no-fork --socket-path "$sockets/vtest.sock" &
 helpers+=($!)
@@ -182,7 +184,7 @@ for _ in $(seq 1 100); do
     sleep 0.05
 done
 
-export FEXDARWIN_LKD=1 FEXDARWIN_ROOT="$runtime/root" FEXDARWIN_ROOT_RO=1 FEXDARWIN_SUPERVISOR_PID=$$
+export FEXDARWIN_LKD=1 FEXDARWIN_ROOT="${LINUXHOST_ROOT:-$runtime/root}" FEXDARWIN_ROOT_RO=1 FEXDARWIN_SUPERVISOR_PID=$$
 # OpenGL: WineMetalGL's core runs natively in each game process. fexdarwin-run loads its bridge (opengl/), which the
 # guest's winemetalgl.so calls through FEX thunks.
 [ -f "$runtime/opengl/libwinemetalgl_bridge.dylib" ] && export FEXDARWIN_THUNKS="$runtime/opengl/libwinemetalgl_bridge.dylib"

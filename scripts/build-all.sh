@@ -15,7 +15,9 @@
 #                                       signed for src/mullion's nvngx is fetched (fetch-signed-ngx.sh)
 #   SKIP="step step"                    steps to leave out (the app then lacks them). The first step, pins,
 #                                       stops a build whose src/ pins are behind their branches or whose
-#                                       submodule checkouts aren't at their pins (scripts/pins.py)
+#                                       submodule checkouts aren't at their pins (scripts/pins.py).
+#                                       SKIP=linuxhost leaves out every step of wine -linuxhost's Linux engine
+#                                       (the app is then the arm64 Wine alone)
 #   NAME=metalsharp-wine-<version>-arm64   the dist folder package.sh makes (sign-app.sh's default)
 set -e
 S=${0:A:h}
@@ -45,12 +47,21 @@ steps=(
   "kosmickrisp|zsh $S/build-kosmickrisp.sh"
   "zink|zsh $S/build-zink.sh"
   "metalvr|zsh $S/build-metalvr.sh"
+  "lkd|zsh $S/build-lkd.sh"
+  "wine-linuxhost|bash $S/build-wine-linuxhost.sh"
+  "neptune|bash $S/build-neptune.sh"
+  "venus|bash $S/build-venus.sh"
+  "mullion-native|bash $S/build-mullion-native.sh"
+  "winemetalgl-linuxhost|bash $S/build-winemetalgl-linuxhost.sh"
+  "dxvk-vkd3d-linuxhost|bash $S/build-dxvk-vkd3d-linuxhost.sh"
+  "stage-linuxhost|bash $S/stage-linuxhost.sh"
   "tests|zsh $S/build-tests.sh"
   "audit|zsh $S/audit-macho.sh $ROOT/deps/prefix $ROOT/install"
   "package|zsh $S/package.sh $NAME"
   "audit-dist|STRICT=1 zsh $S/audit-macho.sh $ROOT/dist/$NAME"
   "sign|zsh $S/sign-app.sh"
   "smoke|zsh $S/smoke-routes.sh $ROOT/dist/MetalSharp-Wine.app"
+  "smoke-linuxhost|zsh $S/smoke-linuxhost.sh $ROOT/dist/MetalSharp-Wine.app"
 )
 
 if [[ $1 == --list ]]; then
@@ -65,12 +76,17 @@ if [[ -n $1 ]]; then
   fi
 fi
 
-# What would otherwise stop a run hours in
-skipped() { [[ " $SKIP " == *" $1 "* ]] }
+# What would otherwise stop a run hours in. wine -linuxhost's steps (the Linux engine: voile-lkd, its x86-64 Linux
+# Wine from src/wine, Neptune and Venus, Mullion's native build, WineMetalGL's bridge, x86-64 DXVK and VKD3D-Proton,
+# then their stage in install/lib/linuxhost) go with SKIP=linuxhost.
+linuxhost_steps=(lkd wine-linuxhost neptune venus mullion-native winemetalgl-linuxhost dxvk-vkd3d-linuxhost stage-linuxhost
+  smoke-linuxhost)
+skipped() { [[ " $SKIP " == *" $1 "* ]] || { [[ " $SKIP " == *" linuxhost "* ]] && (( ${linuxhost_steps[(Ie)$1]} )) } }
 missing=()
 tools=(cmake ninja meson pkgconf nasm gperf zstd rsync xz)
 skipped mullion || tools+=(osslsigncode gh)
 skipped metalvr || [[ -x $HOME/.cargo/bin/cargo ]] || tools+=(cargo)   # build-metalvr.sh adds rustup's to PATH
+skipped lkd || tools+=(zig)
 for t in $tools; do command -v $t >/dev/null || missing+=($t); done
 kegs=(bison flex gettext)
 skipped kosmickrisp || kegs+=(llvm spirv-llvm-translator libclc)
@@ -83,6 +99,8 @@ xcrun -sdk macosx metal -v >/dev/null 2>&1 ||
 [[ -f $ROOT/src/wine/configure && -f $ROOT/src/FEX/CMakeLists.txt && -f $ROOT/src/mullion/meson.build &&
    -f $ROOT/src/metalvulkan/scripts/build-moltenvk.sh && -f $ROOT/src/winemetalgl/CMakeLists.txt ]] ||
   { echo "build-all: src/ is not checked out (zsh scripts/fetch-sources.sh)" >&2; exit 1; }
+skipped lkd || [[ -f $ROOT/src/lkd/build.sh && -f $ROOT/src/neptune/mesa/meson.build ]] ||
+  { echo "build-all: src/lkd and src/neptune are not checked out (zsh scripts/fetch-sources.sh; SKIP=linuxhost builds without them)" >&2; exit 1; }
 if ! skipped mullion && [[ -z $MULLION_SIGNED_NGX_DIR && -z $MULLION_NGX_SIGNING_KEY_FILE &&
                            $MULLION_NGX_UNSIGNED != 1 ]]; then
   ngx=$(zsh $S/fetch-signed-ngx.sh) ||

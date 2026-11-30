@@ -35,6 +35,9 @@ mv $APP/Contents/MacOS/wine-launcher $APP/Contents/MacOS/wine 2>/dev/null || tru
 # Wine finds the wineserver and its tools in <libdir>/../bin; point that at MacOS so the bundle
 # never falls back to the absolute build-time BINDIR.
 ln -s MacOS $APP/Contents/bin
+# wine -linuxhost (lib/linuxhost, stage-linuxhost.sh): wine-linuxhost is the same launcher under the name that asks for
+# the Linux engine, for callers that take only a Wine's path (legendary's --wine)
+[[ -x $APP/Contents/lib/linuxhost/bin/linuxhost ]] && ln -s wine $APP/Contents/MacOS/wine-linuxhost
 [[ -n $PROFILE ]] && cp $PROFILE $APP/Contents/embedded.provisionprofile
 
 # Every Windows process runs in the inner loader (ntdll execs it, with 4K pages when entitled), and
