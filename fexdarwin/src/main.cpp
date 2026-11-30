@@ -311,6 +311,17 @@ int RunWithLkd(const Args& A, const HostOptions& Opt) {
     Task = lkd_task_create_main(&Spec);
     if (!Task) { fprintf(stderr, "[fexdarwin] lkd_task_create_main failed: %s\n", strerror(errno)); return 70; }
   }
+  // FEXDARWIN_SMC_FULL_MATCH=<text>: full self-modifying code checks (--smc=full) for the guest programs whose
+  // arguments contain <text> only, the rest keeping their mode: a diagnostic for one program among many.
+  if (const char* Match = getenv("FEXDARWIN_SMC_FULL_MATCH"); Match && *Match && G->Opt.SmcMode != "full") {
+    for (auto& Arg : GuestArgv) {
+      if (Arg.find(Match) == std::string::npos) continue;
+      G->Opt.SmcMode = "full";
+      FEXCore::Config::Set(FEXCore::Config::CONFIG_SMCCHECKS, "2");
+      fprintf(stderr, "[fexdarwin] full SMC checks for %s\n", Arg.c_str());
+      break;
+    }
+  }
   // The guest window is reserved with the first address space (lkd_mm_create), so the base is known only now. FEXCore
   // must be created after this point: the dispatcher embeds the base as a constant when InitCore generates it.
   FEXCore::GuestBase = lkd_guest_base;

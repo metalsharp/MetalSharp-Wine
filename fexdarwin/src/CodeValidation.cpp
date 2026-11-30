@@ -2,6 +2,7 @@
 #include "CodeValidation.h"
 
 #include <atomic>
+#include <cstdlib>
 #include <time.h>
 
 namespace CodeValidation {
@@ -49,6 +50,14 @@ Slot* Find(uint64_t Page, bool Insert) {
 } // namespace
 
 bool NoteWriteFault(uint64_t HostPage) {
+  // FEXDARWIN_NO_CODE_VALIDATION=1: every page stays on write tracking (a diagnostic)
+  static const bool Disabled = [] {
+    const char* V = getenv("FEXDARWIN_NO_CODE_VALIDATION");
+    return V && *V && *V != '0';
+  }();
+  if (Disabled) {
+    return false;
+  }
   Slot* S = Find(HostPage, true);
   if (!S || S->On.load(std::memory_order_relaxed)) {
     return false;
