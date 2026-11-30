@@ -2,6 +2,9 @@
 // one named in FEXDARWIN_THUNKS is loaded at startup; FEXCore looks their functions up by SHA-256 when it translates a
 // thunk, and calls them with the guest's argument pointer.
 #include "ThunkHost.h"
+#include "BlockRecord.h"
+
+#include <FEXCore/Core/Context.h>
 
 #include <fexdarwin_thunks.h>
 #include <lkd/lkd.h>
@@ -57,9 +60,12 @@ fexdarwin_thunk_api Api;
 
 FEXCore::ThunkHandler* FexdarwinLoadThunkPlugins() {
   const char* List = getenv("FEXDARWIN_THUNKS");
-  if (!List || !*List) return nullptr;
+  const bool Record = FEXCore::Context::BlockRecordEnabled;
+  if ((!List || !*List) && !Record) return nullptr;
   if (Handler) return Handler;
   Handler = new DarwinThunkHandler;
+  if (Record) Handler->Functions[FEXCore::Context::BlockRecordHash] = fexdarwin_block_record_entry;
+  if (!List) List = "";
   Api.version = FEXDARWIN_THUNK_API_VERSION;
   Api.guest_base = FEXCore::GuestBase;
   Api.window_size = fexdarwin_lkd_window_size();

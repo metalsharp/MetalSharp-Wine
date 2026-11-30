@@ -11,6 +11,7 @@
 #include <FEXCore/Utils/GuestBase.h>
 #include "DarwinContext.h"
 #include "Host.h"
+#include "CodeEvents.h"
 #include "DarwinSyscallHandler.h"
 #include "GuestSignalAbi.h"
 
@@ -205,6 +206,7 @@ void DarwinSignalDelegator::SpillSRA(FEXCore::Core::InternalThreadState* Thread,
 
 void DarwinSignalDelegator::InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* CallingThread, uint64_t Start, uint64_t Len,
                                                      FEXCore::Context::CodeRangeInvalidationFn After) {
+  CodeEvents::Note(4, 0, Start, Len);
   // Before any lock: a compilation that runs now must not record its bytes for ReviveTranslations.
   FEXCore::Context::CodeInvalidations.Note(Start, Len);
   std::lock_guard<std::mutex> ThreadsLk(G->ThreadsLock);
@@ -227,12 +229,22 @@ bool DarwinSignalDelegator::RedirectFromJit(GuestThread* T, ucontext_t* Uc, uint
   if (Frame->State.DeferredSignalRefCount.Load() != 0 || Frame->InSyscallInfo != 0) {
     return false;
   }
-  // Only at the first host instruction of a guest instruction: anywhere else the translation of an x86 instruction may be
-  // half done (a register already written, flags not yet), and FEX's RIP reconstruction ("as close as FEX can get")
-  // would restart the instruction after the handler and apply it twice. The caller retries until the thread is at a
-  // boundary (the kick retry thread resends the host signal every millisecond).
+  // Only at the entry of a translated block. Anywhere else the translation of an x86 instruction may be half done (a
+  // register already written, flags not yet), and FEX's RIP reconstruction ("as close as FEX can get") would restart the
+  // instruction after the handler and apply it twice. And at an instruction boundary inside a block, FEX's register cache
+  // may still hold values it writes back only at the block's end: the upper halves of AVX registers (no SVE256 here)
+  // went back to older values when the thread restarted from the context, which crashed Steam's web helper (Chromium
+  // suspends its threads to sample them; Skia's clamped indices kept float upper halves and gathered far out of bounds).
+  // Upstream FEX also interrupts only at block entries. The caller retries until the thread is at one (the kick retry
+  // thread resends the host signal every millisecond).
   uint64_t BoundaryRip;
-  if (!G->CTX->IsHostPCAtGuestInstructionBoundary(Th, DarwinCtx::GetPc(Uc), &BoundaryRip)) {
+  if (!G->CTX->IsHostPCAtGuestBlockEntry(Th, DarwinCtx::GetPc(Uc), &BoundaryRip)) {
+    static std::atomic<uint64_t> Reported {0};
+    const uint64_t N = FEXCore::Context::BlockEntryRejects.load(std::memory_order_relaxed);
+    if (N && (N & (N - 1)) == 0 && Reported.exchange(N) != N) {
+      Say("[fexdarwin] restart: %llu redirects refused mid-block at a guest address that also starts a block, pid %d\n",
+          (unsigned long long)N, (int)getpid());
+    }
     return false;
   }
   SpillSRA(Th, Uc, 0);
@@ -278,12 +290,14 @@ bool DarwinSignalDelegator::HandleSmcWrite(GuestThread* T, int Sig, siginfo_t* I
     // us to retry the store.
     HitchLog::Scope Timed(HitchLog::Kind::SmcFault);
     HitchLog::NoteSmcPage(Fault);
+    CodeEvents::Note(5, DarwinCtx::GetPc(Uc), Fault, 1);
     PageBase = Fault & ~(FEXCore::Utils::FEX_HOST_PAGE_SIZE - 1);
     // A page whose code keeps being rewritten leaves write tracking (CodeValidation.h): translations made from now on
     // check their bytes, and this invalidation drops the ones made before the mark. LKD's own invalidation below is not
     // enough: another thread may have unwatched the page in between, and a translation that started before the mark
     // may end after it without watching the page.
     if (fexdarwin_lkd_code_watched(Fault) && CodeValidation::NoteWriteFault(PageBase)) {
+      CodeEvents::Note(7, 0, PageBase, FEXCore::Utils::FEX_HOST_PAGE_SIZE);
       InvalidateGuestCodeRange(Th, PageBase, FEXCore::Utils::FEX_HOST_PAGE_SIZE);
       if (HitchLog::Enabled() || G->Opt.TraceSignals) {
         Say("[fexdarwin] pid %d: host page %#llx keeps being rewritten while its code runs; its translations now check their bytes\n",
@@ -306,11 +320,22 @@ bool DarwinSignalDelegator::HandleSmcWrite(GuestThread* T, int Sig, siginfo_t* I
 
   auto* CTX = G->CTX.get();
   const uint64_t PC = DarwinCtx::GetPc(Uc);
-  if (CTX->IsAddressInCodeBuffer(Th, PC) && !CTX->IsCurrentBlockSingleInst(Th) && CTX->IsAddressInCurrentBlock(Th, PageBase, GuestMemory::PageSize)) {
+  // Only a store into the running block's own code restarts it. A restart rebuilds the guest state from the static
+  // registers and the context at an instruction boundary inside the block, where the register cache may still hold values
+  // it writes back at the block's end (flags, AVX upper halves): they are lost. It used to follow any store to the same
+  // 16 KiB host page as the block, which V8 does all the time (its compiled code is packed, and patched next to code that
+  // runs): Steam's web helper renderers then ran on corrupted registers. The store's cache lines (a store is at most 64
+  // bytes; it may straddle two) are what is checked.
+  const uint64_t WriteLines = Fault & ~uint64_t {63};
+  if (CTX->IsAddressInCodeBuffer(Th, PC) && !CTX->IsCurrentBlockSingleInst(Th) && CTX->IsAddressInCurrentBlock(Th, WriteLines, 128)) {
     // The write may have changed the code of the block that is running right now. Rebuild the guest state and restart at
     // the faulting instruction as a one-instruction block so the change takes effect immediately.
     if (RestartReplaysPop(Th, PC)) {
       return true;
+    }
+    if (getenv("FEXDARWIN_FAULT_DUMP")) {
+      static int N = 0;
+      if (N++ < 200) Say("[fexdarwin] restart: smc write %#llx into the running block, pid %d\n", (unsigned long long)Fault, (int)getpid());
     }
     SpillSRA(Th, Uc, Th->CurrentFrame->InSyscallInfo & 0xFFFF);
     DarwinCtx::SetPc(Uc, Config.AbsoluteLoopTopAddressFillSRA);
@@ -507,6 +532,11 @@ void ApplyGuardedStore(ucontext_t* Uc, const GuardedStoreOp& D, uint8_t* Dst) {
 } // namespace
 
 bool DarwinSignalDelegator::ResolveGuardedFault(GuestThread* T, ucontext_t* Uc, uint64_t Addr, bool Write, bool InJit) {
+  if (getenv("FEXDARWIN_FAULT_DUMP")) {
+    static int N = 0;
+    if (N++ < 100) Say("[fexdarwin] guarded: %s %#llx in jit %d pid %d\n", Write ? "store" : "load", (unsigned long long)Addr, (int)InJit,
+                       (int)getpid());
+  }
   // A load of translated code reads the guarded page's file instead of opening the page: no protection change at all.
   GuardedLoad D {};
   const bool Decoded = InJit && !Write && DecodeGuardedLoad(Uc, reinterpret_cast<uint64_t>(FEXCore::G2H(Addr)), D);
@@ -543,6 +573,7 @@ bool DarwinSignalDelegator::ResolveGuardedFault(GuestThread* T, ucontext_t* Uc, 
       const uint64_t StoreAddr = FEXCore::H2G(reinterpret_cast<void*>(St.Addr));
       constexpr uint64_t HostPageSize = FEXCore::Utils::FEX_HOST_PAGE_SIZE;
       if (fexdarwin_lkd_guard_store(StoreAddr) == 1) {
+        CodeEvents::Note(6, 0, StoreAddr, 1);
         if (uint8_t* Mem = GuardAlias::Map(1, StoreAddr & ~(HostPageSize - 1))) {
           ApplyGuardedStore(Uc, St, Mem + (StoreAddr & (HostPageSize - 1)));
           fexdarwin_lkd_guard_store(StoreAddr); // a thread that translated the page meanwhile: drop it again
@@ -621,6 +652,12 @@ bool DarwinSignalDelegator::BeginGuardStep(GuestThread* T, ucontext_t* Uc, uint6
   bool Known = false;
   for (int I = 0; I < T->GuardN; I++) Known |= T->GuardPages[I] == Page;
   if (!Known && T->GuardN < 4) T->GuardPages[T->GuardN++] = Page;
+  if (getenv("FEXDARWIN_FAULT_DUMP")) {
+    uint64_t R;
+    static int N = 0;
+    if (N++ < 200) Say("[fexdarwin] restart: guard step pid %d at block entry %d\n", (int)getpid(),
+                       (int)G->CTX->IsHostPCAtGuestBlockEntry(Th, DarwinCtx::GetPc(Uc), &R));
+  }
   SpillSRA(Th, Uc, Frame->InSyscallInfo & 0xFFFF);
   TF = 1; // trap flag set, blocked for one instruction: that instruction runs, the next one raises #DB
   DarwinCtx::SetSp(Uc, Frame->ReturningStackLocation);

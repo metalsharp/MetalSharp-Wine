@@ -47,6 +47,8 @@ add_executable(fexdarwin-run
   src/LkdGlue.cpp
   src/LkdLoader.cpp
   src/ThunkHost.cpp
+  src/BlockRecord.cpp
+  src/CodeEvents.cpp
   src/LkdShim.c)
 
 target_include_directories(fexdarwin-run PRIVATE

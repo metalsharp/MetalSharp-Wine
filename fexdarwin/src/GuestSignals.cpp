@@ -10,12 +10,17 @@
 #include "DarwinSignalDelegator.h"
 #include "GuestSignalAbi.h"
 #include "Host.h"
+#include "CodeEvents.h"
+#include "BlockRecord.h"
+#include <lkd/lkd.h>
+#include <FEXCore/Core/Context.h>
 #include "LkdGlue.h"
 
 #include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/Utils/FPState.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <unistd.h>
 
@@ -99,8 +104,92 @@ bool DarwinSignalDelegator::DeliverGuestSignal(GuestThread* T, ucontext_t* Uc, c
   auto* Th = T->State;
   auto* Frame = Th->CurrentFrame;
   auto& St = Frame->State;
+  if (!StateIsSpilled && getenv("FEXDARWIN_FAULT_DUMP")) {
+    uint64_t R;
+    static int N = 0;
+    if (N++ < 200) fprintf(stderr, "[fexdarwin] restart: guest fault signal %d pid %d at block entry %d in jit %d\n", F.Signal, (int)getpid(),
+                           (int)G->CTX->IsHostPCAtGuestBlockEntry(Th, DarwinCtx::GetPc(Uc), &R),
+                           (int)G->CTX->IsAddressInCodeBuffer(Th, DarwinCtx::GetPc(Uc)));
+  }
   if (!StateIsSpilled) {
     SpillSRA(Th, Uc, Frame->InSyscallInfo & 0xFFFF);
+  }
+  // FEXDARWIN_FAULT_DUMP=1: the whole guest state at each SIGSEGV delivered to the guest (at most 40 per process), to find
+  // the instruction that produced a bad value. A diagnostic.
+  if (F.Signal == Linux::L_SIGSEGV && FEXCore::Context::BlockRecordEnabled) {
+    FexdarwinBlockRecordDump("guest SIGSEGV");
+  }
+  if (F.Signal == Linux::L_SIGSEGV) {
+    static const bool Dump = getenv("FEXDARWIN_FAULT_DUMP") != nullptr;
+    static int Dumped = 0;
+    if (Dump && Dumped < 40) {
+      Dumped++;
+      static const char* const Names[16] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+                                            "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15"};
+      fprintf(stderr, "[fexdarwin] fault dump pid %d: rip %#llx addr %#llx trap %u err %#llx si_code %d\n", (int)getpid(),
+              (unsigned long long)St.rip, (unsigned long long)F.Addr, (unsigned)F.TrapNo, (unsigned long long)F.Err, F.SiCode);
+      for (int i = 0; i < 16; i += 4) {
+        fprintf(stderr, "[fexdarwin] fault dump   %-3s %016llx %-3s %016llx %-3s %016llx %-3s %016llx\n", Names[i],
+                (unsigned long long)St.gregs[i], Names[i + 1], (unsigned long long)St.gregs[i + 1], Names[i + 2],
+                (unsigned long long)St.gregs[i + 2], Names[i + 3], (unsigned long long)St.gregs[i + 3]);
+      }
+      // The guest stack (a return address at [rsp] at a function's entry) and the guest code before each value that
+      // looks like a code address, to disassemble the callers (llvm-mc --disassemble, x86_64). Read through LKD's
+      // fault-safe copy: a stack or code page may be unmapped.
+      {
+        uint64_t Stack[24] {};
+        if (lkd_user_read(St.gregs[4], Stack, sizeof Stack) == 0) {
+          for (int i = 0; i < 24; i += 4) {
+            fprintf(stderr, "[fexdarwin] fault dump   stack+%#04x %016llx %016llx %016llx %016llx\n", i * 8, (unsigned long long)Stack[i],
+                    (unsigned long long)Stack[i + 1], (unsigned long long)Stack[i + 2], (unsigned long long)Stack[i + 3]);
+          }
+          int Shown = 0;
+          for (int i = 0; i < 24 && Shown < 4; i++) {
+            if (Stack[i] < 0x10000 || Stack[i] >> 47) continue;
+            uint8_t Code[96];
+            if (lkd_user_read(Stack[i] - 80, Code, sizeof Code) != 0) continue;
+            Shown++;
+            fprintf(stderr, "[fexdarwin] fault dump   code before stack+%#04x (%#llx-80):", i * 8, (unsigned long long)Stack[i]);
+            for (uint8_t B : Code) fprintf(stderr, " %02x", B);
+            fprintf(stderr, "\n");
+          }
+        }
+        uint8_t Code[96];
+        if (lkd_user_read(St.rip - 64, Code, sizeof Code) == 0) {
+          fprintf(stderr, "[fexdarwin] fault dump   code at rip-64:");
+          for (uint8_t B : Code) fprintf(stderr, " %02x", B);
+          fprintf(stderr, "\n");
+        }
+      }
+      CodeEvents::DumpPage(St.rip);
+      // The host side: the faulting host instruction and its neighbours (decode with llvm-mc -triple=arm64
+      // --disassemble), the host general registers and the 32 vector registers.
+      const uint64_t HostPc = DarwinCtx::GetPc(Uc);
+      fprintf(stderr, "[fexdarwin] fault dump   host pc %#llx in-jit %d code", (unsigned long long)HostPc,
+              (int)G->CTX->IsAddressInCodeBuffer(Th, HostPc));
+      if (G->CTX->IsAddressInCodeBuffer(Th, HostPc)) {
+        const uint32_t* W = reinterpret_cast<const uint32_t*>(HostPc);
+        for (int i = -48; i <= 4; i++) fprintf(stderr, " %s0x%08x", i == 0 ? ">" : "", W[i]);
+      }
+      fprintf(stderr, "\n");
+      for (int i = 0; i < 32; i += 4) {
+        fprintf(stderr, "[fexdarwin] fault dump   x%-2d %016llx x%-2d %016llx x%-2d %016llx x%-2d %016llx\n", i,
+                (unsigned long long)DarwinCtx::GetReg(Uc, i), i + 1, (unsigned long long)(i + 1 < 31 ? DarwinCtx::GetReg(Uc, i + 1) : 0),
+                i + 2, (unsigned long long)(i + 2 < 31 ? DarwinCtx::GetReg(Uc, i + 2) : 0), i + 3,
+                (unsigned long long)(i + 3 < 31 ? DarwinCtx::GetReg(Uc, i + 3) : 0));
+      }
+      for (int i = 0; i < 32; i++) {
+        __uint128_t Q = DarwinCtx::GetFpr(Uc, i);
+        fprintf(stderr, "[fexdarwin] fault dump   q%-2d %016llx%016llx\n", i, (unsigned long long)(uint64_t)(Q >> 64),
+                (unsigned long long)(uint64_t)Q);
+      }
+      for (int i = 0; i < 16; i++) {
+        // ymm = high:low, each 128-bit half printed as two 64-bit words, most significant first
+        fprintf(stderr, "[fexdarwin] fault dump   ymm%-2d %016llx%016llx:%016llx%016llx\n", i,
+                (unsigned long long)St.avx_high[i][1], (unsigned long long)St.avx_high[i][0],
+                (unsigned long long)St.xmm.sse.data[i][1], (unsigned long long)St.xmm.sse.data[i][0]);
+      }
+    }
   }
 
   if (LkdEnabled()) {
