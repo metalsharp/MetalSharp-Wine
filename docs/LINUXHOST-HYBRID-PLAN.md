@@ -9,6 +9,21 @@
 
 Shipping it as one build means one tree, one source branch for Wine, one package, one signature, and one switch.
 
+## Status (2026-11-29)
+
+| Phase | State |
+|---|---|
+| 1 Clean slate | Done. `source/wine` PR #159 (Linux module host and Proton's EAC removed); this branch removes `src/linuxhost`. Smoke routes unchanged. BattlEye kept |
+| 2 One Wine tree | Done on `source/wine` branch `hybrid/unify` (on #159): the 48 `source/wine-linux` commits with their authors (the module-host one dropped), plus one commit that keeps the host-page changes to Linux hosts. The arm64 build's smoke routes are unchanged; the Linux build runs Rocket League with EAC on |
+| 3 Build steps | Done: `build-wine-linuxhost.sh` (from `src/wine`), `build-venus.sh`, `build-winemetalgl-linuxhost.sh`, `build-dxvk-vkd3d-linuxhost.sh`, all `build-all.sh` steps (`SKIP=linuxhost`) |
+| 4 One package | Done: `lib/linuxhost` from `stage-linuxhost.sh`, about 1 GB (the root as a 337 MB archive, unpacked on first use: risk 3's option b). The Linux Wine is a tree of its own: its x86-64 PE files can't sit in `lib/wine/x86_64-windows`, where ARM64EC Wine looks for x86-64 builtins, and its i386 files are not shared |
+| 5 The switch | Done: `-linuxhost`, `wine-linuxhost`, `WINE_LINUXHOST=1` in `tools/wine/wine.c` (the `bin/wine` launcher); the front end `bin/linuxhost` |
+| 6 Signing | Tested: the engine signed with the Developer ID and the hardened runtime runs Rocket League with EAC on and all graphics routes, with `fexdarwin-run` given only `allow-jit` and `allow-unsigned-executable-memory`. The render server opens MoltenVK by path (`source/neptune` 318b82b). Notarization not run yet |
+| 7 The app | `linux_engine` lane uses `wine-linuxhost` (MetalSharp#858), the separate runtime as fallback |
+| 8 CI, tests, docs | `smoke-linuxhost.sh` and `tests/linuxhost`: all 7 routes pass on a signed app with `lib/linuxhost`, and Rocket League starts with EAC on through its `wine-linuxhost`. Docs. CI for the engine steps not done |
+
+Before merging: WineMetalGL#108 and mullion#10 merge and their pins move (the bridge needs the core's `wmgl_surface_present_bytes`), #159 and then `hybrid/unify` merge into `source/wine` with the pin PR, then a full `build-all.sh` and a `-linuxhost` game from the packaged, signed app.
+
 **What exists** (PR #158 and its satellites; everything pushed):
 
 | Piece | Where now |
