@@ -1042,6 +1042,20 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
       }
     }
   }
+  // Darwin port: with write tracking, the host page of the entry is write-protected before its bytes are decoded, not
+  // only after the block is compiled. A page whose watch a store fault cleared stays writable until a translation from it
+  // is marked; a store landing between the decoder's read and that mark faulted nowhere and asked for no invalidation, so
+  // the translation kept the old bytes for good (V8 rewriting code on one thread while another compiles from the same
+  // page: Steam's web helper jumped through stale code). Watched first, such a store faults, and its invalidation waits
+  // for this compilation (CodeInvalidationMutex) and then drops what it made. The next host page is watched too when a
+  // block can reach it. Watching is idempotent and cheap when the page is already watched.
+  if (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK) {
+    const uint64_t HostPage = GuestRIP & ~(FEXCore::Utils::FEX_HOST_PAGE_SIZE - 1);
+    SyscallHandler->MarkGuestExecutableRange(Thread, HostPage, FEXCore::Utils::FEX_HOST_PAGE_SIZE);
+    if (GuestRIP - HostPage >= FEXCore::Utils::FEX_HOST_PAGE_SIZE - FEXCore::Utils::FEX_PAGE_SIZE) {
+      SyscallHandler->MarkGuestExecutableRange(Thread, HostPage + FEXCore::Utils::FEX_HOST_PAGE_SIZE, FEXCore::Utils::FEX_HOST_PAGE_SIZE);
+    }
+  }
   // Invalidations asked for from here on may have changed the bytes this compilation decodes.
   const uint64_t InvalidationsBefore = CodeInvalidations.Requests.load(std::memory_order_acquire);
 
