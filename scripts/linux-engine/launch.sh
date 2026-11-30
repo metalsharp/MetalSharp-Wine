@@ -103,6 +103,14 @@ mkdir -p "$app/Contents/MacOS" || exit 1
 rm -f "$app/Contents/MacOS/wsd"
 cp -c "$runtime/engine/wsd" "$app/Contents/MacOS/wsd" 2>/dev/null || cp "$runtime/engine/wsd" "$app/Contents/MacOS/wsd" || exit 1
 xml_name=$(printf '%s' "$app_name" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')
+# MetalSharp Wine's icon (LINUXHOST_ICON, an .icns), until the game sets its own: without one the Dock showed a blank
+# application icon while the game started
+icon_key=
+if [ -n "${LINUXHOST_ICON:-}" ] && [ -f "$LINUXHOST_ICON" ]; then
+    mkdir -p "$app/Contents/Resources"
+    cmp -s "$LINUXHOST_ICON" "$app/Contents/Resources/AppIcon.icns" || cp -f "$LINUXHOST_ICON" "$app/Contents/Resources/AppIcon.icns"
+    icon_key=$'\n  <key>CFBundleIconFile</key><string>AppIcon</string>'
+fi
 # macOS turns Game Mode on for a full-screen app of the games category, unless the app says it does not support it.
 game_mode_key=
 [ "$game_mode" = off ] && game_mode_key=$'\n  <key>LSSupportsGameMode</key><false/>'
@@ -116,7 +124,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleName</key><string>$xml_name</string>
   <key>CFBundleDisplayName</key><string>$xml_name</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>LSApplicationCategoryType</key><string>public.app-category.games</string>$game_mode_key
+  <key>LSApplicationCategoryType</key><string>public.app-category.games</string>$game_mode_key$icon_key
   <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>

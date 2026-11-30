@@ -22,6 +22,7 @@
 #   METALSHARP_APP_NAME (the name in the menu bar and the Dock), METALSHARP_INSTALL_DIR (the game's install folder,
 #   the guest's /opt/game), LINUXHOST_LOG (default ~/.metalsharp/logs/linuxhost; METALSHARP_LINUX_ENGINE_LOG too)
 #   LINUXHOST_CACHE    where the Debian root is unpacked (default ~/.metalsharp/linuxhost)
+#   LINUXHOST_TWIN_PREFIX=1  a prefix that isn't a Linux engine one is replaced by its twin, <prefix>-linuxhost
 set -u
 ENGINE="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 CONTENTS="$(cd "$ENGINE/../.." && pwd)"   # the app's Contents (lib/linuxhost's grandparent)
@@ -63,26 +64,36 @@ export LINUXHOST_ROOT="$root"
 moltenvk="$ENGINE/graphics/lib/libMoltenVK.dylib"
 [ -f "$moltenvk" ] || moltenvk="$CONTENTS/lib/libMoltenVK.dylib"
 export LINUXHOST_MOLTENVK="$moltenvk"
+# the game's Dock icon until it sets its own: MetalSharp Wine's
+[ -f "$CONTENTS/Resources/MetalSharp-Wine.icns" ] && export LINUXHOST_ICON="$CONTENTS/Resources/MetalSharp-Wine.icns"
 
 # The prefix and the guest's home
 prefix="${WINEPREFIX:-$CACHE/prefix}"
 case "$prefix" in /*) ;; *) prefix="$(pwd)/$prefix" ;; esac
 prefix="${prefix%/}"
-if [ "$(basename "$prefix")" = prefix ]; then home="$(dirname "$prefix")"; else home="$prefix.linuxhost-home"; fi
-mkdir -p "$prefix" "$home" && chmod 700 "$home" || fail "can't make $prefix"
+# system32's ntdll.dll tells which Wine filled a prefix: x86-64 (8664) for the Linux Wine, ARM64X (aa64) for the
+# arm64 side's
+prefix_machine() {
+    local ntdll="$1/drive_c/windows/system32/ntdll.dll" pe
+    [ -f "$ntdll" ] || return 0
+    pe=$(od -An -t u4 -j 60 -N 4 "$ntdll" | tr -d ' ')
+    od -An -t x2 -j $((pe + 4)) -N 2 "$ntdll" | tr -d ' '
+}
+# LINUXHOST_TWIN_PREFIX=1 (MetalSharp's LinuxHost, where every launch comes here): a prefix that isn't a Linux engine
+# one (the arm64 side's, or one not made yet) has a Linux engine twin beside it, <prefix>-linuxhost, so the arm64 side
+# keeps its own
+if [ "${LINUXHOST_TWIN_PREFIX:-0}" = 1 ] && [ ! -f "$prefix/.linuxhost" ] &&
+    ! { [ -f "$prefix/system.reg" ] && [ "$(prefix_machine "$prefix")" = 8664 ]; }; then
+    prefix="$prefix-linuxhost"
+fi
 if [ -f "$prefix/system.reg" ] && [ ! -f "$prefix/.linuxhost" ]; then
-    # system32's ntdll.dll tells which Wine filled it: x86-64 (0x8664) for the Linux Wine, ARM64X (0xaa64) for the
-    # arm64 side's
-    ntdll="$prefix/drive_c/windows/system32/ntdll.dll"
-    machine=
-    if [ -f "$ntdll" ]; then
-        pe=$(od -An -t u4 -j 60 -N 4 "$ntdll" | tr -d ' ')
-        machine=$(od -An -t x2 -j $((pe + 4)) -N 2 "$ntdll" | tr -d ' ')
-    fi
+    machine=$(prefix_machine "$prefix")
     [ "$machine" = 8664 ] ||
         fail "$prefix is the arm64 MetalSharp Wine's prefix (machine ${machine:-unknown}); -linuxhost needs a prefix of its own (WINEPREFIX)"
     touch "$prefix/.linuxhost"
 fi
+if [ "$(basename "$prefix")" = prefix ]; then home="$(dirname "$prefix")"; else home="$prefix.linuxhost-home"; fi
+mkdir -p "$prefix" "$home" && chmod 700 "$home" || fail "can't make $prefix"
 
 binds="/home/user/prefix=$prefix"
 for shared in mono gecko fonts; do
