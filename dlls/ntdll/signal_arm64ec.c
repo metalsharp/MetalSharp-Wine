@@ -777,6 +777,53 @@ NTSTATUS SYSCALL_API NtGetContextThread( HANDLE handle, CONTEXT *context )
     return status;
 }
 
+/* MetalSharp: programs whose x64 modules lose their volatile metadata before the emulator sees them.
+ *
+ * MSVC's volatile metadata lists the memory accesses of a module that need x86's ordering; FEX orders those and
+ * leaves every other access in the module unordered, which is faster. That is only right for code that marks all
+ * the memory its threads share as volatile. Source 2's lock-free queue (CTSQueue, in tier0.dll and inlined in
+ * rendersystemdx11.dll and the other modules) doesn't: its pop reads the head's count, the head, the head node's
+ * next pointer and the count again, and takes an unchanged count as proof that the next pointer was the head's.
+ * The count and the head are listed, the next pointer is a plain load. Left unordered, that load can come after
+ * the second read of the count, by when another thread has popped the node and put it on the free list, where its
+ * next pointer is null: Counter-Strike 2 crashed 25 to 45 s in, reading through that null (rendersystemdx11.dll,
+ * tier0.dll). Without the metadata FEX orders every access in these modules, as in a module that has none. */
+static BOOL process_strips_volatile_metadata(void)
+{
+    static const WCHAR cs2W[] = L"\\game\\bin\\win64\\cs2.exe";
+    static int strips = -1;
+
+    if (strips == -1)
+    {
+        const UNICODE_STRING *path = &NtCurrentTeb()->Peb->ProcessParameters->ImagePathName;
+        SIZE_T len = path->Length / sizeof(WCHAR), suffix = ARRAY_SIZE(cs2W) - 1;
+
+        strips = path->Buffer && len >= suffix && !wcsnicmp( path->Buffer + len - suffix, cs2W, suffix );
+    }
+    return strips;
+}
+
+static void strip_volatile_metadata( void *module )
+{
+    IMAGE_NT_HEADERS *nt = RtlImageNtHeader( module );
+    IMAGE_LOAD_CONFIG_DIRECTORY *cfg;
+    ULONG size, old_prot;
+    SIZE_T protect_size = sizeof(cfg->VolatileMetadataPointer);
+    void *protect_addr;
+
+    if (!nt || nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64) return;
+    if (!(cfg = RtlImageDirectoryEntryToData( module, TRUE, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG, &size ))) return;
+    if (size < offsetof( IMAGE_LOAD_CONFIG_DIRECTORY, VolatileMetadataPointer ) + sizeof(cfg->VolatileMetadataPointer) ||
+        cfg->Size < offsetof( IMAGE_LOAD_CONFIG_DIRECTORY, VolatileMetadataPointer ) + sizeof(cfg->VolatileMetadataPointer) ||
+        !cfg->VolatileMetadataPointer)
+        return;
+    protect_addr = &cfg->VolatileMetadataPointer;
+    if (NtProtectVirtualMemory( NtCurrentProcess(), &protect_addr, &protect_size, PAGE_READWRITE, &old_prot )) return;
+    cfg->VolatileMetadataPointer = 0;
+    NtProtectVirtualMemory( NtCurrentProcess(), &protect_addr, &protect_size, old_prot, &old_prot );
+    TRACE( "stripped the volatile metadata of %p\n", module );
+}
+
 static void notify_map_view_of_section( HANDLE handle, void *addr, SIZE_T size, ULONG alloc,
                                         ULONG protect, const LARGE_INTEGER *offset, NTSTATUS *ret_status )
 {
@@ -799,6 +846,7 @@ static void notify_map_view_of_section( HANDLE handle, void *addr, SIZE_T size, 
         return;
     }
     if (!NtCurrentTeb()->Tib.ArbitraryUserPointer) return;
+    if (process_strips_volatile_metadata()) strip_volatile_metadata( addr );
     status = pNotifyMapViewOfSection( NULL, addr, NULL, size, alloc, protect );
     if (NT_SUCCESS(status)) return;
     NtUnmapViewOfSection( GetCurrentProcess(), addr );
