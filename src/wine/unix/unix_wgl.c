@@ -221,6 +221,7 @@ static void to_placement( const struct wmgl_window_placement *from, struct wmgl_
     to->clip_width = from->clip_width;
     to->clip_height = from->clip_height;
     to->visible = from->visible;
+    to->obelisk_window = from->obelisk_window;
     to->hole_count = from->hole_count < WMGL_MAX_HOLES ? from->hole_count : WMGL_MAX_HOLES;
     for (i = 0; i < to->hole_count; i++)
     {

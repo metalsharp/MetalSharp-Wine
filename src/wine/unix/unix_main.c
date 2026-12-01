@@ -22,8 +22,15 @@ const char *wmgl_program(void)
     return program;
 }
 
+#ifdef WMGL_BRIDGE
+#include "bridge_guest.h"
+#endif
+
 void *wmgl_core_symbol( const char *name )
 {
+#ifdef WMGL_BRIDGE
+    return wmgl_bridge_core_symbol( name );
+#endif
     return core_handle ? dlsym( core_handle, name ) : NULL;
 }
 
@@ -36,6 +43,11 @@ static BOOL load_core(void)
     void *handle;
     unsigned int i;
 
+#ifdef WMGL_BRIDGE
+    /* The Linux engine: the core runs on the host, in this process, through fexdarwin's thunks. */
+    wmgl_log_start( NULL, NULL, NULL );
+    return wmgl_bridge_load_core();
+#endif
     wmgl_log_start( NULL, NULL, NULL );
     /* libwinemetalgl.dylib sits next to winemetalgl.so. */
     if (!dladdr( (void *)load_core, &info ) || !info.dli_fname) return FALSE;
