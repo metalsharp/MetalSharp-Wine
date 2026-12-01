@@ -524,6 +524,7 @@ static void hwnd_placement( HWND hwnd, HWND gone, struct wmgl_window_placement *
     placement->clip_width = clip.right - clip.left;
     placement->clip_height = clip.bottom - clip.top;
     placement->visible = IsWindowVisible( hwnd );
+    placement->obelisk_window = (UINT)(ULONG_PTR)GetPropW( top_level, L"__wine_obelisk_window" );
     /* Child windows a window with a pixel format clips out (on Windows, by
      * WS_CLIPCHILDREN, which such a window needs), but whose drawables have
      * layers of their own. */

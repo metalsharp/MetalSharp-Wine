@@ -71,6 +71,11 @@ wmgl_surface *wmgl_surface_create_pbuffer(int format, int width, int height);
 void wmgl_surface_destroy(wmgl_surface *surface);
 void wmgl_surface_flush(wmgl_surface *surface, unsigned int flags, int width, int height, int interval);
 int wmgl_surface_swap(wmgl_surface *surface);
+/* Draws the surface's back buffer, as wmgl_surface_swap draws it into the window, into memory instead: BGRA8,
+ * `stride` bytes a row, top row first, for hosts whose window server shows frames from memory (the Linux engine's
+ * wsd). `bytes` and `length` are page-aligned and `stride` a multiple of 256; returns 1 once the GPU has written the
+ * frame. Optional: cores before 4.3.0 do not export it. */
+int wmgl_surface_present_bytes(wmgl_surface *surface, void *bytes, size_t length, size_t stride, int width, int height);
 /* The size a window surface is shown at, in device pixels (0, 0: its own):
  * the back buffer is scaled up to it (MetalFX spatial) when it is larger. */
 void wmgl_surface_set_output(wmgl_surface *surface, int width, int height);

@@ -26,6 +26,7 @@ struct wmgl_placement
     int32_t visible;
     uint32_t hole_count;
     struct wmgl_hole holes[WMGL_WINDOW_MAX_HOLES];
+    uint32_t obelisk_window;  /* the Linux engine's wsd window (0 elsewhere) */
 };
 
 /* A CAMetalLayer over the window's client area (*layer), and the host that

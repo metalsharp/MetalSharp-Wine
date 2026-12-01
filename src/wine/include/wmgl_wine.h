@@ -78,6 +78,8 @@ struct wmgl_window_placement
      * GL window, say). */
     UINT hole_count;
     struct wmgl_rect holes[WMGL_MAX_HOLES];
+    /* The top-level window's wsd window on the Linux engine (its __wine_obelisk_window property; 0 elsewhere). */
+    UINT obelisk_window;
 };
 
 /* forget_window: a destroyed window's drawable goes. */

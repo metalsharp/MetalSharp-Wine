@@ -448,7 +448,7 @@ void Surface::ensurePresentPipeline() {
     presentSampler_ = [Device::get().mtl() newSamplerStateWithDescriptor:s];
 }
 
-void Surface::encodePresent(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> source, id<CAMetalDrawable> drawable) {
+void Surface::encodePresent(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> source, id<MTLTexture> target) {
     // The back buffer may be sRGB-encoded; present (and upscale) the stored
     // bytes unchanged.
     if (source.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB)
@@ -456,7 +456,7 @@ void Surface::encodePresent(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> s
     // Shown at another size (setOutputSize): in the largest rectangle of the
     // back buffer's shape, centred, black around it (a 4:3 mode on a 16:9
     // screen), as a display's scaler keeps a mode's shape.
-    const NSUInteger drawableWidth = drawable.texture.width, drawableHeight = drawable.texture.height;
+    const NSUInteger drawableWidth = target.width, drawableHeight = target.height;
     NSUInteger width = drawableWidth, height = drawableHeight;
     if (outputWidth_ > 0 && outputHeight_ > 0 && source.width && source.height) {
         const double shape = static_cast<double>(source.width) / source.height;
@@ -468,7 +468,7 @@ void Surface::encodePresent(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> s
     }
     source = upscale(commandBuffer, source, width, height);
     MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
-    pass.colorAttachments[0].texture = drawable.texture;
+    pass.colorAttachments[0].texture = target;
     const bool bars = width != drawableWidth || height != drawableHeight;
     pass.colorAttachments[0].loadAction = bars ? MTLLoadActionClear : MTLLoadActionDontCare;
     pass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
@@ -520,11 +520,53 @@ bool Surface::swap(CommandStream& stream) {
         stream.flush();
         return false;
     }
-    encodePresent(stream.commandBuffer(), resolvedColor(), drawable);
+    encodePresent(stream.commandBuffer(), resolvedColor(), drawable.texture);
     stream.present(drawable);
     stream.flush();
     limitFrameRate();
     return true;
+}
+
+bool Surface::presentToBytes(CommandStream& stream, void* bytes, size_t length, size_t stride, int width, int height) {
+    stats::Timer presentTimer(&stats::Frame::presentNanos);
+    if (!bytes || width <= 0 || height <= 0 || stride < static_cast<size_t>(width) * 4 ||
+        length < stride * static_cast<size_t>(height))
+        return false;
+    resolveForRead(stream);
+    dumpFrame(stream, resolvedColor(), width_, height_);
+    stream.resolvePendingClear();
+    stream.endEncoder();
+    ensurePresentPipeline();
+    id<MTLBuffer> buffer = nil;
+    for (const BytesTarget& target : bytesTargets_)
+        if (target.bytes == bytes && target.length == length) buffer = target.buffer;
+    if (!buffer) {
+        buffer = [Device::get().mtl() newBufferWithBytesNoCopy:bytes
+                                                        length:length
+                                                       options:MTLResourceStorageModeShared
+                                                   deallocator:nil];
+        if (!buffer) {
+            WMGL_WARN(Surface, "cannot present into %p (%zu bytes): not page-aligned memory", bytes, length);
+            return false;
+        }
+        // A window keeps a few buffers; one that went away (a resize) is not presented into again.
+        if (bytesTargets_.size() >= 8) bytesTargets_.erase(bytesTargets_.begin());
+        bytesTargets_.push_back({bytes, length, buffer});
+    }
+    MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                     width:width
+                                                                                    height:height
+                                                                                 mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> target = [buffer newTextureWithDescriptor:desc offset:0 bytesPerRow:stride];
+    if (!target) return false;
+    id<MTLCommandBuffer> commandBuffer = stream.commandBuffer();
+    encodePresent(commandBuffer, resolvedColor(), target);
+    stream.flush();
+    [commandBuffer waitUntilCompleted];
+    limitFrameRate();
+    return commandBuffer.status == MTLCommandBufferStatusCompleted;
 }
 
 // WINEMETALGL_MAX_FRAME_RATE=<fps> caps how often SwapBuffers returns, as
@@ -596,7 +638,7 @@ bool Surface::swapMailbox(CommandStream& stream) {
                     id<CAMetalDrawable> drawable = [layer nextDrawable];
                     id<MTLCommandBuffer> commandBuffer = [box->queue commandBuffer];
                     if (drawable) {
-                        encodePresent(commandBuffer, box->slots[slot], drawable);
+                        encodePresent(commandBuffer, box->slots[slot], drawable.texture);
                         [commandBuffer presentDrawable:drawable];
                     }
                     [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer>) {

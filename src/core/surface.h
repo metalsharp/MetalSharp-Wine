@@ -82,6 +82,10 @@ public:
     // Resolves (if multisampled) and presents the back buffer. The stream's
     // command buffer is committed.
     bool swap(CommandStream& stream);
+    // Draws the back buffer, as swap draws it into a drawable, into `bytes`: BGRA8, `stride` bytes a row, top row
+    // first, for a host that shows frames from memory (the Linux engine's window server). `bytes` and `length` are
+    // page-aligned; `stride` is a multiple of 256. Returns once the GPU has written the frame.
+    bool presentToBytes(CommandStream& stream, void* bytes, size_t length, size_t stride, int width, int height);
     // Resolves multisampled colour into the single-sample texture for reads.
     void resolveForRead(CommandStream& stream);
     // The depth/stencil buffer for reads: resolved (sample 0) into a
@@ -98,7 +102,7 @@ private:
     uint64_t nextFrameTime_ = 0;  // mach_absolute_time units; 0 before the first frame
     void ensurePresentPipeline();
     // Encodes the full-screen copy of `source` into `drawable`.
-    void encodePresent(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> source, id<CAMetalDrawable> drawable);
+    void encodePresent(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> source, id<MTLTexture> target);
 
     std::mutex mutex_;
     CAMetalLayer* layer_ = nil;
@@ -122,6 +126,13 @@ private:
     // match, or MetalFX cannot: the present pass then stretches it).
     id<MTLTexture> upscale(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> source, NSUInteger width, NSUInteger height);
     std::unique_ptr<Mailbox> mailbox_;
+    // presentToBytes' targets: the caller's memory, wrapped once per buffer it presents into.
+    struct BytesTarget {
+        void* bytes;
+        size_t length;
+        id<MTLBuffer> buffer;
+    };
+    std::vector<BytesTarget> bytesTargets_;
 };
 
 }  // namespace wmgl
