@@ -315,8 +315,14 @@ static DWORD WINAPI host_conn(void *p) {
         /* the account logged in here, for the fake's ActiveProcess: read live from Steam's registry */
         DWORD user = 0, size = sizeof user;
         RegGetValueA(HKEY_CURRENT_USER, "Software\\Valve\\Steam\\ActiveProcess", "ActiveUser", RRF_RT_REG_DWORD, NULL, &user, &size);
-        send(s, (char *)&user, 4, 0);
-        LOG("host: the game's control connection is here (Steam user %#lx)", user);
+        /* ...and whether Steam is there at all: without it the game must not start */
+        char lock_name[260];
+        snprintf(lock_name, sizeof lock_name, "%s_SharedMemLock", MASTER);
+        HANDLE lock = OpenEventA(SYNCHRONIZE, FALSE, lock_name);
+        uint32_t answer[2] = {user, lock != NULL};
+        if (lock) CloseHandle(lock);
+        send(s, (char *)answer, sizeof answer, 0);
+        LOG("host: the game's control connection is here (Steam user %#lx, Steam %s)", user, answer[1] ? "running" : "not running");
         while (recv(s, &c, 1, 0) > 0) ;
         LOG("host: the game has ended%s", host_once ? ": leaving, so Steam shows it stopped" : "");
         closesocket(s);
@@ -402,6 +408,7 @@ static DWORD WINAPI fake_conn(void *p) {
 
 static const char *active_user_arg;
 static DWORD host_active_user; /* from the host, over the control connection */
+static DWORD host_steam_running;
 
 static void set_active_process(void) {
     HKEY k;
@@ -507,8 +514,11 @@ static SOCKET dial_control(void) {
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (connect(s, res->ai_addr, (int)res->ai_addrlen) || send(s, (char *)&kind, 4, 0) != 4) { closesocket(s); s = INVALID_SOCKET; }
     freeaddrinfo(res);
-    /* the host answers with the account logged in to Steam */
-    if (s != INVALID_SOCKET && recv_all(s, (char *)&host_active_user, 4) != 4) { closesocket(s); s = INVALID_SOCKET; }
+    /* the host answers with the account logged in to Steam, and whether Steam is running */
+    uint32_t answer[2] = {0, 0};
+    if (s != INVALID_SOCKET && recv_all(s, (char *)answer, sizeof answer) != sizeof answer) { closesocket(s); s = INVALID_SOCKET; }
+    host_active_user = answer[0];
+    host_steam_running = answer[1];
     return s;
 }
 
@@ -521,6 +531,7 @@ static int fake_main(const char *hostport, int argc, char **argv) {
     SOCKET control = INVALID_SOCKET;
     for (int tries = 0; tries < 120 && (control = dial_control()) == INVALID_SOCKET; tries++) Sleep(250);
     if (control == INVALID_SOCKET) { LOG("fake: no bridge host at %s", hostport); return 3; }
+    if (!host_steam_running) { LOG("fake: Steam is not running on the other side: the game is not started"); return 4; }
     set_active_process();
     CloseHandle(CreateThread(NULL, 0, fake_server, NULL, 0, NULL));
     if (argc <= 0) { Sleep(INFINITE); return 0; }

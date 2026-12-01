@@ -483,5 +483,11 @@ session_pid=$!
 wait "$session_pid"
 status=$?
 session_pid=
-[ "$status" = 0 ] || echo "$me: $(basename "$program") ended with $status ($LOGS/$stamp.log)" >&2
+# the bridge ends with 4 when Steam isn't running on its other side
+if [ -n "$bridge_pid" ] && grep -q 'fake: Steam is not running' "$LOGS/$stamp.log" 2>/dev/null; then
+    echo "$me: Steam is not running: start Steam and log in, then start the game again" >&2
+    status=4
+elif [ "$status" != 0 ]; then
+    echo "$me: $(basename "$program") ended with $status ($LOGS/$stamp.log)" >&2
+fi
 exit $status
