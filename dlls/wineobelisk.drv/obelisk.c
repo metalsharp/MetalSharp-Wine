@@ -1584,7 +1584,17 @@ static NTSTATUS obeliskdrv_read_events( void *arg )
         if (end != env) scroll_percent = percent < 25 ? 25 : percent > 400 ? 400 : percent;
     }
 
-    while (wsd_read( &hdr, payload )) handle_event( &hdr, payload );
+    while (wsd_read( &hdr, payload ))
+    {
+        /* win32u keeps a driver's mouse moves until a button or wheel event, or until the driver says its batch of
+         * events is over (winex11.drv after its event queue, winewayland.drv on a pointer frame). This thread has no
+         * such batch: without the flush after each event, a game reading the mouse through DirectInput or raw input
+         * got the moves only with the next click (ELDEN RING's camera). Nothing kept: no server call. */
+        static const INPUT flush = { .type = INPUT_MOUSE, .mi.dwFlags = MOUSEEVENTF_MOVE_NOCOALESCE };
+
+        handle_event( &hdr, payload );
+        NtUserSendHardwareInput( NULL, 0, &flush, 0 );
+    }
     return STATUS_UNSUCCESSFUL;
 }
 
