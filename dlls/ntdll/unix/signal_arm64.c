@@ -1136,6 +1136,44 @@ static BOOL handle_syscall_fault( struct thread_data *data, ucontext_t *context,
 }
 
 
+/***********************************************************************
+ *           foreign_thread_signal
+ *
+ * A fault, trap or abort Wine would raise as a Windows exception, on a thread Wine didn't
+ * create (GStreamer's, CoreAudio's, Metal's). That thread has no thread data and no TEB, so
+ * there is no exception to raise, and raising one faults on the missing thread data: that
+ * second fault is all a crash report would show. Say what the signal was and let it end the
+ * process as it would without Wine.
+ */
+static void foreign_thread_signal( int signal, siginfo_t *siginfo, void *pc )
+{
+    static const char head[] = "wine: signal ", at[] = " at 0x",
+                      tail[] = " in a thread Wine didn't create: no Windows exception can be raised there, ending the process with it\n";
+    char buf[sizeof(head) + sizeof(at) + sizeof(tail) + 24], *p = buf;
+    ULONG_PTR value = (ULONG_PTR)pc;
+    struct sigaction sa;
+    const char *s;
+    int shift;
+
+    for (s = head; *s; s++) *p++ = *s;
+    if (signal >= 10) *p++ = '0' + signal / 10 % 10;
+    *p++ = '0' + signal % 10;
+    for (s = at; *s; s++) *p++ = *s;
+    for (shift = 60; shift && !(value >> shift); shift -= 4) ;
+    for (; shift >= 0; shift -= 4) *p++ = "0123456789abcdef"[(value >> shift) & 15];
+    for (s = tail; *s; s++) *p++ = *s;
+    write( 2, buf, p - buf );
+
+    sa.sa_handler = SIG_DFL;
+    sa.sa_flags = 0;
+    sigemptyset( &sa.sa_mask );
+    sigaction( signal, &sa, NULL );
+    /* A fault comes back when its instruction runs again. A trap's instruction is done (glib's
+     * g_error() loops forever after its brk) and a sent signal isn't sent again: send it. */
+    if (signal == SIGTRAP || signal == SIGABRT || siginfo->si_code == SI_USER) raise( signal );
+}
+
+
 /**********************************************************************
  *		segv_handler
  *
@@ -1501,6 +1539,11 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         if (ESR_ELx_ISS_DFSC(esr) == ESR_ELx_ISS_DFSC_ALIGN_FAULT)
         {
             rec.ExceptionCode = EXCEPTION_DATATYPE_MISALIGNMENT;
+            if (!data)
+            {
+                foreign_thread_signal( signal, siginfo, (void *)PC_sig(sigcontext) );
+                return;
+            }
             save_context( &context, sigcontext );
             setup_raise_exception( data, sigcontext, &rec, &context );
             return;
@@ -1537,6 +1580,11 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     rec.NumberParameters = 2;
 
     if (!virtual_handle_fault( data, &rec, (void *)SP_sig(sigcontext) )) return;
+    if (!data)
+    {
+        foreign_thread_signal( signal, siginfo, (void *)PC_sig(sigcontext) );
+        return;
+    }
     if (rec.ExceptionInformation[0] == EXCEPTION_WRITE_FAULT && is_inside_syscall( data, SP_sig(sigcontext) ) &&
         virtual_handle_syscall_write( data, siginfo->si_addr ))
         return;
@@ -1574,6 +1622,12 @@ static void ill_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         }
     }
 
+    if (!data)
+    {
+        foreign_thread_signal( signal, siginfo, (void *)PC_sig(sigcontext) );
+        return;
+    }
+
     save_context( &context, sigcontext );
     setup_raise_exception( data, sigcontext, &rec, &context );
 }
@@ -1592,6 +1646,12 @@ static void trap_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     EXCEPTION_RECORD rec = { .ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION,
                              .ExceptionAddress = (void *)PC_sig(sigcontext) };
     DWORD64 esr = 0;
+
+    if (!data)
+    {
+        foreign_thread_signal( signal, siginfo, (void *)PC_sig(sigcontext) );
+        return;
+    }
 
     save_context( &context, sigcontext );
 
@@ -1657,6 +1717,12 @@ static void fpe_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     struct thread_data *data = get_thread_data();
     CONTEXT context;
     EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)PC_sig(sigcontext) };
+
+    if (!data)
+    {
+        foreign_thread_signal( signal, siginfo, (void *)PC_sig(sigcontext) );
+        return;
+    }
 
     switch (siginfo->si_code & 0xffff )
     {
@@ -1736,6 +1802,12 @@ static void abrt_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     EXCEPTION_RECORD rec = { .ExceptionCode = EXCEPTION_WINE_ASSERTION,
                              .ExceptionFlags = EXCEPTION_NONCONTINUABLE,
                              .ExceptionAddress = (void *)PC_sig(sigcontext) };
+
+    if (!data)
+    {
+        foreign_thread_signal( signal, siginfo, (void *)PC_sig(sigcontext) );
+        return;
+    }
 
     save_context( &context, sigcontext );
     setup_raise_exception( data, sigcontext, &rec, &context );
