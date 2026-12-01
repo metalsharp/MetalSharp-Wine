@@ -25,6 +25,11 @@
 #   the guest's /opt/game), LINUXHOST_LOG (default ~/.metalsharp/logs/linuxhost; METALSHARP_LINUX_ENGINE_LOG too)
 #   LINUXHOST_CACHE    where the Debian root is unpacked (default ~/.metalsharp/linuxhost)
 #   LINUXHOST_TWIN_PREFIX=1  a prefix that isn't a Linux engine one is replaced by its twin, <prefix>-linuxhost
+#   LINUXHOST_EAC=1    start the game through Easy Anti-Cheat's launcher (start_protected_game.exe) when it has one
+#   LINUXHOST_STEAM_APPID    a Steam game's app id: the game runs under the Steam bridge (wine/share/steambridge), on
+#                      the Steam client of the arm64 side's prefix (LINUXHOST_STEAM_PREFIX, else the prefix this one
+#                      is the twin of), which must be running. Steam shows the game running; its Stop button ends it,
+#                      and Steam shows it stopped when the game or this front end ends.
 set -u
 ENGINE="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 CONTENTS="$(cd "$ENGINE/../.." && pwd)"   # the app's Contents (lib/linuxhost's grandparent)
@@ -99,6 +104,23 @@ if [ "$(basename "$prefix")" = prefix ]; then home="$(dirname "$prefix")"; else 
 mkdir -p "$prefix" "$home" && chmod 700 "$home" || fail "can't make $prefix"
 
 binds="/home/user/prefix=$prefix"
+# A twin's saves and settings are those of the prefix it stands for, where Steam Cloud keeps them too: the folders of
+# the user's profile that games save in are that prefix's own
+if [ -n "${twin_of:-}" ] && [ -d "$twin_of/drive_c/users" ]; then
+    profile=
+    for candidate in "$twin_of/drive_c/users/$(id -un)" "$twin_of/drive_c/users"/*; do
+        case "$(basename "$candidate")" in Public|Default|"All Users"|"Default User") continue ;; esac
+        [ -d "$candidate/AppData" ] && { profile="$candidate"; break; }
+    done
+    if [ -n "${profile:-}" ]; then
+        for sub in AppData/Roaming AppData/Local AppData/LocalLow Documents "Saved Games"; do
+            [ -d "$profile/$sub" ] || continue
+            shared="$(cd "$profile/$sub" && pwd -P)" || continue
+            mkdir -p "$prefix/drive_c/users/user/$sub"
+            binds="$binds;/home/user/prefix/drive_c/users/user/$sub=$shared"
+        done
+    fi
+fi
 for shared in mono gecko fonts; do
     [ -d "$CONTENTS/share/wine/$shared" ] && [ -d "$ENGINE/wine/share/wine/$shared" ] &&
         [ -z "$(ls -A "$ENGINE/wine/share/wine/$shared")" ] && binds="$binds;/opt/wine/share/wine/$shared=$CONTENTS/share/wine/$shared:ro"
@@ -115,6 +137,21 @@ for a in "$@"; do
     esac
     n=$((n + 1))
 done
+# LINUXHOST_EAC=1 (MetalSharp's EAC switch): a game that ships Easy Anti-Cheat's launcher starts through it, whichever
+# of its programs was named (MetalSharp's arm64 side starts ELDEN RING's eldenring.exe, without anti-cheat)
+if [ "${LINUXHOST_EAC:-0}" = 1 ] && [ "$game_index" -ge 0 ]; then
+    all=("$@")
+    named="${all[$game_index]}"
+    if [ "$(basename "$named")" != start_protected_game.exe ]; then
+        for d in "$(dirname "$named")" "${METALSHARP_INSTALL_DIR:-}"; do
+            if [ -n "$d" ] && [ -f "$d/start_protected_game.exe" ] && [ -d "$d/EasyAntiCheat" ]; then
+                all[$game_index]="$d/start_protected_game.exe"
+                set -- "${all[@]}"
+                break
+            fi
+        done
+    fi
+fi
 game_dir= install= guest_file=
 if [ "$game_index" -ge 0 ]; then
     all=("$@")
@@ -400,13 +437,51 @@ fi
 guest_program="${args[0]}"
 args=("${args[@]:1}")
 
+# A Steam game (LINUXHOST_STEAM_APPID) runs under the Steam bridge: steambridge.exe poses as steam.exe in this prefix
+# and carries Steam's client IPC to its other half, which this starts beside the Steam client of the arm64 side's
+# prefix. The game's folder gets a steam_appid.txt, without which the game restarts itself through a Steam it expects
+# in its own prefix.
+bridge_pid=
+bridge="$ENGINE/wine/share/steambridge/steambridge.exe"
+if [ -n "${LINUXHOST_STEAM_APPID:-}" ] && [ -n "$game_dir" ]; then
+    steam_prefix="${LINUXHOST_STEAM_PREFIX:-${twin_of:-}}"
+    steam_wine="${LINUXHOST_STEAM_WINE:-$CONTENTS/MacOS/wine}"
+    [ -f "$bridge" ] || fail "this MetalSharp Wine has no Steam bridge ($bridge)"
+    [ -n "$steam_prefix" ] && [ -f "$steam_prefix/system.reg" ] || fail "no Steam prefix for the Steam bridge (LINUXHOST_STEAM_PREFIX)"
+    [ -x "$steam_wine" ] || fail "no Wine for the Steam side of the bridge ($steam_wine)"
+    [ -f "$game_dir/steam_appid.txt" ] || printf '%s' "$LINUXHOST_STEAM_APPID" > "$game_dir/steam_appid.txt" ||
+        echo "$me: can't write $game_dir/steam_appid.txt" >&2
+    bridge_port=$((49152 + (RANDOM * 32768 + RANDOM) % 16000))
+    env -i HOME="$HOME" PATH=/usr/bin:/bin:/usr/sbin:/sbin WINEPREFIX="$steam_prefix" WINEDEBUG=-all \
+        ${STEAMBRIDGE_VERBOSE:+STEAMBRIDGE_VERBOSE=1} "$steam_wine" "$bridge" host "$bridge_port" --once > "$LOGS/$stamp-steambridge.log" 2>&1 &
+    bridge_pid=$!
+    args=(fake "127.0.0.1:$bridge_port" --appid "$LINUXHOST_STEAM_APPID" -- "$guest_program" ${args[@]+"${args[@]}"})
+    guest_program='Z:\opt\wine\share\steambridge\steambridge.exe'
+fi
+# The session ends with this front end, and the Steam side of the bridge with it: Steam then shows the game stopped
+session_pid=
+cleanup() {
+    trap - EXIT INT TERM HUP
+    [ -n "$session_pid" ] && kill -TERM "$session_pid" 2>/dev/null
+    if [ -n "$bridge_pid" ]; then
+        kill "$bridge_pid" 2>/dev/null
+        pkill -f "steambridge.exe host $bridge_port --once" 2>/dev/null
+    fi
+}
+trap cleanup EXIT
+trap 'cleanup; exit 143' INT TERM HUP
+
+[ -n "${STEAMBRIDGE_VERBOSE:-}" ] && env_args+=(--env STEAMBRIDGE_VERBOSE=1)   # each chunk and signal in the logs
 launch=()
 IFS=';' read -r -a bind_list <<< "$binds"
 for b in "${bind_list[@]}"; do launch+=(--bind "$b"); done
 launch+=(${env_args[@]+"${env_args[@]}"})
 export METALSHARP_APP_NAME="${METALSHARP_APP_NAME:-$(basename "$program" .exe)}"
 "$ENGINE/bin/launch.sh" "$ENGINE" "$home" "$install" "$guest_cwd" ${launch[@]+"${launch[@]}"} -- "$guest_program" ${args[@]+"${args[@]}"} \
-    > "$LOGS/$stamp.log" 2>&1
+    > "$LOGS/$stamp.log" 2>&1 &
+session_pid=$!
+wait "$session_pid"
 status=$?
+session_pid=
 [ "$status" = 0 ] || echo "$me: $(basename "$program") ended with $status ($LOGS/$stamp.log)" >&2
 exit $status

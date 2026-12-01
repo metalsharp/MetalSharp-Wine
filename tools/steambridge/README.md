@@ -5,12 +5,16 @@ runs on the arm64 MetalSharp Wine. Steam's client IPC is Windows named objects a
 Steam. `steambridge.exe` carries Steam's IPC between the two over a localhost TCP connection, without knowing any Steam
 interface:
 
-    steambridge.exe host <port>
-        next to the real Steam (prefix-steam, arm64 Wine)
+    steambridge.exe host <port> [--once]
+        next to the real Steam (prefix-steam, arm64 Wine); --once: for one game, it exits when that game has ended
     steambridge.exe fake <host:port> [--user <ActiveUser>] [--appid <id>] -- <program> [args]
         in the LinuxHost prefix; starts the program and serves until every process it started has exited
 
-Prototype, not wired into the app or the LinuxHost front end yet. Build (x86-64 MinGW):
+The LinuxHost front end runs both for a Steam game (`LINUXHOST_STEAM_APPID`, scripts/linux-engine/linuxhost), from
+`lib/linuxhost/wine/share/steambridge/steambridge.exe`, which scripts/stage-linuxhost.sh builds. MetalSharp sets that
+for a game whose EAC switch is on. By hand:
+
+Build (x86-64 MinGW):
 
     x86_64-w64-mingw32-gcc -O1 -Wall -o steambridge.exe steambridge.c -lws2_32
     x86_64-w64-mingw32-gcc -O1 -o probe.exe probe.c -lntdll
@@ -56,7 +60,13 @@ Steam's handshake and stream are in `PROTOCOL.md`. In short:
     the bridge.
   - It goes online: the encrypted app ticket request, its callback and the ticket cross the bridge, and the game
     holds its connection to the game server (2026-11-30).
-- Steam counts host's process as the game. Steam's Stop button ends that process, not the game in LinuxHost.
-- Saves: Steam Cloud syncs ELDEN RING's saves from the arm64 prefix only. A LinuxHost run writes its own.
+- Steam counts host's process as the game. The two ends keep a control connection for the game's life:
+  - Steam's Stop button ends host, the connection drops, and fake ends the game (the job it started).
+  - When the game ends, or the whole LinuxHost session is killed, the connection drops the other way and host
+    (`--once`) exits, so Steam shows the game stopped.
+  - host also sends the logged-in account (`ActiveUser`) over it, read live from Steam's registry.
+- Saves: a LinuxHost prefix that is the twin of the arm64 one (`LINUXHOST_TWIN_PREFIX`) uses that prefix's own
+  profile folders (AppData's three, Documents, Saved Games), so a game finds the saves Steam Cloud syncs there.
+- One start in about ten stalled after the game's first message, with Steam's IPC thread idle. Not reproduced since.
 - `probe.c`: the handshake capture tool. `apitest.c`: SteamAPI_Init and a few calls with a game's own
   steam_api64.dll, used to test the bridge.

@@ -11,7 +11,8 @@
 #                (x86-64, i386); dxvk/ and vkd3d-proton/, MetalVulkan's x86-64 and i386 builds
 #   wine/        the Linux Wine, the guest's /opt/wine: a whole tree of its own (bin, lib/wine/{x86_64-unix,
 #                x86_64-windows,i386-windows}, lib/vulkan, share/wine). Its share/wine/{mono,gecko,fonts} are empty:
-#                the guest sees the arm64 side's (Contents/share/wine) there
+#                the guest sees the arm64 side's (Contents/share/wine) there. share/steambridge/steambridge.exe is
+#                the Steam bridge (tools/steambridge), which the arm64 side's Wine runs too
 #   root.tar.zst the Debian root, the guest's /, which the front end unpacks once into ~/.metalsharp (root.sha256)
 #   guest/       steam-hostpid.so, for the Steam host
 #   bin/         linuxhost (wine -linuxhost's front end) and launch.sh (a session)
@@ -70,6 +71,12 @@ find "$O/wine/lib/wine/x86_64-windows" "$O/wine/lib/wine/i386-windows" -type f \
     -exec "$MINGW/bin/llvm-strip" --strip-debug {} +
 for shared in mono gecko fonts; do rm -rf "$O/wine/share/wine/$shared"; mkdir -p "$O/wine/share/wine/$shared"; done
 rm -rf "$O/wine/share/man" "$O/wine/share/applications"
+# the Steam bridge (tools/steambridge): one x86-64 program for both ends, the guest's /opt/wine/share/steambridge
+[[ -x "$MINGW/bin/x86_64-w64-mingw32-clang" ]] || fail "llvm-mingw is missing: zsh scripts/fetch-toolchain.sh"
+mkdir -p "$O/wine/share/steambridge"
+"$MINGW/bin/x86_64-w64-mingw32-clang" -O2 -Wall -o "$O/wine/share/steambridge/steambridge.exe" \
+    "$ROOT/tools/steambridge/steambridge.c" -lws2_32 -ladvapi32
+"$MINGW/bin/llvm-strip" --strip-debug "$O/wine/share/steambridge/steambridge.exe"
 
 # The Debian root, with voile-lkd's xdg-open, as one archive: the app seals one file instead of tens of thousands
 work="$L/obj/root-stage"

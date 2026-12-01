@@ -88,6 +88,7 @@ static DWORD WINAPI pipe_to_sock(void *p) {
         for (;;) {
             DWORD avail = 0, n = 0;
             if (!marked && !before_mark) {
+                if (getenv("STEAMBRIDGE_VERBOSE")) LOG("%s: pipe->sock signal", r->name);
                 if (!send_chunk(r, NULL, 0)) { LOG("%s: socket send failed %d", r->name, WSAGetLastError()); goto out; }
                 marked = TRUE;
             }
@@ -169,6 +170,7 @@ static DWORD WINAPI sock_to_pipe(void *p) {
         uint32_t len = 0;
         int n = recv_all(r->s, (char *)&len, 4);
         if (n == 4 && !len) { /* the far writer's signal */
+            if (getenv("STEAMBRIDGE_VERBOSE")) LOG("%s: sock->pipe signal", r->name);
             if (r->ev) SetEvent(r->ev);
             continue;
         }
@@ -293,10 +295,35 @@ close:
     return ok;
 }
 
+/* Each connection starts with a word that says what it is: a client's pipes (CONN_RELAY), or the fake's control
+ * connection (CONN_CONTROL), which carries nothing and stands for the game. It ends when the game, or the whole
+ * LinuxHost session, has ended: a host started for one game (--once) then exits, and Steam, which counts this
+ * process as the game, shows the game stopped. The other way, Steam's Stop button ends this process, the control
+ * connection drops, and the fake ends the game. */
+#define CONN_RELAY   0xfffffffeu
+#define CONN_CONTROL 0xffffffffu
+static int host_once;
+
 static DWORD WINAPI host_conn(void *p) {
     SOCKET s = (SOCKET)(uintptr_t)p;
     static volatile LONG ids;
     char name[32];
+    uint32_t kind = 0;
+    if (recv_all(s, (char *)&kind, 4) != 4) { closesocket(s); return 0; }
+    if (kind == CONN_CONTROL) {
+        char c;
+        /* the account logged in here, for the fake's ActiveProcess: read live from Steam's registry */
+        DWORD user = 0, size = sizeof user;
+        RegGetValueA(HKEY_CURRENT_USER, "Software\\Valve\\Steam\\ActiveProcess", "ActiveUser", RRF_RT_REG_DWORD, NULL, &user, &size);
+        send(s, (char *)&user, 4, 0);
+        LOG("host: the game's control connection is here (Steam user %#lx)", user);
+        while (recv(s, &c, 1, 0) > 0) ;
+        LOG("host: the game has ended%s", host_once ? ": leaving, so Steam shows it stopped" : "");
+        closesocket(s);
+        if (host_once) ExitProcess(0);
+        return 0;
+    }
+    if (kind != CONN_RELAY) { LOG("host: a connection of an unknown kind %#x", kind); closesocket(s); return 0; }
     snprintf(name, sizeof name, "host#%ld", InterlockedIncrement(&ids));
     HANDLE rd, wr, mine, theirs;
     if (!connect_real_steam(&rd, &wr, &mine, &theirs)) { closesocket(s); return 0; }
@@ -339,8 +366,26 @@ static SOCKET dial_host(void) {
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (connect(s, res->ai_addr, (int)res->ai_addrlen)) { LOG("fake: cannot reach %s:%d (%d)", peer_host, peer_port, WSAGetLastError()); closesocket(s); s = INVALID_SOCKET; }
     freeaddrinfo(res);
-    if (s != INVALID_SOCKET) { int nd = 1; setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char *)&nd, sizeof nd); }
+    if (s != INVALID_SOCKET) {
+        int nd = 1;
+        uint32_t kind = CONN_RELAY;
+        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char *)&nd, sizeof nd);
+        if (send(s, (char *)&kind, 4, 0) != 4) { closesocket(s); s = INVALID_SOCKET; }
+    }
     return s;
+}
+
+/* The control connection (see host_conn): when it drops, the Steam side is gone, by Steam's Stop button or with
+ * Steam itself, and the game ends with it. */
+static HANDLE fake_job;
+static DWORD WINAPI fake_control(void *p) {
+    SOCKET s = (SOCKET)(uintptr_t)p;
+    char c;
+    while (recv(s, &c, 1, 0) > 0) ;
+    LOG("fake: the Steam side is gone (Steam's Stop, or Steam ended): ending the game");
+    if (fake_job) TerminateJobObject(fake_job, 1);
+    ExitProcess(1);
+    return 0;
 }
 
 typedef struct { SOCKET s; HANDLE rd, wr, ev, ev_in; DWORD client; } FakeConn;
@@ -356,6 +401,7 @@ static DWORD WINAPI fake_conn(void *p) {
 }
 
 static const char *active_user_arg;
+static DWORD host_active_user; /* from the host, over the control connection */
 
 static void set_active_process(void) {
     HKEY k;
@@ -366,13 +412,12 @@ static void set_active_process(void) {
     RegSetValueExA(k, "SteamClientDll64", 0, REG_SZ, (const BYTE *)dll64, (DWORD)strlen(dll64) + 1);
     RegSetValueExA(k, "SteamClientDll", 0, REG_SZ, (const BYTE *)dll, (DWORD)strlen(dll) + 1);
     RegSetValueExA(k, "Universe", 0, REG_SZ, (const BYTE *)"Public", 7);
-    /* ActiveUser: the logged-in account, from the host side's registry via the environment (STEAMBRIDGE_ACTIVE_USER),
-     * else left as it is */
+    /* ActiveUser: the logged-in account, which the host reads from Steam's registry and sends over the control
+     * connection; --user or STEAMBRIDGE_ACTIVE_USER names another */
     const char *u = active_user_arg ? active_user_arg : getenv("STEAMBRIDGE_ACTIVE_USER");
-    if (u) {
-        DWORD user = strtoul(u, NULL, 0);
-        RegSetValueExA(k, "ActiveUser", 0, REG_DWORD, (BYTE *)&user, sizeof user);
-    }
+    DWORD user = u ? strtoul(u, NULL, 0) : host_active_user;
+    if (user) RegSetValueExA(k, "ActiveUser", 0, REG_DWORD, (BYTE *)&user, sizeof user);
+    else LOG("fake: no Steam account is logged in on the host side");
     RegCloseKey(k);
     LOG("fake: ActiveProcess pid %lu", pid);
 }
@@ -453,11 +498,29 @@ static DWORD WINAPI fake_server(void *arg) {
     }
 }
 
+static SOCKET dial_control(void) {
+    struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *res = NULL;
+    char port[16];
+    uint32_t kind = CONN_CONTROL;
+    snprintf(port, sizeof port, "%d", peer_port);
+    if (getaddrinfo(peer_host, port, &hints, &res)) return INVALID_SOCKET;
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (connect(s, res->ai_addr, (int)res->ai_addrlen) || send(s, (char *)&kind, 4, 0) != 4) { closesocket(s); s = INVALID_SOCKET; }
+    freeaddrinfo(res);
+    /* the host answers with the account logged in to Steam */
+    if (s != INVALID_SOCKET && recv_all(s, (char *)&host_active_user, 4) != 4) { closesocket(s); s = INVALID_SOCKET; }
+    return s;
+}
+
 static int fake_main(const char *hostport, int argc, char **argv) {
     const char *colon = strrchr(hostport, ':');
     if (!colon) { LOG("fake: want host:port"); return 2; }
     snprintf(peer_host, sizeof peer_host, "%.*s", (int)(colon - hostport), hostport);
     peer_port = atoi(colon + 1);
+    /* the host may still be starting (Wine, then steamclient64.dll) */
+    SOCKET control = INVALID_SOCKET;
+    for (int tries = 0; tries < 120 && (control = dial_control()) == INVALID_SOCKET; tries++) Sleep(250);
+    if (control == INVALID_SOCKET) { LOG("fake: no bridge host at %s", hostport); return 3; }
     set_active_process();
     CloseHandle(CreateThread(NULL, 0, fake_server, NULL, 0, NULL));
     if (argc <= 0) { Sleep(INFINITE); return 0; }
@@ -484,7 +547,8 @@ static int fake_main(const char *hostport, int argc, char **argv) {
     PROCESS_INFORMATION pi;
     /* A launcher (EAC's start_protected_game.exe) starts the game and exits: everything the program starts stays in a
      * job, and the bridge serves until the job is empty. */
-    HANDLE job = CreateJobObjectA(NULL, NULL);
+    HANDLE job = fake_job = CreateJobObjectA(NULL, NULL);
+    CloseHandle(CreateThread(NULL, 0, fake_control, (void *)(uintptr_t)control, 0, NULL));
     if (!CreateProcessA(NULL, cmd, NULL, NULL, TRUE, CREATE_SUSPENDED, NULL, dir[0] ? dir : NULL, &si, &pi)) { LOG("fake: cannot start %s (%lu)", cmd, GetLastError()); return 1; }
     if (!job || !AssignProcessToJobObject(job, pi.hProcess)) LOG("fake: no job object (%lu): serving until the program exits", GetLastError());
     ResumeThread(pi.hThread);
@@ -510,7 +574,10 @@ int main(int argc, char **argv) {
     WSADATA w;
     WSAStartup(MAKEWORD(2, 2), &w);
     setvbuf(stderr, NULL, _IONBF, 0);
-    if (argc >= 3 && !strcmp(argv[1], "host")) return host_main(atoi(argv[2]));
+    if (argc >= 3 && !strcmp(argv[1], "host")) {
+        host_once = argc >= 4 && !strcmp(argv[3], "--once");
+        return host_main(atoi(argv[2]));
+    }
     if (argc >= 3 && !strcmp(argv[1], "fake")) {
         int i = 3;
         for (; i + 1 < argc; i += 2) {
@@ -521,6 +588,6 @@ int main(int argc, char **argv) {
         if (i < argc && !strcmp(argv[i], "--")) i++;
         return fake_main(argv[2], argc - i, argv + i);
     }
-    fprintf(stderr, "usage: steambridge host <port> | steambridge fake <host:port> [-- program args...]\n");
+    fprintf(stderr, "usage: steambridge host <port> [--once] | steambridge fake <host:port> [--user <id>] [--appid <id>] [-- program args...]\n");
     return 2;
 }

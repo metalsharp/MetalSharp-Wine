@@ -106,3 +106,12 @@ What follows for a relay:
     use).
 - **Pids:** Steam takes the hello's pid as the game process ("Game process added: AppID ... ProcID"). It answers only
   when that process has steamclient64.dll loaded.
+
+## The bridge's own connections
+
+Each TCP connection from fake to host starts with a u32 that says what it is:
+
+- `0xfffffffe`: a client's pipes. Chunks follow both ways: a u32 length and that many bytes read from a pipe, or a
+  length of 0 for a signal of the writer's event.
+- `0xffffffff`: the control connection, one for the game's life. host answers with Steam's `ActiveUser` (u32) and
+  nothing else crosses it. Its end is the message: see README.md.
