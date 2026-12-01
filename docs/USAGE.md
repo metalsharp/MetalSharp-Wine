@@ -39,6 +39,25 @@ WINEPREFIX=~/Games/rl-linux $WINE -linuxhost ~/Games/RocketLeague/Binaries/Win64
 - Wine's own commands work through it: `$WINE -linuxhost winecfg`, `regedit`, `reg`, `wineboot -u`, `wineserver -k`.
 - `WINEDEBUG`, `WINEDLLOVERRIDES` (merged with the engine's own; a DLL you name wins), `LC_ALL` and the `DXVK_*`, `VKD3D_*` and `MESA_*` variables reach the game. Each session's log is in `~/.metalsharp/logs/linuxhost` (`LINUXHOST_LOG`).
 
+### Steam games on the Linux engine
+
+A Steam game on the Linux engine uses the Windows Steam you already run on the arm64 side: it is your account's, it goes online, and Steam shows it running.
+
+1. Start Steam as usual, with the arm64 Wine, and sign in. Leave it running: with Steam closed the game is refused.
+2. Start the game with `-linuxhost`, and give it the game's Steam app id:
+
+```bash
+WINEPREFIX=<Steam's prefix> LINUXHOST_TWIN_PREFIX=1 LINUXHOST_STEAM_APPID=1245620 LINUXHOST_EAC=1 \
+  $WINE -linuxhost "<library>/steamapps/common/ELDEN RING/Game/eldenring.exe"
+```
+
+- `LINUXHOST_STEAM_APPID` is the number in the game's store page address. The engine writes `steam_appid.txt` beside the game and carries the game's Steam connection to your Steam.
+- `LINUXHOST_TWIN_PREFIX=1` lets you name Steam's own prefix: the game runs in its twin, `<prefix>-linuxhost`, which the engine makes on first use. Saves in `Documents`, `Saved Games` and `AppData` are the same folders as the arm64 prefix's. Without it, use a separate Linux engine prefix and name Steam's with `LINUXHOST_STEAM_PREFIX`.
+- `LINUXHOST_EAC=1` starts the game through its anti-cheat launcher (`start_protected_game.exe`) when it has one.
+- Steam's Stop button ends the game. Wait a minute before starting a game again after force-quitting it: some games' servers refuse the new session until the old one has timed out.
+
+In the MetalSharp app this is one switch: Game Settings > Runtime > EAC.
+
 ## Switches
 
 Set these before the `$WINE` command, like `WINEPREFIX`.

@@ -22,7 +22,7 @@
 set -e
 S=${0:A:h}
 source $S/env.sh
-NAME=${NAME:-metalsharp-wine-11.0-arm64}
+NAME=${NAME:-metalsharp-wine-11.12-arm64}
 LOG=$ROOT/logs/build-all
 
 # The Linux engine's steps are bash scripts that set up their own compilers (Linux and Windows cross builds among
