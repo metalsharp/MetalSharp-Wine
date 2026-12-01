@@ -384,6 +384,25 @@ gsc_create_backbuffer(struct npt_guest_swapchain *s)
               d.Width, d.Height, d.Format, hr);
       return NPT_FAILED(hr) ? hr : NPT_E_FAIL;
    }
+   /* The views of a swap chain's buffer may take any format of its type
+    * group (D3D11_FORMAT_SUPPORT_BACK_BUFFER_CAST): Unity renders linear
+    * colour through an sRGB view of an R8G8B8A8_UNORM back buffer.  A
+    * texture of CreateTexture2D is not one to a backend that follows
+    * Direct3D there: Mullion refused the view, the host never had it, and
+    * every OMSetRenderTargets naming it was dropped (a black window).
+    * Mullion's native build takes this private data as the name
+    * (MULLION_PDID_BACK_BUFFER_INIT in its mullion_native.h); other
+    * backends keep it as private data and nothing more. */
+   {
+      static const GUID back_buffer = {
+         0x5c1d8e0a, 0x3b7f, 0x4e52,
+         { 0x9a, 0x41, 0x7e, 0x2d, 0x6c, 0x0b, 0xf3, 0x18 }
+      };
+      const uint32_t named = 1;
+      const struct npt_id3d11texture2d_client_vtbl *tv =
+         (const void *)((struct npt_com_base *)tex)->lpVtbl;
+      tv->SetPrivateData(tex, &back_buffer, sizeof(named), &named);
+   }
    s->backbuffer = tex;
    s->backbuffer_id = npt_com_self_id(tex);
    return NPT_S_OK;

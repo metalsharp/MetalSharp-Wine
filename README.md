@@ -43,6 +43,15 @@ scripts/build-server.sh                                    # build/prefix/{bin,l
 
 Neptune, Mesa and virglrenderer are MIT licensed (Neptune: Copyright Turing Software LLC; Mesa and virglrenderer: their authors, see `mesa/docs/license.rst` and `virglrenderer/COPYING`), and their code keeps that license. Our changes are licensed under the GNU General Public License v3.0 (see `LICENSE`).
 
+## MetalSharp's changes
+
+This tree is Neptune as MetalSharp Wine carries it ([metalsharp/MetalSharp-Wine](https://github.com/metalsharp/MetalSharp-Wine), branch `source/neptune`): [Zagrios/neptune](https://github.com/Zagrios/neptune) with changes by MetalSharp (Avery Felts), from 2026-11-29 on, under the same GPL-3.0 as Zagrios's. Each is a commit of its own in the branch's history:
+
+- Venus on MoltenVK, without sync file descriptors.
+- Mesa's headless WSI presents through the Linux engine's window server.
+- The render server opens the Vulkan library `VKR_VULKAN_LIBRARY` names, for a signed render server.
+- The guest swap chain names its back buffer to Mullion, so its views can take any format of its type group.
+
 ## Related repositories
 
 | Repository | Role |
