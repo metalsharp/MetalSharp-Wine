@@ -794,6 +794,57 @@ static inline struct thread_data *init_handler( void *sigcontext )
 
 
 /***********************************************************************
+ *           is_foreign_thread
+ *
+ * A thread Wine didn't create (GStreamer's, CoreAudio's, Metal's) has no thread data: what
+ * get_current_thread_data() finds there is whatever lies below its stack pointer. Every Wine
+ * thread registers its own, so the two differ only on such a thread. Call it after
+ * init_handler(), which makes the thread's TSD readable again.
+ */
+static inline BOOL is_foreign_thread( struct thread_data *data )
+{
+    return pthread_getspecific( thread_data_key ) != data;
+}
+
+
+/***********************************************************************
+ *           foreign_thread_signal
+ *
+ * A fault, trap or abort Wine would raise as a Windows exception, on a thread Wine didn't
+ * create. That thread has no TEB, so there is none to raise; the server call that ends the
+ * process for a system thread would fault too, and that second fault is all a crash report
+ * would show. Say what the signal was and let it end the process as it would without Wine.
+ */
+static void foreign_thread_signal( int signal, siginfo_t *siginfo, void *pc )
+{
+    static const char head[] = "wine: signal ", at[] = " at 0x",
+                      tail[] = " in a thread Wine didn't create: no Windows exception can be raised there, ending the process with it\n";
+    char buf[sizeof(head) + sizeof(at) + sizeof(tail) + 24], *p = buf;
+    ULONG_PTR value = (ULONG_PTR)pc;
+    struct sigaction sa;
+    const char *s;
+    int shift;
+
+    for (s = head; *s; s++) *p++ = *s;
+    if (signal >= 10) *p++ = '0' + signal / 10 % 10;
+    *p++ = '0' + signal % 10;
+    for (s = at; *s; s++) *p++ = *s;
+    for (shift = 60; shift && !(value >> shift); shift -= 4) ;
+    for (; shift >= 0; shift -= 4) *p++ = "0123456789abcdef"[(value >> shift) & 15];
+    for (s = tail; *s; s++) *p++ = *s;
+    write( 2, buf, p - buf );
+
+    sa.sa_handler = SIG_DFL;
+    sa.sa_flags = 0;
+    sigemptyset( &sa.sa_mask );
+    sigaction( signal, &sa, NULL );
+    /* A fault comes back when its instruction runs again. A trap's instruction is done (glib's
+     * g_error() loops forever after its int3) and a sent signal isn't sent again: send it. */
+    if (signal == SIGTRAP || signal == SIGABRT || siginfo->si_code == SI_USER) raise( signal );
+}
+
+
+/***********************************************************************
  *           leave_handler
  */
 static inline void leave_handler( struct thread_data *data, ucontext_t *sigcontext )
@@ -2582,6 +2633,11 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         leave_handler( data, sigcontext );
         return;
     case 1:
+        if (is_foreign_thread( data ))
+        {
+            foreign_thread_signal( signal, siginfo, rec.ExceptionAddress );
+            return;
+        }
         /* an instruction breakpoint stops before the instruction; the resume flag in the context lets a
          * handler that resumes there pass it once, as the processor's does */
         save_context( data, &context, sigcontext );
@@ -2671,6 +2727,11 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         rec.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
         break;
     }
+    if (is_foreign_thread( data ))
+    {
+        foreign_thread_signal( signal, siginfo, rec.ExceptionAddress );
+        return;
+    }
     if (handle_syscall_fault( data, sigcontext, &rec, &context.c )) return;
     setup_raise_exception( data, sigcontext, &rec, &context );
 }
@@ -2688,6 +2749,11 @@ static void trap_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     struct xcontext context;
     EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)RIP_sig(sigcontext) };
 
+    if (is_foreign_thread( data ))
+    {
+        foreign_thread_signal( signal, siginfo, (void *)RIP_sig(sigcontext) );
+        return;
+    }
     if (handle_syscall_trap( data, sigcontext, siginfo )) return;
 #ifdef __APPLE__
     if (TRAP_sig(sigcontext) == TRAP_x86_TRCTRAP && bp_stepped( data, sigcontext ))
@@ -2742,6 +2808,11 @@ static void fpe_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     struct xcontext context;
     EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)RIP_sig(sigcontext) };
 
+    if (is_foreign_thread( data ))
+    {
+        foreign_thread_signal( signal, siginfo, (void *)RIP_sig(sigcontext) );
+        return;
+    }
     save_context( data, &context, sigcontext );
 
     switch (siginfo->si_code)
@@ -2845,6 +2916,11 @@ static void abrt_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
                              .ExceptionFlags = EXCEPTION_NONCONTINUABLE,
                              .ExceptionAddress = (void *)RIP_sig(sigcontext) };
 
+    if (is_foreign_thread( data ))
+    {
+        foreign_thread_signal( signal, siginfo, (void *)RIP_sig(sigcontext) );
+        return;
+    }
     save_context( data, &context, sigcontext );
     setup_raise_exception( data, sigcontext, &rec, &context );
 }
