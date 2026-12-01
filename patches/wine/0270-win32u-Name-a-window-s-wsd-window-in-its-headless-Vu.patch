@@ -1,0 +1,48 @@
+From aec1383ac0418de2fe39f1b1ea398cae19b844b1 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Sun, 29 Nov 2026 16:19:05 -0700
+Subject: [PATCH 270/270] win32u: Name a window's wsd window in its headless Vulkan
+ surface.
+
+MetalSharp's Linux engine has no Vulkan window system: the null
+driver's headless surface is the window's, and Venus's headless WSI
+(Mesa) shows a swapchain in the wsd window that wineobelisk.drv records
+on the top-level window (__wine_obelisk_window), given in a private
+pNext struct of VkHeadlessSurfaceCreateInfoEXT. Only a window that has
+a wsd window gets it.
+
+(cherry picked from commit 8b91afbaa7a0a2b95bad344a1b4be60ffb7a601f)
+---
+ dlls/win32u/vulkan.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index adb9d0690b9..1f6e2bc110a 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -3060,9 +3060,25 @@ static struct vulkan_funcs vulkan_funcs =
+     .p_vkUnmapMemory2KHR = win32u_vkUnmapMemory2KHR,
+ };
+ 
++/* MetalSharp's Linux engine: Venus's headless WSI (Mesa, wsi_common_headless.c) shows a swapchain of a surface that
++ * names a window of the wsd window server, which the display driver records on the top-level window. The struct is
++ * Mesa's private one; it is given only when the window has a wsd window. */
++#define WSI_WSD_SURFACE_INFO ((VkStructureType)0x4f424c4b)
++struct wsi_wsd_surface_info
++{
++    VkStructureType sType;
++    const void *pNext;
++    uint32_t window_id;
++};
++
+ static VkResult nulldrv_vulkan_surface_create( struct client_surface *client, const struct vulkan_instance *instance, VkSurfaceKHR *surface )
+ {
++    static const WCHAR obelisk_windowW[] = {'_','_','w','i','n','e','_','o','b','e','l','i','s','k','_','w','i','n','d','o','w',0};
+     VkHeadlessSurfaceCreateInfoEXT create_info = {.sType = VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT};
++    struct wsi_wsd_surface_info wsd = {.sType = WSI_WSD_SURFACE_INFO};
++    HWND toplevel = client->toplevel ? client->toplevel : NtUserGetAncestor( client->hwnd, GA_ROOT );
++
++    if (toplevel && (wsd.window_id = HandleToULong( NtUserGetProp( toplevel, obelisk_windowW ) ))) create_info.pNext = &wsd;
+     return instance->p_vkCreateHeadlessSurfaceEXT( instance->host.instance, &create_info, NULL, surface );
+ }
+ 

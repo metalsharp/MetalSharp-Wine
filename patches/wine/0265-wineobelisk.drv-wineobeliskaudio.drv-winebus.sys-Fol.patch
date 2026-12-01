@@ -1,0 +1,219 @@
+From d9d80dbec794757fb91c9f571db3aaf81bc13077 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Sun, 29 Nov 2026 11:36:31 -0700
+Subject: [PATCH 265/265] wineobelisk.drv, wineobeliskaudio.drv, winebus.sys: Follow
+ Wine 11.20's interfaces.
+
+Obelisk's drivers are written for CrossOver's Wine 11.0:
+- window_surface_funcs carries the surface's size, and
+  window_surface_create() no longer takes it.
+- mmdevapi drivers run their own timers: main_loop is main_loop_start
+  and main_loop_stop, and each stream's timer thread is the driver's,
+  started with the stream as winepulse does.
+- winebus's device_desc names a device by its parent and index.
+
+(cherry picked from commit 028d5b287f10f965a3e794b622ccf6440390d2e3)
+---
+ dlls/winebus.sys/bus_obelisk.c           |  5 ++-
+ dlls/wineobelisk.drv/obelisk.c           |  9 ++--
+ dlls/wineobeliskaudio.drv/obeliskaudio.c | 52 ++++++++++--------------
+ 3 files changed, 30 insertions(+), 36 deletions(-)
+
+diff --git a/dlls/winebus.sys/bus_obelisk.c b/dlls/winebus.sys/bus_obelisk.c
+index f24498355ff..868f6ebe926 100644
+--- a/dlls/winebus.sys/bus_obelisk.c
++++ b/dlls/winebus.sys/bus_obelisk.c
+@@ -257,8 +257,9 @@ static void obelisk_add_device(const struct si_ev_added *added)
+         .vid = added->vendor,
+         .pid = added->product,
+         .version = added->version,
+-        .input = -1,
+-        .uid = added->gamepad_id,
++        .parent = {'/','b','u','s','/','o','b','e','l','i','s','k',0},
++        .index = added->gamepad_id,
++        .bus_id = -1,
+         .is_gamepad = TRUE,
+         .manufacturer = {'O','b','e','l','i','s','k',0},
+     };
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+index 86d4addf2a5..3ba720237f3 100644
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -434,9 +434,10 @@ static void obelisk_surface_destroy( struct window_surface *surface )
+ 
+ static const struct window_surface_funcs obelisk_surface_funcs =
+ {
+-    obelisk_surface_set_clip,
+-    obelisk_surface_flush,
+-    obelisk_surface_destroy
++    .size = sizeof(struct window_surface),
++    .set_clip = obelisk_surface_set_clip,
++    .flush = obelisk_surface_flush,
++    .destroy = obelisk_surface_destroy,
+ };
+ 
+ static BOOL OBELISK_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_rect, struct window_surface **surface )
+@@ -458,7 +459,7 @@ static BOOL OBELISK_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *su
+     info->bmiHeader.biBitCount    = 32;
+     info->bmiHeader.biSizeImage   = width * height * 4;
+     info->bmiHeader.biCompression = BI_RGB;
+-    *surface = window_surface_create( sizeof(struct window_surface), &obelisk_surface_funcs, hwnd, surface_rect, info, 0 );
++    *surface = window_surface_create( &obelisk_surface_funcs, hwnd, surface_rect, info, 0 );
+     TRACE( "hwnd %p rect %s surface %p\n", hwnd, wine_dbgstr_rect( surface_rect ), *surface );
+     return TRUE;
+ }
+diff --git a/dlls/wineobeliskaudio.drv/obeliskaudio.c b/dlls/wineobeliskaudio.drv/obeliskaudio.c
+index 7def447d395..4d2d542cde0 100644
+--- a/dlls/wineobeliskaudio.drv/obeliskaudio.c
++++ b/dlls/wineobeliskaudio.drv/obeliskaudio.c
+@@ -77,6 +77,7 @@ struct obelisk_stream
+     UINT64 ring_read;    /* capture: frames taken from the ring (ring->read_frames) */
+ 
+     BOOL playing, mute, please_quit;
++    HANDLE timer_thread;
+     UINT64 written_frames, last_pos_frames;
+     UINT32 period_frames, bufsize_frames, held_frames, tmp_buffer_frames, in_ring_frames;
+     UINT32 lcl_offs_frames; /* offs into local_buffer where valid data starts */
+@@ -329,10 +330,14 @@ static NTSTATUS obelisk_process_attach(void *args)
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS obelisk_main_loop(void *args)
++/* the streams' timer threads are the driver's own (obelisk_start): no main loop to run */
++static NTSTATUS obelisk_main_loop_start(void *args)
++{
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS obelisk_main_loop_stop(void *args)
+ {
+-    struct main_loop_params *params = args;
+-    NtSetEvent(params->event, NULL);
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -612,10 +617,10 @@ static NTSTATUS obelisk_release_stream(void *args)
+     struct obelisk_stream *stream = handle_get_stream(params->stream);
+     SIZE_T size;
+ 
+-    if(params->timer_thread){
++    if(stream->timer_thread){
+         stream->please_quit = TRUE;
+-        NtWaitForSingleObject(params->timer_thread, FALSE, NULL);
+-        NtClose(params->timer_thread);
++        NtWaitForSingleObject(stream->timer_thread, FALSE, NULL);
++        NtClose(stream->timer_thread);
+     }
+ 
+     stream_command(stream, WSD_AUDIO_CLOSE);
+@@ -636,8 +641,11 @@ static NTSTATUS obelisk_release_stream(void *args)
+     return STATUS_SUCCESS;
+ }
+ 
++static void obelisk_timer_loop(void *args);
++
+ static NTSTATUS obelisk_start(void *args)
+ {
++    static const WCHAR name[] = {'o','b','e','l','i','s','k','_','t','i','m','e','r',0};
+     struct start_params *params = args;
+     struct obelisk_stream *stream = handle_get_stream(params->stream);
+ 
+@@ -651,6 +659,8 @@ static NTSTATUS obelisk_start(void *args)
+ 
+     stream->playing = TRUE;
+     stream_command(stream, WSD_AUDIO_START);
++    if(!stream->timer_thread)
++        create_unix_thread(&stream->timer_thread, name, obelisk_timer_loop, stream);
+ 
+     return obelisk_unlock_result(stream, &params->result, S_OK);
+ }
+@@ -806,10 +816,9 @@ static void obelisk_read_data(struct obelisk_stream *stream)
+     atomic_store_explicit((_Atomic UINT64 *)&stream->ring->read_frames, stream->ring_read, memory_order_release);
+ }
+ 
+-static NTSTATUS obelisk_timer_loop(void *args)
++static void obelisk_timer_loop(void *args)
+ {
+-    struct timer_loop_params *params = args;
+-    struct obelisk_stream *stream = handle_get_stream(params->stream);
++    struct obelisk_stream *stream = args;
+     LARGE_INTEGER delay, now, next;
+     int adjust;
+ 
+@@ -844,8 +853,6 @@ static NTSTATUS obelisk_timer_loop(void *args)
+     }
+ 
+     obelisk_unlock(stream);
+-
+-    return STATUS_SUCCESS;
+ }
+ 
+ static NTSTATUS obelisk_get_render_buffer(void *args)
+@@ -1309,14 +1316,14 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
+ {
+     obelisk_process_attach,
+     obelisk_not_implemented,
+-    obelisk_main_loop,
++    obelisk_main_loop_start,
++    obelisk_main_loop_stop,
+     obelisk_get_endpoint_ids,
+     obelisk_create_stream,
+     obelisk_release_stream,
+     obelisk_start,
+     obelisk_stop,
+     obelisk_reset,
+-    obelisk_timer_loop,
+     obelisk_get_render_buffer,
+     obelisk_release_render_buffer,
+     obelisk_get_capture_buffer,
+@@ -1368,19 +1375,6 @@ static NTSTATUS obelisk_wow64_test_connect(void *args)
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS obelisk_wow64_main_loop(void *args)
+-{
+-    struct
+-    {
+-        PTR32 event;
+-    } *params32 = args;
+-    struct main_loop_params params =
+-    {
+-        .event = ULongToHandle(params32->event)
+-    };
+-    return obelisk_main_loop(&params);
+-}
+-
+ static NTSTATUS obelisk_wow64_get_endpoint_ids(void *args)
+ {
+     struct
+@@ -1445,13 +1439,11 @@ static NTSTATUS obelisk_wow64_release_stream(void *args)
+     struct
+     {
+         stream_handle stream;
+-        PTR32 timer_thread;
+         HRESULT result;
+     } *params32 = args;
+     struct release_stream_params params =
+     {
+         .stream = params32->stream,
+-        .timer_thread = ULongToHandle(params32->timer_thread)
+     };
+     obelisk_release_stream(&params);
+     params32->result = params.result;
+@@ -1874,14 +1866,14 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
+ {
+     obelisk_process_attach,
+     obelisk_not_implemented,
+-    obelisk_wow64_main_loop,
++    obelisk_main_loop_start,
++    obelisk_main_loop_stop,
+     obelisk_wow64_get_endpoint_ids,
+     obelisk_wow64_create_stream,
+     obelisk_wow64_release_stream,
+     obelisk_start,
+     obelisk_stop,
+     obelisk_reset,
+-    obelisk_timer_loop,
+     obelisk_wow64_get_render_buffer,
+     obelisk_release_render_buffer,
+     obelisk_wow64_get_capture_buffer,

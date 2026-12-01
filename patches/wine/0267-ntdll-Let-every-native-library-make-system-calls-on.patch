@@ -1,0 +1,53 @@
+From c3741d77e2c676572998ace75e77336e345abae8 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Sun, 29 Nov 2026 13:39:43 -0700
+Subject: [PATCH 267/267] ntdll: Let every native library make system calls on Linux
+ hosts, as GE-Proton does.
+
+Upstream Wine lets only libc's range through Syscall User Dispatch.
+Easy Anti-Cheat's EOS bootstrapper calls ld.so's dlopen() from Windows
+code to load its Linux module, and ld.so's system calls were taken for
+Windows ones: "Failed to map the anti-cheat module". Use GE-Proton's
+range [0x700100000000, 0x7ffffe000000), as Zagrios/voile-wine 78ddf5b
+does, when it holds libc's signal trampoline; Windows code stays
+outside it.
+
+(cherry picked from commit 0cf92f6a0ba67a59c2ba6b86882a652393b35162)
+---
+ dlls/ntdll/unix/signal_x86_64.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
+index aae80bbabf2..2ef6e98c415 100644
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -164,6 +164,12 @@ __ASM_GLOBAL_FUNC( modify_ldt,
+                    "popq %rbx\n\t"
+                    "ret" );
+ 
++/* Native code, which may make Linux system calls: GE-Proton's range. Protected programs map Windows code just
++ * above 0x700000000000 (Marvel Rivals up to 0x7000005d442f, HELLDIVERS 2's runtime.dll up to 0x700003df0000), so
++ * the range starts 4 GiB higher; Easy Anti-Cheat maps its Linux module at 0x700100000000 (Zagrios, voile-wine). */
++#define NATIVE_SYSCALL_ADDRESS_START   0x700100000000ull
++#define TOP_DOWN_SYSCALL_ADDRESS_START 0x7ffffe000000ull
++
+ #ifndef PR_SET_SYSCALL_USER_DISPATCH
+ #define PR_SET_SYSCALL_USER_DISPATCH 59
+ #define PR_SYS_DISPATCH_OFF          0
+@@ -2831,6 +2837,16 @@ void signal_init_process( TEB *teb )
+             WARN_(seh)( "could not find library containing signal restorer trampoline\n" );
+             syscall_dispatch_enabled = FALSE;
+         }
++        else if (libc_addr >= NATIVE_SYSCALL_ADDRESS_START &&
++                 libc_addr + libc_size <= TOP_DOWN_SYSCALL_ADDRESS_START)
++        {
++            /* Every native library, not libc alone, may make its own system calls: Easy Anti-Cheat's EOS
++             * bootstrapper calls ld.so's dlopen() from Windows code to load its Linux module, and ld.so's
++             * syscalls were taken for Windows ones ("Failed to map the anti-cheat module"). GE-Proton's range,
++             * as Obelisk's Wine (voile-wine 78ddf5b) has it; Windows code stays outside it. */
++            libc_addr = NATIVE_SYSCALL_ADDRESS_START;
++            libc_size = TOP_DOWN_SYSCALL_ADDRESS_START - NATIVE_SYSCALL_ADDRESS_START;
++        }
+     }
+ #endif
+ 

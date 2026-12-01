@@ -1,0 +1,57 @@
+From 4b10423854a59a13a575238a734a0560ce082a3d Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Mon, 30 Nov 2026 01:05:40 -0700
+Subject: [PATCH 273/273] ntdll: No host PROT_EXEC for x64 code memory in an ARM64EC
+ process.
+
+In an x64 process on arm64, executable memory that isn't allocated as ARM64EC code (MEM_EXTENDED_PARAMETER_EC_CODE)
+holds x64 code, which only the emulator runs. Like x86 images it now gets VPROT_NOEXEC_HOST, so its host pages are RW,
+not RX flipped to RW by every write burst (W^X): on Apple Silicon each such flip retypes the physical page.
+
+Phantom Blade Zero's anti-tamper keeps code and the data it writes together in RWX memory. With 4 KiB pages its
+GameThread stuck on one load in the kernel (sptm_retype, no signal ever delivered); with 16 KiB pages every store to
+the host page was emulated and the startup never finished (issue #135).
+
+ARM64EC code committed into a view reserved without the attribute gets its host execute back.
+---
+ dlls/ntdll/unix/virtual.c | 20 ++++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index ce3230f515f..768d930951e 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -5582,6 +5582,19 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+             if (status == STATUS_SUCCESS)
+             {
+                 base = view->base;
++#ifdef __aarch64__
++                /* In an x64 process, executable memory that isn't allocated as ARM64EC code holds x64 code, which
++                 * only the emulator runs: like x86 images, it gets no host PROT_EXEC. Writes to it then need no
++                 * W^X flip of the host page between RX and RW, which the kernel does by retyping the page, and a
++                 * program that keeps code and data together in RWX memory (an anti-tamper layer) did that on
++                 * nearly every store (Phantom Blade Zero hung at startup, issue #135). */
++                if (is_arm64ec() && !(attributes & MEM_EXTENDED_PARAMETER_EC_CODE) &&
++                    !(view->protect & VPROT_MAPJIT))
++                {
++                    view->protect |= VPROT_NOEXEC_HOST;
++                    set_page_vprot_bits( base, view->size, VPROT_NOEXEC_HOST, 0 );
++                }
++#endif
+                 if ((vprot & VPROT_EXEC || force_exec_prot) && !(view->protect & VPROT_MAPJIT))
+                     mprotect_range( base, size, 0, 0 );
+             }
+@@ -5614,6 +5627,13 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+     {
+         commit_arm64ec_map( view );
+         set_arm64ec_range( base, size );
++        /* ARM64EC code committed into a view reserved without it runs natively */
++        if (view->protect & VPROT_NOEXEC_HOST)
++        {
++            view->protect &= ~VPROT_NOEXEC_HOST;
++            set_page_vprot_bits( view->base, view->size, 0, VPROT_NOEXEC_HOST );
++            mprotect_range( view->base, view->size, 0, 0 );
++        }
+     }
+ 
+     if (!status) VIRTUAL_DEBUG_DUMP_VIEW( view );

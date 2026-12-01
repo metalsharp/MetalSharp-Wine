@@ -1,0 +1,224 @@
+From b4ca0ffe80f61468261d490b177d74509e6761cd Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Sun, 29 Nov 2026 16:54:25 -0700
+Subject: [PATCH 271/271] ntdll, server, winebus.sys: Keep the Linux engine's host-page
+ changes to Linux hosts.
+
+One tree builds both MetalSharp Wines: arm64 macOS keeps its own code
+for what the Linux engine's guest needs, which runs on 16 KiB host pages
+under a 4 KiB guest.
+- the PROT_NONE remap beside the shared user data (on arm64 macOS the
+  page is mapped alone, and its view is not host-page aligned: it would
+  hit anon_mmap_fixed()'s alignment check at start-up),
+- WINE_HOST_PAGE_SIZE in ntdll and the server,
+- shared PE sections at their RVA in the server's temp file,
+- the session mapping's 64 KiB steps,
+- the exe mapped at its preferred base away from the server's address,
+  and the main exe relocated in place,
+- the wait on the current process,
+- the Obelisk input bus, which connects to the engine's input service:
+  elsewhere its entry points fail, as the udev bus's do on macOS.
+---
+ dlls/ntdll/unix/sync.c         |  2 ++
+ dlls/ntdll/unix/virtual.c      | 15 +++++++++++++--
+ dlls/winebus.sys/bus_obelisk.c | 23 +++++++++++++++++++++++
+ server/mapping.c               | 18 ++++++++++++++++++
+ 4 files changed, 56 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index 5bc7749f679..9dc560e53ce 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -2517,6 +2517,7 @@ NTSTATUS WINAPI NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const L
+ 
+     TRACE( "handle %p, alertable %u, timeout %s\n", handle, alertable, debugstr_timeout(timeout) );
+ 
++#ifdef __linux__
+     if (handle == NtCurrentProcess())
+     {
+         /* The process object signals when the process ends: until then the wait only times out or is interrupted
+@@ -2526,6 +2527,7 @@ NTSTATUS WINAPI NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const L
+         TRACE( "-> %#x\n", ret );
+         return ret;
+     }
++#endif
+ 
+     if ((ret = msync_wait_event( handle, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
+     {
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index af616a792e4..d8d2ea0404e 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -3217,7 +3217,9 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+         if ((sec[i].Characteristics & IMAGE_SCN_MEM_SHARED) &&
+             (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE))
+         {
++#ifdef __linux__
+             pos = sec[i].VirtualAddress;  /* Obelisk: the server stores each shared section at its RVA */
++#endif
+             TRACE_(module)( "%s mapping shared section %.8s at %p off %x (%x) size %lx (%lx) flags %x\n",
+                             debugstr_us(nt_name), sec[i].Name, ptr + sec[i].VirtualAddress,
+                             sec[i].PointerToRawData, (int)pos, file_size, map_size,
+@@ -3451,7 +3453,8 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
+      * as is, and the loader relocates it for where it is. The address can be out of reach: an emulated address
+      * space (the Linux engine's) ends below the top of a 47-bit one, where the server places exes. Its own
+      * preferred base comes next, as on Windows without ASLR: Rocket League, at 0x10000 instead of 0x140000000,
+-     * read a null pointer early in its start-up. */
++     * read a null pointer early in its start-up. Linux hosts only: macOS keeps the image relocated for map_addr. */
++#ifdef __linux__
+     if (image_info->map_addr)
+     {
+         image_info->map_addr = 0;
+@@ -3463,6 +3466,7 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
+             if (!status) return status;
+         }
+     }
++#endif
+ 
+     /* then some appropriate address range */
+ 
+@@ -3782,11 +3786,13 @@ void virtual_init(void)
+ 
+ #ifdef WINE_VARIABLE_HOST_PAGE
+     host_page_size = sysconf( _SC_PAGESIZE );
++#ifdef __linux__
+     {
+         const char *env = getenv( "WINE_HOST_PAGE_SIZE" );
+         UINT_PTR size = env ? strtoul( env, NULL, 0 ) : 0;
+         if (size > host_page_size && size <= 0x10000 && !(size & (size - 1))) host_page_size = size;
+     }
++#endif
+     host_page_mask = host_page_size - 1;
+     TRACE( "host page size: %uk\n", (UINT)host_page_size / 1024 );
+ #endif
+@@ -3972,7 +3978,9 @@ NTSTATUS virtual_map_main_module( HANDLE mapping, USHORT machine )
+         /* away from the server's address the exe is mapped as is (see map_image_view()), its own preferred base
+          * first: it is relocated for where it is, as a dll is. Left as a failure, the loader ran it through
+          * start.exe, in a new process, which Easy Anti-Cheat's Linux module, put in this one, never saw. */
++#ifdef __linux__
+         if (status == STATUS_IMAGE_NOT_AT_BASE) status = virtual_relocate_module( main_module );
++#endif
+         virtual_fill_image_information( &pe_mapping->image, &main_image_info );
+     }
+     free_pe_mapping_info( pe_mapping );
+@@ -4791,9 +4799,12 @@ void virtual_map_user_shared_data(void)
+     }
+     /* Obelisk: with a host page larger than 4 KiB, mprotect_range() gave the whole host page the protection of
+      * the committed USD page; the other pages of that host page are reserved PAGE_NOACCESS, make them PROT_NONE
+-     * again so that the host can map the 4 KiB shared page next to them. */
++     * again so that the host can map the 4 KiB shared page next to them. Linux hosts only: arm64 macOS maps the
++     * shared page alone, and its view is not host-page aligned. */
++#ifdef __linux__
+     if (host_page_size > page_size)
+         anon_mmap_fixed( (char *)user_shared_data + page_size, host_page_size - page_size, PROT_NONE, 0 );
++#endif
+     if ((res = server_get_unix_fd( section, 0, &fd, &needs_close, NULL, NULL )) ||
+         (user_shared_data != mmap( user_shared_data, page_size, PROT_READ, MAP_SHARED|MAP_FIXED, fd, 0 )))
+     {
+diff --git a/dlls/winebus.sys/bus_obelisk.c b/dlls/winebus.sys/bus_obelisk.c
+index 868f6ebe926..e129e47a055 100644
+--- a/dlls/winebus.sys/bus_obelisk.c
++++ b/dlls/winebus.sys/bus_obelisk.c
+@@ -59,6 +59,9 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(hid);
+ 
++/* The engine's input service (obelisk-input) exists only for the Linux engine: elsewhere the bus is not started */
++#ifdef __linux__
++
+ #ifndef MSG_NOSIGNAL
+ #define MSG_NOSIGNAL 0
+ #endif
+@@ -480,3 +483,23 @@ NTSTATUS obelisk_bus_stop(void *args)
+     if (write(control_pipe[1], "q", 1) != 1) WARN("failed to stop the Obelisk bus: %s\n", strerror(errno));
+     return STATUS_SUCCESS;
+ }
++
++#else
++
++NTSTATUS obelisk_bus_init(void *args)
++{
++    TRACE("the Obelisk bus is for Linux hosts\n");
++    return STATUS_NOT_IMPLEMENTED;
++}
++
++NTSTATUS obelisk_bus_wait(void *args)
++{
++    return STATUS_NOT_IMPLEMENTED;
++}
++
++NTSTATUS obelisk_bus_stop(void *args)
++{
++    return STATUS_NOT_IMPLEMENTED;
++}
++
++#endif /* __linux__ */
+diff --git a/server/mapping.c b/server/mapping.c
+index d79a95cf5b5..0f3e386493f 100644
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -258,12 +258,14 @@ void init_memory(void)
+ #endif
+ 
+     host_page_mask = sysconf( _SC_PAGESIZE ) - 1;
++#ifdef __linux__
+     {
+         /* Obelisk: same override as ntdll's virtual.c, for hosts whose hardware page is larger than the guest's */
+         const char *env = getenv( "WINE_HOST_PAGE_SIZE" );
+         size_t size = env ? strtoul( env, NULL, 0 ) : 0;
+         if (size > host_page_mask + 1 && size <= 0x10000 && !(size & (size - 1))) host_page_mask = size - 1;
+     }
++#endif
+     free_map_addr( 0x60000000, 0x1c000000 - ((random & 0xff) << 16) );
+     free_map_addr( 0x600000000000, (0x100000000000 - ((mem_size_t)random << 8)) & ~granularity_mask );
+ }
+@@ -640,9 +642,13 @@ static int build_shared_mapping( struct mapping *mapping, size_t align_mask, int
+         {
+             get_section_sizes( &sec[i], align_mask, &map_size, &read_pos, &file_size );
+             if (file_size > max_size) max_size = file_size;
++#ifdef __linux__
+             /* Obelisk: each shared section sits in the temp file at its own RVA (sparse file), so that file offset
+              * and address are congruent modulo any host page size (16 KiB hosts cannot mmap them otherwise) */
+             total_size = max( total_size, (mem_size_t)sec[i].VirtualAddress + map_size );
++#else
++            total_size += map_size;
++#endif
+         }
+     }
+     if (!total_size) return 1;  /* nothing to do */
+@@ -664,7 +670,11 @@ static int build_shared_mapping( struct mapping *mapping, size_t align_mask, int
+         if (!(sec[i].Characteristics & IMAGE_SCN_MEM_SHARED)) continue;
+         if (!(sec[i].Characteristics & IMAGE_SCN_MEM_WRITE)) continue;
+         get_section_sizes( &sec[i], align_mask, &map_size, &read_pos, &file_size );
++#ifdef __linux__
+         write_pos = sec[i].VirtualAddress;  /* Obelisk: see above */
++#else
++        write_pos = shared_pos;
++#endif
+         shared_pos += map_size;
+         if (!sec[i].PointerToRawData || !file_size) continue;
+         toread = file_size;
+@@ -1421,7 +1431,11 @@ struct mapping *create_session_mapping( struct object *root, struct unicode_str
+     /* Obelisk: the session mapping is mapped MAP_SHARED by every client; keep its size and every growth step a
+      * multiple of the 64 KiB allocation granularity so that no view of it ends inside a larger (16 KiB) host page
+      * shared with a private allocation. */
++#ifdef __linux__
+     struct mapping_init_data data = { .size = round_size( size, 0xffff ), .flags = SEC_COMMIT,
++#else
++    struct mapping_init_data data = { .size = round_size( size, host_page_mask ), .flags = SEC_COMMIT,
++#endif
+                                       .file_access = FILE_READ_DATA | FILE_WRITE_DATA };
+     struct object_params params = { .ops = &mapping_ops, .root = root, .name = name,
+                                     .attr = attr, .sd = sd, .init_data = &data };
+@@ -1461,7 +1475,11 @@ static struct session_block *grow_session_mapping( mem_size_t needed )
+     void *tmp;
+ 
+     new_size = max( old_size * 3 / 2, old_size + max( needed, 0x10000 ) );
++#ifdef __linux__
+     new_size = round_size( new_size, 0xffff );  /* Obelisk: see create_session_mapping */
++#else
++    new_size = round_size( new_size, host_page_mask );
++#endif
+     assert( new_size > old_size );
+ 
+     unix_fd = get_unix_fd( session_mapping->fd );
