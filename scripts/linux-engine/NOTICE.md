@@ -13,7 +13,7 @@ projects named below, and it is distributed here under their licenses. The licen
 | Neptune: Direct3D for the guest, and the render server | `windows/d3d11.dll`, `dxgi.dll`, `d3d12.dll`, `graphics/` | [Zagrios/neptune](https://github.com/Zagrios/neptune): UTM's Direct3D driver, Copyright Turing Software LLC, adapted by Zagrios to Wine on the Linux engine | Neptune itself: MIT (`neptune-MIT.txt`). Zagrios's changes: GPL-3.0 (`neptune.txt`) |
 | The Linux Wine's drivers for the engine: `wineobelisk.drv`, `wineobeliskaudio.drv`, `nptunix`, the Obelisk gamepad bus, and the changes for an x86-64 Linux host on 16 KiB pages | `wine/` | [Zagrios/voile-wine](https://github.com/Zagrios/voile-wine) | LGPL-2.1-or-later, as Wine (`wine.txt`, `wine-LGPL.txt`) |
 | The session launcher | `bin/launch.sh` | [Zagrios/Obelisk](https://github.com/Zagrios/Obelisk), `crates/game-runtime/src/wine/linux_engine/launch.sh` | GPL-3.0 (the text of `voile-lkd.txt`) |
-| The Debian root | `root.tar.zst` | [Zagrios/voile](https://github.com/Zagrios/voile)'s Debian trixie root | each package's own, in `usr/share/doc/*/copyright` inside it |
+| The Debian root | `root.tar.xz` | [Zagrios/voile](https://github.com/Zagrios/voile)'s Debian trixie root | each package's own, in `usr/share/doc/*/copyright` inside it |
 
 ## From other projects
 

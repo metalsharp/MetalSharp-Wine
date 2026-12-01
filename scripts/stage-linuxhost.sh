@@ -13,7 +13,8 @@
 #                x86_64-windows,i386-windows}, lib/vulkan, share/wine). Its share/wine/{mono,gecko,fonts} are empty:
 #                the guest sees the arm64 side's (Contents/share/wine) there. share/steambridge/steambridge.exe is
 #                the Steam bridge (tools/steambridge), which the arm64 side's Wine runs too
-#   root.tar.zst the Debian root, the guest's /, which the front end unpacks once into ~/.metalsharp (root.sha256)
+#   root.tar.xz  the Debian root, the guest's /, which the front end unpacks once into ~/.metalsharp (root.sha256),
+#                with macOS's own tar: xz, not zstd, which a Mac has no program for
 #   guest/       steam-hostpid.so, for the Steam host
 #   bin/         linuxhost (wine -linuxhost's front end) and launch.sh (a session)
 #   licenses/    the license of each part, and NOTICE.md, which says whose work each part is (scripts/linux-engine)
@@ -30,7 +31,6 @@ for f in "$ROOT/build/lkd/stage/engine/fexdarwin-run" "$L/stage/wine/bin/wine" "
     "$L/windows/dxvk/x86_64-windows/dxgi.dll" "$L/debian-root/root/usr/bin"; do
     [[ -e "$f" ]] || fail "$f is missing: run build-all.sh's linuxhost steps (build-all.sh --list)"
 done
-command -v zstd >/dev/null || fail "zstd is needed: brew install zstd"
 echo "==> wine -linuxhost runtime: $O"
 [[ -d "$O" ]] && chmod -R u+w "$O"
 rm -rf "$O"
@@ -84,9 +84,10 @@ rm -rf "$work"
 cp -cR "$L/debian-root/root" "$work"
 mkdir -p "$work/usr/bin"
 cp "$LKD/guest/bin/xdg-open" "$work/usr/bin/"
-echo "==> root.tar.zst"
-tar -C "$work" -cf - . | zstd -q -19 -T0 -o "$O/root.tar.zst"
-shasum -a 256 "$O/root.tar.zst" | cut -d' ' -f1 > "$O/root.sha256"
+echo "==> root.tar.xz"
+rm -f "$O/root.tar.zst"   # what earlier builds staged
+/usr/bin/tar -C "$work" --options 'xz:compression-level=9,xz:threads=0' -cJf "$O/root.tar.xz" .
+shasum -a 256 "$O/root.tar.xz" | cut -d' ' -f1 > "$O/root.sha256"
 rm -rf "$work"
 
 mkdir -p "$O/bin"

@@ -107,7 +107,7 @@ lib/linuxhost/
   opengl/                     libwinemetalgl_bridge.dylib (loads the app's arm64 WineMetalGL core)
   vulkan/                     libvulkan_virtio.so + ICD json
   windows/                    Neptune's d3d11/dxgi/d3d12; x86-64 DXVK and VKD3D-Proton
-  root.tar.zst or root/       the Debian root (1.3 GB): see "Risks"
+  root.tar.xz or root/        the Debian root (1.3 GB): see "Risks"
   bin/                        launch.sh, the -linuxhost front end
 ```
 

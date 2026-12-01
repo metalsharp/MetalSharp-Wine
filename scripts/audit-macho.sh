@@ -9,8 +9,11 @@
 # Usage: audit-macho.sh <dir>... ; exits non-zero on any violation.
 bad=0
 # STRICT=1: a relocatable bundle may not reference anything in the build tree either.
+# The build tree's own libraries are fine in the unpackaged audit, under either name: deps/ may be a link to another
+# checkout's (a second build tree sharing one), and its libraries then carry that checkout's path.
+deps=${${:-$ROOT/deps}:A}
 [[ $STRICT == 1 ]] && allowed='^(/usr/lib/|/System/|@rpath/|@loader_path/|@executable_path/)' \
-                  || allowed='^(/usr/lib/|/System/|@rpath/|@loader_path/|@executable_path/|'"$ROOT"')'
+                  || allowed='^(/usr/lib/|/System/|@rpath/|@loader_path/|@executable_path/|'"$ROOT"'|'"$deps"'/)'
 newsyms=($(sed -n 's/^ac_cv_func_\(.*\)=no$/_\1/p' ${0:A:h}/config.site))
 for d in "$@"; do
   for f in $(find $d -type f \( -name '*.dylib' -o -name '*.so' -o -perm -u+x \) 2>/dev/null); do

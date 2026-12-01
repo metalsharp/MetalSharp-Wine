@@ -81,14 +81,14 @@ Each step is also its own script:
 - `build-llvm15.sh` (which `build-mullion.sh` runs when needed) and `build-mullion.sh`
 - `build-winemetalgl.sh`
 - `build-wfdxcompat.sh` (after `build-mullion.sh`)
-- `wine -linuxhost`'s Linux engine (`SKIP=linuxhost` leaves all of it out; needs `zig`, `meson`, `zstd`):
+- `wine -linuxhost`'s Linux engine (`SKIP=linuxhost` leaves all of it out; needs `zig` and `meson`):
   - `build-lkd.sh`: voile-lkd (`fexdarwin-run`, `wsd`, `wsdctl`, `obelisk-input`) in `build/lkd/stage`, with its x86-64 tests
   - `build-wine-linuxhost.sh`: `src/wine` for x86-64 Linux (zig cc for glibc 2.36, llvm-mingw for the PE side), with the pinned Debian trixie root and the sysroot of `linux-sources.txt`. `build-wine.sh` configures `src/wine` in its own tree, so this builds from a clean copy in `build/linux/src/wine`
   - `build-neptune.sh`, then `build-venus.sh`: Neptune's guest DLLs and render server, then Venus (the render server with `-Dvenus=true`, and Mesa's `libvulkan_virtio.so` for the guest)
   - `build-mullion-native.sh`: Mullion's native build, which draws Neptune's Direct3D
   - `build-winemetalgl-linuxhost.sh`: WineMetalGL's Linux engine module (the guest `winemetalgl.so` and the bridge that runs the arm64 core)
   - `build-dxvk-vkd3d-linuxhost.sh`: MetalVulkan's DXVK and VKD3D-Proton as x86-64 and i386 PE (the engine can't load ARM64X)
-  - `stage-linuxhost.sh`: their layout in `install/lib/linuxhost`, which the package carries; the Debian root goes in as one archive (`root.tar.zst`)
+  - `stage-linuxhost.sh`: their layout in `install/lib/linuxhost`, which the package carries; the Debian root goes in as one archive (`root.tar.xz`, which macOS's own `tar` unpacks)
 - `build-metalvr.sh`: VR. `metalvr-prefix.sh` then makes MetalVR a prefix's OpenXR runtime
 - `build-vkd3d-proton.sh`, which runs `src/metalvulkan`'s own scripts, then `stage-moltenvk.sh` and `stage-vkd3d-proton.sh`
 - `build-dxvk-macos.sh` then `stage-dxvk.sh`

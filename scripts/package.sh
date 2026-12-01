@@ -3,10 +3,17 @@
 # All dependency references become @rpath, absolute rpaths are removed, binaries are re-signed.
 set -e
 source ${0:A:h}/env.sh
-NAME=${1:-metalsharp-wine-11.0-arm64}
+NAME=${1:-metalsharp-wine-11.12-arm64}
 D=$ROOT/dist/$NAME
 rm -rf $D; mkdir -p $D
 rsync -a --exclude=/share/wine/shadercompilers/x64 $ROOT/install/ $D/  # x64: the x86_64 app's (package-x86_64.sh)
+
+# Wine's Windows modules without their debug information: it was more than half of the app (2.4 GB of 4.7), and what
+# it gives is function names in Wine's own crash backtraces. src/wine's build tree keeps the unstripped ones. Not
+# nvngx.dll: it is signed, and its signature covers the file as it is.
+find $D/lib/wine/aarch64-windows $D/lib/wine/i386-windows -type f \( -name '*.dll' -o -name '*.exe' -o -name '*.sys' \
+    -o -name '*.drv' -o -name '*.ocx' -o -name '*.cpl' -o -name '*.acm' -o -name '*.ax' -o -name '*.com' \) \
+    ! -name nvngx.dll -print0 | xargs -0 -n 64 $MINGW/bin/llvm-strip --strip-debug
 
 # Dependencies: shared libs (with their symlinks), GStreamer plugins + scanner, Vulkan ICD.
 rsync -a --include='*.dylib' --exclude='*' $PREFIX/lib/ $D/lib/
