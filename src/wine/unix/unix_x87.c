@@ -13,7 +13,7 @@
  * them too. The sidecar is x87sidecar next to winemetalgl.so, or
  * WINEMETALGL_X87_SIDECAR. */
 
-#ifdef __aarch64__
+#if defined(__aarch64__) || defined(WMGL_BRIDGE)
 
 /* An arm64 Wine runs x86 code through FEX, not Rosetta: there is nothing to hook. FEX's
  * equivalent of x87sidecar is its reduced-precision x87 mode, chosen when the process starts

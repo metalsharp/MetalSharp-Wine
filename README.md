@@ -31,7 +31,8 @@ From 3.7.0, WineMetalGL also runs in native arm64 Wine: CrossOver 27's arm64 bot
 
 <div align="center">
 
-<img width="582" height="911" alt="WineMetalGL Settings" src="https://github.com/user-attachments/assets/9c163b25-40cf-436e-85a8-fda88008bc23" />
+<img width="1212" height="962" alt="WineMetalGL Settings Application" src="https://github.com/user-attachments/assets/f85d1558-11f9-4b4b-b580-de5014522fb6" />
+
 
 </div>
 

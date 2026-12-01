@@ -255,6 +255,23 @@ WMGL_EXPORT int wmgl_surface_swap(wmgl_surface* handle) {
     return surface->swap(stream) ? 1 : 0;
 }
 
+WMGL_EXPORT int wmgl_surface_present_bytes(wmgl_surface* handle, void* bytes, size_t length, size_t stride, int width,
+                                           int height) {
+    CallPool pool;  // see CallPool (context.h)
+    Surface* surface = asSurface(handle);
+    if (!surface) return 0;
+    Context* ctx = currentContext();
+    if (ctx && ctx->drawSurface() == surface) {
+        const bool presented = surface->presentToBytes(ctx->stream(), bytes, length, stride, width, height);
+        stats::endFrame();
+        captureFrameBoundary(ctx);
+        return presented ? 1 : 0;
+    }
+    static Queue* queue = new Queue();
+    CommandStream stream(*queue);
+    return surface->presentToBytes(stream, bytes, length, stride, width, height) ? 1 : 0;
+}
+
 WMGL_EXPORT wmgl_context* wmgl_context_create(int format, wmgl_context* share, const int* attribs, int* error) {
     CallPool pool;  // see CallPool (context.h)
     if (error) *error = WMGL_ERROR_NONE;
@@ -331,6 +348,19 @@ WMGL_EXPORT wmgl_context* wmgl_context_create(int format, wmgl_context* share, c
     // the core profile is its backwards-compatible successor.
     config.coreProfile = profiles ? profile == kCoreBit : (flags & kForwardCompatibleBit) && requestedMajor >= 3;
     config.forwardCompatible = flags & kForwardCompatibleBit;
+    // WINEMETALGL_FORCE_COMPAT_PROFILE=1 answers core-profile requests with
+    // the compatibility profile, as Mesa's force_compat_profile driconf does.
+    // Wolfenstein: The Old Blood probes GL_ARB_vertex_buffer_object and
+    // GL_ARB_vertex_program on a 3.2 core context and quits without them
+    // (Mesa bug 107693). Set it in a winemetalgl.conf beside the game.
+    if (config.coreProfile) {
+        const char* force = std::getenv("WINEMETALGL_FORCE_COMPAT_PROFILE");
+        if (force && force[0] == '1') {
+            config.coreProfile = false;
+            config.forwardCompatible = false;
+            WMGL_INFO(Driver, "WINEMETALGL_FORCE_COMPAT_PROFILE: compatibility profile for a core request");
+        }
+    }
     config.debug = flags & kDebugBit;
     config.robustAccess = flags & kRobustAccessBit;
     config.legacyRequest = requestedMajor < 3;
