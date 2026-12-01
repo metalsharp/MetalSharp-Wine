@@ -45,6 +45,61 @@ std::atomic<bool> g_reporting{false};
 // An uncaught exception was reported: the abort that follows is the same crash.
 std::atomic<bool> g_exceptionReported{false};
 
+// onSignal and chain, in a text section of their own. A fault in the handler chain() passes a
+// signal to (Wine's) has their frames in its stack, and past them the frames of the code that
+// signal interrupted: neither is where that fault is.
+#define WMGL_SIGNAL_TEXT __attribute__((section("__TEXT,__wmgl_signal,regular,pure_instructions"), noinline))
+uintptr_t g_handlerStart, g_handlerEnd;
+
+bool inHandler(uintptr_t address) { return address >= g_handlerStart && address < g_handlerEnd; }
+
+// The signals this handler is passing on, by thread, until chain() returns: a fault in the
+// handler it passes one to is reported as happening in that signal's handling. Wine's, on a
+// thread Wine didn't create, faulted reading thread data the thread doesn't have, and its
+// SIGSEGV at 0x8 was all a report showed of a GStreamer thread's SIGTRAP.
+struct Chained {
+    std::atomic<uint64_t> thread{0};
+    int sig = 0;
+    uintptr_t pc = 0;
+    bool ours = false;
+};
+constexpr int kMaxChained = 16;
+Chained g_chained[kMaxChained];
+
+// Only the thread that claimed a record reads its fields, so they need no ordering of their own.
+Chained* chainedClaim(uint64_t thread, int sig, uintptr_t pc, bool ours) {
+    for (Chained& c : g_chained) {
+        uint64_t expected = 0;
+        if (c.thread.compare_exchange_strong(expected, thread)) {
+            c.sig = sig;
+            c.pc = pc;
+            c.ours = ours;
+            return &c;
+        }
+    }
+    return nullptr;
+}
+
+const Chained* chainedFind(uint64_t thread) {
+    for (const Chained& c : g_chained)
+        if (c.thread.load() == thread) return &c;
+    return nullptr;
+}
+
+// A breakpoint instruction trapped: in host code, that's an assertion or glib's g_error()
+// ending the process, not a debugger's single step.
+bool hitBreakpoint(int sig, uintptr_t pc) {
+    if (sig != SIGTRAP || !pc) return false;
+#if defined(__aarch64__)
+    if (pc & 3) return false;
+    return (*reinterpret_cast<const uint32_t*>(pc) & 0xffe0001f) == 0xd4200000;  // brk #imm, at the pc
+#elif defined(__x86_64__)
+    return *reinterpret_cast<const uint8_t*>(pc - 1) == 0xcc;  // int3, just before the pc
+#else
+    return false;
+#endif
+}
+
 void addRange(const mach_header* header) {
     if (!header) return;
     unsigned long size = 0;
@@ -275,7 +330,7 @@ void writeReport(const Text& title, bool ours, const uintptr_t* frames, int fram
     }
 }
 
-void chain(int sig, siginfo_t* info, void* context) {
+WMGL_SIGNAL_TEXT void chain(int sig, siginfo_t* info, void* context) {
     const struct sigaction& previous = g_previous[sig];
     if (previous.sa_flags & SA_SIGINFO) {
         if (previous.sa_sigaction) previous.sa_sigaction(sig, info, context);
@@ -295,7 +350,7 @@ void chain(int sig, siginfo_t* info, void* context) {
     previous.sa_handler(sig);
 }
 
-void onSignal(int sig, siginfo_t* info, void* context) {
+WMGL_SIGNAL_TEXT void onSignal(int sig, siginfo_t* info, void* context) {
     uintptr_t pc, fp, sp, lr;
     registersOf(context, pc, fp, sp, lr);
     // Windows code: not WineMetalGL's, and the thread state may be the TEB's.
@@ -305,6 +360,9 @@ void onSignal(int sig, siginfo_t* info, void* context) {
         return;
     }
     const int savedErrno = errno;
+    uint64_t thread = 0;
+    pthread_threadid_np(nullptr, &thread);
+    const Chained* outer = chainedFind(thread);
     uintptr_t frames[48];
     int frameCount = 0;
     if (lr) frames[frameCount++] = lr;
@@ -315,21 +373,48 @@ void onSignal(int sig, siginfo_t* info, void* context) {
         for (int i = 1; i < frameCount; ++i) frames[i - 1] = frames[i];
         --frameCount;
     }
-    const bool ours = crashIsOurs(pc, frames, frameCount);
-    // An abort is the process ending, wherever it comes from; faults only in WineMetalGL's code.
-    const bool report = sig == SIGABRT ? !g_exceptionReported.load() : ours && !wineMayResolve(sig, info);
+    // A return address in this handler: the fault is in the handling of a signal it passed on,
+    // and the frames from there on are this handler's and that signal's, not this fault's.
+    bool inHandling = false;
+    for (int i = 0; i < frameCount; ++i) {
+        if (inHandler(frames[i])) {
+            frameCount = i;
+            inHandling = true;
+            break;
+        }
+    }
+    const bool ours = crashIsOurs(pc, frames, frameCount) || (outer && outer->ours);
+    const bool breakpoint = hitBreakpoint(sig, pc);
+    // An abort or a breakpoint in host code is the process ending, wherever it comes from; a
+    // fault only in WineMetalGL's code, or in the handling of a signal from host code.
+    bool report;
+    if (sig == SIGABRT)
+        report = !g_exceptionReported.load();
+    else if (breakpoint)
+        report = true;
+    else
+        report = (ours || outer) && !wineMayResolve(sig, info);
     if (report && g_reports.fetch_add(1) < kMaxReports && !g_reporting.exchange(true)) {
         Text title;
         title.add(signalName(sig));
+        if (breakpoint) title.add(" (breakpoint)");
         if (info) {
             title.add(" code ").dec(info->si_code);
-            if (sig != SIGABRT) title.add(" address ").hex(reinterpret_cast<uintptr_t>(info->si_addr));
+            if (sig != SIGABRT && !breakpoint) title.add(" address ").hex(reinterpret_cast<uintptr_t>(info->si_addr));
+        }
+        if (outer) {
+            title.add(", in the handling of ").add(signalName(outer->sig)).add(" at ");
+            describe(title, outer->pc);
+        } else if (inHandling) {
+            title.add(", in the handling of an earlier signal");
         }
         writeReport(title, ours, frames, frameCount, pc);
         g_reporting.store(false);
     }
+    Chained* passing = chainedClaim(thread, sig, pc, ours);
     errno = savedErrno;
     chain(sig, info, context);
+    if (passing) passing->thread.store(0);
 }
 
 void onTerminate() {
@@ -385,6 +470,15 @@ void installCrashHandlers() {
     std::call_once(once, [] {
         if (const char* v = std::getenv("WINEMETALGL_CRASH_HANDLER"); v && !std::strcmp(v, "0")) return;
         registerCrashImage(reinterpret_cast<const void*>(&installCrashHandlers));
+        Dl_info self;
+        if (dladdr(reinterpret_cast<const void*>(&installCrashHandlers), &self) && self.dli_fbase) {
+            unsigned long size = 0;
+            if (const uint8_t* text = getsectiondata(static_cast<const mach_header_64*>(self.dli_fbase), "__TEXT",
+                                                     "__wmgl_signal", &size)) {
+                g_handlerStart = reinterpret_cast<uintptr_t>(text);
+                g_handlerEnd = g_handlerStart + size;
+            }
+        }
         for (uint32_t i = 0, n = _dyld_image_count(); i < n; ++i) {
             const char* name = _dyld_get_image_name(i);
             if (name && strcasestr(name, "winemetalgl")) addRange(_dyld_get_image_header(i));
