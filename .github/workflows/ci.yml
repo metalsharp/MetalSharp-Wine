@@ -17,9 +17,12 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
 
-      - name: zsh syntax of the build scripts
+      - name: Shell syntax of the build scripts, each in the shell its first line names
         run: |
-          for f in scripts/*.sh; do zsh -n "$f" || { echo "syntax error in $f"; exit 1; }; done
+          for f in scripts/*.sh scripts/linux-engine/linuxhost scripts/linux-engine/launch.sh; do
+            case "$(head -1 "$f")" in *bash*) shell=/bin/bash ;; *) shell=zsh ;; esac
+            "$shell" -n "$f" || { echo "syntax error in $f ($shell)"; exit 1; }
+          done
 
       - name: Python syntax
         run: python3 -m py_compile scripts/*.py
