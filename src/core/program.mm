@@ -533,7 +533,73 @@ bool meshInput(MTLVertexFormat format, shader::GeometryMeshVertex::Input& in) {
     return false;
 }
 
+// How the vertex stage's attributes are fetched under `key`'s vertex
+// descriptor, and (appended to `name`) what tells one such way from another.
+// False when a format cannot be fetched by generated code.
+bool meshVertex(const PipelineKey& key, const shader::StageOutput& vertexStage, shader::GeometryMeshVertex& vertex, std::string& name) {
+    vertex.msl = &vertexStage.mslNoRaster;
+    vertex.entryPoint = vertexStage.entryPoint;
+    vertex.layoutCount = key.layoutCount;
+    for (uint32_t l = 0; l < key.layoutCount && l < 13; ++l) {
+        vertex.layouts[l].stride = key.layouts[l].stride;
+        vertex.layouts[l].step = key.layouts[l].stepFunction == MTLVertexStepFunctionConstant      ? 2
+                                 : key.layouts[l].stepFunction == MTLVertexStepFunctionPerInstance ? 1
+                                                                                                   : 0;
+        vertex.layouts[l].aligned = key.layouts[l].stride % 4 == 0 && !key.layouts[l].pad[0];
+    }
+    for (const shader::StageOutput::VertexInput& input : vertexStage.vertexInputs) {
+        if (input.location < 0 || input.location >= 31) continue;
+        const VertexAttributeKey& a = key.attributes[input.location];
+        shader::GeometryMeshVertex::Input& in = vertex.inputs[input.location];
+        if (!meshInput(static_cast<MTLVertexFormat>(a.format), in)) return false;
+        in.layout = a.layout;
+        in.offset = a.offset;
+    }
+    name.push_back('v');
+    name.append(reinterpret_cast<const char*>(vertex.inputs), sizeof(vertex.inputs));
+    for (uint32_t l = 0; l < vertex.layoutCount && l < 13; ++l) {
+        name.append(reinterpret_cast<const char*>(&vertex.layouts[l].stride), 4);
+        name.push_back(static_cast<char>(vertex.layouts[l].step | (vertex.layouts[l].aligned ? 0x10 : 0)));
+    }
+    return true;
+}
+
 }  // namespace
+
+id<MTLComputePipelineState> LinkedProgram::tessControlWithVertex(const PipelineKey& key, uint32_t patchVertices,
+                                                                 shader::GeometryMesh* slots) {
+    if (pipeline || !link.tess.active || !link.tess.hasControl) return nil;
+    const shader::StageOutput& vertexStage = stage(shader::Stage::Vertex);
+    if (vertexStage.mslNoRaster.empty()) return nil;
+    shader::GeometryMeshVertex vertex;
+    std::string name(reinterpret_cast<const char*>(&patchVertices), sizeof(patchVertices));
+    if (!meshVertex(key, vertexStage, vertex, name)) return nil;
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto found = tessControlVertex_.find(name);
+    if (found == tessControlVertex_.end()) {
+        TessControlVertex made;
+        const shader::TessellationEmulation& t = link.tess;
+        shader::GeometryMesh fused =
+            shader::tessControlWithVertex(t.control.msl, t.control.entryPoint, vertex, t.inputStride, patchVertices,
+                                          static_cast<uint32_t>(t.verticesOut), std::max(1u, t.patchesPerGroup));
+        if (!fused.msl.empty()) {
+            static const bool dump = [] {
+                const char* v = std::getenv("WINEMETALGL_DUMP_SHADERS");
+                return v && v[0] == '1';
+            }();
+            if (dump) logRawFormat(LogCategory::Shader, "winemetalgl: MSL control kernel with the vertex stage:\n%s\n", fused.msl.c_str());
+            shader::StageOutput output;
+            output.msl = std::move(fused.msl);
+            output.entryPoint = fused.entryPoint;
+            made.kernel = computePipelineFor(output, static_cast<int>(shader::Stage::TessControl));
+            fused.msl.clear();
+            made.slots = std::move(fused);
+        }
+        found = tessControlVertex_.emplace(name, std::move(made)).first;
+    }
+    if (slots) *slots = found->second.slots;
+    return found->second.kernel;
+}
 
 id<MTLFunction> LinkedProgram::geometryMesh(const PipelineKey& key, uint32_t* threads, shader::GeometryMesh* slots) {
     if (pipeline) {
@@ -547,32 +613,7 @@ id<MTLFunction> LinkedProgram::geometryMesh(const PipelineKey& key, uint32_t* th
     // it, per way of fetching the attributes that stage reads.
     shader::GeometryMeshVertex vertex;
     std::string name(reinterpret_cast<const char*>(&borders), sizeof(borders));
-    if (inlined) {
-        vertex.msl = &vertexStage.mslNoRaster;
-        vertex.entryPoint = vertexStage.entryPoint;
-        vertex.layoutCount = key.layoutCount;
-        for (uint32_t l = 0; l < key.layoutCount && l < 13; ++l) {
-            vertex.layouts[l].stride = key.layouts[l].stride;
-            vertex.layouts[l].step = key.layouts[l].stepFunction == MTLVertexStepFunctionConstant      ? 2
-                                     : key.layouts[l].stepFunction == MTLVertexStepFunctionPerInstance ? 1
-                                                                                                       : 0;
-            vertex.layouts[l].aligned = key.layouts[l].stride % 4 == 0;
-        }
-        for (const shader::StageOutput::VertexInput& input : vertexStage.vertexInputs) {
-            if (input.location < 0 || input.location >= 31) continue;
-            const VertexAttributeKey& a = key.attributes[input.location];
-            shader::GeometryMeshVertex::Input& in = vertex.inputs[input.location];
-            if (!meshInput(static_cast<MTLVertexFormat>(a.format), in)) return nil;
-            in.layout = a.layout;
-            in.offset = a.offset;
-        }
-        name.push_back('v');
-        name.append(reinterpret_cast<const char*>(vertex.inputs), sizeof(vertex.inputs));
-        for (uint32_t l = 0; l < vertex.layoutCount && l < 13; ++l) {
-            name.append(reinterpret_cast<const char*>(&vertex.layouts[l].stride), 4);
-            name.push_back(static_cast<char>(vertex.layouts[l].step));
-        }
-    }
+    if (inlined && !meshVertex(key, vertexStage, vertex, name)) return nil;
     std::lock_guard<std::mutex> lock(mutex_);
     auto found = geometryMesh_.find(name);
     if (found == geometryMesh_.end()) {

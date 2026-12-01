@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <functional>
 #include <regex>
 #include <vector>
 
@@ -186,6 +187,129 @@ std::string fetchCode(const std::string& type, const std::string& member, const 
     return c;
 }
 
+// The vertex stage as a function `wmgl_v::wmgl_vs` of one vertex, for a host
+// function (a mesh function, a kernel) that runs it: `stage` is its code,
+// `call` the arguments of a call that shades vertex `wmgl_vid` of instance
+// `wmgl_instance`, `fetch` the statements that fill its input `wmgl_in` (of
+// `inputType`; empty: it has none) first. Its record goes to `records`, an
+// lvalue of its wmgl_XfbData0 in the `space` address space with `inputWords`
+// words, at the slot its capture control says. The host's parameters are in
+// `hosts`; `shared` names the host's own parameter for the default uniform
+// block or the driver's, if it has one. The vertex stage's other resources
+// become parameters appended to `arguments`, at the slots noted in `slots`.
+bool inlineVertex(const GeometryMeshVertex& vertex, const std::vector<const std::vector<Parameter>*>& hosts,
+                  const std::function<std::string(const std::string&)>& shared, const std::string& space,
+                  const std::string& inputWords, const std::string& records, std::string& arguments, GeometryMesh& slots,
+                  std::string& stage, std::string& inputType, std::string& fetch, std::string& call) {
+    size_t at = 0, close = 0;
+    std::string signature;
+    std::string vs = body(*vertex.msl);
+    std::vector<Parameter> vertexParameters;
+    const std::string vertexHead = "vertex void " + vertex.entryPoint + "(";
+    // Run once for each primitive a vertex is in, which GL allows (the
+    // number of times a vertex is shaded is not defined) but which a
+    // counter would show.
+    if (vs.find("atomic") != std::string::npos) return false;
+    if (vs.empty() || !parameters(vs, vertexHead, vertexParameters, at, close)) return false;
+    signature = "static void wmgl_vs(";
+    for (size_t i = 0; i < vertexParameters.size(); ++i) signature += (i ? ", " : "") + vertexParameters[i].declaration;
+    vs.replace(at, close - at, signature);
+    const std::string data = "uint wmgl_xfb_data0[1];";
+    if (vs.find(data) == std::string::npos || vs.find("wmgl_XfbData1") != std::string::npos) return false;
+    replaceAll(vs, data, "uint wmgl_xfb_data0[" + inputWords + "];");
+    replaceAll(vs, "device wmgl_XfbData0&", space + " wmgl_XfbData0&");
+    replaceAll(vs, "device wmgl_XfbControl&", "thread wmgl_XfbControl&");
+    // The slots the kernel and the pass-through have.
+    Slots buffers(31), textures(96), samplers(16);
+    buffers.take(0, 2);
+    buffers.take(16, 4);  // (the host's inputs, outputs and control)
+    auto takeAll = [&](const std::vector<Parameter>& list) {
+        for (const Parameter& p : list) {
+            if (p.attribute.rfind("buffer(", 0) == 0) buffers.take(slotOf(p.attribute));
+            else if (p.attribute.rfind("texture(", 0) == 0) textures.take(slotOf(p.attribute), slotCount(p.declaration));
+            else if (p.attribute.rfind("sampler(", 0) == 0) samplers.take(slotOf(p.attribute), slotCount(p.declaration));
+        }
+    };
+    for (const std::vector<Parameter>* host : hosts) takeAll(*host);
+    for (const Parameter& p : vertexParameters) {
+        call += call.empty() ? "" : ", ";
+        if (p.attribute == "stage_in") {
+            inputType = p.declaration.substr(0, p.declaration.find(' '));
+            call += "wmgl_in";
+        } else if (p.declaration.find("wmgl_XfbData0") != std::string::npos) {
+            call += records;
+        } else if (p.declaration.find("wmgl_XfbControl") != std::string::npos) {
+            call += "wmgl_capture";
+        } else if (p.attribute == "vertex_id") {
+            call += "wmgl_vid";
+        } else if (p.attribute == "instance_id" || p.attribute == "base_instance") {
+            call += "wmgl_instance";
+        } else if (p.attribute.rfind("buffer(", 0) == 0) {
+            static const std::regex buffer("^(constant|device|const device) (\\w+)& (\\w+)$");
+            std::smatch m;
+            const int slot = slotOf(p.attribute);
+            if (slot < 0 || slot >= 31 || !std::regex_match(p.declaration, m, buffer)) return false;
+            const std::string type = m.str(1) + " wmgl_v::" + m.str(2);
+            // The default uniform block and the driver's are the program's.
+            const std::string same = slot < 2 ? shared(p.attribute) : std::string();
+            if (!same.empty()) {
+                call += "*(" + type + "*)&" + same;
+            } else {
+                const int to = slot < 2 ? slot : buffers.allocate();
+                if (to < 0) return false;
+                slots.vertexBuffer[slot] = static_cast<int8_t>(to);
+                arguments += ", " + type + "& wmgl_v_" + p.name + " [[buffer(" + std::to_string(to) + ")]]";
+                call += "wmgl_v_" + p.name;
+            }
+        } else if (p.attribute.rfind("texture(", 0) == 0 || p.attribute.rfind("sampler(", 0) == 0) {
+            const bool texture = p.attribute[0] == 't';
+            const int slot = slotOf(p.attribute), count = slotCount(p.declaration);
+            const int limit = texture ? 32 : 16;
+            const int to = (texture ? textures : samplers).allocate(count);
+            if (slot < 0 || slot + count > limit || to < 0) return false;
+            for (int i = 0; i < count; ++i) (texture ? slots.vertexTexture : slots.vertexSampler)[slot + i] = static_cast<int8_t>(to + i);
+            const size_t nameAt = p.declaration.size() - p.name.size();
+            arguments += ", " + p.declaration.substr(0, nameAt) + "wmgl_v_" + p.name + " [[" + (texture ? "texture(" : "sampler(") +
+                         std::to_string(to) + ")]]";
+            call += "wmgl_v_" + p.name;
+        } else {
+            return false;
+        }
+    }
+    if (!inputType.empty()) {
+        // The input structure's members, by attribute.
+        const size_t open = vs.find("struct " + inputType + "\n{");
+        const size_t end = open == std::string::npos ? open : vs.find("};", open);
+        if (end == std::string::npos) return false;
+        const std::string members = vs.substr(open, end - open);
+        static const std::regex member("\\n\\s*(\\w+) (\\w+) \\[\\[attribute\\((\\d+)\\)\\]\\];");
+        size_t count = 0;
+        for (std::sregex_iterator it(members.begin(), members.end(), member), last; it != last; ++it, ++count) {
+            const int attribute = std::stoi((*it)[3]);
+            if (attribute < 0 || attribute >= 31) return false;
+            const GeometryMeshVertex::Input& in = vertex.inputs[attribute];
+            if (in.type != GeometryMeshVertex::Input::None && in.layout >= vertex.layoutCount) return false;
+            int buffer = -1;
+            if (in.type != GeometryMeshVertex::Input::None) {
+                if (slots.layoutBuffer[in.layout] < 0) {
+                    const int to = buffers.allocate();
+                    if (to < 0) return false;
+                    slots.layoutBuffer[in.layout] = static_cast<int8_t>(to);
+                    arguments += ", const device uchar* wmgl_vb" + std::to_string(to) + " [[buffer(" + std::to_string(to) + ")]]";
+                }
+                buffer = slots.layoutBuffer[in.layout];
+            }
+            const std::string code = fetchCode((*it)[1], (*it)[2], in, vertex.layouts[in.layout], buffer);
+            if (code.empty()) return false;
+            fetch += code;
+        }
+        // (Every member must have been understood: anything else is not an attribute.)
+        if (count != static_cast<size_t>(std::count(members.begin(), members.end(), ';'))) return false;
+    }
+    stage = "\nnamespace wmgl_v {\n" + vs + "\n}  // namespace wmgl_v\n\n";
+    return true;
+}
+
 }  // namespace
 
 GeometryMesh geometryMesh(const GeometryEmulation& g, const std::string& kernelMsl, const std::string& kernelEntry,
@@ -318,117 +442,17 @@ GeometryMesh geometryMesh(const GeometryEmulation& g, const std::string& kernelM
     // the thread's inputs, and the statements that fetch its attributes.
     std::string vertexStage, vertexLoop;
     if (vertex) {
-        std::string vs = body(*vertex->msl);
-        std::vector<Parameter> vertexParameters;
-        const std::string vertexHead = "vertex void " + vertex->entryPoint + "(";
-        // Run once for each primitive a vertex is in, which GL allows (the
-        // number of times a vertex is shaded is not defined) but which a
-        // counter would show.
-        if (vs.find("atomic") != std::string::npos) return mesh;
-        if (vs.empty() || !parameters(vs, vertexHead, vertexParameters, at, close)) return mesh;
-        signature = "static void wmgl_vs(";
-        for (size_t i = 0; i < vertexParameters.size(); ++i) signature += (i ? ", " : "") + vertexParameters[i].declaration;
-        vs.replace(at, close - at, signature);
-        const std::string data = "uint wmgl_xfb_data0[1];";
-        if (vs.find(data) == std::string::npos || vs.find("wmgl_XfbData1") != std::string::npos) return mesh;
-        replaceAll(vs, data, "uint wmgl_xfb_data0[" + inputWords + "];");
-        replaceAll(vs, "device wmgl_XfbData0&", "thread wmgl_XfbData0&");
-        replaceAll(vs, "device wmgl_XfbControl&", "thread wmgl_XfbControl&");
-        // The slots the kernel and the pass-through have.
-        Slots buffers(31), textures(96), samplers(16);
-        buffers.take(0, 2);
-        buffers.take(16, 4);  // (the kernel's inputs, outputs, indices and control)
-        auto takeAll = [&](const std::vector<Parameter>& list) {
-            for (const Parameter& p : list) {
-                if (p.attribute.rfind("buffer(", 0) == 0) buffers.take(slotOf(p.attribute));
-                else if (p.attribute.rfind("texture(", 0) == 0) textures.take(slotOf(p.attribute), slotCount(p.declaration));
-                else if (p.attribute.rfind("sampler(", 0) == 0) samplers.take(slotOf(p.attribute), slotCount(p.declaration));
-            }
-        };
-        takeAll(kernelParameters);
-        takeAll(passParameters);
         std::string call, inputType, fetch;
-        for (const Parameter& p : vertexParameters) {
-            call += call.empty() ? "" : ", ";
-            if (p.attribute == "stage_in") {
-                inputType = p.declaration.substr(0, p.declaration.find(' '));
-                call += "wmgl_in";
-            } else if (p.declaration.find("wmgl_XfbData0") != std::string::npos) {
-                call += "*(thread wmgl_v::wmgl_XfbData0*)&wmgl_inputs";
-            } else if (p.declaration.find("wmgl_XfbControl") != std::string::npos) {
-                call += "wmgl_capture";
-            } else if (p.attribute == "vertex_id") {
-                call += "wmgl_vid";
-            } else if (p.attribute == "instance_id" || p.attribute == "base_instance") {
-                call += "wmgl_instance";
-            } else if (p.attribute.rfind("buffer(", 0) == 0) {
-                static const std::regex buffer("^(constant|device|const device) (\\w+)& (\\w+)$");
-                std::smatch m;
-                const int slot = slotOf(p.attribute);
-                if (slot < 0 || slot >= 31 || !std::regex_match(p.declaration, m, buffer)) return mesh;
-                const std::string type = m.str(1) + " wmgl_v::" + m.str(2);
-                // The default uniform block and the driver's are the program's.
-                const auto same = [&](const Parameter& k) { return k.attribute == p.attribute; };
-                const auto k = std::find_if(kernelParameters.begin(), kernelParameters.end(), same);
-                const auto q = std::find_if(passParameters.begin(), passParameters.end(), same);
-                if (slot < 2 && k != kernelParameters.end()) {
-                    call += "*(" + type + "*)&" + k->name;
-                } else if (slot < 2 && q != passParameters.end() &&
-                           arguments.find("wmgl_p_" + q->name + " [[") != std::string::npos) {
-                    call += "*(" + type + "*)&wmgl_p_" + q->name;
-                } else {
-                    const int to = slot < 2 ? slot : buffers.allocate();
-                    if (to < 0) return mesh;
-                    mesh.vertexBuffer[slot] = static_cast<int8_t>(to);
-                    arguments += ", " + type + "& wmgl_v_" + p.name + " [[buffer(" + std::to_string(to) + ")]]";
-                    call += "wmgl_v_" + p.name;
-                }
-            } else if (p.attribute.rfind("texture(", 0) == 0 || p.attribute.rfind("sampler(", 0) == 0) {
-                const bool texture = p.attribute[0] == 't';
-                const int slot = slotOf(p.attribute), count = slotCount(p.declaration);
-                const int limit = texture ? 32 : 16;
-                const int to = (texture ? textures : samplers).allocate(count);
-                if (slot < 0 || slot + count > limit || to < 0) return mesh;
-                for (int i = 0; i < count; ++i) (texture ? mesh.vertexTexture : mesh.vertexSampler)[slot + i] = static_cast<int8_t>(to + i);
-                const size_t nameAt = p.declaration.size() - p.name.size();
-                arguments += ", " + p.declaration.substr(0, nameAt) + "wmgl_v_" + p.name + " [[" + (texture ? "texture(" : "sampler(") +
-                             std::to_string(to) + ")]]";
-                call += "wmgl_v_" + p.name;
-            } else {
-                return mesh;
-            }
-        }
-        if (!inputType.empty()) {
-            // The input structure's members, by attribute.
-            const size_t open = vs.find("struct " + inputType + "\n{");
-            const size_t end = open == std::string::npos ? open : vs.find("};", open);
-            if (end == std::string::npos) return mesh;
-            const std::string members = vs.substr(open, end - open);
-            static const std::regex member("\\n\\s*(\\w+) (\\w+) \\[\\[attribute\\((\\d+)\\)\\]\\];");
-            size_t count = 0;
-            for (std::sregex_iterator it(members.begin(), members.end(), member), last; it != last; ++it, ++count) {
-                const int attribute = std::stoi((*it)[3]);
-                if (attribute < 0 || attribute >= 31) return mesh;
-                const GeometryMeshVertex::Input& in = vertex->inputs[attribute];
-                if (in.type != GeometryMeshVertex::Input::None && in.layout >= vertex->layoutCount) return mesh;
-                int buffer = -1;
-                if (in.type != GeometryMeshVertex::Input::None) {
-                    if (mesh.layoutBuffer[in.layout] < 0) {
-                        const int to = buffers.allocate();
-                        if (to < 0) return mesh;
-                        mesh.layoutBuffer[in.layout] = static_cast<int8_t>(to);
-                        arguments += ", const device uchar* wmgl_vb" + std::to_string(to) + " [[buffer(" + std::to_string(to) + ")]]";
-                    }
-                    buffer = mesh.layoutBuffer[in.layout];
-                }
-                const std::string code = fetchCode((*it)[1], (*it)[2], in, vertex->layouts[in.layout], buffer);
-                if (code.empty()) return mesh;
-                fetch += code;
-            }
-            // (Every member must have been understood: anything else is not an attribute.)
-            if (count != static_cast<size_t>(std::count(members.begin(), members.end(), ';'))) return mesh;
-        }
-        vertexStage = "\nnamespace wmgl_v {\n" + vs + "\n}  // namespace wmgl_v\n\n";
+        const auto shared = [&](const std::string& attribute) -> std::string {
+            for (const Parameter& k : kernelParameters)
+                if (k.attribute == attribute) return k.name;
+            for (const Parameter& q : passParameters)
+                if (q.attribute == attribute && arguments.find("wmgl_p_" + q.name + " [[") != std::string::npos) return "wmgl_p_" + q.name;
+            return {};
+        };
+        if (!inlineVertex(*vertex, {&kernelParameters, &passParameters}, shared, "thread", inputWords,
+                          "*(thread wmgl_v::wmgl_XfbData0*)&wmgl_inputs", arguments, mesh, vertexStage, inputType, fetch, call))
+            return mesh;
         const std::string n = std::to_string(g.verticesIn), stride = std::to_string(g.inputStride);
         vertexLoop = "    wmgl_GsInput wmgl_inputs;\n"
                      "    if (wmgl_primitive < " + control + ".wmgl_gs_prim_count) {\n"
@@ -519,6 +543,78 @@ GeometryMesh geometryMesh(const GeometryEmulation& g, const std::string& kernelM
     mesh.msl = m;
     mesh.entryPoint = "wmgl_gs_mesh";
     return mesh;
+}
+
+GeometryMesh tessControlWithVertex(const std::string& kernelMsl, const std::string& kernelEntry, const GeometryMeshVertex& vertex,
+                                   uint32_t inputStride, uint32_t patchVertices, uint32_t verticesOut, uint32_t patchesPerGroup) {
+    GeometryMesh out;
+    std::fill(std::begin(out.vertexBuffer), std::end(out.vertexBuffer), int8_t{-1});
+    std::fill(std::begin(out.vertexTexture), std::end(out.vertexTexture), int8_t{-1});
+    std::fill(std::begin(out.vertexSampler), std::end(out.vertexSampler), int8_t{-1});
+    std::fill(std::begin(out.layoutBuffer), std::end(out.layoutBuffer), int8_t{-1});
+    const std::string anchor = "using namespace metal;\n";
+    const size_t split = kernelMsl.find(anchor);
+    const uint64_t words = uint64_t{patchesPerGroup} * patchVertices * inputStride;
+    // The inputs share the threadgroup's memory with the control shader's outputs.
+    if (split == std::string::npos || !words || words * 4 > 12288 || !verticesOut) return out;
+    const std::string head = kernelMsl.substr(0, split + anchor.size());
+    std::string kernel = kernelMsl.substr(split + anchor.size());
+    std::vector<Parameter> kernelParameters;
+    size_t at = 0, close = 0;
+    if (!parameters(kernel, "kernel void " + kernelEntry + "(", kernelParameters, at, close)) return out;
+    std::string inputs, control, local, group, signature = "kernel void " + kernelEntry + "(";
+    bool first = true;
+    for (const Parameter& p : kernelParameters) {
+        if (p.declaration.find("wmgl_TcsInput") != std::string::npos) {
+            inputs = p.name;
+            continue;
+        }
+        if (p.declaration.find("wmgl_TcsControl") != std::string::npos) control = p.name;
+        const bool vector = p.declaration.rfind("uint3", 0) == 0;
+        if (p.attribute == "thread_position_in_threadgroup") local = p.name + (vector ? ".x" : "");
+        if (p.attribute == "threadgroup_position_in_grid") group = p.name + (vector ? ".x" : "");
+        signature += (first ? "" : ", ") + p.declaration + (p.attribute.empty() ? "" : " [[" + p.attribute + "]]");
+        first = false;
+    }
+    if (inputs.empty() || control.empty() || local.empty() || group.empty()) return out;
+    const std::string inputWords = std::to_string(words);
+    const std::string inputArray = "uint wmgl_tcs_in[1];";
+    if (kernel.find(inputArray) == std::string::npos) return out;
+    std::string arguments, stage, inputType, fetch, call;
+    const auto shared = [&](const std::string& attribute) -> std::string {
+        for (const Parameter& k : kernelParameters)
+            if (k.attribute == attribute) return k.name;
+        return {};
+    };
+    if (!inlineVertex(vertex, {&kernelParameters}, shared, "threadgroup", inputWords,
+                      "*(threadgroup wmgl_v::wmgl_XfbData0*)&" + inputs, arguments, out, stage, inputType, fetch, call))
+        return out;
+    const size_t open = kernel.find('{', close);
+    if (open == std::string::npos) return out;
+    const std::string n = std::to_string(verticesOut), pv = std::to_string(patchVertices), stride = std::to_string(inputStride);
+    std::string prologue = "\n    threadgroup wmgl_TcsInput " + inputs + ";\n    {\n"
+                           "        const uint wmgl_vlp = " + local + " / " + n + "u, wmgl_vinv = " + local + " % " + n + "u;\n"
+                           // (Threads of patches past the count shade the last patch, as the kernel has them load it.)
+                           "        const uint wmgl_vpatch = min(" + group + " * " + std::to_string(patchesPerGroup) + "u + wmgl_vlp, max(" +
+                           control + ".wmgl_tcs_patch_count, 1u) - 1u);\n"
+                           "        const device uint* wmgl_words = (const device uint*)&" + control + ";\n"
+                           "        const uint wmgl_instance = wmgl_words[4];\n"
+                           "        wmgl_v::wmgl_XfbControl wmgl_capture = {};\n"
+                           "        wmgl_capture.wmgl_xfb_active = 2u;\n        wmgl_capture.wmgl_xfb_limit = 0xFFFFFFFFu;\n"
+                           "        wmgl_capture.wmgl_xfb_stride[0] = " + stride + "u;\n"
+                           "        for (uint wmgl_k = wmgl_vinv; wmgl_k < " + pv + "u; wmgl_k += " + n + "u) {\n"
+                           "        const uint wmgl_vid = wmgl_words[5u + wmgl_vpatch * " + pv + "u + wmgl_k];\n"
+                           "        wmgl_capture.wmgl_xfb_base[0] = (wmgl_vlp * " + pv + "u + wmgl_k - wmgl_vid) * " + stride + "u;\n";
+    if (!inputType.empty()) prologue += "        wmgl_v::" + inputType + " wmgl_in = {};\n" + fetch;
+    prologue += "        wmgl_v::wmgl_vs(" + call + ");\n        }\n    }\n"
+                "    threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+    kernel.insert(open + 1, prologue);
+    kernel.replace(at, close - at, signature + arguments);
+    replaceAll(kernel, inputArray, "uint wmgl_tcs_in[" + inputWords + "];");
+    replaceAll(kernel, "device wmgl_TcsInput&", "threadgroup wmgl_TcsInput&");
+    out.msl = head + stage + kernel;
+    out.entryPoint = kernelEntry;
+    return out;
 }
 
 }  // namespace wmgl::shader

@@ -595,7 +595,9 @@ struct FixedList {
     const T* end() const { return items + count; }
 };
 
-VertexFetch vertexFetch(const shader::StageOutput::VertexInput& input, const VertexAttrib& a) {
+// `manual`: for a function that fetches the attribute itself (shader/
+// geometry_mesh.h), which reads an integer of either sign into either.
+VertexFetch vertexFetch(const shader::StageOutput::VertexInput& input, const VertexAttrib& a, bool manual = false) {
     if (input.kind == 'd') {
         const uint32_t element = a.isDouble ? a.elementBytes() : 0,
                        start = 16u * static_cast<uint32_t>(input.part) + static_cast<uint32_t>(input.byteOffset);
@@ -604,7 +606,7 @@ VertexFetch vertexFetch(const shader::StageOutput::VertexInput& input, const Ver
         return {bytes == 8 ? MTLVertexFormatUInt2 : MTLVertexFormatUInt4, static_cast<NSUInteger>(a.offset) + start, bytes};
     }
     const MTLVertexFormat format = a.isDouble ? MTLVertexFormatInvalid : mtlVertexFormat(a.type, a.size, a.normalized, a.integer);
-    return {a.integer ? matchSignedness(format, input.kind) : format, static_cast<NSUInteger>(a.offset), a.elementBytes()};
+    return {a.integer && !manual ? matchSignedness(format, input.kind) : format, static_cast<NSUInteger>(a.offset), a.elementBytes()};
 }
 
 }  // namespace
@@ -662,8 +664,9 @@ void DrawState::planVertexInputs(LinkedProgram& program, bool gather, VertexInpu
             continue;
         }
         const uint32_t stride = static_cast<uint32_t>(a.effectiveStride());
-        const VertexFetch fetch = vertexFetch(input, a);
-        const bool aligned = (fetch.offset % 4) == 0 && (stride % 4) == 0 && stride > 0;
+        const VertexFetch fetch = vertexFetch(input, a, manualFetch_);
+        // (Metal's vertex fetch wants offsets and strides in whole words.)
+        const bool aligned = manualFetch_ ? stride > 0 : (fetch.offset % 4) == 0 && (stride % 4) == 0 && stride > 0;
         const bool instanceGathered = gather && a.divisor && instanceGather_;
         const bool gathered = ((gather || partner) && !a.divisor) || instanceGathered;
         if (a.buffer && a.buffer->mtl && fetch.format != MTLVertexFormatInvalid && aligned && !gathered)
@@ -745,7 +748,7 @@ bool DrawState::bindVertexInputs(id<MTLRenderCommandEncoder> encoder, PipelineKe
     VertexArray& vao = *ctx_.state.vertexArray;
     const uint64_t serial = ctx_.stream().serial();
     Plan reused;
-    const bool planned = plannedFor_ && plannedFor_ == drawCount_ && plannedProgram_ == &program &&
+    const bool planned = !manualFetch_ && plannedFor_ && plannedFor_ == drawCount_ && plannedProgram_ == &program &&
                          plannedGather_ == (gather != nullptr) && !lineSides_ && !linePartners_ && !instanceGather_;
     if (!planned) planVertexInputs(program, gather != nullptr, reused);
     const Plan& plan = planned ? plannedInputs_ : reused;
@@ -831,7 +834,7 @@ bool DrawState::bindVertexInputs(id<MTLRenderCommandEncoder> encoder, PipelineKe
             break;
         case Plan::Direct: {
             const size_t g = static_cast<size_t>(plan.group[static_cast<size_t>(location)]);
-            const VertexFetch fetch = vertexFetch(input, a);
+            const VertexFetch fetch = vertexFetch(input, a, manualFetch_);
             out.format = static_cast<uint8_t>(fetch.format);
             out.layout = static_cast<uint8_t>(g);
             out.offset = static_cast<uint16_t>(fetch.offset - plan.groups[g].base);
@@ -1578,7 +1581,7 @@ void DrawState::bindStorageBlocks(id<MTLComputeCommandEncoder> encoder, const sh
     for (const auto& [buffer, writes] : args.resources)
         [encoder useResource:buffer usage:writes ? MTLResourceUsageRead | MTLResourceUsageWrite : MTLResourceUsageRead];
     for (id<MTLTexture> texture : args.textures) [encoder useResource:texture usage:MTLResourceUsageRead];
-    [encoder setBuffer:args.buffer offset:args.offset atIndex:shader::kSlotStorageBlocks];
+    [encoder setBuffer:args.buffer offset:args.offset atIndex:meshStorageSlot_];
 }
 
 void DrawState::bindStorageBlocks(id<MTLRenderCommandEncoder> encoder, const shader::StageOutput& stage, const Program* owner,
@@ -1590,7 +1593,7 @@ void DrawState::bindStorageBlocks(id<MTLRenderCommandEncoder> encoder, const sha
         [encoder useResource:buffer usage:writes ? MTLResourceUsageRead | MTLResourceUsageWrite : MTLResourceUsageRead stages:stages];
     for (id<MTLTexture> texture : args.textures) [encoder useResource:texture usage:MTLResourceUsageRead stages:stages];
     if (bindingMeshStage_) {
-        [encoder setMeshBuffer:args.buffer offset:args.offset atIndex:shader::kSlotStorageBlocks];
+        [encoder setMeshBuffer:args.buffer offset:args.offset atIndex:meshStorageSlot_];
         return;
     }
     [encoder setVertexBuffer:args.buffer offset:args.offset atIndex:shader::kSlotStorageBlocks];
@@ -3085,6 +3088,29 @@ struct MeshBinder {
     void sampler(id<MTLSamplerState> sampler, NSUInteger index) { [encoder setMeshSamplerState:sampler atIndex:index]; }
 };
 
+// The vertex stage's resources, at the slots a kernel that runs it has for
+// them (shader::tessControlWithVertex).
+struct ComputeVertexBinder {
+    id<MTLComputeCommandEncoder> encoder;
+    const shader::GeometryMesh& slots;
+    void bytes(const void* data, NSUInteger length, NSUInteger index) {
+        if (index < 31 && slots.vertexBuffer[index] >= 0)
+            [encoder setBytes:data length:length atIndex:static_cast<NSUInteger>(slots.vertexBuffer[index])];
+    }
+    void buffer(id<MTLBuffer> buffer, NSUInteger offset, NSUInteger index) {
+        if (index < 31 && slots.vertexBuffer[index] >= 0)
+            [encoder setBuffer:buffer offset:offset atIndex:static_cast<NSUInteger>(slots.vertexBuffer[index])];
+    }
+    void texture(id<MTLTexture> texture, NSUInteger index) {
+        if (index < 32 && slots.vertexTexture[index] >= 0)
+            [encoder setTexture:texture atIndex:static_cast<NSUInteger>(slots.vertexTexture[index])];
+    }
+    void sampler(id<MTLSamplerState> sampler, NSUInteger index) {
+        if (index < 16 && slots.vertexSampler[index] >= 0)
+            [encoder setSamplerState:sampler atIndex:static_cast<NSUInteger>(slots.vertexSampler[index])];
+    }
+};
+
 // The vertex stage's resources, at the slots a mesh function that runs it
 // has for them (shader::GeometryMesh).
 struct MeshVertexBinder {
@@ -3316,11 +3342,12 @@ bool DrawState::drawGeometryMeshVertices(LinkedProgram& lp, const std::vector<ui
     const shader::GeometryEmulation& g = lp.link.geometry;
     const int vs = static_cast<int>(Stage::Vertex);
     if (!enabled || !Device::get().caps().meshShaders || lp.pipeline || gpuGather_) return false;
-    // A vertex stage that only reads: uniforms and textures.
     const shader::StageOutput& vertex = lp.stage(Stage::Vertex);
-    if (vertex.mslNoRaster.empty() || !vertex.storageArgs.empty()) return false;
-    // (Its image stores may run once for each primitive a vertex is in: GL
-    // leaves the number of times a vertex is shaded open.)
+    if (vertex.mslNoRaster.empty()) return false;
+    // (Its image and storage block stores may run once for each primitive a
+    // vertex is in: GL leaves the number of times a vertex is shaded open.
+    // One with atomic operations, which would show it, is not made a part of
+    // the mesh function.)
     for (const auto& image : lp.link.images)
         if (image.stageTexture[vs] >= 32) return false;
     for (const auto& atomic : lp.link.atomicBuffers)
@@ -3337,9 +3364,13 @@ bool DrawState::drawGeometryMeshVertices(LinkedProgram& lp, const std::vector<ui
     key.borders[0] = 0;
     // The attributes as a draw of the listed range binds them: vertex v is
     // element v of each buffer.
-    if (!bindVertexInputs(encoder, key, lp, static_cast<GLint>(low), static_cast<GLsizei>(span), 1)) return false;
-    for (size_t l = 0; l < layoutScratch_.size(); ++l)
-        if (layoutScratch_[l].stride % 4 == 0 && layoutScratch_[l].offset % 4 != 0) return false;  // (fetched a word at a time)
+    // (The mesh function reads the buffers: nothing is set for the vertex stage.)
+    manualFetch_ = true;
+    const bool bound = bindVertexInputs(nil, key, lp, static_cast<GLint>(low), static_cast<GLsizei>(span), 1);
+    manualFetch_ = false;
+    encoderState_.vertexBuffersSet = 0;
+    if (!bound) return false;
+    for (size_t l = 0; l < layoutScratch_.size() && l < 13; ++l) key.layouts[l].pad[0] = layoutScratch_[l].offset % 4 != 0;
     uint32_t perGroup = 1;
     shader::GeometryMesh slots;
     if (!lp.geometryMesh(key, &perGroup, &slots)) return false;
@@ -3366,6 +3397,13 @@ bool DrawState::drawGeometryMeshVertices(LinkedProgram& lp, const std::vector<ui
     bindingMeshStage_ = false;
     MeshVertexBinder binder{encoder, slots};
     bindKernelResourcesTo(binder, lp, vertex.usesDefaultUniforms, vs, nullptr);
+    if (!vertex.storageArgs.empty() && slots.vertexBuffer[shader::kSlotStorageBlocks] >= 0) {
+        bindingMeshStage_ = true;
+        meshStorageSlot_ = static_cast<NSUInteger>(slots.vertexBuffer[shader::kSlotStorageBlocks]);
+        bindStorageBlocks(encoder, vertex, stageProgram(lp, vs), &lp, vs);
+        meshStorageSlot_ = shader::kSlotStorageBlocks;
+        bindingMeshStage_ = false;
+    }
     [encoder setMeshBytes:encoderState_.driver length:sizeof(encoderState_.driver) atIndex:shader::kSlotDriverUniforms];
     for (size_t l = 0; l < layoutScratch_.size() && l < 13; ++l)
         if (slots.layoutBuffer[l] >= 0)
@@ -3376,7 +3414,8 @@ bool DrawState::drawGeometryMeshVertices(LinkedProgram& lp, const std::vector<ui
           threadsPerMeshThreadgroup:MTLSizeMake(perGroup, 1, 1)];
     ctx_.stream().noteDraw();
     // The geometry stage's image and storage writes before later draws read them.
-    if (!lp.link.images.empty() || !g.kernel.storageArgs.empty())
+    if (!lp.link.images.empty() || !g.kernel.storageArgs.empty() ||
+        std::any_of(vertex.storageArgs.begin(), vertex.storageArgs.end(), [](const auto& arg) { return arg.writes; }))
         [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
                             afterStages:MTLRenderStageMesh
                            beforeStages:MTLRenderStageVertex | MTLRenderStageMesh | MTLRenderStageFragment];
@@ -3500,6 +3539,16 @@ bool DrawState::geometryBatchTakes(LinkedProgram& lp, GLsizei instances, uint32_
 }
 
 void DrawState::flushGeometryBatch() {
+    if (!patchBatch_.empty()) {
+        std::vector<uint32_t> list;
+        list.swap(patchBatch_);
+        const GLuint base = baseInstance_;
+        baseInstance_ = patchBatchBaseInstance_;
+        if (executable()) drawPatches(list, 1);
+        baseInstance_ = base;
+        list.clear();
+        list.swap(patchBatch_);
+    }
     if (geometryBatch_.empty()) return;
     std::vector<uint32_t> list;
     list.swap(geometryBatch_);
@@ -3604,7 +3653,7 @@ void DrawState::drawGeometryList(const std::vector<uint32_t>& list, GLsizei inst
     }
     const bool meshable = !readback && !preludeCapture_ && copies == 1 && !ctx_.state.rasterizerDiscard;
     // Vertex stage, geometry shader and rasterization as one mesh draw.
-    if (meshable && !tessInputs_.active && span <= 16 * list.size() + 65536 &&
+    if (meshable && !tessInputs_.active && (span <= 16 * list.size() + 65536 || fetchedInPlace(lp)) &&
         drawGeometryMeshVertices(lp, list, primitives, primitiveBase, low, static_cast<uint32_t>(span))) {
         primitiveBase += primitives;
         return;
@@ -3991,6 +4040,122 @@ bool DrawState::tessPrelude(LinkedProgram& program) {
     return true;
 }
 
+void DrawState::drawPatchesOrBatch(const std::vector<uint32_t>& vertices, GLsizei instances) {
+    static const bool enabled = [] {
+        const char* v = std::getenv("WINEMETALGL_TESS_BATCH");
+        return !(v && v[0] == '0');
+    }();
+    // The draws of a multi-draw command as one (as drawGeometry's): each
+    // costs a vertex capture, a control dispatch and a tessellated draw
+    // however few its patches (Shrimple tessellates Sodium's terrain: a
+    // thousand chunk sections a frame). Nothing may number the draws or
+    // their patches.
+    LinkedProgram* lp = executable();
+    const uint32_t patchVertices = static_cast<uint32_t>(std::max(1, ctx_.state.patchVertices));
+    const size_t whole = vertices.size() - vertices.size() % patchVertices;
+    if (enabled && geometryBatching_ && lp && instances <= 1 && whole && !lp->link.tess.readsPrimitiveId && !preludeCapture_ &&
+        canBatchPatchCommands()) {
+        if (!patchBatch_.empty() && (patchBatchBaseInstance_ != baseInstance_ || patchBatch_.size() + whole > (size_t{1} << 22)))
+            flushGeometryBatch();
+        patchBatchBaseInstance_ = baseInstance_;
+        patchBatch_.insert(patchBatch_.end(), vertices.begin(), vertices.begin() + static_cast<ptrdiff_t>(whole));
+        return;
+    }
+    flushGeometryBatch();
+    drawPatches(vertices, instances);
+}
+
+bool DrawState::fetchedInPlace(LinkedProgram& lp) {
+    VertexInputPlan plan;
+    manualFetch_ = true;
+    planVertexInputs(lp, false, plan);
+    manualFetch_ = false;
+    return std::none_of(plan.how.begin(), plan.how.end(), [](VertexInputPlan::How how) { return how == VertexInputPlan::Converted; });
+}
+
+bool DrawState::drawPatchesVertexControl(LinkedProgram& lp, LinkedProgram& evaluation, const std::vector<uint32_t>& list,
+                                         uint64_t patches, uint32_t cycle, uint32_t patchVertices, bool prelude) {
+    static const bool enabled = [] {
+        const char* v = std::getenv("WINEMETALGL_TESS_VERTEX");
+        return !(v && v[0] == '0');
+    }();
+    const shader::TessellationEmulation& t = lp.link.tess;
+    const int vs = static_cast<int>(Stage::Vertex), tc = static_cast<int>(Stage::TessControl);
+    if (!enabled || lp.pipeline || gpuGather_ || instanceGather_) return false;
+    const shader::StageOutput& vertex = lp.stage(Stage::Vertex);
+    if (vertex.mslNoRaster.empty()) return false;
+    for (const auto& image : lp.link.images)
+        if (image.stageTexture[vs] >= 32) return false;
+    for (const auto& atomic : lp.link.atomicBuffers)
+        if (atomic.stageSlot[vs] >= 0) return false;
+    for (const auto& sampler : lp.link.samplers)
+        if (sampler.stageTexture[vs] >= 32) return false;
+    if (borderVariant(lp, vs) || borderVariant(lp, tc)) return false;
+    uint32_t low = UINT32_MAX, high = 0;
+    for (uint32_t v : list) {
+        low = std::min(low, v);
+        high = std::max(high, v);
+    }
+    const uint64_t span = uint64_t{high} - low + 1;
+    // Attributes converted on the CPU are converted for the whole range.
+    if (span > 16 * uint64_t{list.size()} + 65536 && !fetchedInPlace(lp)) return false;
+    // The attributes as a draw of the listed range binds them; the kernel
+    // reads the buffers, so nothing is set on an encoder.
+    PipelineKey key;
+    std::memset(&key, 0, sizeof(key));
+    manualFetch_ = true;
+    const bool bound = bindVertexInputs(nil, key, lp, static_cast<GLint>(low), static_cast<GLsizei>(span), 1);
+    manualFetch_ = false;
+    encoderState_.vertexBuffersSet = 0;
+    if (!bound) return false;
+    for (size_t l = 0; l < layoutScratch_.size() && l < 13; ++l) key.layouts[l].pad[0] = layoutScratch_[l].offset % 4 != 0;
+    shader::GeometryMesh slots;
+    id<MTLComputePipelineState> kernel = lp.tessControlWithVertex(key, patchVertices, &slots);
+    if (!kernel) return false;
+    const uint64_t serial = ctx_.stream().serial();
+    const uint32_t recordWords = t.recordWords();
+    TransientAllocation output = transient_.allocate(patches * recordWords * 4, serial, 16);
+    TransientAllocation control = transient_.allocate(20 + list.size() * 4, serial, 16);
+    TransientAllocation factors = transient_.allocate(patches * (t.mode == GL_QUADS ? 12 : 8), serial, 16);
+    if (!output.buffer || !control.buffer || !factors.buffer) return false;
+    const uint32_t header[5] = {patchVertices, static_cast<uint32_t>(patches), cycle, 1, static_cast<uint32_t>(baseInstance_)};
+    std::memcpy(control.data, header, sizeof(header));
+    std::memcpy(static_cast<uint8_t*>(control.data) + 20, list.data(), list.size() * 4);
+    id<MTLComputeCommandEncoder> compute = prelude ? ctx_.stream().preludeCompute() : ctx_.stream().compute();
+    if (CommandStream::passProfile() && !prelude) ctx_.stream().profileNote("tess vs+control " + profileName());
+    [compute setComputePipelineState:kernel];
+    bindKernelResources(compute, lp, t.control.usesDefaultUniforms, tc, &t.control);
+    ComputeVertexBinder binder{compute, slots};
+    bindKernelResourcesTo(binder, lp, vertex.usesDefaultUniforms, vs, nullptr);
+    if (!vertex.storageArgs.empty() && slots.vertexBuffer[shader::kSlotStorageBlocks] >= 0) {
+        meshStorageSlot_ = static_cast<NSUInteger>(slots.vertexBuffer[shader::kSlotStorageBlocks]);
+        bindStorageBlocks(compute, vertex, stageProgram(lp, vs), &lp, vs);
+        meshStorageSlot_ = shader::kSlotStorageBlocks;
+    }
+    for (size_t l = 0; l < layoutScratch_.size() && l < 13; ++l)
+        if (slots.layoutBuffer[l] >= 0)
+            [compute setBuffer:layoutScratch_[l].buffer offset:layoutScratch_[l].offset atIndex:static_cast<NSUInteger>(slots.layoutBuffer[l])];
+    [compute setBuffer:output.buffer offset:output.offset atIndex:shader::kSlotFirstXfbBuffer + 1];
+    [compute setBuffer:control.buffer offset:control.offset atIndex:shader::kSlotFirstXfbBuffer + 2];
+    const uint64_t groupPatches = std::max(1u, t.patchesPerGroup);
+    [compute dispatchThreadgroups:MTLSizeMake((patches + groupPatches - 1) / groupPatches, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(static_cast<NSUInteger>(t.verticesOut * groupPatches), 1, 1)];
+    // Metal's tessellation factors from the levels, and the patches.
+    const uint32_t levelsAt = static_cast<uint32_t>(t.verticesOut) * t.vertexWords;
+    const uint32_t params[4] = {recordWords, levelsAt, static_cast<uint32_t>(patches),
+                                (t.mode == GL_QUADS ? 1u : 0u) | (t.spacing == GL_EQUAL ? 2u : 0u)};
+    [compute setComputePipelineState:tessFactorsKernel()];
+    [compute setBuffer:output.buffer offset:output.offset atIndex:0];
+    [compute setBuffer:factors.buffer offset:factors.offset atIndex:1];
+    [compute setBytes:params length:sizeof(params) atIndex:2];
+    [compute dispatchThreads:MTLSizeMake(patches, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    stats::count(&stats::Frame::tessVertexControl);
+    // (Without a pipeline the patches are not drawn this once: the next
+    // draw tessellates on the CPU, metalTessellation.)
+    drawMetalPatches(lp, evaluation, output.buffer, output.offset, factors.buffer, factors.offset, patches, cycle, patchVertices);
+    return true;
+}
+
 void DrawState::drawPatches(const std::vector<uint32_t>& vertices, GLsizei instances, uint32_t primitiveCycle,
                             const std::vector<PatchBase>* bases) {
     LinkedProgram& lp = *executable();
@@ -4011,7 +4176,31 @@ void DrawState::drawPatches(const std::vector<uint32_t>& vertices, GLsizei insta
     // render pass in progress for the kernels and starts it again.
     const bool prelude = metal && t.hasControl && tessPrelude(lp);
     if (prelude) stats::count(&stats::Frame::tessPrelude);
-    waitForCpuVertexReads(lp, true);
+    // The vertex and control stages as one kernel, where they can be.
+    if (metal && t.hasControl && copies == 1 && !(bases && bases->size() > 1)) {
+        waitForCpuVertexReads(lp, false);
+        prepareSamplerStorage(lp);
+        queriesPrepareVisibility(ctx_);
+        if (drawPatchesVertexControl(lp, *evaluation, list, total, cycle, patchVertices, prelude)) return;
+    }
+    // The vertex stage runs once per listed vertex of the list's range, its
+    // attributes fetched as a draw fetches them, and a kernel copies its
+    // outputs into patch order (as drawGeometry's does); otherwise once per
+    // list entry, from attributes converted in that order on the CPU.
+    uint32_t low = UINT32_MAX, high = 0;
+    for (uint32_t v : list) {
+        low = std::min(low, v);
+        high = std::max(high, v);
+    }
+    const uint64_t span = static_cast<uint64_t>(high) - low + 1;
+    static const bool directEnabled = [] {
+        const char* v = std::getenv("WINEMETALGL_TESS_DIRECT");
+        return !(v && v[0] == '0');
+    }();
+    const bool direct = directEnabled && metal && !(bases && bases->size() > 1) &&
+                        span * copies * t.inputStride * 4 <= (uint64_t{256} << 20) && span <= 16 * list.size() + 65536 &&
+                        expandCapturedKernel();
+    waitForCpuVertexReads(lp, !direct);
     prepareSamplerStorage(lp);
     queriesPrepareVisibility(ctx_);
     uint64_t serial = ctx_.stream().serial();
@@ -4019,13 +4208,48 @@ void DrawState::drawPatches(const std::vector<uint32_t>& vertices, GLsizei insta
     // 1. The vertex outputs of every patch vertex, in patch order.
     TransientAllocation captured = transient_.allocate(total * patchVertices * t.inputStride * 4, serial, 16);
     if (!captured.buffer) return;  // too large for the device (logged)
+    TransientAllocation perVertex, expandList, unique;
+    uint32_t uniqueCount = 0;
+    if (direct) {
+        std::vector<uint8_t> listed(static_cast<size_t>(span));
+        for (uint32_t v : list) listed[v - low] = 1;
+        for (uint8_t used : listed) uniqueCount += used;
+        perVertex = transient_.allocate(span * copies * t.inputStride * 4, serial, 16);
+        expandList = transient_.allocate(list.size() * 4, serial, 16);
+        unique = transient_.allocate(uniqueCount * 4, serial, 16);
+        if (!perVertex.buffer || !expandList.buffer || !unique.buffer) return;
+        auto* to = static_cast<uint32_t*>(expandList.data);
+        for (size_t i = 0; i < list.size(); ++i) to[i] = list[i] - low;
+        auto* order = static_cast<uint32_t*>(unique.data);
+        for (uint32_t k = 0, n = 0; k < span; ++k)
+            if (listed[k]) order[n++] = k;
+    }
+    // The copy into patch order, in the compute pass the control kernel (or
+    // the factor kernel) runs in.
+    const auto expand = [&](id<MTLComputeCommandEncoder> compute) {
+        if (!direct) return;
+        const uint32_t params[4] = {static_cast<uint32_t>(list.size()), static_cast<uint32_t>(span), t.inputStride,
+                                    static_cast<uint32_t>(list.size() * copies)};
+        id<MTLComputePipelineState> kernel = expandCapturedKernel();
+        [compute setComputePipelineState:kernel];
+        [compute setBuffer:perVertex.buffer offset:perVertex.offset atIndex:0];
+        [compute setBuffer:captured.buffer offset:captured.offset atIndex:1];
+        [compute setBuffer:expandList.buffer offset:expandList.offset atIndex:2];
+        [compute setBytes:params length:sizeof(params) atIndex:3];
+        const NSUInteger width = std::min<NSUInteger>(64, kernel.maxTotalThreadsPerThreadgroup);
+        [compute dispatchThreads:MTLSizeMake(params[3], 1, 1) threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
+    };
     {
-        const id<MTLBuffer> buffers[1] = {captured.buffer};
-        const uint32_t base[1] = {static_cast<uint32_t>(captured.offset / 4)};
+        const id<MTLBuffer> buffers[1] = {direct ? perVertex.buffer : captured.buffer};
+        const uint32_t base[1] = {static_cast<uint32_t>((direct ? perVertex.offset : captured.offset) / 4)};
         const uint32_t stride[1] = {t.inputStride};
+        const DirectCapture range{low, static_cast<uint32_t>(span), unique.buffer, unique.offset, uniqueCount};
         preludeCapture_ = prelude;
         bool ok = true;
-        if (bases && bases->size() > 1 && copies == 1) {
+        if (direct) {
+            ok = runVertexCapture(lp, list, instances, static_cast<uint32_t>(span * copies), 1, buffers, base, stride, GL_NONE,
+                                  nullptr, &range);
+        } else if (bases && bases->size() > 1 && copies == 1) {
             // Commands with their own base instances: each vertex reads the
             // per-instance attributes of its command's.
             std::vector<uint32_t> instancesOf(list.size());
@@ -4056,6 +4280,7 @@ void DrawState::drawPatches(const std::vector<uint32_t>& vertices, GLsizei insta
         TransientAllocation params = transient_.allocate(16, serial, 16);  // device memory in the kernel, as above
         if (!output.buffer || !params.buffer) return;
         id<MTLComputeCommandEncoder> compute = prelude ? ctx_.stream().preludeCompute() : ctx_.stream().compute();
+        expand(compute);
         [compute setComputePipelineState:kernel];
         bindKernelResources(compute, lp, t.control.usesDefaultUniforms, static_cast<int>(Stage::TessControl), &t.control);
         const uint32_t control[4] = {patchVertices, static_cast<uint32_t>(total), cycle, 0};
@@ -4101,6 +4326,7 @@ void DrawState::drawPatches(const std::vector<uint32_t>& vertices, GLsizei insta
         const uint32_t params[4] = {0, 0, static_cast<uint32_t>(total),
                                     (t.mode == GL_QUADS ? 1u : 0u) | (t.spacing == GL_EQUAL ? 2u : 0u)};
         id<MTLComputeCommandEncoder> compute = ctx_.stream().compute();
+        expand(compute);
         [compute setComputePipelineState:kernel];
         [compute setBuffer:levels.buffer offset:levels.offset atIndex:0];
         [compute setBuffer:factors.buffer offset:factors.offset atIndex:1];
@@ -4645,7 +4871,7 @@ void DrawState::drawArrays(GLenum mode, GLint first, GLsizei count, GLsizei inst
     if (mode == GL_PATCHES) {
         std::vector<uint32_t> vertices(static_cast<size_t>(count));
         for (GLsizei i = 0; i < count; ++i) vertices[static_cast<size_t>(i)] = static_cast<uint32_t>(first + i);
-        drawPatches(vertices, instances);
+        drawPatchesOrBatch(vertices, instances);
         return;
     }
     if (executable()->link.geometry.active) {
@@ -4756,6 +4982,37 @@ void DrawState::drawElements(GLenum mode, GLsizei count, GLenum type, const void
         std::memcpy(&x, p + i * 4, 4);
         return x;
     };
+    // A draw of a multi-draw command that is kept to be drawn with the
+    // command's others (drawGeometry, drawPatchesOrBatch) needs only its
+    // vertices listed: a thousand of these a frame are Sodium's terrain
+    // under a shader pack's geometry or tessellation shaders.
+    if (geometryBatching_ && instances == 1 && !restart && !ffWideLines_) {
+        LinkedProgram* lp = executable();
+        const bool patches = mode == GL_PATCHES, lists = mode == GL_TRIANGLES || mode == GL_LINES || mode == GL_POINTS;
+        if (lp && !queriesCountingStatistics(ctx_) &&
+            (patches ? lp->link.tess.active : lists && lp->link.geometry.active && !lp->link.tess.active)) {
+            const uint8_t* p = cpuSource();
+            const uint32_t bias = static_cast<uint32_t>(baseVertex);
+            std::vector<uint32_t>& listed = batchIndices_;
+            listed.resize(static_cast<size_t>(count));
+            if (indexSize == 2) {
+                for (GLsizei i = 0; i < count; ++i) {
+                    uint16_t x;
+                    std::memcpy(&x, p + i * 2, 2);
+                    listed[static_cast<size_t>(i)] = x + bias;
+                }
+            } else {
+                for (GLsizei i = 0; i < count; ++i) listed[static_cast<size_t>(i)] = index(p, i) + bias;
+            }
+            if (patches) {
+                drawPatchesOrBatch(listed, 1);
+            } else {
+                uint32_t primitiveBase = 0;
+                drawGeometry(mode, listed, 1, primitiveBase, true);
+            }
+            return;
+        }
+    }
     // The used vertex range (attribute conversion, renumbering) and restart
     // use: scanned on the CPU, cached per index range of an element buffer
     // until its contents change (not for persistently mapped buffers, which
@@ -4851,7 +5108,7 @@ void DrawState::drawElements(GLenum mode, GLsizei count, GLenum type, const void
         // (PRIMITIVE_RESTART_FOR_PATCHES_SUPPORTED is false).
         std::vector<uint32_t> list = cpuIndices();
         for (uint32_t& v : list) v += bias;
-        drawPatches(list, instances);
+        drawPatchesOrBatch(list, instances);
         return;
     }
     if (executable()->link.geometry.active) {

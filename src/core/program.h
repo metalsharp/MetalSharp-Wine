@@ -98,6 +98,11 @@ struct LinkedProgram {
     // program's fragment stage. Its uniform blocks and samplers are this
     // program's, in the same order, so the draw binds the program's state.
     id<MTLComputePipelineState> tessControlKernel();
+    // The control kernel with the vertex stage in it (shader/geometry_mesh.h),
+    // fetching its attributes as `key`'s vertex descriptor says, for patches
+    // of `patchVertices` vertices; `slots` says where the vertex stage's
+    // resources go. Nil when it cannot be made.
+    id<MTLComputePipelineState> tessControlWithVertex(const PipelineKey& key, uint32_t patchVertices, shader::GeometryMesh* slots);
     std::shared_ptr<LinkedProgram> tessEvaluation();
     // On the evaluation executable: its vertex function as a Metal
     // post-tessellation vertex function for triangle or quad patches
@@ -196,6 +201,11 @@ private:
     id<MTLComputePipelineState> compute_ = nil;
     bool computeFailed_ = false;
     id<MTLComputePipelineState> tessKernel_ = nil;
+    struct TessControlVertex {
+        id<MTLComputePipelineState> kernel = nil;  // nil: failed
+        shader::GeometryMesh slots;
+    };
+    std::unordered_map<std::string, TessControlVertex> tessControlVertex_;
     bool tessKernelFailed_ = false;
     std::shared_ptr<LinkedProgram> tessEvaluation_;
 };

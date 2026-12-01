@@ -30,6 +30,15 @@
 // triangles to the implementation; Metal's and the CPU tessellator's differ.
 // Patches are discarded and levels clamped as GL specifies on both.
 //
+// Where the draw uses Metal's tessellator and has a control shader, step 1
+// is not a pass: the control kernel runs the vertex stage itself, each
+// thread shading the patch vertices of its invocation number into the
+// threadgroup's memory (tessControlWithVertex, geometry_mesh.h), from
+// attributes it fetches as the vertex descriptor would have. The draws of a
+// multi-draw command of patches are drawn as one (DrawState::
+// drawPatchesOrBatch), unless a shader reads gl_PrimitiveID, gl_DrawID,
+// gl_BaseVertex or gl_BaseInstance.
+//
 // A multi-draw indirect of patches read on the CPU draws runs of commands
 // that each draw one instance of the same number of patches as one batch
 // (DrawState::drawPatchCommands): one vertex capture, control dispatch and

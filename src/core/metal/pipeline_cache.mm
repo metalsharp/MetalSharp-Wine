@@ -531,7 +531,9 @@ MTLRenderPipelineDescriptor* PipelineCache::describe(const PipelineKey& key, Lin
         layout.stepFunction = static_cast<MTLVertexStepFunction>(key.layouts[l].stepFunction);
         layout.stepRate = key.layouts[l].stepFunction == MTLVertexStepFunctionConstant ? 0 : key.layouts[l].stepRate;
     }
-    desc.vertexDescriptor = vd;
+    // (A mesh function that runs the vertex stage fetches the attributes
+    // itself, from layouts Metal's vertex fetch need not accept.)
+    if (key.geometryPass != 6) desc.vertexDescriptor = vd;
     desc.rasterSampleCount = key.sampleCount ? key.sampleCount : 1;
     desc.alphaToCoverageEnabled = key.alphaToCoverage;
     desc.alphaToOneEnabled = key.alphaToOne;

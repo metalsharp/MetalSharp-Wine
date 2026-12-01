@@ -1253,3 +1253,99 @@ void main() { result = b[0].v + b[0].w.x + b[1].v + b[1].w.y; gl_Position = vec4
     glDeleteProgram(p);
     CHECK_GL();
 }
+
+// The draws of a multi-draw command of patches are drawn as one, and the
+// vertex stage runs in the control kernel (shader/geometry_mesh.h), which
+// fetches the attributes itself: from a buffer whose stride and offsets are
+// not multiples of four, an unsigned byte into a signed input, and with the
+// vertex stage's storage and uniform blocks next to the control stage's.
+GPU_TEST_VERSION(gpu_tess_multi_draw_vertex_stage_in_kernel, 43) {
+    const char* vs = R"(#version 430 core
+layout(location = 0) in uvec2 position;
+layout(location = 1) in int which;
+layout(std430, binding = 3) readonly buffer Colors { vec4 colors[]; };
+uniform Scale { vec4 scale; };
+out vec4 vcolor;
+void main() {
+    vcolor = colors[which] * scale;
+    gl_Position = vec4(vec2(position) / 32767.5 - 1.0, 0.0, 1.0);
+})";
+    const char* tcs = R"(#version 430 core
+layout(vertices = 3) out;
+uniform Levels { vec4 levels; };
+in vec4 vcolor[];
+out vec4 ccolor[];
+void main() {
+    ccolor[gl_InvocationID] = vcolor[gl_InvocationID];
+    gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position;
+    gl_TessLevelOuter[0] = levels.x; gl_TessLevelOuter[1] = levels.x; gl_TessLevelOuter[2] = levels.x;
+    gl_TessLevelInner[0] = levels.y;
+})";
+    const char* tes = R"(#version 430 core
+layout(triangles, fractional_odd_spacing, ccw) in;
+in vec4 ccolor[];
+out vec4 color;
+void main() {
+    gl_Position = gl_TessCoord.x * gl_in[0].gl_Position + gl_TessCoord.y * gl_in[1].gl_Position + gl_TessCoord.z * gl_in[2].gl_Position;
+    color = gl_TessCoord.x * ccolor[0] + gl_TessCoord.y * ccolor[1] + gl_TessCoord.z * ccolor[2];
+})";
+    const char* fs = R"(#version 430 core
+in vec4 color; out vec4 o; void main() { o = color; })";
+    GLuint p = link({vs, tcs, tes, nullptr, fs});
+    glUseProgram(p);
+#pragma pack(push, 1)
+    struct Vertex {
+        uint16_t position[2];
+        uint8_t which;
+    };
+#pragma pack(pop)
+    CHECK(sizeof(Vertex) == 5);
+    // Three quads of four vertices each: the window's thirds, colours 1, 2 and 3.
+    Vertex v[12];
+    for (int q = 0; q < 3; ++q) {
+        const uint16_t x0 = static_cast<uint16_t>(q * 65535 / 3), x1 = static_cast<uint16_t>((q + 1) * 65535 / 3);
+        const uint16_t xy[4][2] = {{x0, 0}, {x1, 0}, {x0, 65535}, {x1, 65535}};
+        for (int i = 0; i < 4; ++i) v[q * 4 + i] = {{xy[i][0], xy[i][1]}, static_cast<uint8_t>(q + 1)};
+    }
+    const uint16_t indices[6] = {0, 1, 2, 2, 1, 3};
+    const float colors[4][4] = {{9, 9, 9, 9}, {2, 0, 0, 2}, {0, 2, 0, 2}, {2, 2, 0, 2}};
+    const float scale[4] = {0.5f, 0.5f, 0.5f, 0.5f}, levels[4] = {3, 3, 0, 0};
+    GLuint vao = 0, buffers[5] = {};
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(5, buffers);
+    glBindBuffer(GL_ARRAY_BUFFER, buffers[0]);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(v), v, GL_STATIC_DRAW);
+    glVertexAttribIPointer(0, 2, GL_UNSIGNED_SHORT, sizeof(Vertex), nullptr);
+    glVertexAttribIPointer(1, 1, GL_UNSIGNED_BYTE, sizeof(Vertex), reinterpret_cast<void*>(4));
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffers[1]);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buffers[2]);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(colors), colors, GL_STATIC_DRAW);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, buffers[2]);
+    const float* blocks[2] = {scale, levels};
+    const char* names[2] = {"Scale", "Levels"};
+    for (int i = 0; i < 2; ++i) {
+        glBindBuffer(GL_UNIFORM_BUFFER, buffers[3 + i]);
+        glBufferData(GL_UNIFORM_BUFFER, 16, blocks[i], GL_STATIC_DRAW);
+        glUniformBlockBinding(p, glGetUniformBlockIndex(p, names[i]), static_cast<GLuint>(i) + 4);
+        glBindBufferBase(GL_UNIFORM_BUFFER, static_cast<GLuint>(i) + 4, buffers[3 + i]);
+    }
+    patchParameteri()(GL_PATCH_VERTICES, 3);
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    const GLsizei counts[3] = {6, 6, 6};
+    const void* const offsets[3] = {nullptr, nullptr, nullptr};
+    const GLint bases[3] = {0, 4, 8};
+    glMultiDrawElementsBaseVertex(GL_PATCHES, counts, GL_UNSIGNED_SHORT, offsets, 3, bases);
+    CHECK_GL();
+    const uint8_t want[3][4] = {{255, 0, 0, 255}, {0, 255, 0, 255}, {255, 255, 0, 255}};
+    for (int q = 0; q < 3; ++q)
+        for (int y : {4, 32, 60}) CHECK(gpu::near(gpu::readRGBA8(4 + q * 21 + 6, y, 1, 1).data(), want[q], 2));
+    glDeleteBuffers(5, buffers);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(p);
+    CHECK_GL();
+}

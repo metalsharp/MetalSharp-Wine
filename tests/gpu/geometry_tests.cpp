@@ -882,6 +882,53 @@ void main() {
     CHECK_GL();
 }
 
+// A vertex stage that reads a storage block, under a geometry shader that
+// reads another (each stage's blocks are an argument buffer of its own).
+GPU_TEST_VERSION(gpu_geometry_mesh_vertex_stage_storage, 43) {
+    const char* vs = R"(#version 430 core
+in vec2 position;
+layout(std430, binding = 1) readonly buffer VertexData { vec4 vertexValues[]; };
+out vec4 vcolor;
+void main() { vcolor = vertexValues[2]; gl_Position = vec4(position, 0.0, 1.0); })";
+    const char* gs = R"(#version 430 core
+layout(triangles) in;
+layout(triangle_strip, max_vertices = 3) out;
+layout(std430, binding = 2) readonly buffer GeometryData { vec4 geometryValues[]; };
+in vec4 vcolor[];
+out vec4 color;
+void main() {
+    for (int i = 0; i < 3; ++i) {
+        color = vcolor[i] + geometryValues[1];
+        gl_Position = gl_in[i].gl_Position;
+        EmitVertex();
+    }
+    EndPrimitive();
+})";
+    GLuint p = linkWithGeometry(vs, gs, kColorFs);
+    glUseProgram(p);
+    const float vertexValues[3][4] = {{9, 9, 9, 9}, {9, 9, 9, 9}, {0.5f, 0, 0, 0.5f}};
+    const float geometryValues[2][4] = {{9, 9, 9, 9}, {0, 0.25f, 0, 0.5f}};
+    GLuint buffers[2] = {};
+    glGenBuffers(2, buffers);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buffers[0]);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(vertexValues), vertexValues, GL_STATIC_DRAW);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, buffers[0]);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buffers[1]);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(geometryValues), geometryValues, GL_STATIC_DRAW);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, buffers[1]);
+    GLuint vao = gpu::quad();
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    CHECK_GL();
+    const uint8_t want[4] = {128, 64, 0, 255};
+    CHECK(gpu::near(gpu::readRGBA8(32, 32, 1, 1).data(), want, 2));
+    glDeleteBuffers(2, buffers);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(p);
+    CHECK_GL();
+}
+
 // Input primitives that emit different numbers of primitives share a mesh
 // without gaps: 80 points (more than one mesh's worth), of which every third
 // emits nothing, the others one or two cells of a grid as a strip each; and

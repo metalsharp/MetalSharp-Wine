@@ -108,19 +108,20 @@ looks right. Frame rates are medians of the second half of a 75 second run.
 | Noble | 1.9.9 | 90 | compute, storage buffers |
 | AstraLex | 93.0 | 87 | |
 | Kappa | 5.3 | 71 | |
-| Arc | 0.15.2 | 53 | 21 samplers in two passes; compute, storage buffers, geometry shaders |
+| Shrimple | 0.12 | 65 | tessellation and geometry shaders, compute |
+| Arc | 0.15.2 | 57 | 21 samplers in two passes; compute, storage buffers, geometry shaders |
+| Soft Voxels Lite | 2.0 | 50 | voxel path tracing: geometry shaders |
 | Ebin Resurrected | 1.5.6 | 48 | 17 samplers in one pass; compute |
-| Soft Voxels Lite | 2.0 | 37 | voxel path tracing: geometry shaders |
-| Rethinking Voxels | r0.1-beta9 | 32 | voxel path tracing: geometry shaders, compute |
-| Shrimple | 0.12 | 17 | tessellation and geometry shaders, compute |
+| Rethinking Voxels | r0.1-beta9 | 33 | voxel path tracing: geometry shaders, compute |
 
-The three voxel packs are limited by the GPU (the render thread waits for
-it): they voxelize the world in a geometry shader and then trace it. Metal
-has no geometry shaders; WineMetalGL runs one as a mesh function, the vertex
-stage with it, and a multi-draw's chunk sections as one draw. Shrimple's
-time goes to its two dozen full-screen passes. The voxel packs also take
-the most memory: about 11 GB for Soft Voxels Lite, 4 GB of it Minecraft's
-own heap.
+The voxel packs voxelize the world in a geometry shader and then trace it,
+and Shrimple tessellates the terrain as well. Metal has no geometry shaders:
+WineMetalGL runs one as a mesh function, the vertex stage with it. A
+tessellation control shader runs as a kernel, the vertex stage with it, in
+front of Metal's tessellator. Sodium draws the terrain as multi-draws of
+about a thousand chunk sections a frame, which are drawn as one each.
+Rethinking Voxels is limited by the GPU. The voxel packs also take the most
+memory: about 11 GB for Soft Voxels Lite, 4 GB of it Minecraft's own heap.
 
 Two of the packs ship GLSL that the specification does not allow and the
 drivers they were written on let through. WineMetalGL compiles such a shader

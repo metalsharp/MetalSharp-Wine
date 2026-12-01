@@ -30,7 +30,7 @@ struct VertexAttributeKey {
 struct VertexLayoutKey {
     uint32_t stride;
     uint8_t stepFunction;  // MTLVertexStepFunction
-    uint8_t pad[3];
+    uint8_t pad[3];        // pad[0]: the buffer's offset is not a multiple of four (functions that fetch the attributes themselves)
     uint32_t stepRate;
 };
 

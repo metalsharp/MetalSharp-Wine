@@ -263,6 +263,17 @@ private:
     // patches start, with its base instance; their vertices are captured per
     // command, the rest of the pipeline runs once for all of them.
     struct PatchBase { size_t first; uint32_t baseInstance; };
+    // The vertex and control stages of `patches` patches as one kernel
+    // (LinkedProgram::tessControlWithVertex), then Metal's tessellator. False,
+    // having done nothing, when the draw has to capture its vertices.
+    bool drawPatchesVertexControl(LinkedProgram& lp, LinkedProgram& evaluation, const std::vector<uint32_t>& list, uint64_t patches,
+                                  uint32_t cycle, uint32_t patchVertices, bool prelude);
+    // drawPatches, or (in a GeometryBatchScope) kept to be drawn with the
+    // command's other draws.
+    void drawPatchesOrBatch(const std::vector<uint32_t>& vertices, GLsizei instances);
+    std::vector<uint32_t> patchBatch_;
+    std::vector<uint32_t> batchIndices_;  // one draw's vertices on their way into a batch
+    GLuint patchBatchBaseInstance_ = 0;
     void drawPatches(const std::vector<uint32_t>& vertices, GLsizei instances, uint32_t primitiveCycle = 0,
                      const std::vector<PatchBase>* bases = nullptr);
     // Whether a draw of `program`'s patches can use Metal's tessellator
@@ -291,6 +302,13 @@ private:
     // The same with the vertex stage in the mesh function: nothing captured.
     bool drawGeometryMeshVertices(LinkedProgram& lp, const std::vector<uint32_t>& list, uint32_t primitives, uint32_t primitiveBase,
                                   uint32_t low, uint32_t span);
+    NSUInteger meshStorageSlot_ = shader::kSlotStorageBlocks;  // where the mesh stage's storage arguments go
+    // bindVertexInputs for a function that fetches the attributes itself:
+    // any buffer's attribute is read in place, whatever its alignment.
+    bool manualFetch_ = false;
+    // Whether such a function reads every array attribute of `lp` in place
+    // (none converted on the CPU).
+    bool fetchedInPlace(LinkedProgram& lp);
     bool bindingMeshStage_ = false;  // bindKernelResources binds the mesh stage's tables
     void bindKernelResources(id<MTLComputeCommandEncoder> encoder, LinkedProgram& program, bool usesDefaultUniforms,
                              int stage = static_cast<int>(shader::Stage::Compute), const shader::StageOutput* kernel = nullptr);

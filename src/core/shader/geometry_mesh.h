@@ -82,4 +82,16 @@ GeometryMesh geometryMesh(const GeometryEmulation& g, const std::string& kernelM
                           const std::string& passthroughMsl, const std::string& passthroughEntry, uint32_t maxThreads = 32,
                           const GeometryMeshVertex* vertex = nullptr);
 
+// The tessellation control kernel (tessellation.h) with the vertex stage in
+// it: each thread shades the patch vertices its invocation number selects
+// into the threadgroup's memory, where the control shader then reads its
+// inputs (the kernel's flag 1), so the vertex stage has no pass of its own
+// and its outputs no buffer. The kernel's control block then holds, after
+// its four words: the instance, and the vertex of each patch corner.
+// `patchVertices` is GL_PATCH_VERTICES, `verticesOut` and `patchesPerGroup`
+// the kernel's. Returns the kernel's source (GeometryMesh::msl, empty when
+// it cannot be made) and where the vertex stage's resources go.
+GeometryMesh tessControlWithVertex(const std::string& kernelMsl, const std::string& kernelEntry, const GeometryMeshVertex& vertex,
+                                   uint32_t inputStride, uint32_t patchVertices, uint32_t verticesOut, uint32_t patchesPerGroup);
+
 }  // namespace wmgl::shader

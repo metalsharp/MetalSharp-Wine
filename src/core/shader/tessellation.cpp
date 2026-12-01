@@ -625,6 +625,7 @@ void packPatches(TessControlSources& out, int n, uint32_t record) {
                        "    wmgl_invocation_id = int(gl_LocalInvocationID.x % " + ns + "u);\n");
     ok = ok && replace(body, "    barrier();\n    uint wmgl_o = ", "    barrier();\n    if (!wmgl_active) return;\n    uint wmgl_o = ");
     if (!ok) return;  // an unexpected shape: one patch per group
+    replace(body, "/*wmgl_local_patch*/0u", "wmgl_lp");
     c = packed + body;
     out.patchesPerGroup = static_cast<uint32_t>(patches);
 }
@@ -676,7 +677,7 @@ TessControlSources tessControlSources(const TessStageInfo& info, const LinkResul
     auto makeLazy = [&](const std::string& name, const std::string& glslType, GLenum type, const TransformFeedbackVarying* p) {
         if (!lazyInputs || !p || !alwaysIndexed(functions, name)) return;
         const std::string fn = "wmgl_lazy_" + name;
-        lazyLoads += glslType + " " + fn + "(int wmgl_v) {\n    uint wmgl_lb = (wmgl_patch_g * wmgl_tcs_patch_vertices + "
+        lazyLoads += glslType + " " + fn + "(int wmgl_v) {\n    uint wmgl_lb = (wmgl_patch_in * wmgl_tcs_patch_vertices + "
                      "min(uint(wmgl_v), wmgl_tcs_patch_vertices - 1u)) * " + stride + "u;\n    return " +
                      glslLoadValue(glslType, type, "wmgl_tcs_in", "wmgl_lb + " + std::to_string(p->offset) + "u") + ";\n}\n";
         functions = callInsteadOfIndex(functions, name, fn);
@@ -710,18 +711,21 @@ TessControlSources tessControlSources(const TessStageInfo& info, const LinkResul
          "layout(std430) readonly buffer wmgl_TcsInput { uint wmgl_tcs_in[]; };\n"
          "layout(std430) writeonly buffer wmgl_TcsOutput { uint wmgl_tcs_out[]; };\n"
          "layout(std430) readonly buffer wmgl_TcsControl { uint wmgl_tcs_patch_vertices, wmgl_tcs_patch_count, "
-         "wmgl_tcs_patches_per_instance, wmgl_tcs_pad; };\n"
-         "uint wmgl_patch_g;\n";
+         "wmgl_tcs_patches_per_instance, wmgl_tcs_flags; };\n"
+         // wmgl_tcs_flags 1: wmgl_tcs_in holds the inputs of this group's
+         // patches alone (the vertex stage ran in the kernel: geometry_mesh.h).
+         "uint wmgl_patch_g;\nuint wmgl_patch_in;\n";
     c += lazyLoads;
     c += functions;
     c += "void main() {\n"
          "    uint wmgl_patch = gl_WorkGroupID.x;\n"
          "    wmgl_patch_g = wmgl_patch;\n"
+         "    wmgl_patch_in = (wmgl_tcs_flags & 1u) != 0u ? /*wmgl_local_patch*/0u : wmgl_patch;\n"
          "    wmgl_invocation_id = int(gl_LocalInvocationID.x);\n"
          "    wmgl_patch_vertices_in = int(wmgl_tcs_patch_vertices);\n"
          "    wmgl_primitive_id = int(wmgl_patch % max(wmgl_tcs_patches_per_instance, 1u));\n"
          "    for (uint wmgl_j = 0u; wmgl_j < wmgl_tcs_patch_vertices; ++wmgl_j) {\n"
-         "        uint wmgl_b = (wmgl_patch * wmgl_tcs_patch_vertices + wmgl_j) * " + std::to_string(capture.xfbStride[0]) + "u;\n";
+         "        uint wmgl_b = (wmgl_patch_in * wmgl_tcs_patch_vertices + wmgl_j) * " + std::to_string(capture.xfbStride[0]) + "u;\n";
     if (const TransformFeedbackVarying* p = lazy.count("wmgl_in_position") ? nullptr : captured("gl_Position"))
         c += "        wmgl_in_position[wmgl_j] = " +
              glslLoadValue("vec4", GL_FLOAT_VEC4, "wmgl_tcs_in", "wmgl_b + " + std::to_string(p->offset) + "u") + ";\n";
