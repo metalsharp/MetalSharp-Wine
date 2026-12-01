@@ -46,20 +46,21 @@ done
 mkdir -p "$LOGS" || fail "can't make $LOGS"
 stamp=$(date +%Y%m%dT%H%M%S)-$$
 
-# The Debian root: a runtime's own root/ (a development stage), else root.tar.zst, unpacked once per archive
+# The Debian root: a runtime's own root/ (a development stage), else root.tar.xz, unpacked once per archive. xz,
+# because macOS's own tar reads it: a Mac has no zstd unless Homebrew put one there.
 if [ -d "$ENGINE/root/usr/bin" ]; then
     root="$ENGINE/root"
 else
-    sha="$(cat "$ENGINE/root.sha256" 2>/dev/null)" || fail "$ENGINE has neither root/ nor root.tar.zst"
+    sha="$(cat "$ENGINE/root.sha256" 2>/dev/null)" || fail "$ENGINE has neither root/ nor root.tar.xz"
     root="$CACHE/root-${sha:0:16}"
     if [ ! -f "$root/.complete" ]; then
         echo "$me: unpacking the Linux root into $root (once, about a minute)" >&2
         mkdir -p "$CACHE" || fail "can't make $CACHE"
-        [ "$(shasum -a 256 "$ENGINE/root.tar.zst" | cut -d' ' -f1)" = "$sha" ] || fail "$ENGINE/root.tar.zst is damaged"
+        [ "$(/usr/bin/shasum -a 256 "$ENGINE/root.tar.xz" | cut -d' ' -f1)" = "$sha" ] || fail "$ENGINE/root.tar.xz is damaged"
         tmp="$CACHE/.unpack-$$"
         rm -rf "$tmp"; mkdir -p "$tmp"
-        zstd -dc "$ENGINE/root.tar.zst" 2>/dev/null | tar -xf - -C "$tmp" ||
-            { rm -rf "$tmp"; fail "can't unpack $ENGINE/root.tar.zst"; }
+        /usr/bin/tar -xJf "$ENGINE/root.tar.xz" -C "$tmp" 2>/dev/null ||
+            { rm -rf "$tmp"; fail "can't unpack $ENGINE/root.tar.xz"; }
         touch "$tmp/.complete"
         rm -rf "$root"; mv "$tmp" "$root" || fail "can't move the root to $root"
         # roots of earlier versions
