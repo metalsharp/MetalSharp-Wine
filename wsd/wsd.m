@@ -1159,7 +1159,22 @@ static CAMetalLayer *make_metal_layer(void) {
    * nextDrawable would hold the main queue up to a second, and every message and buffer release with it (2026-10-22:
    * a Space switch held Rocket League's frames, Neptune reported its swapchain occluded, and the game never presented
    * again, Obelisk issue #14). The frame stays pending until the window shows again; a newer one still replaces it. */
-  if (!(self.window.occlusionState & NSWindowOcclusionStateVisible)) return;
+  if (!(self.window.occlusionState & NSWindowOcclusionStateVisible)) {
+    /* ... and is retired here as if shown, so the client keeps running: a Windows game whose window is covered goes
+     * on presenting. Its swapchain waits for EV_PRESENTED, and a 0 presentation time reads as an occluded swapchain
+     * (2026-11-29: ELDEN RING stopped each time its window was covered, and stayed stopped while it was). The next
+     * frame after the window shows again is drawn normally. */
+    if (!redisplay) {
+      uint64_t t = now_ns();
+      struct wsd_ev_presented ev = {self.windowId, b.bufferId, self.pendingSerial, self.pendingClientNs,
+                                    self.pendingReceivedNs, t, t, self.replaced, 0};
+      self.replaced = 0;
+      self.pendingBuffer = nil;
+      [self sendEvent:WSD_EV_PRESENTED payload:&ev len:sizeof(ev) extra:nil];
+      [self releaseBuffer:b serial:self.pendingSerial shown:NO];
+    }
+    return;
+  }
   uint64_t tick_ns = now_ns();
   id<CAMetalDrawable> d = [self.layer nextDrawable];
   if (!d) return; /* keep it pending */

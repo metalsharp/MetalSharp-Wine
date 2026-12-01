@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "DarwinSyscallHandler.h"
 #include "GuardAlias.h"
+#include "CodeEvents.h"
 #include "CodeValidation.h"
 #include <FEXCore/Utils/GuestBase.h>
 #include "DarwinSignalDelegator.h"
@@ -21,6 +22,8 @@
 #include <sys/uio.h>
 #include <unistd.h>
 #include <os/os_sync_wait_on_address.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
 #include <climits>
@@ -198,6 +201,11 @@ void DarwinSyscallHandler::HandleSyscall(FEXCore::Core::CpuStateFrame* Frame) {
 
 extern "C" int fexdarwin_lkd_vma_at(uint64_t gva, uint64_t* start, uint64_t* end, uint32_t* prot);
 extern "C" int fexdarwin_lkd_watch_code(uint64_t gva, uint64_t len);
+extern "C" int fexdarwin_lkd_code_watched(uint64_t gva);
+
+// FEXDARWIN_SMC_AUDIT_MATCH (main.cpp): every instruction checks its bytes and every code page stays write-tracked, so
+// a check that finds changed bytes is a write the tracking missed; each one is logged.
+bool SmcAudit = false;
 extern "C" void fexdarwin_lkd_guard_close_all(void);
 
 extern "C" int fexdarwin_lkd_guard_aliases(uint64_t gva, const void* alias[4], const uint64_t** gen, uint64_t* gen_now);
@@ -254,11 +262,12 @@ void DarwinSyscallHandler::PostCompile() {
 }
 
 void DarwinSyscallHandler::MarkGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t Start, uint64_t Length) {
+  CodeEvents::Note(3, 0, Start, Length);
   if (LkdEnabled()) {
     // mm removes the write permission of the host pages that hold translated code; the first store to one comes back
     // through the fault handler (HandleSmcWrite). Pages that left write tracking stay writable: their translations
     // check their own bytes (NeedsCodeValidation).
-    if (G->Opt.SmcMode == "mtrack" && !CodeValidation::Validated(Start, Length)) fexdarwin_lkd_watch_code(Start, Length);
+    if (G->Opt.SmcMode == "mtrack" && (SmcAudit || !CodeValidation::Validated(Start, Length))) fexdarwin_lkd_watch_code(Start, Length);
     return;
   }
   if (G->Opt.SmcMode == "mtrack") {
@@ -267,10 +276,26 @@ void DarwinSyscallHandler::MarkGuestExecutableRange(FEXCore::Core::InternalThrea
 }
 
 bool DarwinSyscallHandler::NeedsCodeValidation(uint64_t Start, uint64_t Length) {
-  return LkdEnabled() && CodeValidation::Validated(Start, Length);
+  return LkdEnabled() && (SmcAudit || CodeValidation::Validated(Start, Length));
 }
 
 void DarwinSyscallHandler::InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {
+  if (SmcAudit && Length == 1) {
+    // A translation's byte check found changed code (ThreadRemoveCodeEntryFromJit): the write did not invalidate it.
+    uint64_t VStart = 0, VEnd = 0;
+    uint32_t VProt = 0;
+    const int HaveVma = fexdarwin_lkd_vma_at(Start, &VStart, &VEnd, &VProt) == 0;
+    mach_vm_address_t A = reinterpret_cast<mach_vm_address_t>(FEXCore::G2H(Start));
+    mach_vm_size_t Sz = 0;
+    vm_region_basic_info_data_64_t Info {};
+    mach_msg_type_number_t Cnt = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t Obj = MACH_PORT_NULL;
+    const int HostProt = mach_vm_region(mach_task_self(), &A, &Sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&Info, &Cnt, &Obj) == KERN_SUCCESS ?
+                           Info.protection : -1;
+    fprintf(stderr, "[fexdarwin] SMC audit: stale code at %#llx, watched %d, guest vma %s%#llx-%#llx prot %u, host prot %d\n",
+            (unsigned long long)Start, fexdarwin_lkd_code_watched(Start), HaveVma ? "" : "(none) ", (unsigned long long)VStart,
+            (unsigned long long)VEnd, VProt, HostProt);
+  }
   G->Signals->InvalidateGuestCodeRange(Thread, Start, Length);
 }
 
