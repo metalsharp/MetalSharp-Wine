@@ -80,7 +80,24 @@ Patches 0141–0143 and 0159–0161 come from the port of Valve's [Proton](https
 
 Patches 0144–0157 are fixes to MetalSharp Wine found by running Wine's test suite, 0158 set the version to 7.0, 0162 sets it to 6.5, the version that release ships as, 0163 fixes Steam's browser flags after Steam's November 2026 update, 0164 has Steam's web helper run SwiftShader for WebGL only, 0165 does the same for Ubisoft Connect's browser, 0166 for every Chromium browser, 0167 installs the Edge WebView2 Runtime for the programs that use it and keeps WebView2 off DirectComposition, and 0168 shows a child window drawn from another process than its parent's (Edge WebView2's) through a remote layer, leaving CrossOver's shared-memory surface (0091) for a child the driver gives none. 0169 adds the folders of a program's `AppDefaults` Mono key to the ones its assemblies are found in, 0170 moves Wine Mono to 11.3.99 (its main at `c019b64ba8`), and 0171 sets the version to 7.0.
 
-The Linux module host itself (`source/linuxhost`, built into `lib/linuxhost`) is written for the port and developed in metalsharp/Proton's `darwin/linuxhost`; the branch is that directory's history.
+The Linux module host (patches 0143 and 0160–0161, `source/linuxhost`, `lib/linuxhost`) and the Easy Anti-Cheat half of patch 0142 are removed again (reverted in later patches): Easy Anti-Cheat games move to MetalSharp's Linux engine. BattlEye's half of 0142 and the exports of 0159 stay.
+
+## voile-lkd
+
+The Linux engine (`source/lkd`, `src/lkd`) is [Zagrios/voile-lkd](https://github.com/Zagrios/voile-lkd), Voile's Linux engine for [Obelisk](https://github.com/Zagrios/Obelisk), by Zagrios and its contributors, with its history up to `23911c4`. It is GPL-3.0; the parts it derives from keep their licenses, listed in its `NOTICE`: HyperLinux (Apache-2.0), FEX-Emu (MIT) and the Linux uapi headers (GPL-2.0 WITH Linux-syscall-note, as numeric ABI facts only). MetalSharp's commits on top of it are marked as such in the branch's history (GPL-3.0, section 5a) and listed in its `NOTICE`:
+- Build: FEX's bundled fmt, and its FEX submodule's URL.
+- fexdarwin: thunk plugins for native libraries, a fresh host process at each guest `execve`, redirects at block entries, narrower self-modifying-code restarts, full code checks for chosen programs, and diagnostics.
+- wsd: a covered window's frames are retired as shown, so its game keeps running.
+
+Its FEX (`source/fex-darwin`) is [Zagrios/FEX](https://github.com/Zagrios/FEX) at `2a17283`: FEX-Emu with Zagrios's Darwin port, MIT. It is a separate tree from `source/fex`, which the ARM64EC and WoW64 builds use. Our commits on it (a 32-bit RIP store, thunk calls at the guest window's base) are not sent upstream.
+
+`wine -linuxhost` also carries, in `lib/linuxhost`:
+
+- **The Linux Wine**: `source/wine` built for x86-64 Linux. Its Linux-only drivers come from [Zagrios/voile-wine](https://github.com/Zagrios/voile-wine), by Zagrios and its contributors (LGPL 2.1 or later, as Wine): `wineobelisk.drv` (display and input through voile-lkd's window server), `wineobeliskaudio.drv`, `nptunix` (Neptune's unix side), the Obelisk gamepad bus in `winebus.sys`, and its ntdll, server and nsiproxy changes for an x86-64 Linux host on 16 KiB pages. The commits keep their authors. configure builds the drivers on Linux hosts only, and the host-page changes are guarded to Linux hosts, so the arm64 macOS build is unchanged.
+- **Neptune** (`source/neptune`): [Zagrios/neptune](https://github.com/Zagrios/neptune), its guest DLLs and render server. Neptune is UTM's Direct3D 11, DXGI and Direct3D 12 driver for Windows guests (Copyright Turing Software LLC, MIT); Zagrios's fork adapts it to Wine on the Linux engine, and those changes are GPL-3.0. It comes with its trees of [Mesa](https://mesa3d.org) (Venus, `libvulkan_virtio.so`) and [virglrenderer](https://gitlab.freedesktop.org/virgl/virglrenderer), which keep their MIT licenses, and libepoxy (MIT). Our commits, marked in the branch's history and listed in its README: Venus on MoltenVK (no sync file descriptors), the window server's present in Mesa's headless WSI, the Vulkan library a signed render server opens, and the back buffer named to Mullion so its views can take any format of its type group.
+- **The session launcher** (`bin/launch.sh`): from [Zagrios/Obelisk](https://github.com/Zagrios/Obelisk)'s `launch.sh`, GPL-3.0. Changed for MetalSharp (its header says how). The front end beside it (`bin/linuxhost`) and the Steam bridge (`tools/steambridge`) are MetalSharp Wine's own.
+- **The Debian root** (`root.tar.zst`): Voile's Debian trixie root (`linux-sources.txt`), whose packages keep their own licenses (`usr/share/doc/*/copyright` inside it).
+- Mullion's native build, WineMetalGL's Linux engine module, and MetalVulkan's DXVK and VKD3D-Proton built as x86-64 and i386 PE: the same projects as the arm64 side's, under the same licenses.
 
 ## Other upstream projects
 

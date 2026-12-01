@@ -127,3 +127,5 @@ It helps to include your Mac model, macOS version, the MetalSharp Wine version, 
 ## License
 
 MetalSharp Wine's own material is licensed under the [AGPL-3.0](LICENSE). Wine, FEX and the other components keep their own licenses, listed in [docs/LICENSES.md](docs/LICENSES.md).
+
+`wine -linuxhost`'s Linux engine is the work of Zagrios and the contributors of [Obelisk](https://github.com/Zagrios/Obelisk): [voile-lkd](https://github.com/Zagrios/voile-lkd) (GPL-3.0), their adaptation of [Neptune](https://github.com/Zagrios/neptune) (UTM's Direct3D driver, MIT, by Turing Software LLC; their changes GPL-3.0), the engine's Wine drivers from [voile-wine](https://github.com/Zagrios/voile-wine) (LGPL-2.1-or-later) and Obelisk's session launcher (GPL-3.0). MetalSharp Wine carries them under those licenses, with their notices ([docs/PROVENANCE.md](docs/PROVENANCE.md)).

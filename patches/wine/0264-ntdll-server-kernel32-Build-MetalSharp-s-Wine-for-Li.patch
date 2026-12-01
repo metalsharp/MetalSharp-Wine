@@ -1,0 +1,171 @@
+From 25364f2345e988bd352e5994294db329a71e3089 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Sun, 29 Nov 2026 11:36:31 -0700
+Subject: [PATCH 264/264] ntdll, server, kernel32: Build MetalSharp's Wine for Linux
+ hosts.
+
+The Linux engine builds this Wine for x86-64 Linux, which MetalSharp's
+macOS-only code didn't allow:
+- kernel32 and kernelbase declared __wine_user_shared_data with
+  DECLSPEC_IMPORT after the pointer, which clang's MSVC mode rejects.
+- unix_private.h declared the per-game launch settings and the trace log
+  setup (saved_resolution.c, debug.c) only on macOS, where every host
+  defines them.
+- wineserver's msync is macOS only, but event.c reaches it through
+  event->msync, which no other host sets: msync.h gives the other hosts
+  inline stand-ins.
+- The ports of Obelisk's Linux commits: the TEB is the thread data's in
+  Wine 11.20's start-up, and the address space probe names its mmap
+  flags as get_host_addr_space_limit() does.
+
+(cherry picked from commit 429ba73c98448fdcaa85c65cbd969f5e521ef8bb)
+---
+ dlls/kernel32/process.c        |  2 +-
+ dlls/kernel32/sync.c           |  2 +-
+ dlls/kernelbase/memory.c       |  2 +-
+ dlls/kernelbase/sync.c         |  2 +-
+ dlls/ntdll/unix/loader.c       |  2 +-
+ dlls/ntdll/unix/unix_private.h |  8 ++++++++
+ dlls/ntdll/unix/virtual.c      |  2 +-
+ server/msync.h                 | 33 +++++++++++++++++++++++++++++++++
+ 8 files changed, 47 insertions(+), 6 deletions(-)
+
+diff --git a/dlls/kernel32/process.c b/dlls/kernel32/process.c
+index 2d3c5698cea..3bc3b6647bf 100644
+--- a/dlls/kernel32/process.c
++++ b/dlls/kernel32/process.c
+@@ -39,7 +39,7 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(process);
+ 
+-extern struct _KUSER_SHARED_DATA * DECLSPEC_IMPORT __wine_user_shared_data;
++DECLSPEC_IMPORT extern struct _KUSER_SHARED_DATA *__wine_user_shared_data;
+ #define user_shared_data ((const struct _KUSER_SHARED_DATA *)__wine_user_shared_data)
+ 
+ typedef struct
+diff --git a/dlls/kernel32/sync.c b/dlls/kernel32/sync.c
+index 20ddce1f92f..0172510aadd 100644
+--- a/dlls/kernel32/sync.c
++++ b/dlls/kernel32/sync.c
+@@ -42,7 +42,7 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(sync);
+ 
+-extern struct _KUSER_SHARED_DATA * DECLSPEC_IMPORT __wine_user_shared_data;
++DECLSPEC_IMPORT extern struct _KUSER_SHARED_DATA *__wine_user_shared_data;
+ #define user_shared_data ((const struct _KUSER_SHARED_DATA *)__wine_user_shared_data)
+ 
+ 
+diff --git a/dlls/kernelbase/memory.c b/dlls/kernelbase/memory.c
+index 7e98d25ebbe..76bf020ad6b 100644
+--- a/dlls/kernelbase/memory.c
++++ b/dlls/kernelbase/memory.c
+@@ -40,7 +40,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(heap);
+ WINE_DECLARE_DEBUG_CHANNEL(virtual);
+ WINE_DECLARE_DEBUG_CHANNEL(globalmem);
+ 
+-extern struct _KUSER_SHARED_DATA * DECLSPEC_IMPORT __wine_user_shared_data;
++DECLSPEC_IMPORT extern struct _KUSER_SHARED_DATA *__wine_user_shared_data;
+ #define user_shared_data ((const struct _KUSER_SHARED_DATA *)__wine_user_shared_data)
+ 
+ static CRITICAL_SECTION memstatus_section;
+diff --git a/dlls/kernelbase/sync.c b/dlls/kernelbase/sync.c
+index 95c8deb35e8..56df2aea1b4 100644
+--- a/dlls/kernelbase/sync.c
++++ b/dlls/kernelbase/sync.c
+@@ -39,7 +39,7 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(sync);
+ 
+-extern struct _KUSER_SHARED_DATA * DECLSPEC_IMPORT __wine_user_shared_data;
++DECLSPEC_IMPORT extern struct _KUSER_SHARED_DATA *__wine_user_shared_data;
+ #define user_shared_data ((const struct _KUSER_SHARED_DATA *)__wine_user_shared_data)
+ 
+ /* check if current version is NT or Win95 */
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index c0353ea7f84..e904b15444f 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -2406,7 +2406,7 @@ static void start_main_thread(void)
+     init_cpu_info();
+     init_files();
+ #if defined(__linux__) && defined(__x86_64__)
+-    set_thread_teb( teb );
++    set_thread_teb( data->teb );
+ #endif
+     init_startup_info();
+     dbg_init();
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 607f494949c..f42398316fe 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -411,6 +411,14 @@ extern BOOL vkd3d_graphics_backend_enabled(void);
+ extern BOOL vkd3d_runtime_available(void);
+ extern NTSTATUS load_builtin_unixlib_now( void *module );
+ #endif
++#ifndef __APPLE__
++/* MetalSharp's per-game launch settings (saved_resolution.c), on every host */
++extern void metalsharp_init_trace( const char *exe );
++extern void fit_saved_resolution( const char *exe, const char *appdata, const char *localappdata,
++                                  const char *profile );
++extern int metalsharp_dlss_game(void);
++extern const char *metalsharp_launched_by(void);
++#endif
+ extern NTSTATUS set_builtin_unixlib_name( void *module, const char *name );
+ extern BOOL is_emulated_code( ULONG_PTR ptr );
+ 
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 19026fa56d2..a99a713f626 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -2830,7 +2830,7 @@ static void *get_host_addr_space_limit(void)
+         while (hi - lo > granularity_mask + 1)
+         {
+             UINT_PTR mid = ((lo + hi) / 2) & ~granularity_mask;
+-            void *ret = mmap( (void *)mid, host_page_size, PROT_NONE, flags, -1, 0 );
++            void *ret = mmap( (void *)mid, host_page_size, PROT_NONE, MAP_FIXED_NOREPLACE | MAP_PRIVATE | MAP_ANON, -1, 0 );
+             BOOL ok = FALSE;
+             if (ret != MAP_FAILED)
+             {
+diff --git a/server/msync.h b/server/msync.h
+index ac7d0b8e365..65e4e71f85b 100644
+--- a/server/msync.h
++++ b/server/msync.h
+@@ -50,4 +50,37 @@ extern int msync_get_mutex_state( struct msync *sync, thread_id_t tid, unsigned
+ extern int msync_abandon_mutex( struct msync *sync, thread_id_t tid );
+ extern unsigned int msync_try_wait_all( const unsigned int *entries, unsigned int count, thread_id_t tid );
+ 
++#else
++
++/* msync is macOS only: never created elsewhere, so these are never reached */
++static inline int msync_get_shared_fd( void ) { return 0; }
++static inline struct msync * create_msync( int low, int high, enum inproc_sync_type type ) { return NULL; }
++static inline unsigned int msync_get_index( struct msync *sync ) { return 0; }
++static inline unsigned int msync_alloc_wait_slot( void ) { return 0; }
++static inline int msync_register_wait( unsigned int slot_idx, const unsigned int *shm_idxs, unsigned int count ) { return 0; }
++static inline void msync_unregister_wait( unsigned int slot_idx ) { }
++static inline void msync_cleanup_thread( struct thread *thread ) { }
++static inline int msync_wake_waiters( unsigned int shm_idx ) { return 0; }
++static inline void msync_destroy( struct msync *sync ) { }
++static inline void msync_add_server_waiter( struct msync *sync ) { }
++static inline void msync_remove_server_waiter( struct msync *sync ) { }
++static inline int msync_get_event_state( struct msync *sync, int *manual, int *signaled ) { return 0; }
++static inline int msync_event_signaled( struct msync *sync ) { return 0; }
++static inline void msync_event_satisfied( struct msync *sync ) { }
++static inline void msync_set_event( struct msync *sync ) { }
++static inline void msync_reset_event( struct msync *sync ) { }
++static inline int msync_event_op( struct msync *sync, int signal, int *previous ) { return 0; }
++static inline int msync_event_pulse_begin( struct msync *sync, int *previous ) { return 0; }
++static inline void msync_event_pulse_end( struct msync *sync ) { }
++static inline int msync_semaphore_signaled( struct msync *sync ) { return 0; }
++static inline void msync_semaphore_satisfied( struct msync *sync ) { }
++static inline int msync_release_semaphore( struct msync *sync, unsigned int count, unsigned int *prev ) { return 0; }
++static inline int msync_get_semaphore_state( struct msync *sync, unsigned int *count, unsigned int *max ) { return 0; }
++static inline int msync_mutex_signaled( struct msync *sync, thread_id_t tid ) { return 0; }
++static inline int msync_mutex_satisfied( struct msync *sync, thread_id_t tid, int *abandoned ) { return 0; }
++static inline int msync_release_mutex( struct msync *sync, thread_id_t tid, unsigned int *prev ) { return 0; }
++static inline int msync_get_mutex_state( struct msync *sync, thread_id_t tid, unsigned int *count, int *owned, int *abandoned ) { return 0; }
++static inline int msync_abandon_mutex( struct msync *sync, thread_id_t tid ) { return 0; }
++static inline unsigned int msync_try_wait_all( const unsigned int *entries, unsigned int count, thread_id_t tid ) { return 0; }
++
+ #endif /* __APPLE__ */

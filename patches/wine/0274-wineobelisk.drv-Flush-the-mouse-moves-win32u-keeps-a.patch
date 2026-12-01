@@ -1,0 +1,40 @@
+From 62c7097296665f188d7b3824aef9133ecc9cf3fc Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Mon, 30 Nov 2026 19:50:44 -0700
+Subject: [PATCH 274/274] wineobelisk.drv: Flush the mouse moves win32u keeps, after
+ each event.
+
+win32u keeps a driver's mouse moves until a button or wheel event comes,
+or until the driver marks the end of its batch of events with an empty
+MOUSEEVENTF_MOVE_NOCOALESCE input, as winex11.drv does after its event
+queue and winewayland.drv on a pointer frame. The driver's event thread
+never did, so a game that reads the mouse through DirectInput or raw
+input got its moves only with the next click: ELDEN RING's camera did
+not turn.
+---
+ dlls/wineobelisk.drv/obelisk.c | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+index 3ba720237f3..2c7c119bcec 100644
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -1584,7 +1584,17 @@ static NTSTATUS obeliskdrv_read_events( void *arg )
+         if (end != env) scroll_percent = percent < 25 ? 25 : percent > 400 ? 400 : percent;
+     }
+ 
+-    while (wsd_read( &hdr, payload )) handle_event( &hdr, payload );
++    while (wsd_read( &hdr, payload ))
++    {
++        /* win32u keeps a driver's mouse moves until a button or wheel event, or until the driver says its batch of
++         * events is over (winex11.drv after its event queue, winewayland.drv on a pointer frame). This thread has no
++         * such batch: without the flush after each event, a game reading the mouse through DirectInput or raw input
++         * got the moves only with the next click (ELDEN RING's camera). Nothing kept: no server call. */
++        static const INPUT flush = { .type = INPUT_MOUSE, .mi.dwFlags = MOUSEEVENTF_MOVE_NOCOALESCE };
++
++        handle_event( &hdr, payload );
++        NtUserSendHardwareInput( NULL, 0, &flush, 0 );
++    }
+     return STATUS_UNSUCCESSFUL;
+ }
+ 

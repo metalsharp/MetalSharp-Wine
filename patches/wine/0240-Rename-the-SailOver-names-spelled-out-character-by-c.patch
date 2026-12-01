@@ -1,0 +1,42 @@
+From 7b8f27f4b6dc601e3bfa71eb0cdaec3d4f1616bf Mon Sep 17 00:00:00 2001
+From: Zagrios <40181755+Zagrios@users.noreply.github.com>
+Date: Mon, 5 Oct 2026 17:47:41 +0200
+Subject: [PATCH 240/240] Rename the SailOver names spelled out character by character.
+
+The display driver still published each window's wsd id under
+__wine_sailover_window, which Neptune no longer reads, so games drew into a
+black window. The gamepad's manufacturer is now Obelisk.
+
+(cherry picked from commit ddd58b433d73a765e4d242486645f36c69ea68d6)
+(cherry picked from commit 37d614ac82983b8dfdbed77f6c2f7952159e05dc)
+---
+ dlls/winebus.sys/bus_obelisk.c | 2 +-
+ dlls/wineobelisk.drv/obelisk.c | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/winebus.sys/bus_obelisk.c b/dlls/winebus.sys/bus_obelisk.c
+index 0b473f9a9b0..f24498355ff 100644
+--- a/dlls/winebus.sys/bus_obelisk.c
++++ b/dlls/winebus.sys/bus_obelisk.c
+@@ -260,7 +260,7 @@ static void obelisk_add_device(const struct si_ev_added *added)
+         .input = -1,
+         .uid = added->gamepad_id,
+         .is_gamepad = TRUE,
+-        .manufacturer = {'S','a','i','l','O','v','e','r',0},
++        .manufacturer = {'O','b','e','l','i','s','k',0},
+     };
+     char name[sizeof(added->name)], serial[sizeof(added->serial)];
+     struct obelisk_device *impl;
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+index c6ec12cc9ae..9a44f94f068 100644
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -98,7 +98,7 @@ static UINT next_buffer_id = 1;
+ static UINT64 present_serial;
+ static struct wsd_hello_reply hello;
+ static BOOL cursor_visible = TRUE;
+-static const WCHAR obelisk_window_propW[] = {'_','_','w','i','n','e','_','s','a','i','l','o','v','e','r','_','w','i','n','d','o','w',0};
++static const WCHAR obelisk_window_propW[] = {'_','_','w','i','n','e','_','o','b','e','l','i','s','k','_','w','i','n','d','o','w',0};
+ static void (*release_listener)( UINT buffer_id, UINT shown, UINT64 serial );
+ static void (*presented_listener)( UINT buffer_id, UINT64 serial, UINT64 presented_ns );
+ static BOOL debug_injected;

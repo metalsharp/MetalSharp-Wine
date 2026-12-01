@@ -1,0 +1,55 @@
+From 74713a61c36254f9d8ec12f20ed53547aebd9f99 Mon Sep 17 00:00:00 2001
+From: Zagrios <40181755+Zagrios@users.noreply.github.com>
+Date: Sat, 3 Oct 2026 11:23:17 +0200
+Subject: [PATCH 226/226] server, ntdll: Store each shared PE section at its RVA in the
+ temp file.
+
+Writable shared sections of a PE image were packed one after another in
+wineserver's temp file, so their file offsets and addresses could differ
+modulo the host page size. A host with 16 KiB pages cannot map such a
+view MAP_SHARED. The server now writes each section at its RVA (the file
+is sparse) and ntdll maps it from there.
+
+(cherry picked from commit f0ec6d725c7a91f4f9a1474227d19706250d03bb)
+(cherry picked from commit 0550719754c98d4717041d868d904c319ca95799)
+---
+ dlls/ntdll/unix/virtual.c | 1 +
+ server/mapping.c          | 6 ++++--
+ 2 files changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 72b153529a8..ec56543990c 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -3196,6 +3196,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+         if ((sec[i].Characteristics & IMAGE_SCN_MEM_SHARED) &&
+             (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE))
+         {
++            pos = sec[i].VirtualAddress;  /* SailOver: the server stores each shared section at its RVA */
+             TRACE_(module)( "%s mapping shared section %.8s at %p off %x (%x) size %lx (%lx) flags %x\n",
+                             debugstr_us(nt_name), sec[i].Name, ptr + sec[i].VirtualAddress,
+                             sec[i].PointerToRawData, (int)pos, file_size, map_size,
+diff --git a/server/mapping.c b/server/mapping.c
+index 9636bd1947f..bf3027129a7 100644
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -640,7 +640,9 @@ static int build_shared_mapping( struct mapping *mapping, size_t align_mask, int
+         {
+             get_section_sizes( &sec[i], align_mask, &map_size, &read_pos, &file_size );
+             if (file_size > max_size) max_size = file_size;
+-            total_size += map_size;
++            /* SailOver: each shared section sits in the temp file at its own RVA (sparse file), so that file offset
++             * and address are congruent modulo any host page size (16 KiB hosts cannot mmap them otherwise) */
++            total_size = max( total_size, (mem_size_t)sec[i].VirtualAddress + map_size );
+         }
+     }
+     if (!total_size) return 1;  /* nothing to do */
+@@ -662,7 +664,7 @@ static int build_shared_mapping( struct mapping *mapping, size_t align_mask, int
+         if (!(sec[i].Characteristics & IMAGE_SCN_MEM_SHARED)) continue;
+         if (!(sec[i].Characteristics & IMAGE_SCN_MEM_WRITE)) continue;
+         get_section_sizes( &sec[i], align_mask, &map_size, &read_pos, &file_size );
+-        write_pos = shared_pos;
++        write_pos = sec[i].VirtualAddress;  /* SailOver: see above */
+         shared_pos += map_size;
+         if (!sec[i].PointerToRawData || !file_size) continue;
+         toread = file_size;

@@ -1,0 +1,55 @@
+From b0ba76e91055707fda65ec614523d98753d5535d Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Sun, 29 Nov 2026 12:05:44 -0700
+Subject: [PATCH 266/266] ntdll: Map an exe the server placed out of reach unrelocated,
+ and keep the shared user data's block reserved.
+
+Two fixes for the Linux engine, whose emulated address space starts at
+1 TiB and ends below the top of a 47-bit one:
+
+- The server places dynamically based exes near the top of the address
+  space (Wine 11.20's randomized exe bases). When the view can't go
+  there, map_image_view() mapped it elsewhere but map_image_into_view()
+  still relocated it for the server's address: wineboot.exe ran its
+  entry point at 7ff7adcd8070 with its image at 0x10000, and FEX
+  stopped on a page that wasn't executable. The image is now mapped as
+  is when it isn't where the server put it, and the loader relocates it
+  for where it is.
+- The 64 KiB block of the shared user data was mapped readable as a
+  whole. LKD refuses the MAP_SHARED remap of its first page while
+  another 4 KiB page of the same 16 KiB host page is accessible: the
+  block is now reserved, only its first page committed (and on x86-64
+  the syscall dispatcher's page at 0x4000, in its own host page).
+
+(cherry picked from commit eb9bf5ad4a3d9b8100fac8420e64e1436952d359)
+---
+ dlls/ntdll/unix/virtual.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index a99a713f626..5e92a5dc7af 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -3447,6 +3447,10 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
+                            alloc_type, vprot, limit_low, limit_high, 0 );
+         if (!status) return status;
+     }
++    /* The image is relocated for the address the server chose only when it is mapped there: elsewhere it is mapped
++     * as is, and the loader relocates it for where it is. The address can be out of reach: an emulated address
++     * space (the Linux engine's) ends below the top of a 47-bit one, where the server places exes. */
++    image_info->map_addr = 0;
+ 
+     /* then some appropriate address range */
+ 
+@@ -4291,7 +4295,10 @@ struct thread_data *virtual_alloc_first_thread_data(void)
+ #if defined(__APPLE__) && defined(__aarch64__)
+     status = map_view( &view, user_shared_data, page_size, 0, VPROT_READ | VPROT_COMMITTED, 0, 0, 0 );
+ #else
+-    status = map_view( &view, user_shared_data, 0x10000, 0, VPROT_READ | VPROT_COMMITTED, 0, 0, 0 );
++    /* reserved, with only its first page committed: a page of the block left accessible would share the shared
++     * page's host page */
++    status = map_view( &view, user_shared_data, 0x10000, 0, 0, 0, 0, 0 );
++    if (!status) set_vprot( view, user_shared_data, page_size, VPROT_READ | VPROT_COMMITTED );
+ #endif
+ #if defined(__APPLE__) && defined(__aarch64__)
+     if (status)

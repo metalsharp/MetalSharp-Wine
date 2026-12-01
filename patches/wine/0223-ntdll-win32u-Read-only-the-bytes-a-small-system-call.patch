@@ -1,0 +1,436 @@
+From 9e6c0b1f7c44122c3ec8c5af4f5026bb0cd796e6 Mon Sep 17 00:00:00 2001
+From: Zagrios <40181755+Zagrios@users.noreply.github.com>
+Date: Sat, 26 Sep 2026 19:23:09 +0200
+Subject: [PATCH 223/223] ntdll, win32u: Read only the bytes a small system call
+ argument holds.
+
+A Windows caller sets only the low bytes of a BOOLEAN, BYTE or WORD
+argument, and the syscall dispatcher copies the whole register or stack
+slot. The Unix side is built by clang, which assumes the caller extended
+such an argument, and so reads the stale bytes as well. A FALSE restart
+flag then read as TRUE: GetLogicalDrives() asked NtQueryDirectoryObject()
+for the first entry forever, and Unrailed hung before opening its window
+whenever that stack slot held other bytes. Each of the 41 system calls
+that take such an argument re-reads it through memory.
+
+(cherry picked from commit e82937c978c6e41f149e4163836748864f1805a8)
+(cherry picked from commit f2534692a7ccd9c7818a34c8f869ebd4f0267c99)
+---
+ dlls/ntdll/unix/debug.c    |  1 +
+ dlls/ntdll/unix/env.c      |  2 ++
+ dlls/ntdll/unix/file.c     |  7 +++++++
+ dlls/ntdll/unix/registry.c |  4 ++++
+ dlls/ntdll/unix/security.c |  8 ++++++++
+ dlls/ntdll/unix/server.c   |  1 +
+ dlls/ntdll/unix/sync.c     | 16 ++++++++++++++++
+ dlls/ntdll/unix/thread.c   |  1 +
+ dlls/win32u/class.c        |  1 +
+ dlls/win32u/input.c        |  1 +
+ dlls/win32u/palette.c      |  3 +++
+ dlls/win32u/window.c       |  3 +++
+ include/wine/unixlib.h     |  9 +++++++++
+ 13 files changed, 57 insertions(+)
+
+diff --git a/dlls/ntdll/unix/debug.c b/dlls/ntdll/unix/debug.c
+index 79d54ec222f..6bdd9f06f68 100644
+--- a/dlls/ntdll/unix/debug.c
++++ b/dlls/ntdll/unix/debug.c
+@@ -472,6 +472,7 @@ NTSTATUS WINAPI NtTraceControl( ULONG code, void *inbuf, ULONG inbuf_len,
+  */
+ NTSTATUS WINAPI NtSetDebugFilterState( ULONG component_id, ULONG level, BOOLEAN state )
+ {
++    SYSCALL_SMALL_ARG( state );
+     FIXME( "component_id %#x, level %u, state %#x stub.\n", component_id, level, state );
+ 
+     return STATUS_SUCCESS;
+diff --git a/dlls/ntdll/unix/env.c b/dlls/ntdll/unix/env.c
+index 875c6ff24af..f66fbaa2aab 100644
+--- a/dlls/ntdll/unix/env.c
++++ b/dlls/ntdll/unix/env.c
+@@ -3099,6 +3099,7 @@ NTSTATUS WINAPI NtInitializeNlsFiles( void **ptr, LCID *lcid, LARGE_INTEGER *siz
+  */
+ NTSTATUS WINAPI NtQueryDefaultLocale( BOOLEAN user, LCID *lcid )
+ {
++    SYSCALL_SMALL_ARG( user );
+     *lcid = user ? user_lcid : system_lcid;
+     return STATUS_SUCCESS;
+ }
+@@ -3109,6 +3110,7 @@ NTSTATUS WINAPI NtQueryDefaultLocale( BOOLEAN user, LCID *lcid )
+  */
+ NTSTATUS WINAPI NtSetDefaultLocale( BOOLEAN user, LCID lcid )
+ {
++    SYSCALL_SMALL_ARG( user );
+     if (user) user_lcid = lcid;
+     else system_lcid = lcid;
+     return STATUS_SUCCESS;
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index aa245bd043a..cb9699d0d4f 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -2573,6 +2573,8 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
+                                       FILE_INFORMATION_CLASS info_class, BOOLEAN single_entry,
+                                       UNICODE_STRING *mask, BOOLEAN restart_scan )
+ {
++    SYSCALL_SMALL_ARG( single_entry );
++    SYSCALL_SMALL_ARG( restart_scan );
+     int cwd, fd, needs_close;
+     enum server_fd_type type;
+     struct dir_data *data;
+@@ -6904,6 +6906,8 @@ NTSTATUS WINAPI NtLockFile( HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, void
+                             IO_STATUS_BLOCK *io_status, LARGE_INTEGER *offset,
+                             LARGE_INTEGER *count, ULONG *key, BOOLEAN dont_wait, BOOLEAN exclusive )
+ {
++    SYSCALL_SMALL_ARG( dont_wait );
++    SYSCALL_SMALL_ARG( exclusive );
+     unsigned int ret;
+     HANDLE handle;
+     BOOLEAN async;
+@@ -7077,6 +7081,7 @@ NTSTATUS WINAPI NtNotifyChangeDirectoryFile( HANDLE handle, HANDLE event, PIO_AP
+                                              void *apc_context, IO_STATUS_BLOCK *iosb, void *buffer,
+                                              ULONG buffer_size, ULONG filter, BOOLEAN subtree )
+ {
++    SYSCALL_SMALL_ARG( subtree );
+     struct async_fileio_read_changes *fileio;
+     unsigned int status;
+     ULONG size = max( 4096, buffer_size );
+@@ -7647,6 +7652,8 @@ NTSTATUS WINAPI NtQueryEaFile( HANDLE handle, IO_STATUS_BLOCK *io, void *buffer,
+                                BOOLEAN single_entry, void *list, ULONG list_len,
+                                ULONG *index, BOOLEAN restart )
+ {
++    SYSCALL_SMALL_ARG( single_entry );
++    SYSCALL_SMALL_ARG( restart );
+     int fd, needs_close;
+     NTSTATUS status;
+ 
+diff --git a/dlls/ntdll/unix/registry.c b/dlls/ntdll/unix/registry.c
+index 9f45f733ec5..5f6df436e4c 100644
+--- a/dlls/ntdll/unix/registry.c
++++ b/dlls/ntdll/unix/registry.c
+@@ -624,6 +624,8 @@ NTSTATUS WINAPI NtNotifyChangeMultipleKeys( HANDLE key, ULONG count, OBJECT_ATTR
+                                             IO_STATUS_BLOCK *io, ULONG filter, BOOLEAN subtree,
+                                             void *buffer, ULONG length, BOOLEAN async )
+ {
++    SYSCALL_SMALL_ARG( subtree );
++    SYSCALL_SMALL_ARG( async );
+     unsigned int ret;
+ 
+     TRACE( "(%p,%u,%p,%p,%p,%p,%p,0x%08x, 0x%08x,%p,0x%08x,0x%08x)\n",
+@@ -667,6 +669,8 @@ NTSTATUS WINAPI NtNotifyChangeKey( HANDLE key, HANDLE event, PIO_APC_ROUTINE apc
+                                    IO_STATUS_BLOCK *io, ULONG filter, BOOLEAN subtree,
+                                    void *buffer, ULONG length, BOOLEAN async )
+ {
++    SYSCALL_SMALL_ARG( subtree );
++    SYSCALL_SMALL_ARG( async );
+     return NtNotifyChangeMultipleKeys( key, 0, NULL, event, apc, apc_context,
+                                        io, filter, subtree, buffer, length, async );
+ }
+diff --git a/dlls/ntdll/unix/security.c b/dlls/ntdll/unix/security.c
+index c49f15b4d96..3f81bc49425 100644
+--- a/dlls/ntdll/unix/security.c
++++ b/dlls/ntdll/unix/security.c
+@@ -172,6 +172,7 @@ NTSTATUS WINAPI NtOpenProcessTokenEx( HANDLE process, DWORD access, DWORD attrib
+  */
+ NTSTATUS WINAPI NtOpenThreadToken( HANDLE thread, DWORD access, BOOLEAN self, HANDLE *handle )
+ {
++    SYSCALL_SMALL_ARG( self );
+     return NtOpenThreadTokenEx( thread, access, self, 0, handle );
+ }
+ 
+@@ -182,6 +183,7 @@ NTSTATUS WINAPI NtOpenThreadToken( HANDLE thread, DWORD access, BOOLEAN self, HA
+ NTSTATUS WINAPI NtOpenThreadTokenEx( HANDLE thread, DWORD access, BOOLEAN self, DWORD attributes,
+                                      HANDLE *handle )
+ {
++    SYSCALL_SMALL_ARG( self );
+     unsigned int ret;
+ 
+     TRACE( "(%p,0x%08x,%u,0x%08x,%p)\n", thread, access, self, attributes, handle );
+@@ -209,6 +211,7 @@ NTSTATUS WINAPI NtOpenThreadTokenEx( HANDLE thread, DWORD access, BOOLEAN self,
+ NTSTATUS WINAPI NtDuplicateToken( HANDLE token, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
+                                   BOOLEAN effective_only, TOKEN_TYPE type, HANDLE *handle )
+ {
++    SYSCALL_SMALL_ARG( effective_only );
+     SECURITY_IMPERSONATION_LEVEL level = SecurityAnonymous;
+     unsigned int status;
+     data_size_t len;
+@@ -747,6 +750,7 @@ NTSTATUS WINAPI NtCreateLowBoxToken( HANDLE *token_handle, HANDLE token, ACCESS_
+ NTSTATUS WINAPI NtAdjustGroupsToken( HANDLE token, BOOLEAN reset, TOKEN_GROUPS *groups,
+                                      ULONG length, TOKEN_GROUPS *prev, ULONG *retlen )
+ {
++    SYSCALL_SMALL_ARG( reset );
+     FIXME( "%p %d %p %u %p %p\n", token, reset, groups, length, prev, retlen );
+     return STATUS_NOT_IMPLEMENTED;
+ }
+@@ -758,6 +762,7 @@ NTSTATUS WINAPI NtAdjustGroupsToken( HANDLE token, BOOLEAN reset, TOKEN_GROUPS *
+ NTSTATUS WINAPI NtAdjustPrivilegesToken( HANDLE token, BOOLEAN disable, TOKEN_PRIVILEGES *privs,
+                                          DWORD length, TOKEN_PRIVILEGES *prev, DWORD *retlen )
+ {
++    SYSCALL_SMALL_ARG( disable );
+     unsigned int ret;
+ 
+     TRACE( "(%p,0x%08x,%p,0x%08x,%p,%p)\n", token, disable, privs, length, prev, retlen );
+@@ -943,6 +948,7 @@ NTSTATUS WINAPI NtAccessCheckAndAuditAlarm( UNICODE_STRING *subsystem, HANDLE ha
+                                             ACCESS_MASK *access_granted, NTSTATUS *access_status,
+                                             BOOLEAN *onclose )
+ {
++    SYSCALL_SMALL_ARG( creation );
+     FIXME( "(%s, %p, %s, %p, 0x%08x, %p, %d, %p, %p, %p), stub\n",
+            debugstr_us(subsystem), handle, debugstr_us(typename), descr, access,
+            mapping, creation, access_granted, access_status, onclose );
+@@ -962,6 +968,7 @@ NTSTATUS WINAPI NtAccessCheckByTypeAndAuditAlarm( UNICODE_STRING *subsystem, HAN
+                                                   ACCESS_MASK *access_granted, NTSTATUS *access_status,
+                                                   BOOLEAN *onclose )
+ {
++    SYSCALL_SMALL_ARG( creation );
+     FIXME( "(%s, %p, %s, %s, %p, 0x%08x, %u, %x, %p, %u, %p, %d, %p, %p, %p), stub\n",
+            debugstr_us(subsystem), handle, debugstr_us(typename), debugstr_us(objectname),
+            descr, access, audit_type, flags, obj_list, list_len,
+@@ -975,6 +982,7 @@ NTSTATUS WINAPI NtAccessCheckByTypeAndAuditAlarm( UNICODE_STRING *subsystem, HAN
+  */
+ NTSTATUS WINAPI NtCloseObjectAuditAlarm( UNICODE_STRING *subsystem, HANDLE handle, BOOLEAN onclose )
+ {
++    SYSCALL_SMALL_ARG( onclose );
+     FIXME( "%s %p %u: stub\n", debugstr_us(subsystem), handle, onclose );
+     return STATUS_NOT_IMPLEMENTED;
+ }
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index f0c262dc45f..f44d7561f98 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -839,6 +839,7 @@ unsigned int server_wait_for_object( HANDLE handle, BOOL alertable, const LARGE_
+  */
+ NTSTATUS WINAPI NtContinue( CONTEXT *context, BOOLEAN alertable )
+ {
++    SYSCALL_SMALL_ARG( alertable );
+     return NtContinueEx( context, ULongToPtr(alertable) );
+ }
+ 
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index 17c06ddea2e..44459359f1a 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -1417,6 +1417,7 @@ NTSTATUS WINAPI NtQueryEvent( HANDLE handle, EVENT_INFORMATION_CLASS class,
+ NTSTATUS WINAPI NtCreateMutant( HANDLE *handle, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr,
+                                 BOOLEAN owned )
+ {
++    SYSCALL_SMALL_ARG( owned );
+     unsigned int ret;
+     data_size_t len;
+     struct object_attributes *objattr;
+@@ -1970,6 +1971,7 @@ static NTSTATUS get_image_machine( HANDLE handle, USHORT *machine )
+ NTSTATUS WINAPI NtWaitForDebugEvent( HANDLE handle, BOOLEAN alertable, LARGE_INTEGER *timeout,
+                                      DBGUI_WAIT_STATE_CHANGE *state )
+ {
++    SYSCALL_SMALL_ARG( alertable );
+     union debug_event_data data;
+     unsigned int ret;
+     BOOL wait = TRUE;
+@@ -2074,6 +2076,8 @@ NTSTATUS WINAPI NtQueryDirectoryObject( HANDLE handle, DIRECTORY_BASIC_INFORMATI
+                                         ULONG size, BOOLEAN single_entry, BOOLEAN restart,
+                                         ULONG *context, ULONG *ret_size )
+ {
++    SYSCALL_SMALL_ARG( single_entry );
++    SYSCALL_SMALL_ARG( restart );
+     unsigned int status, i, count, total_len, pos, used_size, used_count, strpool_head;
+     ULONG index = restart ? 0 : *context;
+     struct directory_entry *entries;
+@@ -2353,6 +2357,7 @@ NTSTATUS WINAPI NtOpenTimer( HANDLE *handle, ACCESS_MASK access, const OBJECT_AT
+ NTSTATUS WINAPI NtSetTimer( HANDLE handle, const LARGE_INTEGER *when, PTIMER_APC_ROUTINE callback,
+                             void *arg, BOOLEAN resume, ULONG period, BOOLEAN *state )
+ {
++    SYSCALL_SMALL_ARG( resume );
+     unsigned int ret = STATUS_SUCCESS;
+ 
+     TRACE( "(%p,%p,%p,%p,%08x,0x%08x,%p)\n", handle, when, callback, arg, resume, period, state );
+@@ -2450,6 +2455,7 @@ NTSTATUS WINAPI NtQueryTimer( HANDLE handle, TIMER_INFORMATION_CLASS class,
+ NTSTATUS WINAPI NtWaitForMultipleObjects( DWORD count, const HANDLE *handles, WAIT_TYPE type,
+                                           BOOLEAN alertable, const LARGE_INTEGER *timeout )
+ {
++    SYSCALL_SMALL_ARG( alertable );
+     union select_op select_op;
+     UINT i, flags = SELECT_INTERRUPTIBLE;
+     unsigned int ret;
+@@ -2504,6 +2510,7 @@ NTSTATUS WINAPI NtWaitForMultipleObjects( DWORD count, const HANDLE *handles, WA
+  */
+ NTSTATUS WINAPI NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const LARGE_INTEGER *timeout )
+ {
++    SYSCALL_SMALL_ARG( alertable );
+     union select_op select_op;
+     UINT flags = SELECT_INTERRUPTIBLE;
+     unsigned int ret;
+@@ -2567,6 +2574,7 @@ NTSTATUS WINAPI NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const L
+ NTSTATUS WINAPI NtSignalAndWaitForSingleObject( HANDLE signal, HANDLE wait,
+                                                 BOOLEAN alertable, const LARGE_INTEGER *timeout )
+ {
++    SYSCALL_SMALL_ARG( alertable );
+     union select_op select_op;
+     UINT flags = SELECT_INTERRUPTIBLE;
+     NTSTATUS ret;
+@@ -2615,6 +2623,7 @@ NTSTATUS WINAPI NtYieldExecution(void)
+  */
+ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeout )
+ {
++    SYSCALL_SMALL_ARG( alertable );
+     unsigned int status = STATUS_SUCCESS;
+ 
+     /* if alertable, we need to query the server */
+@@ -2745,6 +2754,7 @@ NTSTATUS WINAPI NtQueryTimerResolution( ULONG *min_res, ULONG *max_res, ULONG *c
+  */
+ NTSTATUS WINAPI NtSetTimerResolution( ULONG res, BOOLEAN set, ULONG *current_res )
+ {
++    SYSCALL_SMALL_ARG( set );
+     static BOOL has_request = FALSE;
+ 
+     TRACE( "(%u,%u,%p), semi-stub!\n", res, set, current_res );
+@@ -2872,6 +2882,7 @@ NTSTATUS WINAPI NtOpenKeyedEvent( HANDLE *handle, ACCESS_MASK access, const OBJE
+ NTSTATUS WINAPI NtWaitForKeyedEvent( HANDLE handle, const void *key,
+                                      BOOLEAN alertable, const LARGE_INTEGER *timeout )
+ {
++    SYSCALL_SMALL_ARG( alertable );
+     union select_op select_op;
+     UINT flags = SELECT_INTERRUPTIBLE;
+ 
+@@ -2893,6 +2904,7 @@ NTSTATUS WINAPI NtWaitForKeyedEvent( HANDLE handle, const void *key,
+ NTSTATUS WINAPI NtReleaseKeyedEvent( HANDLE handle, const void *key,
+                                      BOOLEAN alertable, const LARGE_INTEGER *timeout )
+ {
++    SYSCALL_SMALL_ARG( alertable );
+     union select_op select_op;
+     UINT flags = SELECT_INTERRUPTIBLE;
+ 
+@@ -3068,6 +3080,7 @@ NTSTATUS WINAPI NtRemoveIoCompletion( HANDLE handle, ULONG_PTR *key, ULONG_PTR *
+ NTSTATUS WINAPI NtRemoveIoCompletionEx( HANDLE handle, FILE_IO_COMPLETION_INFORMATION *info, ULONG count,
+                                         ULONG *written, LARGE_INTEGER *timeout, BOOLEAN alertable )
+ {
++    SYSCALL_SMALL_ARG( alertable );
+     HANDLE wait_handle = NULL;
+     unsigned int status;
+     ULONG i = 0;
+@@ -3312,6 +3325,7 @@ NTSTATUS WINAPI NtListenPort( HANDLE handle, LPC_MESSAGE *msg )
+ NTSTATUS WINAPI NtAcceptConnectPort( HANDLE *handle, ULONG id, LPC_MESSAGE *msg, BOOLEAN accept,
+                                      LPC_SECTION_WRITE *write, LPC_SECTION_READ *read )
+ {
++    SYSCALL_SMALL_ARG( accept );
+     FIXME("(%p,%u,%p,%d,%p,%p),stub!\n", handle, id, msg, accept, write, read );
+     return STATUS_NOT_IMPLEMENTED;
+ }
+@@ -3887,6 +3901,7 @@ NTSTATUS WINAPI NtCreateTransaction( HANDLE *handle, ACCESS_MASK mask, OBJECT_AT
+  */
+ NTSTATUS WINAPI NtCommitTransaction( HANDLE transaction, BOOLEAN wait )
+ {
++    SYSCALL_SMALL_ARG( wait );
+     FIXME( "%p, %d stub.\n", transaction, wait );
+ 
+     return STATUS_SUCCESS;
+@@ -3897,6 +3912,7 @@ NTSTATUS WINAPI NtCommitTransaction( HANDLE transaction, BOOLEAN wait )
+  */
+ NTSTATUS WINAPI NtRollbackTransaction( HANDLE transaction, BOOLEAN wait )
+ {
++    SYSCALL_SMALL_ARG( wait );
+     FIXME( "%p, %d stub.\n", transaction, wait );
+ 
+     return STATUS_ACCESS_VIOLATION;
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index e041c0218cb..83dbaecade4 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1419,6 +1419,7 @@ NTSTATUS WINAPI NtCreateThread( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRI
+                                 HANDLE process, CLIENT_ID *id, CONTEXT *ctx, INITIAL_TEB *teb,
+                                 BOOLEAN suspended )
+ {
++    SYSCALL_SMALL_ARG( suspended );
+     FIXME( "%p %d %p %p %p %p %p %d, stub!\n",
+            handle, access, attr, process, id, ctx, teb, suspended );
+     return STATUS_NOT_IMPLEMENTED;
+diff --git a/dlls/win32u/class.c b/dlls/win32u/class.c
+index 3ebef66c411..55e7d21c352 100644
+--- a/dlls/win32u/class.c
++++ b/dlls/win32u/class.c
+@@ -985,6 +985,7 @@ ULONG_PTR WINAPI NtUserSetClassLongPtr( HWND hwnd, INT offset, LONG_PTR newval,
+  */
+ WORD WINAPI NtUserSetClassWord( HWND hwnd, INT offset, WORD newval )
+ {
++    SYSCALL_SMALL_ARG( newval );
+     return set_class_long_size( hwnd, offset, newval, sizeof(WORD), TRUE );
+ }
+ 
+diff --git a/dlls/win32u/input.c b/dlls/win32u/input.c
+index e3f86e658d3..28589a46692 100644
+--- a/dlls/win32u/input.c
++++ b/dlls/win32u/input.c
+@@ -1215,6 +1215,7 @@ BOOL WINAPI NtUserSetKeyboardState( BYTE *state )
+  */
+ WORD WINAPI NtUserVkKeyScanEx( WCHAR chr, HKL layout )
+ {
++    SYSCALL_SMALL_ARG( chr );
+     const KBDTABLES *kbd_tables;
+     SHORT ret;
+ 
+diff --git a/dlls/win32u/palette.c b/dlls/win32u/palette.c
+index 4cf03b1ae2d..26a165df399 100644
+--- a/dlls/win32u/palette.c
++++ b/dlls/win32u/palette.c
+@@ -508,6 +508,7 @@ static BOOL PALETTE_DeleteObject( HGDIOBJ handle )
+  */
+ HPALETTE WINAPI NtUserSelectPalette( HDC hdc, HPALETTE hpal, WORD bkg )
+ {
++    SYSCALL_SMALL_ARG( bkg );
+     BOOL is_primary = FALSE;
+     HPALETTE ret = 0;
+     DC *dc;
+@@ -626,6 +627,8 @@ BOOL WINAPI NtGdiSetMagicColors( HDC hdc, DWORD magic, ULONG index )
+ LONG WINAPI NtGdiDoPalette( HGDIOBJ handle, WORD start, WORD count, void *entries,
+                             DWORD func, BOOL inbound )
+ {
++    SYSCALL_SMALL_ARG( start );
++    SYSCALL_SMALL_ARG( count );
+     switch (func)
+     {
+     case NtGdiAnimatePalette:
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index ff37d99c027..8cad1910eeb 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -1699,6 +1699,7 @@ LONG_PTR set_window_long( HWND hwnd, INT offset, UINT size, LONG_PTR newval, BOO
+  */
+ BOOL WINAPI NtUserSetWindowFNID( HWND hwnd, WORD fnid )
+ {
++    SYSCALL_SMALL_ARG( fnid );
+     BOOL ret;
+ 
+     TRACE( "%p %x\n", hwnd, fnid );
+@@ -1725,6 +1726,7 @@ BOOL WINAPI NtUserSetWindowFNID( HWND hwnd, WORD fnid )
+  */
+ WORD WINAPI NtUserSetWindowWord( HWND hwnd, INT offset, WORD newval )
+ {
++    SYSCALL_SMALL_ARG( newval );
+     if (offset < 0 && offset != GWLP_USERDATA)
+     {
+         RtlSetLastWin32Error( ERROR_INVALID_INDEX );
+@@ -2723,6 +2725,7 @@ BOOL WINAPI NtUserGetLayeredWindowAttributes( HWND hwnd, COLORREF *key, BYTE *al
+  */
+ BOOL WINAPI NtUserSetLayeredWindowAttributes( HWND hwnd, COLORREF key, BYTE alpha, DWORD flags )
+ {
++    SYSCALL_SMALL_ARG( alpha );
+     BOOL ret;
+ 
+     TRACE( "(%p,%s,%d,%x)\n", hwnd, debugstr_color(key), alpha, flags );
+diff --git a/include/wine/unixlib.h b/include/wine/unixlib.h
+index dd5f3c61ba3..5b7b27bba35 100644
+--- a/include/wine/unixlib.h
++++ b/include/wine/unixlib.h
+@@ -38,6 +38,15 @@ extern DECLSPEC_EXPORT NTSTATUS __wine_unix_lib_init(void);
+ extern DECLSPEC_EXPORT const unixlib_entry_t __wine_unix_call_funcs[];
+ extern DECLSPEC_EXPORT const unixlib_entry_t __wine_unix_call_wow64_funcs[];
+ 
++/* A Windows caller sets only the low bytes of a system call argument smaller
++ * than 32 bits, such as a BOOLEAN, and the syscall dispatcher copies the whole
++ * register or stack slot. Clang assumes the caller extended it, and so reads
++ * the stale bytes too: a FALSE restart flag could read as TRUE. Re-read the
++ * argument through memory, which keeps only its own bytes. This is a
++ * declaration, so it may come first in a function body. */
++#define SYSCALL_SMALL_ARG(arg) \
++    __attribute__((unused)) const int arg##_small_arg = (int)((arg) = *(volatile __typeof__(arg) *)&(arg))
++
+ /* some useful private helpers from ntdll */
+ 
+ #ifdef __WINESRC__

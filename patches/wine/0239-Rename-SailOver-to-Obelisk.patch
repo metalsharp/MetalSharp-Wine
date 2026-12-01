@@ -1,0 +1,2336 @@
+From 5beae3de93724e5a27b77da290ba14cafbfb22e0 Mon Sep 17 00:00:00 2001
+From: Zagrios <40181755+Zagrios@users.noreply.github.com>
+Date: Mon, 5 Oct 2026 16:59:29 +0200
+Subject: [PATCH 239/239] Rename SailOver to Obelisk.
+
+The Linux engine's drivers become wineobelisk.drv and wineobeliskaudio.drv,
+winebus.sys's bus becomes the Obelisk bus (bus_obelisk.c,
+obelisk_input_protocol.h), and the sockets are WINE_OBELISK_SOCKET,
+WINE_OBELISK_INPUT_SOCKET and /run/obelisk. The display driver publishes
+each window's wsd id as __wine_obelisk_window and exports obelisk_wsd_*.
+
+(cherry picked from commit 0ace5ab589eb9e53094c443e3b4411d96e285dfb)
+(cherry picked from commit c721f9d8bdcb4c62bc47b7bcd2fa84b06c5d467c)
+---
+ configure                                     |  14 +-
+ configure.ac                                  |  10 +-
+ dlls/mmdevapi/main.c                          |   2 +-
+ dlls/nptunix/Makefile.in                      |   2 +-
+ dlls/nptunix/npt_display_wsd.c                |   8 +-
+ dlls/nptunix/npt_unix_virtgpu_none.c          |   2 +-
+ dlls/nptunix/npt_unix_wsi_wsd.c               |  24 +-
+ dlls/nptunix/wsd_protocol.h                   |   2 +-
+ dlls/ntdll/unix/virtual.c                     |  12 +-
+ dlls/winebus.sys/Makefile.in                  |   2 +-
+ .../{bus_sailover.c => bus_obelisk.c}         | 130 ++++----
+ dlls/winebus.sys/main.c                       |  12 +-
+ ...ut_protocol.h => obelisk_input_protocol.h} |   8 +-
+ dlls/winebus.sys/unix_private.h               |   6 +-
+ dlls/winebus.sys/unixlib.c                    |   6 +-
+ dlls/winebus.sys/unixlib.h                    |   6 +-
+ .../Makefile.in                               |   6 +-
+ .../dllmain.c                                 |  14 +-
+ .../sailover.c => wineobelisk.drv/obelisk.c}  | 172 +++++-----
+ .../unixlib.h                                 |  20 +-
+ .../wsd_protocol.h                            |   2 +-
+ dlls/wineobeliskaudio.drv/Makefile.in         |   7 +
+ .../obeliskaudio.c}                           | 306 +++++++++---------
+ .../wsd_protocol.h                            |   2 +-
+ dlls/winesailaudio.drv/Makefile.in            |   7 -
+ programs/explorer/desktop.c                   |   4 +-
+ server/mapping.c                              |  10 +-
+ 27 files changed, 398 insertions(+), 398 deletions(-)
+ rename dlls/winebus.sys/{bus_sailover.c => bus_obelisk.c} (78%)
+ rename dlls/winebus.sys/{sailover_input_protocol.h => obelisk_input_protocol.h} (95%)
+ rename dlls/{winesailover.drv => wineobelisk.drv}/Makefile.in (59%)
+ rename dlls/{winesailover.drv => wineobelisk.drv}/dllmain.c (90%)
+ rename dlls/{winesailover.drv/sailover.c => wineobelisk.drv/obelisk.c} (87%)
+ rename dlls/{winesailover.drv => wineobelisk.drv}/unixlib.h (71%)
+ rename dlls/{winesailover.drv => wineobelisk.drv}/wsd_protocol.h (99%)
+ create mode 100644 dlls/wineobeliskaudio.drv/Makefile.in
+ rename dlls/{winesailaudio.drv/sailaudio.c => wineobeliskaudio.drv/obeliskaudio.c} (80%)
+ rename dlls/{winesailaudio.drv => wineobeliskaudio.drv}/wsd_protocol.h (99%)
+ delete mode 100644 dlls/winesailaudio.drv/Makefile.in
+
+diff --git a/configure b/configure
+index f1733348601..b9f98d31191 100755
+--- a/configure
++++ b/configure
+@@ -1627,14 +1627,14 @@ enable_winegstreamer
+ enable_winehid_sys
+ enable_winemac_drv
+ enable_winemapi
++enable_wineobelisk_drv
++enable_wineobeliskaudio_drv
+ enable_wineoss_drv
+ enable_wineps_drv
+ enable_wineps16_drv16
+ enable_winepulse_drv
+ enable_wineusb_sys
+ enable_winevulkan
+-enable_winesailover_drv
+-enable_winesailaudio_drv
+ enable_winewayland_drv
+ enable_winex11_drv
+ enable_winexinput_sys
+@@ -13029,13 +13029,13 @@ enable_winecoreaudio_drv=${enable_winecoreaudio_drv:-no}
+ enable_wineandroid_drv=${enable_wineandroid_drv:-no}
+ enable_winemac_drv=${enable_winemac_drv:-no}
+ 
+-# SailOver: the drivers of voile-lkd's Linux engine (wsd window server, Neptune) need Linux system calls
++# Obelisk: the drivers of voile-lkd's Linux engine (wsd window server, Neptune) need Linux system calls
+ case $host_os in
+   linux*) ;;
+   *)
+-    enable_winesailaudio_drv=${enable_winesailaudio_drv:-no}
++    enable_wineobeliskaudio_drv=${enable_wineobeliskaudio_drv:-no}
+     enable_nptunix=${enable_nptunix:-no}
+-    enable_winesailover_drv=${enable_winesailover_drv:-no}
++    enable_wineobelisk_drv=${enable_wineobelisk_drv:-no}
+     ;;
+ esac
+ 
+@@ -22922,14 +22922,14 @@ wine_fn_config_makefile dlls/winegstreamer enable_winegstreamer
+ wine_fn_config_makefile dlls/winehid.sys enable_winehid_sys
+ wine_fn_config_makefile dlls/winemac.drv enable_winemac_drv
+ wine_fn_config_makefile dlls/winemapi enable_winemapi
++wine_fn_config_makefile dlls/wineobelisk.drv enable_wineobelisk_drv
++wine_fn_config_makefile dlls/wineobeliskaudio.drv enable_wineobeliskaudio_drv
+ wine_fn_config_makefile dlls/wineoss.drv enable_wineoss_drv
+ wine_fn_config_makefile dlls/wineps.drv enable_wineps_drv
+ wine_fn_config_makefile dlls/wineps16.drv16 enable_wineps16_drv16
+ wine_fn_config_makefile dlls/winepulse.drv enable_winepulse_drv
+ wine_fn_config_makefile dlls/wineusb.sys enable_wineusb_sys
+ wine_fn_config_makefile dlls/winevulkan enable_winevulkan
+-wine_fn_config_makefile dlls/winesailover.drv enable_winesailover_drv
+-wine_fn_config_makefile dlls/winesailaudio.drv enable_winesailaudio_drv
+ wine_fn_config_makefile dlls/winewayland.drv enable_winewayland_drv
+ wine_fn_config_makefile dlls/winex11.drv enable_winex11_drv
+ wine_fn_config_makefile dlls/winexinput.sys enable_winexinput_sys
+diff --git a/configure.ac b/configure.ac
+index daa45c938b6..1f0050d9445 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -1129,13 +1129,13 @@ enable_winecoreaudio_drv=${enable_winecoreaudio_drv:-no}
+ enable_wineandroid_drv=${enable_wineandroid_drv:-no}
+ enable_winemac_drv=${enable_winemac_drv:-no}
+ 
+-dnl SailOver: the drivers of voile-lkd's Linux engine (wsd window server, Neptune) need Linux system calls
++dnl Obelisk: the drivers of voile-lkd's Linux engine (wsd window server, Neptune) need Linux system calls
+ case $host_os in
+   linux*) ;;
+   *)
+-    enable_winesailaudio_drv=${enable_winesailaudio_drv:-no}
++    enable_wineobeliskaudio_drv=${enable_wineobeliskaudio_drv:-no}
+     enable_nptunix=${enable_nptunix:-no}
+-    enable_winesailover_drv=${enable_winesailover_drv:-no}
++    enable_wineobelisk_drv=${enable_wineobelisk_drv:-no}
+     ;;
+ esac
+ 
+@@ -3360,12 +3360,12 @@ WINE_CONFIG_MAKEFILE(dlls/winegstreamer)
+ WINE_CONFIG_MAKEFILE(dlls/winehid.sys)
+ WINE_CONFIG_MAKEFILE(dlls/winemac.drv)
+ WINE_CONFIG_MAKEFILE(dlls/winemapi)
++WINE_CONFIG_MAKEFILE(dlls/wineobelisk.drv)
++WINE_CONFIG_MAKEFILE(dlls/wineobeliskaudio.drv)
+ WINE_CONFIG_MAKEFILE(dlls/wineoss.drv)
+ WINE_CONFIG_MAKEFILE(dlls/wineps.drv)
+ WINE_CONFIG_MAKEFILE(dlls/wineps16.drv16)
+ WINE_CONFIG_MAKEFILE(dlls/winepulse.drv)
+-WINE_CONFIG_MAKEFILE(dlls/winesailaudio.drv)
+-WINE_CONFIG_MAKEFILE(dlls/winesailover.drv)
+ WINE_CONFIG_MAKEFILE(dlls/wineusb.sys)
+ WINE_CONFIG_MAKEFILE(dlls/winevulkan)
+ WINE_CONFIG_MAKEFILE(dlls/winewayland.drv)
+diff --git a/dlls/mmdevapi/main.c b/dlls/mmdevapi/main.c
+index 670d0857835..1052554e59b 100644
+--- a/dlls/mmdevapi/main.c
++++ b/dlls/mmdevapi/main.c
+@@ -120,7 +120,7 @@ static BOOL load_driver(const WCHAR *name, DriverFuncs *driver)
+ 
+ static BOOL WINAPI init_driver(INIT_ONCE *once, void *param, void **context)
+ {
+-    static WCHAR default_list[] = L"sailaudio,pulse,alsa,oss,coreaudio"; /* SailOver: wsd (CoreAudio on the host) first */
++    static WCHAR default_list[] = L"obeliskaudio,pulse,alsa,oss,coreaudio"; /* Obelisk: wsd (CoreAudio on the host) first */
+     DriverFuncs driver;
+     HKEY key;
+     WCHAR reg_list[256], *p, *next, *driver_list = default_list;
+diff --git a/dlls/nptunix/Makefile.in b/dlls/nptunix/Makefile.in
+index faf874b2333..2c0f30e9f5b 100644
+--- a/dlls/nptunix/Makefile.in
++++ b/dlls/nptunix/Makefile.in
+@@ -1,5 +1,5 @@
+ # nptunix: Wine unixlib bridge of the Neptune D3D11/DXGI client (mesa src/virtio/neptune/nptunix, MIT), with
+-# presentation through the SailOver window server wsd instead of X11 DRI3/Present. See NOTES.md (M5).
++# presentation through the Obelisk window server wsd instead of X11 DRI3/Present. See NOTES.md (M5).
+ MODULE = nptunix.dll
+ UNIXLIB = nptunix.so
+ UNIX_LIBS = $(PTHREAD_LIBS)
+diff --git a/dlls/nptunix/npt_display_wsd.c b/dlls/nptunix/npt_display_wsd.c
+index 0cc2373fcb4..99645ea84e5 100644
+--- a/dlls/nptunix/npt_display_wsd.c
++++ b/dlls/nptunix/npt_display_wsd.c
+@@ -2,10 +2,10 @@
+ #pragma makedep unix
+ #endif
+ /*
+- * Copyright 2026 SailOver
++ * Copyright 2026 Obelisk
+  * SPDX-License-Identifier: MIT
+  *
+- * DXGI outputs from the wsd window server (main screen of EV_HELLO, through winesailover.so) instead of DRM KMS.
++ * DXGI outputs from the wsd window server (main screen of EV_HELLO, through wineobelisk.so) instead of DRM KMS.
+  */
+ #define _GNU_SOURCE
+ #include <dlfcn.h>
+@@ -25,8 +25,8 @@ bool npt_enumerate_outputs(struct npt_output_list *list, bool expose_all_modes)
+    void *h;
+ 
+    (void)expose_all_modes;
+-   if (!(h = dlopen("winesailover.so", RTLD_NOW | RTLD_NOLOAD))) return false;
+-   if (!(get_display = dlsym(h, "sailover_wsd_get_display")) || !get_display(&width, &height, &hz)) return false;
++   if (!(h = dlopen("wineobelisk.so", RTLD_NOW | RTLD_NOLOAD))) return false;
++   if (!(get_display = dlsym(h, "obelisk_wsd_get_display")) || !get_display(&width, &height, &hz)) return false;
+ 
+    o = &list->outputs[0];
+    memset(o, 0, sizeof(*o));
+diff --git a/dlls/nptunix/npt_unix_virtgpu_none.c b/dlls/nptunix/npt_unix_virtgpu_none.c
+index e1ab2778389..51d46ce649b 100644
+--- a/dlls/nptunix/npt_unix_virtgpu_none.c
++++ b/dlls/nptunix/npt_unix_virtgpu_none.c
+@@ -2,7 +2,7 @@
+ #pragma makedep unix
+ #endif
+ /*
+- * Copyright 2026 SailOver
++ * Copyright 2026 Obelisk
+  * SPDX-License-Identifier: MIT
+  *
+  * No virtio-gpu under LKD on macOS: every virtgpu entry fails, so the Neptune client takes its vtest transport.
+diff --git a/dlls/nptunix/npt_unix_wsi_wsd.c b/dlls/nptunix/npt_unix_wsi_wsd.c
+index 7168e838db7..342ccea5637 100644
+--- a/dlls/nptunix/npt_unix_wsi_wsd.c
++++ b/dlls/nptunix/npt_unix_wsi_wsd.c
+@@ -3,15 +3,15 @@
+ #endif
+ /*
+  * Copyright 2026 Turing Software LLC
+- * Copyright 2026 SailOver
++ * Copyright 2026 Obelisk
+  * SPDX-License-Identifier: MIT
+  *
+  * wsd WSI for nptunix.so: replaces the X11 DRI3/Present WSI (npt_unix_wsi.c). Each swapchain image is a host
+  * blob (POSIX shm created by the macOS renderer, received through vtest); its fd is attached once to the wsd
+  * window of the HWND with BUFFER_ATTACH, so wsd samples the pages DXMT rendered into (no copy). The wsd
+- * connection is the one of winesailover.drv in the same process, reached through its exported functions.
++ * connection is the one of wineobelisk.drv in the same process, reached through its exported functions.
+  * The x11_window field of npt_unix_wsi_init_params carries the wsd window id (HWND property
+- * __wine_sailover_window, set by the display driver).
++ * __wine_obelisk_window, set by the display driver).
+  */
+ #define _GNU_SOURCE
+ #include <dlfcn.h>
+@@ -68,18 +68,18 @@ static bool bind_driver(void)
+ {
+    void *h;
+    if (p_send) return true;
+-   if (!(h = dlopen("winesailover.so", RTLD_NOW | RTLD_NOLOAD))) {
+-      fprintf(stderr, "neptune unixlib wsi (wsd): winesailover.so is not loaded (%s)\n", dlerror());
++   if (!(h = dlopen("wineobelisk.so", RTLD_NOW | RTLD_NOLOAD))) {
++      fprintf(stderr, "neptune unixlib wsi (wsd): wineobelisk.so is not loaded (%s)\n", dlerror());
+       return false;
+    }
+-   p_set_release_listener = dlsym(h, "sailover_wsd_set_release_listener");
+-   p_set_external = dlsym(h, "sailover_wsd_set_external");
+-   p_next_serial = dlsym(h, "sailover_wsd_next_serial");
+-   p_set_presented_listener = dlsym(h, "sailover_wsd_set_presented_listener");
+-   p_client_rect = dlsym(h, "sailover_wsd_client_rect");
+-   p_send = dlsym(h, "sailover_wsd_send");
++   p_set_release_listener = dlsym(h, "obelisk_wsd_set_release_listener");
++   p_set_external = dlsym(h, "obelisk_wsd_set_external");
++   p_next_serial = dlsym(h, "obelisk_wsd_next_serial");
++   p_set_presented_listener = dlsym(h, "obelisk_wsd_set_presented_listener");
++   p_client_rect = dlsym(h, "obelisk_wsd_client_rect");
++   p_send = dlsym(h, "obelisk_wsd_send");
+    if (!p_send || !p_set_release_listener || !p_set_external || !p_next_serial || !p_set_presented_listener || !p_client_rect) {
+-      fprintf(stderr, "neptune unixlib wsi (wsd): winesailover.so lacks the wsd API\n");
++      fprintf(stderr, "neptune unixlib wsi (wsd): wineobelisk.so lacks the wsd API\n");
+       p_send = NULL;
+       return false;
+    }
+diff --git a/dlls/nptunix/wsd_protocol.h b/dlls/nptunix/wsd_protocol.h
+index 349afdde9e0..5076f5e8748 100644
+--- a/dlls/nptunix/wsd_protocol.h
++++ b/dlls/nptunix/wsd_protocol.h
+@@ -1,5 +1,5 @@
+ /*
+- * wsd_protocol.h - wire format of the SailOver window server (wsd). See PROTOCOL.md.
++ * wsd_protocol.h - wire format of the Obelisk window server (wsd). See PROTOCOL.md.
+  *
+  * Every message: struct wsd_hdr followed by `len` payload bytes (len <= WSD_MAX_PAYLOAD).
+  * All fields little-endian, fixed width, naturally aligned; the same layout holds for a
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 554a4cc92ca..643fbf7aa8d 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -168,7 +168,7 @@ static const UINT page_shift = 12;
+ static const UINT_PTR page_mask = 0xfff;
+ static const UINT_PTR granularity_mask = 0xffff;
+ 
+-/* SailOver: an x86-64 Linux guest under FEXCore/LKD sees 4 KiB pages, but the hardware page is 16 KiB and its
++/* Obelisk: an x86-64 Linux guest under FEXCore/LKD sees 4 KiB pages, but the hardware page is 16 KiB and its
+  * protection is the union of its 4 KiB pages. WINE_HOST_PAGE_SIZE=16384 makes Wine use its large host page code
+  * (written for 16 KiB arm64 kernels) for guard pages, stacks, write watches and file mappings. */
+ #if defined(__aarch64__) || (defined(__x86_64__) && defined(__linux__))
+@@ -2410,7 +2410,7 @@ static NTSTATUS map_file_into_view( struct file_view *view, int fd, size_t start
+     {
+         /* changes to the file are not guaranteed to be visible in read-only MAP_PRIVATE mappings,
+          * but they are on Linux so we take advantage of it.
+-         * SailOver: not under LKD (Linux syscalls served on macOS), where a read-only MAP_PRIVATE file mapping is a
++         * Obelisk: not under LKD (Linux syscalls served on macOS), where a read-only MAP_PRIVATE file mapping is a
+          * snapshot; shared session/queue objects written by wineserver would go stale. Use the portable path. */
+ #if defined(__linux__) && !defined(WINE_VARIABLE_HOST_PAGE)
+         flags |= MAP_PRIVATE;
+@@ -2823,7 +2823,7 @@ static void *get_host_addr_space_limit(void)
+         addr >>= 1;
+     }
+ #ifdef __linux__
+-    /* SailOver: the limit is not always a power of two (an emulated address space ends at 0x7ffffe000000, for
++    /* Obelisk: the limit is not always a power of two (an emulated address space ends at 0x7ffffe000000, for
+      * instance): find it to 64 KiB within [addr, addr * 2) instead of letting allocations retry above it. */
+     {
+         UINT_PTR lo = addr, hi = addr << 1;
+@@ -3217,7 +3217,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+         if ((sec[i].Characteristics & IMAGE_SCN_MEM_SHARED) &&
+             (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE))
+         {
+-            pos = sec[i].VirtualAddress;  /* SailOver: the server stores each shared section at its RVA */
++            pos = sec[i].VirtualAddress;  /* Obelisk: the server stores each shared section at its RVA */
+             TRACE_(module)( "%s mapping shared section %.8s at %p off %x (%x) size %lx (%lx) flags %x\n",
+                             debugstr_us(nt_name), sec[i].Name, ptr + sec[i].VirtualAddress,
+                             sec[i].PointerToRawData, (int)pos, file_size, map_size,
+@@ -4286,7 +4286,7 @@ struct thread_data *virtual_alloc_first_thread_data(void)
+ #endif
+     /* reserve space for shared user data. Elsewhere than on arm64 macOS, the whole 64 KiB allocation granularity
+      * block, as on Windows: the page is later remapped MAP_SHARED, and no other allocation may share a host page
+-     * with it (SailOver: hosts whose pages are larger than 4 KiB cannot give a shared page and a private one
++     * with it (Obelisk: hosts whose pages are larger than 4 KiB cannot give a shared page and a private one
+      * different protections). The syscall dispatcher pointer is in that block, at USD_SYSCALL_DISPATCHER_OFFSET. */
+ #if defined(__APPLE__) && defined(__aarch64__)
+     status = map_view( &view, user_shared_data, page_size, 0, VPROT_READ | VPROT_COMMITTED, 0, 0, 0 );
+@@ -4750,7 +4750,7 @@ void virtual_map_user_shared_data(void)
+         ERR( "failed to open the USD section: %08x\n", status );
+         exit(1);
+     }
+-    /* SailOver: with a host page larger than 4 KiB, mprotect_range() gave the whole host page the protection of
++    /* Obelisk: with a host page larger than 4 KiB, mprotect_range() gave the whole host page the protection of
+      * the committed USD page; the other pages of that host page are reserved PAGE_NOACCESS, make them PROT_NONE
+      * again so that the host can map the 4 KiB shared page next to them. */
+     if (host_page_size > page_size)
+diff --git a/dlls/winebus.sys/Makefile.in b/dlls/winebus.sys/Makefile.in
+index 469f1e412d3..1fdc450fda5 100644
+--- a/dlls/winebus.sys/Makefile.in
++++ b/dlls/winebus.sys/Makefile.in
+@@ -8,7 +8,7 @@ EXTRADLLFLAGS = -Wl,--subsystem,native
+ 
+ SOURCES = \
+ 	bus_iohid.c \
+-	bus_sailover.c \
++	bus_obelisk.c \
+ 	bus_sdl.c \
+ 	bus_udev.c \
+ 	hid.c \
+diff --git a/dlls/winebus.sys/bus_sailover.c b/dlls/winebus.sys/bus_obelisk.c
+similarity index 78%
+rename from dlls/winebus.sys/bus_sailover.c
+rename to dlls/winebus.sys/bus_obelisk.c
+index 3c93539372e..0b473f9a9b0 100644
+--- a/dlls/winebus.sys/bus_sailover.c
++++ b/dlls/winebus.sys/bus_obelisk.c
+@@ -1,11 +1,11 @@
+ /*
+- * Gamepads of SailOver's input service
++ * Gamepads of Obelisk's input service
+  *
+- * The service (sailover-input, a native macOS process) reads the Mac's gamepads with SDL3 and serves
+- * them on a UNIX socket, WINE_SAILOVER_INPUT_SOCKET or /run/sailover/input.sock by default. Each
++ * The service (obelisk-input, a native macOS process) reads the Mac's gamepads with SDL3 and serves
++ * them on a UNIX socket, WINE_OBELISK_INPUT_SOCKET or /run/obelisk/input.sock by default. Each
+  * gamepad becomes a HID gamepad with the layout of the SDL bus's mapped controllers, which
+  * winexinput.sys offers through XInput; rumble goes back to the service. Wire format:
+- * sailover_input_protocol.h. Without a service the bus does not start.
++ * obelisk_input_protocol.h. Without a service the bus does not start.
+  *
+  * This library is free software; you can redistribute it and/or
+  * modify it under the terms of the GNU Lesser General Public
+@@ -55,7 +55,7 @@
+ #include "wine/unixlib.h"
+ 
+ #include "unix_private.h"
+-#include "sailover_input_protocol.h"
++#include "obelisk_input_protocol.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(hid);
+ 
+@@ -64,7 +64,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(hid);
+ #endif
+ 
+ /* guards the device list and the writes to the service */
+-static pthread_mutex_t sailover_cs = PTHREAD_MUTEX_INITIALIZER;
++static pthread_mutex_t obelisk_cs = PTHREAD_MUTEX_INITIALIZER;
+ static struct list event_queue = LIST_INIT(event_queue);
+ static struct list device_list = LIST_INIT(device_list);
+ 
+@@ -73,30 +73,30 @@ static int control_pipe[2] = {-1, -1};
+ static BYTE message[sizeof(struct si_hdr) + SI_MAX_PAYLOAD];
+ static size_t message_len;
+ 
+-struct sailover_device
++struct obelisk_device
+ {
+     struct unix_device unix_device;
+     UINT gamepad_id;
+     BOOL started;
+ };
+ 
+-static inline struct sailover_device *impl_from_unix_device(struct unix_device *iface)
++static inline struct obelisk_device *impl_from_unix_device(struct unix_device *iface)
+ {
+-    return CONTAINING_RECORD(iface, struct sailover_device, unix_device);
++    return CONTAINING_RECORD(iface, struct obelisk_device, unix_device);
+ }
+ 
+-/* sailover_cs must be held */
+-static struct sailover_device *find_device(UINT gamepad_id)
++/* obelisk_cs must be held */
++static struct obelisk_device *find_device(UINT gamepad_id)
+ {
+-    struct sailover_device *impl;
++    struct obelisk_device *impl;
+ 
+-    LIST_FOR_EACH_ENTRY(impl, &device_list, struct sailover_device, unix_device.entry)
++    LIST_FOR_EACH_ENTRY(impl, &device_list, struct obelisk_device, unix_device.entry)
+         if (impl->gamepad_id == gamepad_id) return impl;
+ 
+     return NULL;
+ }
+ 
+-/* sailover_cs must be held */
++/* obelisk_cs must be held */
+ static BOOL service_send(UINT type, const void *payload, UINT len)
+ {
+     struct si_hdr hdr = {type, len};
+@@ -112,36 +112,36 @@ static BOOL service_send(UINT type, const void *payload, UINT len)
+     return FALSE;
+ }
+ 
+-static void sailover_device_destroy(struct unix_device *iface)
++static void obelisk_device_destroy(struct unix_device *iface)
+ {
+ }
+ 
+-static NTSTATUS sailover_device_start(struct unix_device *iface)
++static NTSTATUS obelisk_device_start(struct unix_device *iface)
+ {
+-    struct sailover_device *impl = impl_from_unix_device(iface);
++    struct obelisk_device *impl = impl_from_unix_device(iface);
+ 
+-    pthread_mutex_lock(&sailover_cs);
++    pthread_mutex_lock(&obelisk_cs);
+     impl->started = TRUE;
+-    pthread_mutex_unlock(&sailover_cs);
++    pthread_mutex_unlock(&obelisk_cs);
+ 
+     return STATUS_SUCCESS;
+ }
+ 
+-static void sailover_device_stop(struct unix_device *iface)
++static void obelisk_device_stop(struct unix_device *iface)
+ {
+-    struct sailover_device *impl = impl_from_unix_device(iface);
++    struct obelisk_device *impl = impl_from_unix_device(iface);
+ 
+-    pthread_mutex_lock(&sailover_cs);
++    pthread_mutex_lock(&obelisk_cs);
+     impl->started = FALSE;
+     list_remove(&impl->unix_device.entry);
+-    pthread_mutex_unlock(&sailover_cs);
++    pthread_mutex_unlock(&obelisk_cs);
+ }
+ 
+-static NTSTATUS sailover_device_haptics_start(struct unix_device *iface, UINT duration_ms,
++static NTSTATUS obelisk_device_haptics_start(struct unix_device *iface, UINT duration_ms,
+                                               USHORT rumble_intensity, USHORT buzz_intensity,
+                                               USHORT left_intensity, USHORT right_intensity)
+ {
+-    struct sailover_device *impl = impl_from_unix_device(iface);
++    struct obelisk_device *impl = impl_from_unix_device(iface);
+     struct si_rumble rumble =
+     {
+         .gamepad_id = impl->gamepad_id,
+@@ -156,51 +156,51 @@ static NTSTATUS sailover_device_haptics_start(struct unix_device *iface, UINT du
+     TRACE("iface %p, duration_ms %u, rumble_intensity %u, buzz_intensity %u, left_intensity %u, right_intensity %u.\n",
+           iface, duration_ms, rumble_intensity, buzz_intensity, left_intensity, right_intensity);
+ 
+-    pthread_mutex_lock(&sailover_cs);
++    pthread_mutex_lock(&obelisk_cs);
+     sent = service_send(SI_RUMBLE, &rumble, sizeof(rumble));
+-    pthread_mutex_unlock(&sailover_cs);
++    pthread_mutex_unlock(&obelisk_cs);
+ 
+     return sent ? STATUS_SUCCESS : STATUS_DEVICE_NOT_CONNECTED;
+ }
+ 
+-static NTSTATUS sailover_device_haptics_stop(struct unix_device *iface)
++static NTSTATUS obelisk_device_haptics_stop(struct unix_device *iface)
+ {
+-    return sailover_device_haptics_start(iface, 0, 0, 0, 0, 0);
++    return obelisk_device_haptics_start(iface, 0, 0, 0, 0, 0);
+ }
+ 
+-static NTSTATUS sailover_device_physical_device_control(struct unix_device *iface, USAGE control)
++static NTSTATUS obelisk_device_physical_device_control(struct unix_device *iface, USAGE control)
+ {
+     return STATUS_NOT_SUPPORTED;
+ }
+ 
+-static NTSTATUS sailover_device_physical_device_set_gain(struct unix_device *iface, BYTE percent)
++static NTSTATUS obelisk_device_physical_device_set_gain(struct unix_device *iface, BYTE percent)
+ {
+     return STATUS_NOT_SUPPORTED;
+ }
+ 
+-static NTSTATUS sailover_device_physical_effect_control(struct unix_device *iface, BYTE index,
++static NTSTATUS obelisk_device_physical_effect_control(struct unix_device *iface, BYTE index,
+                                                         USAGE control, BYTE iterations)
+ {
+     return STATUS_NOT_SUPPORTED;
+ }
+ 
+-static NTSTATUS sailover_device_physical_effect_update(struct unix_device *iface, BYTE index,
++static NTSTATUS obelisk_device_physical_effect_update(struct unix_device *iface, BYTE index,
+                                                        struct effect_params *params)
+ {
+     return STATUS_NOT_SUPPORTED;
+ }
+ 
+-static const struct hid_device_vtbl sailover_device_vtbl =
++static const struct hid_device_vtbl obelisk_device_vtbl =
+ {
+-    sailover_device_destroy,
+-    sailover_device_start,
+-    sailover_device_stop,
+-    sailover_device_haptics_start,
+-    sailover_device_haptics_stop,
+-    sailover_device_physical_device_control,
+-    sailover_device_physical_device_set_gain,
+-    sailover_device_physical_effect_control,
+-    sailover_device_physical_effect_update,
++    obelisk_device_destroy,
++    obelisk_device_start,
++    obelisk_device_stop,
++    obelisk_device_haptics_start,
++    obelisk_device_haptics_stop,
++    obelisk_device_physical_device_control,
++    obelisk_device_physical_device_set_gain,
++    obelisk_device_physical_effect_control,
++    obelisk_device_physical_effect_update,
+ };
+ 
+ /* The SDL bus's button numbers for a mapped controller, by SDL gamepad button; -1 has none. */
+@@ -249,8 +249,8 @@ static NTSTATUS build_report_descriptor(struct unix_device *iface, BOOL rumble)
+     return STATUS_SUCCESS;
+ }
+ 
+-/* sailover_cs must be held */
+-static void sailover_add_device(const struct si_ev_added *added)
++/* obelisk_cs must be held */
++static void obelisk_add_device(const struct si_ev_added *added)
+ {
+     struct device_desc desc =
+     {
+@@ -263,7 +263,7 @@ static void sailover_add_device(const struct si_ev_added *added)
+         .manufacturer = {'S','a','i','l','O','v','e','r',0},
+     };
+     char name[sizeof(added->name)], serial[sizeof(added->serial)];
+-    struct sailover_device *impl;
++    struct obelisk_device *impl;
+ 
+     if (find_device(added->gamepad_id)) return;
+ 
+@@ -279,7 +279,7 @@ static void sailover_add_device(const struct si_ev_added *added)
+ 
+     TRACE("gamepad %u, desc %s.\n", added->gamepad_id, debugstr_device_desc(&desc));
+ 
+-    if (!(impl = hid_device_create(&sailover_device_vtbl, sizeof(struct sailover_device)))) return;
++    if (!(impl = hid_device_create(&obelisk_device_vtbl, sizeof(struct obelisk_device)))) return;
+     impl->gamepad_id = added->gamepad_id;
+     if (build_report_descriptor(&impl->unix_device, !!(added->caps & SI_CAP_RUMBLE)))
+     {
+@@ -291,10 +291,10 @@ static void sailover_add_device(const struct si_ev_added *added)
+     bus_event_queue_device_created(&event_queue, &impl->unix_device, &desc);
+ }
+ 
+-/* sailover_cs must be held */
++/* obelisk_cs must be held */
+ static void process_message(const struct si_hdr *hdr, const BYTE *payload)
+ {
+-    struct sailover_device *impl;
++    struct obelisk_device *impl;
+ 
+     switch (hdr->type)
+     {
+@@ -312,7 +312,7 @@ static void process_message(const struct si_hdr *hdr, const BYTE *payload)
+         break;
+     }
+     case SI_EV_ADDED:
+-        if (hdr->len >= sizeof(struct si_ev_added)) sailover_add_device((const struct si_ev_added *)payload);
++        if (hdr->len >= sizeof(struct si_ev_added)) obelisk_add_device((const struct si_ev_added *)payload);
+         break;
+     case SI_EV_REMOVED:
+     {
+@@ -339,22 +339,22 @@ static void process_message(const struct si_hdr *hdr, const BYTE *payload)
+ /* Reads what the service sent; when it is gone, its gamepads go with it. */
+ static void read_service(void)
+ {
+-    struct sailover_device *impl;
++    struct obelisk_device *impl;
+     struct si_hdr hdr;
+     ssize_t ret;
+ 
+     do ret = read(service_fd, message + message_len, sizeof(message) - message_len);
+     while (ret < 0 && errno == EINTR);
+ 
+-    pthread_mutex_lock(&sailover_cs);
++    pthread_mutex_lock(&obelisk_cs);
+     if (ret <= 0)
+     {
+         WARN("lost the input service: %s\n", ret < 0 ? strerror(errno) : "closed");
+         close(service_fd);
+         service_fd = -1;
+-        LIST_FOR_EACH_ENTRY(impl, &device_list, struct sailover_device, unix_device.entry)
++        LIST_FOR_EACH_ENTRY(impl, &device_list, struct obelisk_device, unix_device.entry)
+             bus_event_queue_device_removed(&event_queue, &impl->unix_device);
+-        pthread_mutex_unlock(&sailover_cs);
++        pthread_mutex_unlock(&obelisk_cs);
+         return;
+     }
+ 
+@@ -379,10 +379,10 @@ static void read_service(void)
+         message_len -= total;
+         process_message(&hdr, payload);
+     }
+-    pthread_mutex_unlock(&sailover_cs);
++    pthread_mutex_unlock(&obelisk_cs);
+ }
+ 
+-NTSTATUS sailover_bus_init(void *args)
++NTSTATUS obelisk_bus_init(void *args)
+ {
+     struct sockaddr_un addr = {.sun_family = AF_UNIX};
+     struct si_hello hello = {SI_PROTOCOL_VERSION, getpid()};
+@@ -390,7 +390,7 @@ NTSTATUS sailover_bus_init(void *args)
+     BOOL sent;
+     int fd;
+ 
+-    if (!(path = getenv("WINE_SAILOVER_INPUT_SOCKET"))) path = "/run/sailover/input.sock";
++    if (!(path = getenv("WINE_OBELISK_INPUT_SOCKET"))) path = "/run/obelisk/input.sock";
+     if (strlen(path) >= sizeof(addr.sun_path)) return STATUS_NOT_SUPPORTED;
+     strcpy(addr.sun_path, path);
+ 
+@@ -416,11 +416,11 @@ NTSTATUS sailover_bus_init(void *args)
+     fcntl(control_pipe[0], F_SETFD, FD_CLOEXEC);
+     fcntl(control_pipe[1], F_SETFD, FD_CLOEXEC);
+ 
+-    pthread_mutex_lock(&sailover_cs);
++    pthread_mutex_lock(&obelisk_cs);
+     service_fd = fd;
+     message_len = 0;
+     sent = service_send(SI_HELLO, &hello, sizeof(hello));
+-    pthread_mutex_unlock(&sailover_cs);
++    pthread_mutex_unlock(&obelisk_cs);
+     if (!sent)
+     {
+         close(service_fd);
+@@ -435,7 +435,7 @@ NTSTATUS sailover_bus_init(void *args)
+     return STATUS_SUCCESS;
+ }
+ 
+-NTSTATUS sailover_bus_wait(void *args)
++NTSTATUS obelisk_bus_wait(void *args)
+ {
+     struct bus_event *result = args;
+     struct pollfd fds[2];
+@@ -461,21 +461,21 @@ NTSTATUS sailover_bus_wait(void *args)
+         if (fds[1].revents) read_service();
+     }
+ 
+-    TRACE("SailOver main loop exiting\n");
++    TRACE("Obelisk main loop exiting\n");
+     bus_event_queue_destroy(&event_queue);
+-    pthread_mutex_lock(&sailover_cs);
++    pthread_mutex_lock(&obelisk_cs);
+     if (service_fd >= 0) close(service_fd);
+     service_fd = -1;
+-    pthread_mutex_unlock(&sailover_cs);
++    pthread_mutex_unlock(&obelisk_cs);
+     close(control_pipe[0]);
+     close(control_pipe[1]);
+     control_pipe[0] = control_pipe[1] = -1;
+     return STATUS_SUCCESS;
+ }
+ 
+-NTSTATUS sailover_bus_stop(void *args)
++NTSTATUS obelisk_bus_stop(void *args)
+ {
+     if (control_pipe[1] < 0) return STATUS_SUCCESS;
+-    if (write(control_pipe[1], "q", 1) != 1) WARN("failed to stop the SailOver bus: %s\n", strerror(errno));
++    if (write(control_pipe[1], "q", 1) != 1) WARN("failed to stop the Obelisk bus: %s\n", strerror(errno));
+     return STATUS_SUCCESS;
+ }
+diff --git a/dlls/winebus.sys/main.c b/dlls/winebus.sys/main.c
+index 2ef4739cf12..c63ff89edec 100644
+--- a/dlls/winebus.sys/main.c
++++ b/dlls/winebus.sys/main.c
+@@ -1319,13 +1319,13 @@ static NTSTATUS iohid_driver_init(void)
+     return bus_main_thread_start(&bus);
+ }
+ 
+-static NTSTATUS sailover_driver_init(void)
++static NTSTATUS obelisk_driver_init(void)
+ {
+     struct bus_main_params bus =
+     {
+-        .name = L"SailOver",
+-        .init_code = sailover_init,
+-        .wait_code = sailover_wait,
++        .name = L"Obelisk",
++        .init_code = obelisk_init,
++        .wait_code = obelisk_wait,
+         .keep_devices = TRUE,
+     };
+ 
+@@ -1351,7 +1351,7 @@ static NTSTATUS fdo_pnp_dispatch(DEVICE_OBJECT *device, IRP *irp)
+         if (!sdl_driver_init()) options.disable_input = TRUE;
+         udev_driver_init();
+         iohid_driver_init();
+-        sailover_driver_init();
++        obelisk_driver_init();
+ 
+         irp->IoStatus.Status = STATUS_SUCCESS;
+         break;
+@@ -1362,7 +1362,7 @@ static NTSTATUS fdo_pnp_dispatch(DEVICE_OBJECT *device, IRP *irp)
+         winebus_call(sdl_stop, NULL);
+         winebus_call(udev_stop, NULL);
+         winebus_call(iohid_stop, NULL);
+-        winebus_call(sailover_stop, NULL);
++        winebus_call(obelisk_stop, NULL);
+ 
+         WaitForMultipleObjects(bus_count, bus_thread, TRUE, INFINITE);
+         while (bus_count--) CloseHandle(bus_thread[bus_count]);
+diff --git a/dlls/winebus.sys/sailover_input_protocol.h b/dlls/winebus.sys/obelisk_input_protocol.h
+similarity index 95%
+rename from dlls/winebus.sys/sailover_input_protocol.h
+rename to dlls/winebus.sys/obelisk_input_protocol.h
+index 9bf09a1a976..bcdebbf825c 100644
+--- a/dlls/winebus.sys/sailover_input_protocol.h
++++ b/dlls/winebus.sys/obelisk_input_protocol.h
+@@ -1,8 +1,8 @@
+ /*
+- * sailover_input_protocol.h - wire format of SailOver's input service (sailover-input).
++ * obelisk_input_protocol.h - wire format of Obelisk's input service (obelisk-input).
+  *
+  * The service reads the Mac's gamepads with SDL3 and serves them on <dir>/input.sock (AF_UNIX,
+- * SOCK_STREAM, mode 0600, peers of another uid refused). Wine's SailOver bus (winebus.sys) is the
++ * SOCK_STREAM, mode 0600, peers of another uid refused). Wine's Obelisk bus (winebus.sys) is the
+  * client: it sends HELLO, then receives HELLO, an ADDED and a STATE for every gamepad already
+  * connected, and from then on ADDED, REMOVED and STATE as they happen. Several clients may be
+  * connected; each receives every gamepad.
+@@ -15,8 +15,8 @@
+  * follow SDL3's SDL_GamepadButton and SDL_GamepadAxis order: sticks from -32768 to 32767 with Y
+  * growing downwards, triggers from 0 to 32767.
+  */
+-#ifndef SAILOVER_INPUT_PROTOCOL_H
+-#define SAILOVER_INPUT_PROTOCOL_H
++#ifndef OBELISK_INPUT_PROTOCOL_H
++#define OBELISK_INPUT_PROTOCOL_H
+ 
+ #include <stdint.h>
+ 
+diff --git a/dlls/winebus.sys/unix_private.h b/dlls/winebus.sys/unix_private.h
+index e750556dd36..a362561147d 100644
+--- a/dlls/winebus.sys/unix_private.h
++++ b/dlls/winebus.sys/unix_private.h
+@@ -234,9 +234,9 @@ extern NTSTATUS iohid_bus_init(void *);
+ extern NTSTATUS iohid_bus_wait(void *);
+ extern NTSTATUS iohid_bus_stop(void *);
+ 
+-extern NTSTATUS sailover_bus_init(void *);
+-extern NTSTATUS sailover_bus_wait(void *);
+-extern NTSTATUS sailover_bus_stop(void *);
++extern NTSTATUS obelisk_bus_init(void *);
++extern NTSTATUS obelisk_bus_wait(void *);
++extern NTSTATUS obelisk_bus_stop(void *);
+ 
+ extern void bus_event_cleanup(struct bus_event *event);
+ extern void bus_event_queue_destroy(struct list *queue);
+diff --git a/dlls/winebus.sys/unixlib.c b/dlls/winebus.sys/unixlib.c
+index b58b6a811f4..e6923bd1be1 100644
+--- a/dlls/winebus.sys/unixlib.c
++++ b/dlls/winebus.sys/unixlib.c
+@@ -316,9 +316,9 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
+     iohid_bus_init,
+     iohid_bus_wait,
+     iohid_bus_stop,
+-    sailover_bus_init,
+-    sailover_bus_wait,
+-    sailover_bus_stop,
++    obelisk_bus_init,
++    obelisk_bus_wait,
++    obelisk_bus_stop,
+     mouse_device_create,
+     keyboard_device_create,
+     unix_device_remove,
+diff --git a/dlls/winebus.sys/unixlib.h b/dlls/winebus.sys/unixlib.h
+index baf89bc7df5..7c2707fbcc3 100644
+--- a/dlls/winebus.sys/unixlib.h
++++ b/dlls/winebus.sys/unixlib.h
+@@ -148,9 +148,9 @@ enum unix_funcs
+     iohid_init,
+     iohid_wait,
+     iohid_stop,
+-    sailover_init,
+-    sailover_wait,
+-    sailover_stop,
++    obelisk_init,
++    obelisk_wait,
++    obelisk_stop,
+     mouse_create,
+     keyboard_create,
+     device_remove,
+diff --git a/dlls/winesailover.drv/Makefile.in b/dlls/wineobelisk.drv/Makefile.in
+similarity index 59%
+rename from dlls/winesailover.drv/Makefile.in
+rename to dlls/wineobelisk.drv/Makefile.in
+index b8f744ba8c3..8b164e473ea 100644
+--- a/dlls/winesailover.drv/Makefile.in
++++ b/dlls/wineobelisk.drv/Makefile.in
+@@ -1,8 +1,8 @@
+-MODULE = winesailover.drv
+-UNIXLIB = winesailover.so
++MODULE = wineobelisk.drv
++UNIXLIB = wineobelisk.so
+ UNIX_LIBS = -lwin32u $(PTHREAD_LIBS)
+ IMPORTS = user32 gdi32 win32u
+ 
+ SOURCES = \
+ 	dllmain.c \
+-	sailover.c
++	obelisk.c
+diff --git a/dlls/winesailover.drv/dllmain.c b/dlls/wineobelisk.drv/dllmain.c
+similarity index 90%
+rename from dlls/winesailover.drv/dllmain.c
+rename to dlls/wineobelisk.drv/dllmain.c
+index 0cee197b930..f5f6d48f440 100644
+--- a/dlls/winesailover.drv/dllmain.c
++++ b/dlls/wineobelisk.drv/dllmain.c
+@@ -1,7 +1,7 @@
+ /*
+- * winesailover.drv entry points (PE side)
++ * wineobelisk.drv entry points (PE side)
+  *
+- * The display driver of SailOver: windows live in the native window server wsd (macOS), reached
++ * The display driver of Obelisk: windows live in the native window server wsd (macOS), reached
+  * through an AF_UNIX socket. See voile-lkd wsd/PROTOCOL.md.
+  *
+  * This library is free software; you can redistribute it and/or
+@@ -29,7 +29,7 @@
+ #include "unixlib.h"
+ #include "wine/debug.h"
+ 
+-WINE_DEFAULT_DEBUG_CHANNEL(sailover);
++WINE_DEFAULT_DEBUG_CHANNEL(obelisk);
+ 
+ static BOOL CALLBACK load_first_icon( HMODULE module, LPCWSTR type, LPWSTR name, LONG_PTR param )
+ {
+@@ -41,7 +41,7 @@ static BOOL CALLBACK load_first_icon( HMODULE module, LPCWSTR type, LPWSTR name,
+  * the icon is the game's. */
+ static void send_app_icon(void)
+ {
+-    struct sailoverdrv_app_icon_params params;
++    struct obeliskdrv_app_icon_params params;
+     WCHAR path[MAX_PATH], windows[MAX_PATH];
+     BITMAPINFO info = {{ sizeof(BITMAPINFOHEADER) }};
+     UINT len = GetWindowsDirectoryW( windows, ARRAY_SIZE(windows) ), count, i;
+@@ -80,7 +80,7 @@ static void send_app_icon(void)
+             params.width = bm.bmWidth;
+             params.height = bm.bmHeight;
+             params.bits = bits;
+-            if (WINE_UNIX_CALL( sailoverdrv_unix_func_set_app_icon, &params ))
++            if (WINE_UNIX_CALL( obeliskdrv_unix_func_set_app_icon, &params ))
+                 WARN( "the window server refused the program's icon\n" );
+         }
+         DeleteDC( hdc );
+@@ -96,7 +96,7 @@ static void send_app_icon(void)
+ static DWORD WINAPI read_events_thread( void *arg )
+ {
+     send_app_icon();
+-    WINE_UNIX_CALL( sailoverdrv_unix_func_read_events, NULL );
++    WINE_UNIX_CALL( obeliskdrv_unix_func_read_events, NULL );
+     ERR( "lost the connection to the window server wsd\n" );
+     return 0;
+ }
+@@ -108,7 +108,7 @@ BOOL WINAPI DllMain( HINSTANCE instance, DWORD reason, void *reserved )
+     if (reason != DLL_PROCESS_ATTACH) return TRUE;
+     DisableThreadLibraryCalls( instance );
+     if (__wine_init_unix_call()) return FALSE;
+-    if (WINE_UNIX_CALL( sailoverdrv_unix_func_init, NULL )) return FALSE;
++    if (WINE_UNIX_CALL( obeliskdrv_unix_func_init, NULL )) return FALSE;
+     CloseHandle( CreateThread( NULL, 0, read_events_thread, NULL, 0, &tid ));
+     return TRUE;
+ }
+diff --git a/dlls/winesailover.drv/sailover.c b/dlls/wineobelisk.drv/obelisk.c
+similarity index 87%
+rename from dlls/winesailover.drv/sailover.c
+rename to dlls/wineobelisk.drv/obelisk.c
+index e4d66db319f..c6ec12cc9ae 100644
+--- a/dlls/winesailover.drv/sailover.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -1,5 +1,5 @@
+ /*
+- * winesailover.drv unix side: user driver backed by the SailOver window server wsd
++ * wineobelisk.drv unix side: user driver backed by the Obelisk window server wsd
+  *
+  * One AF_UNIX connection per process. Top-level visible windows get a wsd window: a macOS titled window
+  * (title bar and buttons drawn by macOS, like winemac.drv) when the Win32 window has a caption, a borderless
+@@ -53,13 +53,13 @@
+ #include "unixlib.h"
+ #include "wsd_protocol.h"
+ 
+-WINE_DEFAULT_DEBUG_CHANNEL(sailover);
++WINE_DEFAULT_DEBUG_CHANNEL(obelisk);
+ 
+ #define SHM_ALIGN      0x4000  /* host page; wsd maps the whole fd */
+ #define STRIDE_ALIGN   256     /* multiple of every Metal linear texture alignment */
+ #define NB_BUFFERS     2
+ 
+-struct sail_buffer
++struct obelisk_buffer
+ {
+     UINT  id;        /* wsd buffer id, 0 when unused */
+     void *bits;
+@@ -68,7 +68,7 @@ struct sail_buffer
+     BOOL  busy;      /* presented, no EV_RELEASE yet */
+ };
+ 
+-struct sail_win
++struct obelisk_win
+ {
+     HWND  hwnd;      /* 0 when the slot is free */
+     BOOL  created;   /* wsd window exists */
+@@ -84,21 +84,21 @@ struct sail_win
+     RECT  client;    /* client rect relative to the visible rect (window pixels) */
+     BOOL  frame_pending;
+     RECT  pending;   /* visible rect the user gave the macOS window, applied by the window's thread */
+-    struct sail_buffer buffers[NB_BUFFERS];
++    struct obelisk_buffer buffers[NB_BUFFERS];
+ };
+ 
+-/* driver messages, handled by SAIL_WindowMessage in the window's thread */
+-enum { WM_SAIL_APPLY_FRAME = WM_WINE_FIRST_DRIVER_MSG };
++/* driver messages, handled by OBELISK_WindowMessage in the window's thread */
++enum { WM_OBELISK_APPLY_FRAME = WM_WINE_FIRST_DRIVER_MSG };
+ 
+ static int wsd_fd = -1;
+ static pthread_mutex_t write_lock = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_mutex_t win_lock = PTHREAD_MUTEX_INITIALIZER;
+-static struct sail_win windows[WSD_MAX_WINDOWS];
++static struct obelisk_win windows[WSD_MAX_WINDOWS];
+ static UINT next_buffer_id = 1;
+ static UINT64 present_serial;
+ static struct wsd_hello_reply hello;
+ static BOOL cursor_visible = TRUE;
+-static const WCHAR sailover_window_propW[] = {'_','_','w','i','n','e','_','s','a','i','l','o','v','e','r','_','w','i','n','d','o','w',0};
++static const WCHAR obelisk_window_propW[] = {'_','_','w','i','n','e','_','s','a','i','l','o','v','e','r','_','w','i','n','d','o','w',0};
+ static void (*release_listener)( UINT buffer_id, UINT shown, UINT64 serial );
+ static void (*presented_listener)( UINT buffer_id, UINT64 serial, UINT64 presented_ns );
+ static BOOL debug_injected;
+@@ -118,7 +118,7 @@ static void update_relative_mouse( UINT window_id )
+         wsd_send( WSD_RELATIVE_MOUSE, &(struct wsd_window_flag){ want, 1 }, sizeof(struct wsd_window_flag), NULL, 0, -1 );
+     TRACE( "relative mouse window %u -> %u\n", relative_window, want );
+     relative_window = want;
+-}  /* WINE_SAILOVER_DEBUG_INJECT already sent */
++}  /* WINE_OBELISK_DEBUG_INJECT already sent */
+ 
+ static BOOL latency_trace;
+ 
+@@ -213,22 +213,22 @@ static BOOL wsd_read( struct wsd_hdr *hdr, void *payload )
+ /***********************************************************************
+  *           window table (win_lock held)
+  */
+-static struct sail_win *get_win( HWND hwnd )
++static struct obelisk_win *get_win( HWND hwnd )
+ {
+     UINT i;
+     for (i = 0; i < WSD_MAX_WINDOWS; i++) if (windows[i].hwnd == hwnd) return &windows[i];
+     return NULL;
+ }
+ 
+-static struct sail_win *get_win_by_id( UINT id )
++static struct obelisk_win *get_win_by_id( UINT id )
+ {
+     if (!id || id > WSD_MAX_WINDOWS || !windows[id - 1].hwnd) return NULL;
+     return &windows[id - 1];
+ }
+ 
+-static UINT win_id( struct sail_win *win ) { return win - windows + 1; }
++static UINT win_id( struct obelisk_win *win ) { return win - windows + 1; }
+ 
+-static struct sail_win *alloc_win( HWND hwnd )
++static struct obelisk_win *alloc_win( HWND hwnd )
+ {
+     UINT i;
+     for (i = 0; i < WSD_MAX_WINDOWS; i++)
+@@ -242,7 +242,7 @@ static struct sail_win *alloc_win( HWND hwnd )
+     return NULL;
+ }
+ 
+-static void free_buffer( struct sail_buffer *buf )
++static void free_buffer( struct obelisk_buffer *buf )
+ {
+     if (!buf->id) return;
+     wsd_send( WSD_BUFFER_DETACH, &(struct wsd_buffer){ buf->id }, sizeof(struct wsd_buffer), NULL, 0, -1 );
+@@ -250,7 +250,7 @@ static void free_buffer( struct sail_buffer *buf )
+     memset( buf, 0, sizeof(*buf) );
+ }
+ 
+-static void destroy_win( struct sail_win *win )
++static void destroy_win( struct obelisk_win *win )
+ {
+     UINT i;
+     for (i = 0; i < NB_BUFFERS; i++) free_buffer( &win->buffers[i] );
+@@ -278,7 +278,7 @@ static UINT frame_style( UINT style, UINT ex_style )
+ }
+ 
+ /* creates a shared memory buffer and attaches it in wsd */
+-static BOOL alloc_buffer( struct sail_buffer *buf, UINT width, UINT height )
++static BOOL alloc_buffer( struct obelisk_buffer *buf, UINT width, UINT height )
+ {
+     UINT stride = (width * 4 + STRIDE_ALIGN - 1) & ~(STRIDE_ALIGN - 1);
+     size_t size = ((size_t)stride * height + SHM_ALIGN - 1) & ~(size_t)(SHM_ALIGN - 1);
+@@ -327,19 +327,19 @@ static BOOL alloc_buffer( struct sail_buffer *buf, UINT width, UINT height )
+ /***********************************************************************
+  *           window surface
+  */
+-static void sail_surface_set_clip( struct window_surface *surface, const RECT *rects, UINT count )
++static void obelisk_surface_set_clip( struct window_surface *surface, const RECT *rects, UINT count )
+ {
+ }
+ 
+-static BOOL sail_surface_flush( struct window_surface *surface, const RECT *rect, const RECT *dirty,
++static BOOL obelisk_surface_flush( struct window_surface *surface, const RECT *rect, const RECT *dirty,
+                                 const BITMAPINFO *color_info, const void *color_bits, BOOL shape_changed,
+                                 const BITMAPINFO *shape_info, const void *shape_bits )
+ {
+     UINT surf_width = color_info->bmiHeader.biWidth, surf_height = abs( color_info->bmiHeader.biHeight );
+     UINT src_stride = surf_width * 4, width, height, y, i;
+     int x0, y0;
+-    struct sail_buffer *buf = NULL;
+-    struct sail_win *win;
++    struct obelisk_buffer *buf = NULL;
++    struct obelisk_win *win;
+     struct wsd_present present;
+     BOOL ret = FALSE;
+ 
+@@ -357,7 +357,7 @@ static BOOL sail_surface_flush( struct window_surface *surface, const RECT *rect
+ 
+     for (i = 0; i < NB_BUFFERS; i++)
+     {
+-        struct sail_buffer *b = &win->buffers[i];
++        struct obelisk_buffer *b = &win->buffers[i];
+         if (b->id && (b->width != width || b->height != height) && !b->busy) free_buffer( b );
+         if (!b->id && !alloc_buffer( b, width, height )) goto done;
+         if (!b->busy && b->width == width && b->height == height) { buf = b; break; }
+@@ -376,7 +376,7 @@ static BOOL sail_surface_flush( struct window_surface *surface, const RECT *rect
+     present.client_time_ns = now_ns();
+     buf->busy = TRUE;
+     if (!(ret = wsd_send( WSD_PRESENT, &present, sizeof(present), NULL, 0, -1 ))) buf->busy = FALSE;
+-    if (ret && !debug_injected && getenv( "WINE_SAILOVER_DEBUG_INJECT" ))
++    if (ret && !debug_injected && getenv( "WINE_OBELISK_DEBUG_INJECT" ))
+     {
+         /* test only, once per process: wsd feeds synthetic key, button and motion events to this window */
+         debug_injected = TRUE;
+@@ -387,25 +387,25 @@ static BOOL sail_surface_flush( struct window_surface *surface, const RECT *rect
+     return ret;
+ }
+ 
+-static void sail_surface_destroy( struct window_surface *surface )
++static void obelisk_surface_destroy( struct window_surface *surface )
+ {
+ }
+ 
+-static const struct window_surface_funcs sail_surface_funcs =
++static const struct window_surface_funcs obelisk_surface_funcs =
+ {
+-    sail_surface_set_clip,
+-    sail_surface_flush,
+-    sail_surface_destroy
++    obelisk_surface_set_clip,
++    obelisk_surface_flush,
++    obelisk_surface_destroy
+ };
+ 
+-static BOOL SAIL_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_rect, struct window_surface **surface )
++static BOOL OBELISK_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_rect, struct window_surface **surface )
+ {
+     char buffer[FIELD_OFFSET(BITMAPINFO, bmiColors[256])];
+     BITMAPINFO *info = (BITMAPINFO *)buffer;
+     int width = surface_rect->right - surface_rect->left, height = surface_rect->bottom - surface_rect->top;
+     struct window_surface *previous;
+ 
+-    if ((previous = *surface) && previous->funcs == &sail_surface_funcs) return TRUE;
++    if ((previous = *surface) && previous->funcs == &obelisk_surface_funcs) return TRUE;
+     if (!is_toplevel( hwnd )) return TRUE;  /* default surface */
+     if (previous) window_surface_release( previous );
+ 
+@@ -417,7 +417,7 @@ static BOOL SAIL_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surfa
+     info->bmiHeader.biBitCount    = 32;
+     info->bmiHeader.biSizeImage   = width * height * 4;
+     info->bmiHeader.biCompression = BI_RGB;
+-    *surface = window_surface_create( sizeof(struct window_surface), &sail_surface_funcs, hwnd, surface_rect, info, 0 );
++    *surface = window_surface_create( sizeof(struct window_surface), &obelisk_surface_funcs, hwnd, surface_rect, info, 0 );
+     TRACE( "hwnd %p rect %s surface %p\n", hwnd, wine_dbgstr_rect( surface_rect ), *surface );
+     return TRUE;
+ }
+@@ -425,13 +425,13 @@ static BOOL SAIL_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surfa
+ /***********************************************************************
+  *           window management
+  */
+-static BOOL SAIL_WindowPosChanging( HWND hwnd, UINT swp_flags, BOOL shaped, const struct window_rects *rects )
++static BOOL OBELISK_WindowPosChanging( HWND hwnd, UINT swp_flags, BOOL shaped, const struct window_rects *rects )
+ {
+     return is_toplevel( hwnd );  /* top-level windows get a driver surface */
+ }
+ 
+ /* The caption and borders macOS draws for a titled window: win32u leaves them out of the visible rect. */
+-static BOOL SAIL_GetWindowStyleMasks( HWND hwnd, UINT style, UINT ex_style, UINT *style_mask, UINT *ex_style_mask )
++static BOOL OBELISK_GetWindowStyleMasks( HWND hwnd, UINT style, UINT ex_style, UINT *style_mask, UINT *ex_style_mask )
+ {
+     if (!(frame_style( style, ex_style ) & WSD_STYLE_TITLED)) return FALSE;
+     *style_mask = WS_CAPTION | WS_DLGFRAME | WS_THICKFRAME;
+@@ -439,7 +439,7 @@ static BOOL SAIL_GetWindowStyleMasks( HWND hwnd, UINT style, UINT ex_style, UINT
+     return TRUE;
+ }
+ 
+-static void SAIL_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
++static void OBELISK_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
+                                    const struct window_rects *rects, struct window_surface *surface )
+ {
+     DWORD style = NtUserGetWindowLongW( hwnd, GWL_STYLE ), ex_style = NtUserGetWindowLongW( hwnd, GWL_EXSTYLE );
+@@ -448,7 +448,7 @@ static void SAIL_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint
+     BOOL fullscreen = !!(swp_flags & WINE_SWP_FULLSCREEN);
+     UINT width = rects->visible.right - rects->visible.left, height = rects->visible.bottom - rects->visible.top;
+     UINT frame = frame_style( style, ex_style );
+-    struct sail_win *win;
++    struct obelisk_win *win;
+ 
+     if (!is_toplevel( hwnd )) return;
+     TRACE( "hwnd %p rects %s flags %08x visible %u fullscreen %u\n", hwnd, debugstr_window_rects( rects ),
+@@ -513,7 +513,7 @@ static void SAIL_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint
+         win->created = TRUE;
+         win->style = frame;
+         /* nptunix (Neptune D3D presentation) finds the wsd window of a HWND through this property */
+-        NtUserSetProp( hwnd, sailover_window_propW, ULongToHandle( win_id( win ) ));
++        NtUserSetProp( hwnd, obelisk_window_propW, ULongToHandle( win_id( win ) ));
+         win->width = width;
+         win->height = height;
+         win->x = rects->visible.left;
+@@ -541,7 +541,7 @@ static void SAIL_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint
+ static void apply_frame( HWND hwnd )
+ {
+     UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+-    struct sail_win *win;
++    struct obelisk_win *win;
+     RECT rect;
+ 
+     pthread_mutex_lock( &win_lock );
+@@ -570,11 +570,11 @@ static void apply_frame( HWND hwnd )
+     NtUserSetWindowPos( hwnd, 0, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, flags );
+ }
+ 
+-static LRESULT SAIL_WindowMessage( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
++static LRESULT OBELISK_WindowMessage( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
+ {
+     switch (msg)
+     {
+-    case WM_SAIL_APPLY_FRAME:
++    case WM_OBELISK_APPLY_FRAME:
+         apply_frame( hwnd );
+         return 0;
+     }
+@@ -582,20 +582,20 @@ static LRESULT SAIL_WindowMessage( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lp
+     return 0;
+ }
+ 
+-static void SAIL_DestroyWindow( HWND hwnd )
++static void OBELISK_DestroyWindow( HWND hwnd )
+ {
+-    struct sail_win *win;
++    struct obelisk_win *win;
+ 
+-    NtUserRemoveProp( hwnd, sailover_window_propW );
++    NtUserRemoveProp( hwnd, obelisk_window_propW );
+ 
+     pthread_mutex_lock( &win_lock );
+     if ((win = get_win( hwnd ))) destroy_win( win );
+     pthread_mutex_unlock( &win_lock );
+ }
+ 
+-static void SAIL_SetWindowText( HWND hwnd, LPCWSTR text )
++static void OBELISK_SetWindowText( HWND hwnd, LPCWSTR text )
+ {
+-    struct sail_win *win;
++    struct obelisk_win *win;
+     char title[1024];
+     DWORD len = 0;
+ 
+@@ -609,14 +609,14 @@ static void SAIL_SetWindowText( HWND hwnd, LPCWSTR text )
+ /***********************************************************************
+  *           cursor
+  */
+-static void SAIL_SetCursor( HWND hwnd, HCURSOR cursor )
++static void OBELISK_SetCursor( HWND hwnd, HCURSOR cursor )
+ {
+     BOOL visible = cursor != 0;
+     if (visible == cursor_visible) return;
+     cursor_visible = visible;
+     wsd_send( WSD_CURSOR_VISIBLE, &(struct wsd_window_flag){ 0, visible }, sizeof(struct wsd_window_flag), NULL, 0, -1 );
+     {
+-        struct sail_win *win;
++        struct obelisk_win *win;
+         UINT id = 0;
+         pthread_mutex_lock( &win_lock );
+         if ((win = get_win( NtUserGetForegroundWindow() )) && win->created) id = win_id( win );
+@@ -625,11 +625,11 @@ static void SAIL_SetCursor( HWND hwnd, HCURSOR cursor )
+     }
+ }
+ 
+-static BOOL SAIL_ClipCursor( const RECT *clip, BOOL reset )
++static BOOL OBELISK_ClipCursor( const RECT *clip, BOOL reset )
+ {
+     HWND foreground = NtUserGetForegroundWindow();
+     struct wsd_cursor_clip req = { 0 };
+-    struct sail_win *win;
++    struct obelisk_win *win;
+ 
+     pthread_mutex_lock( &win_lock );
+     if (!(win = get_win( foreground )) || !win->created)
+@@ -664,7 +664,7 @@ static BOOL SAIL_ClipCursor( const RECT *clip, BOOL reset )
+ /***********************************************************************
+  *           display devices
+  */
+-static UINT SAIL_UpdateDisplayDevices( const struct gdi_device_manager *manager, void *param )
++static UINT OBELISK_UpdateDisplayDevices( const struct gdi_device_manager *manager, void *param )
+ {
+     static const struct { UINT w, h; } extra[] = { {640,480}, {800,600}, {1024,768}, {1280,720}, {1280,800},
+                                                      {1600,900}, {1920,1080}, {2560,1440} };
+@@ -762,7 +762,7 @@ static void send_mouse( HWND hwnd, DWORD flags, int x, int y, DWORD data )
+ static void handle_event( const struct wsd_hdr *hdr, const char *payload )
+ {
+     const struct wsd_window *w = (const struct wsd_window *)payload;
+-    struct sail_win *win = NULL;
++    struct obelisk_win *win = NULL;
+     HWND hwnd = 0;
+     RECT visible = { 0 };
+ 
+@@ -806,7 +806,7 @@ static void handle_event( const struct wsd_hdr *hdr, const char *payload )
+         if (hwnd) send_key( hwnd, ev );
+         /* guest CLOCK_MONOTONIC is the host CLOCK_UPTIME_RAW under LKD, so these are comparable to wsd times */
+         if (latency_trace)
+-            fprintf( stderr, "winesailover latency: key %#x %s event %llu read +%.3f ms sent +%.3f ms\n",
++            fprintf( stderr, "wineobelisk latency: key %#x %s event %llu read +%.3f ms sent +%.3f ms\n",
+                      ev->mac_keycode, (ev->flags & WSD_KEY_DOWN) ? "down" : "up", (unsigned long long)ev->time_ns,
+                      (rx - ev->time_ns) / 1e6, (now_ns() - ev->time_ns) / 1e6 );
+         break;
+@@ -875,7 +875,7 @@ static void handle_event( const struct wsd_hdr *hdr, const char *payload )
+             win->frame_pending = TRUE;
+         }
+         pthread_mutex_unlock( &win_lock );
+-        if (hwnd && post) NtUserPostMessage( hwnd, WM_SAIL_APPLY_FRAME, 0, 0 );
++        if (hwnd && post) NtUserPostMessage( hwnd, WM_OBELISK_APPLY_FRAME, 0, 0 );
+         break;
+     }
+     case WSD_EV_MINIMIZE:
+@@ -920,30 +920,30 @@ static void handle_event( const struct wsd_hdr *hdr, const char *payload )
+ /***********************************************************************
+  *           API for other unix libraries of the process (nptunix.so, Neptune D3D presentation)
+  *
+- * Found with dlopen( "winesailover.so", RTLD_NOLOAD ) + dlsym. Buffer ids with bit 31 set belong to the caller;
++ * Found with dlopen( "wineobelisk.so", RTLD_NOLOAD ) + dlsym. Buffer ids with bit 31 set belong to the caller;
+  * their EV_RELEASE events go to the listener (called on the event thread).
+  */
+-#define SAILOVER_EXPORT __attribute__((visibility("default")))
++#define OBELISK_EXPORT __attribute__((visibility("default")))
+ 
+-SAILOVER_EXPORT BOOL sailover_wsd_send( UINT type, const void *payload, UINT len, int fd )
++OBELISK_EXPORT BOOL obelisk_wsd_send( UINT type, const void *payload, UINT len, int fd )
+ {
+     return wsd_send( type, payload, len, NULL, 0, fd );
+ }
+ 
+-SAILOVER_EXPORT void sailover_wsd_set_release_listener( void (*listener)( UINT buffer_id, UINT shown, UINT64 serial ) )
++OBELISK_EXPORT void obelisk_wsd_set_release_listener( void (*listener)( UINT buffer_id, UINT shown, UINT64 serial ) )
+ {
+     release_listener = listener;
+ }
+ 
+-SAILOVER_EXPORT void sailover_wsd_set_presented_listener( void (*listener)( UINT buffer_id, UINT64 serial, UINT64 presented_ns ) )
++OBELISK_EXPORT void obelisk_wsd_set_presented_listener( void (*listener)( UINT buffer_id, UINT64 serial, UINT64 presented_ns ) )
+ {
+     presented_listener = listener;
+ }
+ 
+ /* client area of a wsd window, in window pixels (top-left of the window's visible rect) */
+-SAILOVER_EXPORT BOOL sailover_wsd_client_rect( UINT window_id, int *x, int *y, UINT *width, UINT *height )
++OBELISK_EXPORT BOOL obelisk_wsd_client_rect( UINT window_id, int *x, int *y, UINT *width, UINT *height )
+ {
+-    struct sail_win *win;
++    struct obelisk_win *win;
+     BOOL ret = FALSE;
+     pthread_mutex_lock( &win_lock );
+     if ((win = get_win_by_id( window_id )) && win->client.right > win->client.left && win->client.bottom > win->client.top)
+@@ -958,15 +958,15 @@ SAILOVER_EXPORT BOOL sailover_wsd_client_rect( UINT window_id, int *x, int *y, U
+     return ret;
+ }
+ 
+-SAILOVER_EXPORT void sailover_wsd_set_external( UINT window_id, BOOL external )
++OBELISK_EXPORT void obelisk_wsd_set_external( UINT window_id, BOOL external )
+ {
+-    struct sail_win *win;
++    struct obelisk_win *win;
+     pthread_mutex_lock( &win_lock );
+     if ((win = get_win_by_id( window_id ))) win->external = external;
+     pthread_mutex_unlock( &win_lock );
+ }
+ 
+-SAILOVER_EXPORT BOOL sailover_wsd_get_display( UINT *width, UINT *height, UINT *refresh_hz )
++OBELISK_EXPORT BOOL obelisk_wsd_get_display( UINT *width, UINT *height, UINT *refresh_hz )
+ {
+     if (!hello.display_width_px) return FALSE;
+     *width = hello.display_width_px;
+@@ -975,7 +975,7 @@ SAILOVER_EXPORT BOOL sailover_wsd_get_display( UINT *width, UINT *height, UINT *
+     return TRUE;
+ }
+ 
+-SAILOVER_EXPORT UINT64 sailover_wsd_next_serial(void)
++OBELISK_EXPORT UINT64 obelisk_wsd_next_serial(void)
+ {
+     return __atomic_add_fetch( &present_serial, 1, __ATOMIC_SEQ_CST );
+ }
+@@ -983,29 +983,29 @@ SAILOVER_EXPORT UINT64 sailover_wsd_next_serial(void)
+ /***********************************************************************
+  *           unix calls
+  */
+-static const struct user_driver_funcs sailoverdrv_funcs =
++static const struct user_driver_funcs obeliskdrv_funcs =
+ {
+-    .pClipCursor = SAIL_ClipCursor,
+-    .pCreateWindowSurface = SAIL_CreateWindowSurface,
+-    .pDestroyWindow = SAIL_DestroyWindow,
+-    .pGetWindowStyleMasks = SAIL_GetWindowStyleMasks,
+-    .pSetCursor = SAIL_SetCursor,
+-    .pSetWindowText = SAIL_SetWindowText,
+-    .pUpdateDisplayDevices = SAIL_UpdateDisplayDevices,
+-    .pWindowMessage = SAIL_WindowMessage,
+-    .pWindowPosChanged = SAIL_WindowPosChanged,
+-    .pWindowPosChanging = SAIL_WindowPosChanging,
++    .pClipCursor = OBELISK_ClipCursor,
++    .pCreateWindowSurface = OBELISK_CreateWindowSurface,
++    .pDestroyWindow = OBELISK_DestroyWindow,
++    .pGetWindowStyleMasks = OBELISK_GetWindowStyleMasks,
++    .pSetCursor = OBELISK_SetCursor,
++    .pSetWindowText = OBELISK_SetWindowText,
++    .pUpdateDisplayDevices = OBELISK_UpdateDisplayDevices,
++    .pWindowMessage = OBELISK_WindowMessage,
++    .pWindowPosChanged = OBELISK_WindowPosChanged,
++    .pWindowPosChanging = OBELISK_WindowPosChanging,
+ };
+ 
+-static NTSTATUS sailoverdrv_init( void *arg )
++static NTSTATUS obeliskdrv_init( void *arg )
+ {
+-    const char *path = getenv( "WINE_SAILOVER_SOCKET" );
++    const char *path = getenv( "WINE_OBELISK_SOCKET" );
+     struct sockaddr_un addr = { .sun_family = AF_UNIX };
+     struct wsd_hello req = { WSD_PROTOCOL_VERSION, getpid() };
+     char payload[WSD_MAX_PAYLOAD];
+     struct wsd_hdr hdr;
+ 
+-    if (!path) path = "/run/sailover/wsd.sock";
++    if (!path) path = "/run/obelisk/wsd.sock";
+     if (strlen( path ) >= sizeof(addr.sun_path)) return STATUS_UNSUCCESSFUL;
+     strcpy( addr.sun_path, path );
+     if ((wsd_fd = socket( AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0 )) < 0) return STATUS_UNSUCCESSFUL;
+@@ -1022,7 +1022,7 @@ static NTSTATUS sailoverdrv_init( void *arg )
+     memcpy( &hello, payload, min( hdr.len, sizeof(hello) ));
+     TRACE( "wsd pid %u display %ux%u @%u Hz scale %u/1000\n", hello.server_pid, hello.display_width_px,
+            hello.display_height_px, hello.max_refresh_hz, hello.backing_scale_x1000 );
+-    __wine_set_user_driver( &sailoverdrv_funcs, WINE_GDI_DRIVER_VERSION );
++    __wine_set_user_driver( &obeliskdrv_funcs, WINE_GDI_DRIVER_VERSION );
+     return STATUS_SUCCESS;
+ 
+ fail:
+@@ -1031,21 +1031,21 @@ static NTSTATUS sailoverdrv_init( void *arg )
+     return STATUS_UNSUCCESSFUL;
+ }
+ 
+-static NTSTATUS sailoverdrv_read_events( void *arg )
++static NTSTATUS obeliskdrv_read_events( void *arg )
+ {
+     char payload[WSD_MAX_PAYLOAD];
+     struct wsd_hdr hdr;
+ 
+-    latency_trace = getenv( "WINE_SAILOVER_LATENCY" ) != NULL;
++    latency_trace = getenv( "WINE_OBELISK_LATENCY" ) != NULL;
+ 
+     while (wsd_read( &hdr, payload )) handle_event( &hdr, payload );
+     return STATUS_UNSUCCESSFUL;
+ }
+ 
+ /* the program's icon becomes the Dock and Cmd-Tab icon */
+-static NTSTATUS sailoverdrv_set_app_icon( void *arg )
++static NTSTATUS obeliskdrv_set_app_icon( void *arg )
+ {
+-    const struct sailoverdrv_app_icon_params *params = arg;
++    const struct obeliskdrv_app_icon_params *params = arg;
+     struct wsd_app_icon icon = { params->width, params->height, params->width * 4 };
+     size_t size = (size_t)icon.stride * icon.height;
+     size_t map_size = (size + SHM_ALIGN - 1) & ~(size_t)(SHM_ALIGN - 1);
+@@ -1073,9 +1073,9 @@ static NTSTATUS sailoverdrv_set_app_icon( void *arg )
+ 
+ const unixlib_entry_t __wine_unix_call_funcs[] =
+ {
+-    sailoverdrv_init,
+-    sailoverdrv_read_events,
+-    sailoverdrv_set_app_icon,
++    obeliskdrv_init,
++    obeliskdrv_read_events,
++    obeliskdrv_set_app_icon,
+ };
+ 
+-C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == sailoverdrv_unix_func_count );
++C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == obeliskdrv_unix_func_count );
+diff --git a/dlls/winesailover.drv/unixlib.h b/dlls/wineobelisk.drv/unixlib.h
+similarity index 71%
+rename from dlls/winesailover.drv/unixlib.h
+rename to dlls/wineobelisk.drv/unixlib.h
+index c47c63f2ff3..b908d73447c 100644
+--- a/dlls/winesailover.drv/unixlib.h
++++ b/dlls/wineobelisk.drv/unixlib.h
+@@ -1,5 +1,5 @@
+ /*
+- * winesailover.drv PE/unix interface
++ * wineobelisk.drv PE/unix interface
+  *
+  * This library is free software; you can redistribute it and/or
+  * modify it under the terms of the GNU Lesser General Public
+@@ -16,21 +16,21 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
+-#ifndef __WINE_SAILOVERDRV_UNIXLIB_H
+-#define __WINE_SAILOVERDRV_UNIXLIB_H
++#ifndef __WINE_OBELISKDRV_UNIXLIB_H
++#define __WINE_OBELISKDRV_UNIXLIB_H
+ 
+ #include "wine/unixlib.h"
+ 
+-enum sailoverdrv_unix_func
++enum obeliskdrv_unix_func
+ {
+-    sailoverdrv_unix_func_init,
+-    sailoverdrv_unix_func_read_events,
+-    sailoverdrv_unix_func_set_app_icon,
+-    sailoverdrv_unix_func_count,
++    obeliskdrv_unix_func_init,
++    obeliskdrv_unix_func_read_events,
++    obeliskdrv_unix_func_set_app_icon,
++    obeliskdrv_unix_func_count,
+ };
+ 
+-/* sailoverdrv_unix_func_set_app_icon */
+-struct sailoverdrv_app_icon_params
++/* obeliskdrv_unix_func_set_app_icon */
++struct obeliskdrv_app_icon_params
+ {
+     UINT        width, height;
+     const void *bits;  /* top-down BGRA, straight alpha, width * 4 bytes per row */
+diff --git a/dlls/winesailover.drv/wsd_protocol.h b/dlls/wineobelisk.drv/wsd_protocol.h
+similarity index 99%
+rename from dlls/winesailover.drv/wsd_protocol.h
+rename to dlls/wineobelisk.drv/wsd_protocol.h
+index 7785f41a705..7e219d78ddf 100644
+--- a/dlls/winesailover.drv/wsd_protocol.h
++++ b/dlls/wineobelisk.drv/wsd_protocol.h
+@@ -1,5 +1,5 @@
+ /*
+- * wsd_protocol.h - wire format of the SailOver window server (wsd). See PROTOCOL.md.
++ * wsd_protocol.h - wire format of the Obelisk window server (wsd). See PROTOCOL.md.
+  *
+  * Every message: struct wsd_hdr followed by `len` payload bytes (len <= WSD_MAX_PAYLOAD).
+  * All fields little-endian, fixed width, naturally aligned; the same layout holds for a
+diff --git a/dlls/wineobeliskaudio.drv/Makefile.in b/dlls/wineobeliskaudio.drv/Makefile.in
+new file mode 100644
+index 00000000000..1f9fd780cf2
+--- /dev/null
++++ b/dlls/wineobeliskaudio.drv/Makefile.in
+@@ -0,0 +1,7 @@
++MODULE    = wineobeliskaudio.drv
++UNIXLIB   = wineobeliskaudio.so
++IMPORTS   = uuid ole32 user32 advapi32
++UNIX_LIBS = $(PTHREAD_LIBS)
++
++SOURCES = \
++	obeliskaudio.c
+diff --git a/dlls/winesailaudio.drv/sailaudio.c b/dlls/wineobeliskaudio.drv/obeliskaudio.c
+similarity index 80%
+rename from dlls/winesailaudio.drv/sailaudio.c
+rename to dlls/wineobeliskaudio.drv/obeliskaudio.c
+index 8cf1062cdf1..efb8087f260 100644
+--- a/dlls/winesailaudio.drv/sailaudio.c
++++ b/dlls/wineobeliskaudio.drv/obeliskaudio.c
+@@ -1,9 +1,9 @@
+ /*
+- * SailOver audio driver (unixlib): WASAPI render streams played by the SailOver window server (wsd) on macOS.
++ * Obelisk audio driver (unixlib): WASAPI render streams played by the Obelisk window server (wsd) on macOS.
+  *
+  * Copyright 2011 Andrew Eikum for CodeWeavers
+  *           2022 Huw Davies
+- * Copyright 2026 SailOver
++ * Copyright 2026 Obelisk
+  *
+  * Derived from the OSS driver (dlls/wineoss.drv/oss.c): the same local buffer and timer loop, with the OSS device
+  * replaced by a ring of frames shared with wsd (a memfd, struct wsd_audio_ring in wsd_protocol.h). The timer loop
+@@ -54,9 +54,9 @@
+ #include "../mmdevapi/unixlib.h"
+ #include "wsd_protocol.h"
+ 
+-WINE_DEFAULT_DEBUG_CHANNEL(sailaudio);
++WINE_DEFAULT_DEBUG_CHANNEL(obeliskaudio);
+ 
+-struct sail_stream
++struct obelisk_stream
+ {
+     WAVEFORMATEX *fmt;
+     EDataFlow flow;
+@@ -95,7 +95,7 @@ static pthread_mutex_t wsd_lock = PTHREAD_MUTEX_INITIALIZER;
+ static int wsd_fd = -1;
+ static UINT32 next_stream_id = 1;
+ 
+-static NTSTATUS sail_not_implemented(void *args)
++static NTSTATUS obelisk_not_implemented(void *args)
+ {
+     return STATUS_SUCCESS;
+ }
+@@ -126,8 +126,8 @@ static int muldiv( int a, int b, int c )
+ 
+ static const char *socket_path(void)
+ {
+-    const char *path = getenv("WINE_SAILOVER_SOCKET");
+-    return path ? path : "/run/sailover/wsd.sock";
++    const char *path = getenv("WINE_OBELISK_SOCKET");
++    return path ? path : "/run/obelisk/wsd.sock";
+ }
+ 
+ static BOOL write_all(int fd, const void *data, size_t size, int fd_to_send)
+@@ -275,30 +275,30 @@ static BOOL wsd_request_sync(UINT32 type, const void *payload, UINT32 len, int f
+     return ok;
+ }
+ 
+-static void sail_lock(struct sail_stream *stream)
++static void obelisk_lock(struct obelisk_stream *stream)
+ {
+     pthread_mutex_lock(&stream->lock);
+ }
+ 
+-static void sail_unlock(struct sail_stream *stream)
++static void obelisk_unlock(struct obelisk_stream *stream)
+ {
+     pthread_mutex_unlock(&stream->lock);
+ }
+ 
+-static NTSTATUS sail_unlock_result(struct sail_stream *stream,
++static NTSTATUS obelisk_unlock_result(struct obelisk_stream *stream,
+                                    HRESULT *result, HRESULT value)
+ {
+     *result = value;
+-    sail_unlock(stream);
++    obelisk_unlock(stream);
+     return STATUS_SUCCESS;
+ }
+ 
+-static struct sail_stream *handle_get_stream(stream_handle h)
++static struct obelisk_stream *handle_get_stream(stream_handle h)
+ {
+-    return (struct sail_stream *)(UINT_PTR)h;
++    return (struct obelisk_stream *)(UINT_PTR)h;
+ }
+ 
+-static NTSTATUS sail_test_connect(void *args)
++static NTSTATUS obelisk_test_connect(void *args)
+ {
+     struct test_connect_params *params = args;
+     BOOL ok;
+@@ -310,7 +310,7 @@ static NTSTATUS sail_test_connect(void *args)
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS sail_process_attach(void *args)
++static NTSTATUS obelisk_process_attach(void *args)
+ {
+ #ifdef _WIN64
+     if (NtCurrentTeb()->WowTebOffset)
+@@ -324,14 +324,14 @@ static NTSTATUS sail_process_attach(void *args)
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS sail_main_loop(void *args)
++static NTSTATUS obelisk_main_loop(void *args)
+ {
+     struct main_loop_params *params = args;
+     NtSetEvent(params->event, NULL);
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS sail_get_endpoint_ids(void *args)
++static NTSTATUS obelisk_get_endpoint_ids(void *args)
+ {
+     static const WCHAR name[] = {'S','p','e','a','k','e','r','s',' ','(','m','a','c','O','S',')',0};
+     struct get_endpoint_ids_params *params = args;
+@@ -475,7 +475,7 @@ static HRESULT check_format(AUDCLNT_SHAREMODE share, const WAVEFORMATEX *fmt)
+ }
+ 
+ /* the shared ring and its server side stream */
+-static HRESULT open_ring(struct sail_stream *stream)
++static HRESULT open_ring(struct obelisk_stream *stream)
+ {
+     struct wsd_audio_open o;
+     SIZE_T size;
+@@ -521,18 +521,18 @@ static HRESULT open_ring(struct sail_stream *stream)
+     return S_OK;
+ }
+ 
+-static void stream_command(struct sail_stream *stream, UINT32 type)
++static void stream_command(struct obelisk_stream *stream, UINT32 type)
+ {
+     struct wsd_audio_stream s = { stream->stream_id, 0 };
+     if(!wsd_send(type, &s, sizeof(s), -1))
+         WARN("stream %u: request %u not sent\n", stream->stream_id, type);
+ }
+ 
+-static NTSTATUS sail_create_stream(void *args)
++static NTSTATUS obelisk_create_stream(void *args)
+ {
+     struct create_stream_params *params = args;
+     WAVEFORMATEXTENSIBLE *fmtex;
+-    struct sail_stream *stream;
++    struct obelisk_stream *stream;
+     SIZE_T size;
+ 
+     if(params->flow != eRender){
+@@ -598,10 +598,10 @@ static NTSTATUS sail_create_stream(void *args)
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS sail_release_stream(void *args)
++static NTSTATUS obelisk_release_stream(void *args)
+ {
+     struct release_stream_params *params = args;
+-    struct sail_stream *stream = handle_get_stream(params->stream);
++    struct obelisk_stream *stream = handle_get_stream(params->stream);
+     SIZE_T size;
+ 
+     if(params->timer_thread){
+@@ -628,53 +628,53 @@ static NTSTATUS sail_release_stream(void *args)
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS sail_start(void *args)
++static NTSTATUS obelisk_start(void *args)
+ {
+     struct start_params *params = args;
+-    struct sail_stream *stream = handle_get_stream(params->stream);
++    struct obelisk_stream *stream = handle_get_stream(params->stream);
+ 
+-    sail_lock(stream);
++    obelisk_lock(stream);
+ 
+     if((stream->flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK) && !stream->event)
+-        return sail_unlock_result(stream, &params->result, AUDCLNT_E_EVENTHANDLE_NOT_SET);
++        return obelisk_unlock_result(stream, &params->result, AUDCLNT_E_EVENTHANDLE_NOT_SET);
+ 
+     if(stream->playing)
+-        return sail_unlock_result(stream, &params->result, AUDCLNT_E_NOT_STOPPED);
++        return obelisk_unlock_result(stream, &params->result, AUDCLNT_E_NOT_STOPPED);
+ 
+     stream->playing = TRUE;
+     stream_command(stream, WSD_AUDIO_START);
+ 
+-    return sail_unlock_result(stream, &params->result, S_OK);
++    return obelisk_unlock_result(stream, &params->result, S_OK);
+ }
+ 
+-static NTSTATUS sail_stop(void *args)
++static NTSTATUS obelisk_stop(void *args)
+ {
+     struct stop_params *params = args;
+-    struct sail_stream *stream = handle_get_stream(params->stream);
++    struct obelisk_stream *stream = handle_get_stream(params->stream);
+ 
+-    sail_lock(stream);
++    obelisk_lock(stream);
+ 
+     if(!stream->playing)
+-        return sail_unlock_result(stream, &params->result, S_FALSE);
++        return obelisk_unlock_result(stream, &params->result, S_FALSE);
+ 
+     stream->playing = FALSE;
+     stream_command(stream, WSD_AUDIO_STOP); /* pause: the frames in the ring stay queued */
+ 
+-    return sail_unlock_result(stream, &params->result, S_OK);
++    return obelisk_unlock_result(stream, &params->result, S_OK);
+ }
+ 
+-static NTSTATUS sail_reset(void *args)
++static NTSTATUS obelisk_reset(void *args)
+ {
+     struct reset_params *params = args;
+-    struct sail_stream *stream = handle_get_stream(params->stream);
++    struct obelisk_stream *stream = handle_get_stream(params->stream);
+ 
+-    sail_lock(stream);
++    obelisk_lock(stream);
+ 
+     if(stream->playing)
+-        return sail_unlock_result(stream, &params->result, AUDCLNT_E_NOT_STOPPED);
++        return obelisk_unlock_result(stream, &params->result, AUDCLNT_E_NOT_STOPPED);
+ 
+     if(stream->getbuf_last)
+-        return sail_unlock_result(stream, &params->result, AUDCLNT_E_BUFFER_OPERATION_PENDING);
++        return obelisk_unlock_result(stream, &params->result, AUDCLNT_E_BUFFER_OPERATION_PENDING);
+ 
+     /* drop what wsd has not played: its read position jumps to our write position */
+     stream_command(stream, WSD_AUDIO_RESET);
+@@ -684,10 +684,10 @@ static NTSTATUS sail_reset(void *args)
+     stream->lcl_offs_frames = 0;
+     stream->in_ring_frames = 0;
+ 
+-    return sail_unlock_result(stream, &params->result, S_OK);
++    return obelisk_unlock_result(stream, &params->result, S_OK);
+ }
+ 
+-static void silence_buffer(struct sail_stream *stream, BYTE *buffer, UINT32 frames)
++static void silence_buffer(struct obelisk_stream *stream, BYTE *buffer, UINT32 frames)
+ {
+     WAVEFORMATEXTENSIBLE *fmtex = (WAVEFORMATEXTENSIBLE*)stream->fmt;
+     if((stream->fmt->wFormatTag == WAVE_FORMAT_PCM ||
+@@ -700,7 +700,7 @@ static void silence_buffer(struct sail_stream *stream, BYTE *buffer, UINT32 fram
+ }
+ 
+ /* copy frames from the local buffer into the ring, at ring position ring_written */
+-static void ring_put(struct sail_stream *stream, const BYTE *src, UINT32 frames)
++static void ring_put(struct obelisk_stream *stream, const BYTE *src, UINT32 frames)
+ {
+     UINT32 block = stream->fmt->nBlockAlign;
+     while(frames){
+@@ -716,7 +716,7 @@ static void ring_put(struct sail_stream *stream, const BYTE *src, UINT32 frames)
+     }
+ }
+ 
+-static void sail_write_data(struct sail_stream *stream)
++static void obelisk_write_data(struct obelisk_stream *stream)
+ {
+     UINT32 in_ring_frames, write_limit, write_offs_frames, new_frames, to_write_frames, space;
+     UINT64 read_frames;
+@@ -768,14 +768,14 @@ static void sail_write_data(struct sail_stream *stream)
+     atomic_store_explicit((_Atomic UINT64 *)&stream->ring->write_frames, stream->ring_written, memory_order_release);
+ }
+ 
+-static NTSTATUS sail_timer_loop(void *args)
++static NTSTATUS obelisk_timer_loop(void *args)
+ {
+     struct timer_loop_params *params = args;
+-    struct sail_stream *stream = handle_get_stream(params->stream);
++    struct obelisk_stream *stream = handle_get_stream(params->stream);
+     LARGE_INTEGER delay, now, next;
+     int adjust;
+ 
+-    sail_lock(stream);
++    obelisk_lock(stream);
+ 
+     delay.QuadPart = -stream->period;
+     NtQueryPerformanceCounter(&now, NULL);
+@@ -783,14 +783,14 @@ static NTSTATUS sail_timer_loop(void *args)
+ 
+     while(!stream->please_quit){
+         if(stream->playing && stream->held_frames)
+-            sail_write_data(stream);
++            obelisk_write_data(stream);
+         if(stream->event)
+             NtSetEvent(stream->event, NULL);
+-        sail_unlock(stream);
++        obelisk_unlock(stream);
+ 
+         NtDelayExecution(FALSE, &delay);
+ 
+-        sail_lock(stream);
++        obelisk_lock(stream);
+         NtQueryPerformanceCounter(&now, NULL);
+         adjust = next.QuadPart - now.QuadPart;
+         if(adjust > stream->period / 2)
+@@ -801,29 +801,29 @@ static NTSTATUS sail_timer_loop(void *args)
+         next.QuadPart += stream->period;
+     }
+ 
+-    sail_unlock(stream);
++    obelisk_unlock(stream);
+ 
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS sail_get_render_buffer(void *args)
++static NTSTATUS obelisk_get_render_buffer(void *args)
+ {
+     struct get_render_buffer_params *params = args;
+-    struct sail_stream *stream = handle_get_stream(params->stream);
++    struct obelisk_stream *stream = handle_get_stream(params->stream);
+     UINT32 write_pos, frames = params->frames;
+     BYTE **data = params->data;
+     SIZE_T size;
+ 
+-    sail_lock(stream);
++    obelisk_lock(stream);
+ 
+     if(stream->getbuf_last)
+-        return sail_unlock_result(stream, &params->result, AUDCLNT_E_OUT_OF_ORDER);
++        return obelisk_unlock_result(stream, &params->result, AUDCLNT_E_OUT_OF_ORDER);
+ 
+     if(!frames)
+-        return sail_unlock_result(stream, &params->result, S_OK);
++        return obelisk_unlock_result(stream, &params->result, S_OK);
+ 
+     if(stream->held_frames + frames > stream->bufsize_frames)
+-        return sail_unlock_result(stream, &params->result, AUDCLNT_E_BUFFER_TOO_LARGE);
++        return obelisk_unlock_result(stream, &params->result, AUDCLNT_E_BUFFER_TOO_LARGE);
+ 
+     write_pos =
+         (stream->lcl_offs_frames + stream->held_frames) % stream->bufsize_frames;
+@@ -838,7 +838,7 @@ static NTSTATUS sail_get_render_buffer(void *args)
+             if(NtAllocateVirtualMemory(GetCurrentProcess(), (void **)&stream->tmp_buffer, zero_bits,
+                                        &size, MEM_COMMIT, PAGE_READWRITE)){
+                 stream->tmp_buffer_frames = 0;
+-                return sail_unlock_result(stream, &params->result, E_OUTOFMEMORY);
++                return obelisk_unlock_result(stream, &params->result, E_OUTOFMEMORY);
+             }
+             stream->tmp_buffer_frames = frames;
+         }
+@@ -851,10 +851,10 @@ static NTSTATUS sail_get_render_buffer(void *args)
+ 
+     silence_buffer(stream, *data, frames);
+ 
+-    return sail_unlock_result(stream, &params->result, S_OK);
++    return obelisk_unlock_result(stream, &params->result, S_OK);
+ }
+ 
+-static void sail_wrap_buffer(struct sail_stream *stream, BYTE *buffer, UINT32 written_frames)
++static void obelisk_wrap_buffer(struct obelisk_stream *stream, BYTE *buffer, UINT32 written_frames)
+ {
+     UINT32 write_offs_frames =
+         (stream->lcl_offs_frames + stream->held_frames) % stream->bufsize_frames;
+@@ -872,26 +872,26 @@ static void sail_wrap_buffer(struct sail_stream *stream, BYTE *buffer, UINT32 wr
+     }
+ }
+ 
+-static NTSTATUS sail_release_render_buffer(void *args)
++static NTSTATUS obelisk_release_render_buffer(void *args)
+ {
+     struct release_render_buffer_params *params = args;
+-    struct sail_stream *stream = handle_get_stream(params->stream);
++    struct obelisk_stream *stream = handle_get_stream(params->stream);
+     UINT32 written_frames = params->written_frames;
+     UINT flags = params->flags;
+     BYTE *buffer;
+ 
+-    sail_lock(stream);
++    obelisk_lock(stream);
+ 
+     if(!written_frames){
+         stream->getbuf_last = 0;
+-        return sail_unlock_result(stream, &params->result, S_OK);
++        return obelisk_unlock_result(stream, &params->result, S_OK);
+     }
+ 
+     if(!stream->getbuf_last)
+-        return sail_unlock_result(stream, &params->result, AUDCLNT_E_OUT_OF_ORDER);
++        return obelisk_unlock_result(stream, &params->result, AUDCLNT_E_OUT_OF_ORDER);
+ 
+     if(written_frames > (stream->getbuf_last >= 0 ? stream->getbuf_last : -stream->getbuf_last))
+-        return sail_unlock_result(stream, &params->result, AUDCLNT_E_INVALID_SIZE);
++        return obelisk_unlock_result(stream, &params->result, AUDCLNT_E_INVALID_SIZE);
+ 
+     if(stream->getbuf_last >= 0)
+         buffer = stream->local_buffer + stream->fmt->nBlockAlign *
+@@ -903,30 +903,30 @@ static NTSTATUS sail_release_render_buffer(void *args)
+         silence_buffer(stream, buffer, written_frames);
+ 
+     if(stream->getbuf_last < 0)
+-        sail_wrap_buffer(stream, buffer, written_frames);
++        obelisk_wrap_buffer(stream, buffer, written_frames);
+ 
+     stream->held_frames += written_frames;
+     stream->written_frames += written_frames;
+     stream->getbuf_last = 0;
+ 
+-    return sail_unlock_result(stream, &params->result, S_OK);
++    return obelisk_unlock_result(stream, &params->result, S_OK);
+ }
+ 
+-static NTSTATUS sail_get_capture_buffer(void *args)
++static NTSTATUS obelisk_get_capture_buffer(void *args)
+ {
+     struct get_capture_buffer_params *params = args;
+     params->result = AUDCLNT_E_WRONG_ENDPOINT_TYPE;
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS sail_release_capture_buffer(void *args)
++static NTSTATUS obelisk_release_capture_buffer(void *args)
+ {
+     struct release_capture_buffer_params *params = args;
+     params->result = AUDCLNT_E_WRONG_ENDPOINT_TYPE;
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS sail_is_format_supported(void *args)
++static NTSTATUS obelisk_is_format_supported(void *args)
+ {
+     struct is_format_supported_params *params = args;
+ 
+@@ -935,7 +935,7 @@ static NTSTATUS sail_is_format_supported(void *args)
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS sail_get_mix_format(void *args)
++static NTSTATUS obelisk_get_mix_format(void *args)
+ {
+     struct get_mix_format_params *params = args;
+     WAVEFORMATEXTENSIBLE *fmt = params->fmt;
+@@ -961,7 +961,7 @@ static NTSTATUS sail_get_mix_format(void *args)
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS sail_get_device_period(void *args)
++static NTSTATUS obelisk_get_device_period(void *args)
+ {
+     struct get_device_period_params *params = args;
+ 
+@@ -975,77 +975,77 @@ static NTSTATUS sail_get_device_period(void *args)
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS sail_get_buffer_size(void *args)
++static NTSTATUS obelisk_get_buffer_size(void *args)
+ {
+     struct get_buffer_size_params *params = args;
+-    struct sail_stream *stream = handle_get_stream(params->stream);
++    struct obelisk_stream *stream = handle_get_stream(params->stream);
+ 
+-    sail_lock(stream);
++    obelisk_lock(stream);
+ 
+     *params->frames = stream->bufsize_frames;
+ 
+-    return sail_unlock_result(stream, &params->result, S_OK);
++    return obelisk_unlock_result(stream, &params->result, S_OK);
+ }
+ 
+-static NTSTATUS sail_get_latency(void *args)
++static NTSTATUS obelisk_get_latency(void *args)
+ {
+     struct get_latency_params *params = args;
+-    struct sail_stream *stream = handle_get_stream(params->stream);
++    struct obelisk_stream *stream = handle_get_stream(params->stream);
+ 
+-    sail_lock(stream);
++    obelisk_lock(stream);
+ 
+     /* pretend we process audio in Period chunks, so max latency includes
+      * the period time.  Some native machines add .6666ms in shared mode. */
+     *params->latency = stream->period + 6666;
+ 
+-    return sail_unlock_result(stream, &params->result, S_OK);
++    return obelisk_unlock_result(stream, &params->result, S_OK);
+ }
+ 
+-static NTSTATUS sail_get_current_padding(void *args)
++static NTSTATUS obelisk_get_current_padding(void *args)
+ {
+     struct get_current_padding_params *params = args;
+-    struct sail_stream *stream = handle_get_stream(params->stream);
++    struct obelisk_stream *stream = handle_get_stream(params->stream);
+ 
+-    sail_lock(stream);
++    obelisk_lock(stream);
+ 
+     *params->padding = stream->held_frames;
+ 
+-    return sail_unlock_result(stream, &params->result, S_OK);
++    return obelisk_unlock_result(stream, &params->result, S_OK);
+ }
+ 
+-static NTSTATUS sail_get_next_packet_size(void *args)
++static NTSTATUS obelisk_get_next_packet_size(void *args)
+ {
+     struct get_next_packet_size_params *params = args;
+-    struct sail_stream *stream = handle_get_stream(params->stream);
++    struct obelisk_stream *stream = handle_get_stream(params->stream);
+     UINT32 *frames = params->frames;
+ 
+-    sail_lock(stream);
++    obelisk_lock(stream);
+ 
+     *frames = stream->held_frames < stream->period_frames ? 0 : stream->period_frames;
+ 
+-    return sail_unlock_result(stream, &params->result, S_OK);
++    return obelisk_unlock_result(stream, &params->result, S_OK);
+ }
+ 
+-static NTSTATUS sail_get_frequency(void *args)
++static NTSTATUS obelisk_get_frequency(void *args)
+ {
+     struct get_frequency_params *params = args;
+-    struct sail_stream *stream = handle_get_stream(params->stream);
++    struct obelisk_stream *stream = handle_get_stream(params->stream);
+     UINT64 *freq = params->freq;
+ 
+-    sail_lock(stream);
++    obelisk_lock(stream);
+ 
+     if(stream->share == AUDCLNT_SHAREMODE_SHARED)
+         *freq = (UINT64)stream->fmt->nSamplesPerSec * stream->fmt->nBlockAlign;
+     else
+         *freq = stream->fmt->nSamplesPerSec;
+ 
+-    return sail_unlock_result(stream, &params->result, S_OK);
++    return obelisk_unlock_result(stream, &params->result, S_OK);
+ }
+ 
+-static NTSTATUS sail_get_position(void *args)
++static NTSTATUS obelisk_get_position(void *args)
+ {
+     struct get_position_params *params = args;
+-    struct sail_stream *stream = handle_get_stream(params->stream);
++    struct obelisk_stream *stream = handle_get_stream(params->stream);
+     UINT64 *pos = params->pos, *qpctime = params->qpctime;
+ 
+     if (params->device) {
+@@ -1054,7 +1054,7 @@ static NTSTATUS sail_get_position(void *args)
+         return STATUS_SUCCESS;
+     }
+ 
+-    sail_lock(stream);
++    obelisk_lock(stream);
+ 
+     /* held_frames still counts what wsd has not read from the ring: the difference is what was played */
+     *pos = stream->written_frames - stream->held_frames;
+@@ -1073,13 +1073,13 @@ static NTSTATUS sail_get_position(void *args)
+         *qpctime = (stamp.QuadPart * (INT64)10000000) / freq.QuadPart;
+     }
+ 
+-    return sail_unlock_result(stream, &params->result, S_OK);
++    return obelisk_unlock_result(stream, &params->result, S_OK);
+ }
+ 
+-static NTSTATUS sail_set_volumes(void *args)
++static NTSTATUS obelisk_set_volumes(void *args)
+ {
+     struct set_volumes_params *params = args;
+-    struct sail_stream *stream = handle_get_stream(params->stream);
++    struct obelisk_stream *stream = handle_get_stream(params->stream);
+     UINT16 i;
+ 
+     if (params->master_volume) {
+@@ -1091,44 +1091,44 @@ static NTSTATUS sail_set_volumes(void *args)
+         }
+     }
+ 
+-    sail_lock(stream);
++    obelisk_lock(stream);
+     stream->mute = !params->master_volume;
+-    sail_unlock(stream);
++    obelisk_unlock(stream);
+ 
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS sail_set_event_handle(void *args)
++static NTSTATUS obelisk_set_event_handle(void *args)
+ {
+     struct set_event_handle_params *params = args;
+-    struct sail_stream *stream = handle_get_stream(params->stream);
++    struct obelisk_stream *stream = handle_get_stream(params->stream);
+ 
+-    sail_lock(stream);
++    obelisk_lock(stream);
+ 
+     if(!(stream->flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK))
+-        return sail_unlock_result(stream, &params->result, AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED);
++        return obelisk_unlock_result(stream, &params->result, AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED);
+ 
+     if (stream->event){
+         FIXME("called twice\n");
+-        return sail_unlock_result(stream, &params->result, HRESULT_FROM_WIN32(ERROR_INVALID_NAME));
++        return obelisk_unlock_result(stream, &params->result, HRESULT_FROM_WIN32(ERROR_INVALID_NAME));
+     }
+ 
+     stream->event = params->event;
+ 
+-    return sail_unlock_result(stream, &params->result, S_OK);
++    return obelisk_unlock_result(stream, &params->result, S_OK);
+ }
+ 
+-static NTSTATUS sail_is_started(void *args)
++static NTSTATUS obelisk_is_started(void *args)
+ {
+     struct is_started_params *params = args;
+-    struct sail_stream *stream = handle_get_stream(params->stream);
++    struct obelisk_stream *stream = handle_get_stream(params->stream);
+ 
+-    sail_lock(stream);
++    obelisk_lock(stream);
+ 
+-    return sail_unlock_result(stream, &params->result, stream->playing ? S_OK : S_FALSE);
++    return obelisk_unlock_result(stream, &params->result, stream->playing ? S_OK : S_FALSE);
+ }
+ 
+-static NTSTATUS sail_get_prop_value(void *args)
++static NTSTATUS obelisk_get_prop_value(void *args)
+ {
+     struct get_prop_value_params *params = args;
+ 
+@@ -1138,14 +1138,14 @@ static NTSTATUS sail_get_prop_value(void *args)
+ }
+ 
+ /* No MIDI and no aux (mixer) devices: mmdevapi uses the selected audio driver for MIDI too. */
+-static NTSTATUS sail_midi_init(void *args)
++static NTSTATUS obelisk_midi_init(void *args)
+ {
+     struct midi_init_params *params = args;
+     *params->err = MMSYSERR_ERROR; /* DRV_LOAD fails: no MIDI notification thread */
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS sail_midi_out_message(void *args)
++static NTSTATUS obelisk_midi_out_message(void *args)
+ {
+     struct midi_out_message_params *params = args;
+     if (params->notify) params->notify->send_notify = FALSE;
+@@ -1153,7 +1153,7 @@ static NTSTATUS sail_midi_out_message(void *args)
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS sail_midi_in_message(void *args)
++static NTSTATUS obelisk_midi_in_message(void *args)
+ {
+     struct midi_in_message_params *params = args;
+     if (params->notify) params->notify->send_notify = FALSE;
+@@ -1161,14 +1161,14 @@ static NTSTATUS sail_midi_in_message(void *args)
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS sail_midi_notify_wait(void *args)
++static NTSTATUS obelisk_midi_notify_wait(void *args)
+ {
+     struct midi_notify_wait_params *params = args;
+     *params->quit = TRUE;
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS sail_aux_message(void *args)
++static NTSTATUS obelisk_aux_message(void *args)
+ {
+     struct aux_message_params *params = args;
+     *params->err = params->msg == AUXDM_GETNUMDEVS ? 0 : MMSYSERR_BADDEVICEID;
+@@ -1177,43 +1177,43 @@ static NTSTATUS sail_aux_message(void *args)
+ 
+ const unixlib_entry_t __wine_unix_call_funcs[] =
+ {
+-    sail_process_attach,
+-    sail_not_implemented,
+-    sail_main_loop,
+-    sail_get_endpoint_ids,
+-    sail_create_stream,
+-    sail_release_stream,
+-    sail_start,
+-    sail_stop,
+-    sail_reset,
+-    sail_timer_loop,
+-    sail_get_render_buffer,
+-    sail_release_render_buffer,
+-    sail_get_capture_buffer,
+-    sail_release_capture_buffer,
+-    sail_is_format_supported,
+-    sail_not_implemented,
+-    sail_get_mix_format,
+-    sail_get_device_period,
+-    sail_get_buffer_size,
+-    sail_get_latency,
+-    sail_get_current_padding,
+-    sail_get_next_packet_size,
+-    sail_get_frequency,
+-    sail_get_position,
+-    sail_set_volumes,
+-    sail_set_event_handle,
+-    sail_not_implemented,
+-    sail_test_connect,
+-    sail_is_started,
+-    sail_get_prop_value,
+-    sail_not_implemented,
+-    sail_midi_init,
+-    sail_not_implemented,
+-    sail_midi_out_message,
+-    sail_midi_in_message,
+-    sail_midi_notify_wait,
+-    sail_aux_message,
++    obelisk_process_attach,
++    obelisk_not_implemented,
++    obelisk_main_loop,
++    obelisk_get_endpoint_ids,
++    obelisk_create_stream,
++    obelisk_release_stream,
++    obelisk_start,
++    obelisk_stop,
++    obelisk_reset,
++    obelisk_timer_loop,
++    obelisk_get_render_buffer,
++    obelisk_release_render_buffer,
++    obelisk_get_capture_buffer,
++    obelisk_release_capture_buffer,
++    obelisk_is_format_supported,
++    obelisk_not_implemented,
++    obelisk_get_mix_format,
++    obelisk_get_device_period,
++    obelisk_get_buffer_size,
++    obelisk_get_latency,
++    obelisk_get_current_padding,
++    obelisk_get_next_packet_size,
++    obelisk_get_frequency,
++    obelisk_get_position,
++    obelisk_set_volumes,
++    obelisk_set_event_handle,
++    obelisk_not_implemented,
++    obelisk_test_connect,
++    obelisk_is_started,
++    obelisk_get_prop_value,
++    obelisk_not_implemented,
++    obelisk_midi_init,
++    obelisk_not_implemented,
++    obelisk_midi_out_message,
++    obelisk_midi_in_message,
++    obelisk_midi_notify_wait,
++    obelisk_aux_message,
+ };
+ 
+ C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == funcs_count);
+diff --git a/dlls/winesailaudio.drv/wsd_protocol.h b/dlls/wineobeliskaudio.drv/wsd_protocol.h
+similarity index 99%
+rename from dlls/winesailaudio.drv/wsd_protocol.h
+rename to dlls/wineobeliskaudio.drv/wsd_protocol.h
+index 349afdde9e0..5076f5e8748 100644
+--- a/dlls/winesailaudio.drv/wsd_protocol.h
++++ b/dlls/wineobeliskaudio.drv/wsd_protocol.h
+@@ -1,5 +1,5 @@
+ /*
+- * wsd_protocol.h - wire format of the SailOver window server (wsd). See PROTOCOL.md.
++ * wsd_protocol.h - wire format of the Obelisk window server (wsd). See PROTOCOL.md.
+  *
+  * Every message: struct wsd_hdr followed by `len` payload bytes (len <= WSD_MAX_PAYLOAD).
+  * All fields little-endian, fixed width, naturally aligned; the same layout holds for a
+diff --git a/dlls/winesailaudio.drv/Makefile.in b/dlls/winesailaudio.drv/Makefile.in
+deleted file mode 100644
+index dd47c5920b0..00000000000
+--- a/dlls/winesailaudio.drv/Makefile.in
++++ /dev/null
+@@ -1,7 +0,0 @@
+-MODULE    = winesailaudio.drv
+-UNIXLIB   = winesailaudio.so
+-IMPORTS   = uuid ole32 user32 advapi32
+-UNIX_LIBS = $(PTHREAD_LIBS)
+-
+-SOURCES = \
+-	sailaudio.c
+diff --git a/programs/explorer/desktop.c b/programs/explorer/desktop.c
+index 385de19db8c..ad879e30635 100644
+--- a/programs/explorer/desktop.c
++++ b/programs/explorer/desktop.c
+@@ -40,8 +40,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(explorer);
+ #define DESKTOP_CLASS_ATOM ((LPCWSTR)MAKEINTATOM(32769))
+ #define DESKTOP_ALL_ACCESS 0x01ff
+ 
+-/* SailOver: the wsd display driver first */
+-static const WCHAR default_driver[] = L"sailover,mac,x11,wayland";
++/* Obelisk: the wsd display driver first */
++static const WCHAR default_driver[] = L"obelisk,mac,x11,wayland";
+ 
+ static BOOL using_root = TRUE;
+ 
+diff --git a/server/mapping.c b/server/mapping.c
+index d7f5afb1525..d79a95cf5b5 100644
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -259,7 +259,7 @@ void init_memory(void)
+ 
+     host_page_mask = sysconf( _SC_PAGESIZE ) - 1;
+     {
+-        /* SailOver: same override as ntdll's virtual.c, for hosts whose hardware page is larger than the guest's */
++        /* Obelisk: same override as ntdll's virtual.c, for hosts whose hardware page is larger than the guest's */
+         const char *env = getenv( "WINE_HOST_PAGE_SIZE" );
+         size_t size = env ? strtoul( env, NULL, 0 ) : 0;
+         if (size > host_page_mask + 1 && size <= 0x10000 && !(size & (size - 1))) host_page_mask = size - 1;
+@@ -640,7 +640,7 @@ static int build_shared_mapping( struct mapping *mapping, size_t align_mask, int
+         {
+             get_section_sizes( &sec[i], align_mask, &map_size, &read_pos, &file_size );
+             if (file_size > max_size) max_size = file_size;
+-            /* SailOver: each shared section sits in the temp file at its own RVA (sparse file), so that file offset
++            /* Obelisk: each shared section sits in the temp file at its own RVA (sparse file), so that file offset
+              * and address are congruent modulo any host page size (16 KiB hosts cannot mmap them otherwise) */
+             total_size = max( total_size, (mem_size_t)sec[i].VirtualAddress + map_size );
+         }
+@@ -664,7 +664,7 @@ static int build_shared_mapping( struct mapping *mapping, size_t align_mask, int
+         if (!(sec[i].Characteristics & IMAGE_SCN_MEM_SHARED)) continue;
+         if (!(sec[i].Characteristics & IMAGE_SCN_MEM_WRITE)) continue;
+         get_section_sizes( &sec[i], align_mask, &map_size, &read_pos, &file_size );
+-        write_pos = sec[i].VirtualAddress;  /* SailOver: see above */
++        write_pos = sec[i].VirtualAddress;  /* Obelisk: see above */
+         shared_pos += map_size;
+         if (!sec[i].PointerToRawData || !file_size) continue;
+         toread = file_size;
+@@ -1418,7 +1418,7 @@ struct mapping *create_session_mapping( struct object *root, struct unicode_str
+                                         unsigned int attr, const struct security_descriptor *sd )
+ {
+     size_t size = max( sizeof(*shared_session) + sizeof(object_shm_t) * 512, 0x10000 );
+-    /* SailOver: the session mapping is mapped MAP_SHARED by every client; keep its size and every growth step a
++    /* Obelisk: the session mapping is mapped MAP_SHARED by every client; keep its size and every growth step a
+      * multiple of the 64 KiB allocation granularity so that no view of it ends inside a larger (16 KiB) host page
+      * shared with a private allocation. */
+     struct mapping_init_data data = { .size = round_size( size, 0xffff ), .flags = SEC_COMMIT,
+@@ -1461,7 +1461,7 @@ static struct session_block *grow_session_mapping( mem_size_t needed )
+     void *tmp;
+ 
+     new_size = max( old_size * 3 / 2, old_size + max( needed, 0x10000 ) );
+-    new_size = round_size( new_size, 0xffff );  /* SailOver: see create_session_mapping */
++    new_size = round_size( new_size, 0xffff );  /* Obelisk: see create_session_mapping */
+     assert( new_size > old_size );
+ 
+     unix_fd = get_unix_fd( session_mapping->fd );

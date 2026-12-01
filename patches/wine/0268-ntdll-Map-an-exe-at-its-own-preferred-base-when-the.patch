@@ -1,0 +1,41 @@
+From 0b804ba2ed525375635901f424d7fa7ec8a3b8e6 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Sun, 29 Nov 2026 13:39:43 -0700
+Subject: [PATCH 268/268] ntdll: Map an exe at its own preferred base when the server's
+ address is out of reach.
+
+As on Windows without ASLR. Rocket League, mapped at 0x10000 instead of
+0x140000000 on the Linux engine, read a null pointer early.
+
+(cherry picked from commit 451eb6599a5449cf3bed30a1d3f611c15c34c5fd)
+---
+ dlls/ntdll/unix/virtual.c | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 5e92a5dc7af..9753c2279bd 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -3449,8 +3449,20 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
+     }
+     /* The image is relocated for the address the server chose only when it is mapped there: elsewhere it is mapped
+      * as is, and the loader relocates it for where it is. The address can be out of reach: an emulated address
+-     * space (the Linux engine's) ends below the top of a 47-bit one, where the server places exes. */
+-    image_info->map_addr = 0;
++     * space (the Linux engine's) ends below the top of a 47-bit one, where the server places exes. Its own
++     * preferred base comes next, as on Windows without ASLR: Rocket League, at 0x10000 instead of 0x140000000,
++     * read a null pointer early in its start-up. */
++    if (image_info->map_addr)
++    {
++        image_info->map_addr = 0;
++        base = image_info->base;
++        if (base && (ULONG_PTR)base == base)
++        {
++            status = map_view( view_ret, wine_server_get_ptr( base ), size,
++                               alloc_type, vprot, limit_low, limit_high, 0 );
++            if (!status) return status;
++        }
++    }
+ 
+     /* then some appropriate address range */
+ 

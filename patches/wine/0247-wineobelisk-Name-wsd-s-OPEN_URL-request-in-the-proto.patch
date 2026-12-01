@@ -1,0 +1,24 @@
+From 792a2c52c0d097a4562bc3355fa471247c05cb53 Mon Sep 17 00:00:00 2001
+From: Zagrios <40181755+Zagrios@users.noreply.github.com>
+Date: Wed, 21 Oct 2026 19:22:38 +0200
+Subject: [PATCH 247/247] wineobelisk: Name wsd's OPEN_URL request in the protocol
+ header, as voile-lkd's copy does.
+
+(cherry picked from commit 820f6aa1440132f2c44b92d35a8e4c8d3b899060)
+(cherry picked from commit 6e5c7a9f1798172501728e3466cbae6c20ebaad7)
+---
+ dlls/wineobelisk.drv/wsd_protocol.h | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/dlls/wineobelisk.drv/wsd_protocol.h b/dlls/wineobelisk.drv/wsd_protocol.h
+index 7e219d78ddf..8f55e79fcea 100644
+--- a/dlls/wineobelisk.drv/wsd_protocol.h
++++ b/dlls/wineobelisk.drv/wsd_protocol.h
+@@ -50,6 +50,7 @@ enum {
+   WSD_WINDOW_SET_STYLE = 25, /* wsd_window_flag (value: WSD_STYLE_*): the content keeps its place on screen */
+   WSD_WINDOW_MINIMIZE = 26, /* wsd_window_flag (value: 1 into the Dock, 0 back) */
+   WSD_APP_ICON = 27,       /* wsd_app_icon + 1 fd: the Dock and Cmd-Tab icon */
++  WSD_OPEN_URL = 28,       /* UTF-8 http or https address: opened in the Mac's default browser */
+ };
+ 
+ /* server -> client */

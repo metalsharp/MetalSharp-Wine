@@ -1,0 +1,334 @@
+From bf2f9ab1822203599628e7ec3abfac5998ce048d Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Sun, 29 Nov 2026 16:35:39 -0700
+Subject: [PATCH 222/222] Remove Proton's Easy Anti-Cheat support; keep BattlEye's.
+
+Easy Anti-Cheat games now run on MetalSharp's Linux engine, where EAC's
+Linux module loads as on Linux, instead of through Proton's runtime
+bridge in this Wine. Removed from cc96e49a611 and the Steam bridge:
+
+- kernelbase: the "EasyAntiCheat Launcher" marking
+  (PROTON_EAC_LAUNCHER_PROCESS); BattlEye's launcher still keeps its
+  original name in PROTON_ORIG_LAUNCHER_NAME.
+- ntdll: PROTON_EAC_RUNTIME's directories in the builtin DLL path, and
+  the load order of the EAC bridge and the EAC launcher.
+- ws2_32: the alternative EAC download host workaround for one game.
+- lsteamclient and steam.exe: setting PROTON_EAC_RUNTIME from Steam's
+  EAC runtime (app 1826330).
+
+Kept: BattlEye's belauncher.exe and PROTON_BATTLEYE_RUNTIME, and the
+Proton exports of 643fc9858a8. __wine_set_unix_env is looked up by EOS's
+EAC bootstrapper, which runs with it on the Linux engine today.
+---
+ dlls/kernelbase/process.c     | 21 +++---------
+ dlls/lsteamclient/unixlib.cpp | 15 ---------
+ dlls/ntdll/unix/loader.c      | 13 ++------
+ dlls/ntdll/unix/loadorder.c   | 63 -----------------------------------
+ dlls/ws2_32/protocol.c        | 33 ------------------
+ programs/steam.exe/steam.cpp  | 18 ----------
+ 6 files changed, 8 insertions(+), 155 deletions(-)
+
+diff --git a/dlls/kernelbase/process.c b/dlls/kernelbase/process.c
+index f3d125afa1c..b447b23bdeb 100644
+--- a/dlls/kernelbase/process.c
++++ b/dlls/kernelbase/process.c
+@@ -818,11 +818,8 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreateProcessInternalW( HANDLE token, const WCHAR
+         goto done;
+     }
+ 
+-    /* Set PROTON_EAC_LAUNCHER_PROCESS when launching the EAC launcher to let ntdll know to load the native EAC client library.
+-      - We don't do this check in ntdll itself because it's harder to get the product name there
+-      - we don't overwrite WINEDLLOVERRIDES because it's fetched from the unix environment */
+-    if (orig_app_name || (product_name && !strcmp( product_name, "EasyAntiCheat Launcher" )) ||
+-        GetEnvironmentVariableW( L"PROTON_EAC_LAUNCHER_PROCESS", NULL, 0 ))
++    /* Proton: BattlEye's launcher, replaced by belauncher.exe, keeps its original name in PROTON_ORIG_LAUNCHER_NAME */
++    if (orig_app_name)
+     {
+         UNICODE_STRING var, value;
+         WCHAR *new_env = RtlAllocateHeap( GetProcessHeap(), 0, params->EnvironmentSize );
+@@ -835,17 +832,9 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreateProcessInternalW( HANDLE token, const WCHAR
+         memcpy( new_env, params->Environment, params->EnvironmentSize );
+         RtlDestroyProcessParameters( params );
+ 
+-        RtlInitUnicodeString( &var, L"PROTON_EAC_LAUNCHER_PROCESS" );
+-        RtlInitUnicodeString( &value, L"1" );
+-        RtlSetEnvironmentVariable( &new_env, &var,
+-                                   product_name && !strcmp( product_name, "EasyAntiCheat Launcher" ) ? &value : NULL );
+-
+-        if (orig_app_name)
+-        {
+-            RtlInitUnicodeString( &var, L"PROTON_ORIG_LAUNCHER_NAME" );
+-            RtlInitUnicodeString( &value, orig_app_name );
+-            RtlSetEnvironmentVariable( &new_env, &var, &value );
+-        }
++        RtlInitUnicodeString( &var, L"PROTON_ORIG_LAUNCHER_NAME" );
++        RtlInitUnicodeString( &value, orig_app_name );
++        RtlSetEnvironmentVariable( &new_env, &var, &value );
+ 
+         params = create_process_params( app_name, tidy_cmdline, cur_dir, new_env,
+                                         flags | CREATE_UNICODE_ENVIRONMENT, startup_info );
+diff --git a/dlls/lsteamclient/unixlib.cpp b/dlls/lsteamclient/unixlib.cpp
+index 944ee886979..71de20270bd 100644
+--- a/dlls/lsteamclient/unixlib.cpp
++++ b/dlls/lsteamclient/unixlib.cpp
+@@ -620,20 +620,6 @@ static void setup_battleye_bridge( u_ISteamClient_SteamClient017 *client, int pi
+     setenv( "PROTON_BATTLEYE_RUNTIME", path, 1 );
+ }
+ 
+-static void setup_eac_bridge( u_ISteamClient_SteamClient017 *client, int pipe, int user )
+-{
+-    u_ISteamApps_STEAMAPPS_INTERFACE_VERSION008 *apps;
+-    const unsigned int eac_runtime_appid = 1826330;
+-    char path[2048];
+-    int error;
+-
+-    apps = (u_ISteamApps_STEAMAPPS_INTERFACE_VERSION008 *)client->GetISteamApps( user, pipe, "STEAMAPPS_INTERFACE_VERSION008" );
+-    if (!apps->BIsAppInstalled( eac_runtime_appid )) return;
+-    if (!apps->GetAppInstallDir( eac_runtime_appid, path, sizeof(path) )) return;
+-    TRACE( "Found easyanticheat runtime at %s\n", path );
+-    setenv( "PROTON_EAC_RUNTIME", path, 1 );
+-}
+-
+ static void setup_proton_voice_files( u_ISteamClient_SteamClient017 *client, int pipe, int user )
+ {
+     u_ISteamApps_STEAMAPPS_INTERFACE_VERSION008 *apps;
+@@ -721,7 +707,6 @@ static NTSTATUS steamclient_init_registry( Params *params, bool wow64 )
+ 
+     setup_steam_registry( client, pipe, user );
+     setup_battleye_bridge( client, pipe, user );
+-    setup_eac_bridge( client, pipe, user );
+     setup_proton_voice_files( client, pipe, user );
+     setup_proton_soundfonts( client, pipe, user );
+ 
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index 863c3d4b1f7..66294278cce 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -296,8 +296,8 @@ static WORD get_alt_machine( WORD machine )
+ static void set_dll_path(void)
+ {
+     char *p, *path = getenv( "WINEDLLPATH" );
+-    /* Proton: the BattlEye and EasyAntiCheat runtimes, whose bridge DLLs are loaded as builtins */
+-    char *be_runtime = getenv( "PROTON_BATTLEYE_RUNTIME" ), *eac_runtime = getenv( "PROTON_EAC_RUNTIME" );
++    /* Proton: the BattlEye runtime, whose bridge DLLs are loaded as builtins */
++    char *be_runtime = getenv( "PROTON_BATTLEYE_RUNTIME" );
+     int i, count = 0;
+ 
+ #ifdef __APPLE__
+@@ -369,7 +369,6 @@ static void set_dll_path(void)
+     if (path) for (p = path, count = 1; *p; p++) if (*p == ':') count++;
+ 
+     if (be_runtime) count += 2;
+-    if (eac_runtime) count += 2;
+ 
+     dll_paths = malloc( (count + 2) * sizeof(*dll_paths) );
+     count = 0;
+@@ -389,12 +388,6 @@ static void set_dll_path(void)
+         if (asprintf( &p, "%s/v1/lib64/wine/", be_runtime ) != -1) dll_paths[count++] = p;
+     }
+ 
+-    if (eac_runtime)
+-    {
+-        if (asprintf( &p, "%s/v2/lib32/", eac_runtime ) != -1) dll_paths[count++] = p;
+-        if (asprintf( &p, "%s/v2/lib64/", eac_runtime ) != -1) dll_paths[count++] = p;
+-    }
+-
+     for (i = 0; i < count; i++) dll_path_maxlen = max( dll_path_maxlen, strlen(dll_paths[i]) );
+     dll_paths[count] = NULL;
+ }
+@@ -1250,7 +1243,7 @@ static NTSTATUS unwind_builtin_dll( void *args )
+ #endif /* SO_DLLS_SUPPORTED */
+ 
+ 
+-/* Proton: __wine_set_unix_env, for the EasyAntiCheat bootstrapper and launcher (kernelbase) */
++/* Proton: __wine_set_unix_env, which EOS's Easy Anti-Cheat bootstrapper looks up */
+ static NTSTATUS wine_set_unix_env( void *args )
+ {
+     struct wine_set_unix_env_params *params = args;
+diff --git a/dlls/ntdll/unix/loadorder.c b/dlls/ntdll/unix/loadorder.c
+index bc18ccae7e6..54d485a5b58 100644
+--- a/dlls/ntdll/unix/loadorder.c
++++ b/dlls/ntdll/unix/loadorder.c
+@@ -75,7 +75,6 @@ static HANDLE std_key;
+ static HANDLE app_key;
+ static BOOL init_done;
+ static BOOL main_exe_loaded;
+-static BOOL eac_launcher_process;  /* Proton: the EasyAntiCheat launcher, which loads the real client library */
+ 
+ /***************************************************************************
+  *	get_version_entry
+@@ -481,24 +480,11 @@ static enum loadorder version_heuristics( const UNICODE_STRING *nt_name,
+  */
+ void set_load_order_app_name( const WCHAR *app_name )
+ {
+-    static const WCHAR eac_launcherW[] = {'P','R','O','T','O','N','_','E','A','C','_','L','A','U','N','C','H','E','R','_','P','R','O','C','E','S','S','=',0};
+     const WCHAR *p;
+ 
+     if ((p = wcsrchr( app_name, '\\' ))) app_name = p + 1;
+     app_key = open_app_key( app_name );
+     main_exe_loaded = TRUE;
+-
+-    /* kernelbase sets it for the program whose product name is "EasyAntiCheat Launcher" */
+-    p = NtCurrentTeb()->Peb->ProcessParameters->Environment;
+-    while (*p)
+-    {
+-        if (!wcsncmp( p, eac_launcherW, ARRAY_SIZE(eac_launcherW) - 1 ))
+-        {
+-            eac_launcher_process = TRUE;
+-            break;
+-        }
+-        p += wcslen(p) + 1;
+-    }
+ }
+ 
+ 
+@@ -531,55 +517,6 @@ enum loadorder get_load_order( const UNICODE_STRING *nt_name, BOOL is_system_dir
+     remove_dll_ext( module + 1 );
+     basename = get_basename( module + 1 );
+ 
+-    /* Proton: the EasyAntiCheat bridge, a builtin of the same name as the game's Windows client library, is loaded
+-     * only when the game also ships the native client library the bridge forwards to (<name>.so next to the
+-     * Windows one). The EAC launcher always gets the Windows library. */
+-    {
+-        static const WCHAR easyanticheat_x86W[] = {'e','a','s','y','a','n','t','i','c','h','e','a','t','_','x','8','6',0};
+-        static const WCHAR easyanticheat_x64W[] = {'e','a','s','y','a','n','t','i','c','h','e','a','t','_','x','6','4',0};
+-        static const WCHAR easyanticheatW[] = {'e','a','s','y','a','n','t','i','c','h','e','a','t',0};
+-        static const WCHAR soW[] = {'.','s','o',0};
+-
+-        if (!wcsicmp( basename, easyanticheat_x86W ) || !wcsicmp( basename, easyanticheat_x64W ) ||
+-            !wcsicmp( basename, easyanticheatW ))
+-        {
+-            UNICODE_STRING eac_unix_name, out_nt_name;
+-            OBJECT_ATTRIBUTES attr;
+-            char *unix_path = NULL;
+-            WCHAR *eac_basename;
+-            NTSTATUS status;
+-
+-            if (eac_launcher_process)
+-            {
+-                ret = LO_NATIVE;
+-                TRACE( "got hardcoded %s for %s, as this is the EAC launcher process\n",
+-                       debugstr_loadorder(ret), debugstr_w(path) );
+-                goto done;
+-            }
+-
+-            if ((eac_unix_name.Buffer = malloc( (wcslen( module + 1 ) + 10) * sizeof(WCHAR) )))
+-            {
+-                memcpy( eac_unix_name.Buffer, prefixW, sizeof(prefixW) );
+-                eac_unix_name.Buffer[4] = 0;
+-                wcscat( eac_unix_name.Buffer, module + 1 );
+-                eac_basename = get_basename( eac_unix_name.Buffer );
+-                if (!wcsicmp( eac_basename, easyanticheatW )) wcscpy( eac_basename, easyanticheat_x64W );
+-                wcscat( eac_basename, soW );
+-                eac_unix_name.Length = eac_unix_name.MaximumLength = wcslen( eac_unix_name.Buffer ) * sizeof(WCHAR);
+-                InitializeObjectAttributes( &attr, &eac_unix_name, 0, NULL, NULL );
+-
+-                status = get_nt_and_unix_names( &attr, &out_nt_name, &unix_path, FILE_OPEN, FALSE );
+-                free( out_nt_name.Buffer );
+-                free( unix_path );
+-                ret = status ? LO_NATIVE : LO_BUILTIN;
+-                TRACE( "got hardcoded %s for %s, as the eac unix library is %s\n", debugstr_loadorder(ret),
+-                       debugstr_w(path), status ? "not present" : "present" );
+-                free( eac_unix_name.Buffer );
+-                goto done;
+-            }
+-        }
+-    }
+-
+     /* first explicit module name */
+     if ((ret = get_load_order_value( std_key, app_key, is_system_dir ? basename : module+1 )) != LO_INVALID)
+         goto done;
+diff --git a/dlls/ws2_32/protocol.c b/dlls/ws2_32/protocol.c
+index c89f6855b09..78dc0c78fca 100644
+--- a/dlls/ws2_32/protocol.c
++++ b/dlls/ws2_32/protocol.c
+@@ -184,27 +184,6 @@ static int dns_only_query( const char *node, const struct addrinfo *hints, struc
+     return 0;
+ }
+ 
+-/* Proton: for one game, EasyAntiCheat's alternative download host is not resolved, so it uses its main one
+- * (WINE_DISABLE_EAC_ALT_DOWNLOAD overrides) */
+-static BOOL eac_download_hack(void)
+-{
+-    static int eac_download_hack_enabled = -1;
+-    char str[64];
+-
+-    if (eac_download_hack_enabled == -1)
+-    {
+-        if (GetEnvironmentVariableA("WINE_DISABLE_EAC_ALT_DOWNLOAD", str, sizeof(str)))
+-            eac_download_hack_enabled = !!atoi(str);
+-        else
+-            eac_download_hack_enabled = GetEnvironmentVariableA("SteamGameId", str, sizeof(str))
+-                                        && !strcmp(str, "626690");
+-
+-        if (eac_download_hack_enabled)
+-            ERR("HACK: failing download-alt.easyanticheat.net resolution.\n");
+-    }
+-    return eac_download_hack_enabled;
+-}
+-
+ /***********************************************************************
+  *      getaddrinfo   (ws2_32.@)
+  */
+@@ -226,12 +205,6 @@ int WINAPI getaddrinfo( const char *node, const char *service,
+ 
+     if (node)
+     {
+-        if (eac_download_hack() && !strcmp(node, "download-alt.easyanticheat.net"))
+-        {
+-            SetLastError(WSAHOST_NOT_FOUND);
+-            return WSAHOST_NOT_FOUND;
+-        }
+-
+         if (!node[0])
+         {
+             if (!(fqdn = get_fqdn())) return WSA_NOT_ENOUGH_MEMORY;
+@@ -1007,12 +980,6 @@ struct hostent * WINAPI gethostbyname( const char *name )
+         return NULL;
+     }
+ 
+-    if (eac_download_hack() && name && !strcmp(name, "download-alt.easyanticheat.net"))
+-    {
+-        SetLastError( WSAHOST_NOT_FOUND );
+-        return NULL;
+-    }
+-
+     if ((ret = WS_CALL( gethostname, &params )))
+     {
+         SetLastError( ret );
+diff --git a/programs/steam.exe/steam.cpp b/programs/steam.exe/steam.cpp
+index a88d6e47827..611d1148b43 100644
+--- a/programs/steam.exe/steam.cpp
++++ b/programs/steam.exe/steam.cpp
+@@ -348,23 +348,6 @@ static void setup_battleye_bridge(void)
+     setenv("PROTON_BATTLEYE_RUNTIME", path, 1);
+ }
+ 
+-static void setup_eac_bridge(void)
+-{
+-    const unsigned int eac_runtime_appid = 1826330;
+-    char path[2048];
+-    char *path_end;
+-
+-    if (!steam_client_apps->BIsAppInstalled(eac_runtime_appid))
+-        return;
+-
+-    if (!steam_client_apps->GetAppInstallDir(eac_runtime_appid, path, sizeof(path)))
+-        return;
+-
+-    WINE_TRACE("Found easyanticheat runtime at %s\n", path);
+-
+-    setenv("PROTON_EAC_RUNTIME", path, 1);
+-}
+-
+ static std::string get_linux_vr_path(void)
+ {
+     const char *e;
+@@ -1793,7 +1776,6 @@ int main(int argc, char *argv[])
+             set_client_dll_paths();
+             setup_steam_registry();
+             setup_battleye_bridge();
+-            setup_eac_bridge();
+         }
+         else
+         {

@@ -1,0 +1,1406 @@
+From 3786a05e96eb7ca77be6f0081e541a93784d1eb9 Mon Sep 17 00:00:00 2001
+From: Zagrios <40181755+Zagrios@users.noreply.github.com>
+Date: Sat, 3 Oct 2026 11:24:16 +0200
+Subject: [PATCH 231/231] nptunix: Add the unix side of the Neptune Direct3D driver.
+
+Neptune's d3d11, dxgi and d3d12 (PE DLLs built from Zagrios/neptune)
+call this unix library to reach the render server and the display. Each
+swapchain image is a host blob (shared memory created by the macOS render
+server); nptunix attaches it once to the game's wsd window and presents
+it into an overlay plane, waiting for the frame's fence and pacing on
+wsd's presented events (NPT_WSD_PACING). Built on Linux only.
+
+(cherry picked from commit ba81d2cc5e78e69eb695f5ff35046d060c7b4899)
+(cherry picked from commit 77f65d042dec9ba21f131c9d1ac15699e7ceeee6)
+---
+ configure                            |   3 +
+ configure.ac                         |   2 +
+ dlls/nptunix/Makefile.in             |  12 +
+ dlls/nptunix/npt_display.h           |  46 ++++
+ dlls/nptunix/npt_display_wsd.c       |  43 ++++
+ dlls/nptunix/npt_unix.c              | 248 +++++++++++++++++++
+ dlls/nptunix/npt_unix_internal.h     |  37 +++
+ dlls/nptunix/npt_unix_virtgpu_none.c |  29 +++
+ dlls/nptunix/npt_unix_wsi_wsd.c      | 350 +++++++++++++++++++++++++++
+ dlls/nptunix/npt_unixlib.h           | 253 +++++++++++++++++++
+ dlls/nptunix/nptunix.spec            |   0
+ dlls/nptunix/nptunix_pe.c            |  20 ++
+ dlls/nptunix/wsd_protocol.h          | 216 +++++++++++++++++
+ 13 files changed, 1259 insertions(+)
+ create mode 100644 dlls/nptunix/Makefile.in
+ create mode 100644 dlls/nptunix/npt_display.h
+ create mode 100644 dlls/nptunix/npt_display_wsd.c
+ create mode 100644 dlls/nptunix/npt_unix.c
+ create mode 100644 dlls/nptunix/npt_unix_internal.h
+ create mode 100644 dlls/nptunix/npt_unix_virtgpu_none.c
+ create mode 100644 dlls/nptunix/npt_unix_wsi_wsd.c
+ create mode 100644 dlls/nptunix/npt_unixlib.h
+ create mode 100644 dlls/nptunix/nptunix.spec
+ create mode 100644 dlls/nptunix/nptunix_pe.c
+ create mode 100644 dlls/nptunix/wsd_protocol.h
+
+diff --git a/configure b/configure
+index c5f98764664..2f1da33792b 100755
+--- a/configure
++++ b/configure
+@@ -1396,6 +1396,7 @@ enable_npptools
+ enable_nsi
+ enable_nsiproxy_sys
+ enable_ntdll
++enable_nptunix
+ enable_ntdsapi
+ enable_ntoskrnl_exe
+ enable_ntprint
+@@ -13031,6 +13032,7 @@ enable_winemac_drv=${enable_winemac_drv:-no}
+ case $host_os in
+   linux*) ;;
+   *)
++    enable_nptunix=${enable_nptunix:-no}
+     enable_winesailover_drv=${enable_winesailover_drv:-no}
+     ;;
+ esac
+@@ -22577,6 +22579,7 @@ wine_fn_config_makefile dlls/nsi enable_nsi
+ wine_fn_config_makefile dlls/nsi/tests enable_tests
+ wine_fn_config_makefile dlls/nsiproxy.sys enable_nsiproxy_sys
+ wine_fn_config_makefile dlls/ntdll enable_ntdll
++wine_fn_config_makefile dlls/nptunix enable_nptunix
+ wine_fn_config_makefile dlls/ntdll/tests enable_tests
+ wine_fn_config_makefile dlls/ntdsapi enable_ntdsapi
+ wine_fn_config_makefile dlls/ntdsapi/tests enable_tests
+diff --git a/configure.ac b/configure.ac
+index a89ec1dfe9c..bb84f3f303c 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -1133,6 +1133,7 @@ dnl SailOver: the drivers of voile-lkd's Linux engine (wsd window server, Neptun
+ case $host_os in
+   linux*) ;;
+   *)
++    enable_nptunix=${enable_nptunix:-no}
+     enable_winesailover_drv=${enable_winesailover_drv:-no}
+     ;;
+ esac
+@@ -3018,6 +3019,7 @@ WINE_CONFIG_MAKEFILE(dlls/nsi/tests)
+ WINE_CONFIG_MAKEFILE(dlls/nsiproxy.sys)
+ WINE_CONFIG_MAKEFILE(dlls/ntdll)
+ WINE_CONFIG_MAKEFILE(dlls/ntdll/tests)
++WINE_CONFIG_MAKEFILE(dlls/nptunix)
+ WINE_CONFIG_MAKEFILE(dlls/ntdsapi)
+ WINE_CONFIG_MAKEFILE(dlls/ntdsapi/tests)
+ WINE_CONFIG_MAKEFILE(dlls/ntoskrnl.exe)
+diff --git a/dlls/nptunix/Makefile.in b/dlls/nptunix/Makefile.in
+new file mode 100644
+index 00000000000..faf874b2333
+--- /dev/null
++++ b/dlls/nptunix/Makefile.in
+@@ -0,0 +1,12 @@
++# nptunix: Wine unixlib bridge of the Neptune D3D11/DXGI client (mesa src/virtio/neptune/nptunix, MIT), with
++# presentation through the SailOver window server wsd instead of X11 DRI3/Present. See NOTES.md (M5).
++MODULE = nptunix.dll
++UNIXLIB = nptunix.so
++UNIX_LIBS = $(PTHREAD_LIBS)
++
++SOURCES = \
++	npt_display_wsd.c \
++	npt_unix.c \
++	npt_unix_virtgpu_none.c \
++	npt_unix_wsi_wsd.c \
++	nptunix_pe.c
+diff --git a/dlls/nptunix/npt_display.h b/dlls/nptunix/npt_display.h
+new file mode 100644
+index 00000000000..8383e13d107
+--- /dev/null
++++ b/dlls/nptunix/npt_display.h
+@@ -0,0 +1,46 @@
++/*
++ * Copyright 2026 Turing Software LLC
++ * SPDX-License-Identifier: MIT
++ *
++ * POD describing per-connector outputs of the guest viogpu (or, in
++ * dev-host / vtest mode, the local KMS device).  Kept libdrm-free so
++ * both npt_renderer.h and npt_unixlib.h can include it; the
++ * libdrm-backed enumeration lives in nptunix/npt_display_drm.c.
++ */
++
++#ifndef NPT_DISPLAY_H
++#define NPT_DISPLAY_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#define NPT_DISPLAY_MAX_MODES    128
++#define NPT_OUTPUT_MAX           8
++
++struct npt_display_mode {
++   uint32_t width;
++   uint32_t height;
++   /* DXGI_RATIONAL = num/den; integer rational from drm clock/htotal/vtotal. */
++   uint32_t refresh_num;
++   uint32_t refresh_den;
++   uint32_t bpp;
++   bool     preferred;
++   bool     interlaced;
++};
++
++struct npt_output_info {
++   /* DRM connector type name + id (e.g. "Virtual-1"); UTF-8, NUL-terminated. */
++   char     name[32];
++   int32_t  desktop_x, desktop_y;
++   uint32_t current_width, current_height;
++   uint32_t num_modes;
++   struct npt_display_mode modes[NPT_DISPLAY_MAX_MODES];
++};
++
++struct npt_output_list {
++   uint32_t num_outputs;
++   uint32_t pad;
++   struct npt_output_info outputs[NPT_OUTPUT_MAX];
++};
++
++#endif /* NPT_DISPLAY_H */
+diff --git a/dlls/nptunix/npt_display_wsd.c b/dlls/nptunix/npt_display_wsd.c
+new file mode 100644
+index 00000000000..0cc2373fcb4
+--- /dev/null
++++ b/dlls/nptunix/npt_display_wsd.c
+@@ -0,0 +1,43 @@
++#if 0
++#pragma makedep unix
++#endif
++/*
++ * Copyright 2026 SailOver
++ * SPDX-License-Identifier: MIT
++ *
++ * DXGI outputs from the wsd window server (main screen of EV_HELLO, through winesailover.so) instead of DRM KMS.
++ */
++#define _GNU_SOURCE
++#include <dlfcn.h>
++#include <stdbool.h>
++#include <stdio.h>
++#include <string.h>
++#include "npt_display.h"
++#include "npt_unix_internal.h"
++
++bool npt_enumerate_outputs(struct npt_output_list *list, bool expose_all_modes)
++{
++   static const struct { uint32_t w, h; } extra[] = { {640,480}, {800,600}, {1024,768}, {1280,720}, {1280,800},
++                                                      {1600,900}, {1920,1080}, {2560,1440} };
++   int (*get_display)(unsigned int *, unsigned int *, unsigned int *);
++   unsigned int width, height, hz;
++   struct npt_output_info *o;
++   void *h;
++
++   (void)expose_all_modes;
++   if (!(h = dlopen("winesailover.so", RTLD_NOW | RTLD_NOLOAD))) return false;
++   if (!(get_display = dlsym(h, "sailover_wsd_get_display")) || !get_display(&width, &height, &hz)) return false;
++
++   o = &list->outputs[0];
++   memset(o, 0, sizeof(*o));
++   snprintf(o->name, sizeof(o->name), "wsd-1");
++   o->current_width = width;
++   o->current_height = height;
++   o->modes[o->num_modes++] = (struct npt_display_mode){ width, height, hz, 1, 32, true, false };
++   for (unsigned int i = 0; i < sizeof(extra) / sizeof(extra[0]) && o->num_modes < NPT_DISPLAY_MAX_MODES; i++) {
++      if (extra[i].w >= width && extra[i].h >= height) continue;
++      o->modes[o->num_modes++] = (struct npt_display_mode){ extra[i].w, extra[i].h, hz, 1, 32, false, false };
++   }
++   list->num_outputs = 1;
++   return true;
++}
+diff --git a/dlls/nptunix/npt_unix.c b/dlls/nptunix/npt_unix.c
+new file mode 100644
+index 00000000000..2a1acb3b6bb
+--- /dev/null
++++ b/dlls/nptunix/npt_unix.c
+@@ -0,0 +1,248 @@
++#if 0
++#pragma makedep unix
++#endif
++/*
++ * Copyright 2026 Turing Software LLC
++ * SPDX-License-Identifier: MIT
++ *
++ * Unix side of the Wine unixlib (mmdevapi helper-builtin pattern):
++ * built as a plain ELF .so paired with nptunix.dll.  This file holds
++ * the basic POSIX wrappers and the dispatch table; WSI and virtgpu
++ * handlers live in npt_unix_wsi.c / npt_unix_virtgpu.c.
++ */
++
++#define _GNU_SOURCE
++#include <errno.h>
++#include <poll.h>
++#include <pthread.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <sys/socket.h>
++#include <sys/types.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++#include "npt_display.h"
++#include "npt_unix_internal.h"
++#include "npt_unixlib.h"
++
++static NTSTATUS npt_do_connect(void *args)
++{
++   struct npt_unix_connect_params *p = args;
++   int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++   if (s < 0) { p->result_fd = -errno; return STATUS_SUCCESS; }
++
++   struct sockaddr_un un;
++   memset(&un, 0, sizeof(un));
++   un.sun_family = AF_UNIX;
++   snprintf(un.sun_path, sizeof(un.sun_path), "%s", p->path);
++
++   if (connect(s, (struct sockaddr *)&un, sizeof(un)) < 0) {
++      int e = errno; close(s); p->result_fd = -e;
++      return STATUS_SUCCESS;
++   }
++   p->result_fd = s;
++   return STATUS_SUCCESS;
++}
++
++static NTSTATUS npt_do_read(void *args)
++{
++   struct npt_unix_rw_params *p = args;
++   p->result = read(p->fd, p->buf, p->size);
++   return STATUS_SUCCESS;
++}
++
++static NTSTATUS npt_do_write(void *args)
++{
++   struct npt_unix_rw_params *p = args;
++   p->result = write(p->fd, p->buf, p->size);
++   return STATUS_SUCCESS;
++}
++
++static NTSTATUS npt_do_close(void *args)
++{
++   struct npt_unix_close_params *p = args;
++   close(p->fd);
++   return STATUS_SUCCESS;
++}
++
++static NTSTATUS npt_do_dup(void *args)
++{
++   struct npt_unix_dup_params *p = args;
++   p->result = (p->fd >= 0) ? dup(p->fd) : -1;
++   return STATUS_SUCCESS;
++}
++
++static NTSTATUS npt_do_wait_fd(void *args)
++{
++   struct npt_unix_wait_fd_params *p = args;
++   struct pollfd pfd = { .fd = p->fd, .events = POLLIN, .revents = 0 };
++   int ret;
++   do { ret = poll(&pfd, 1, p->timeout_ms); } while (ret < 0 && errno == EINTR);
++   p->result = ret;
++   return STATUS_SUCCESS;
++}
++
++static NTSTATUS npt_do_receive_fd(void *args)
++{
++   struct npt_unix_receive_fd_params *p = args;
++   char cmsg_buf[CMSG_SPACE(sizeof(int))];
++   char dummy;
++   struct iovec iov = { .iov_base = &dummy, .iov_len = 1 };
++   struct msghdr msg = {
++      .msg_iov = &iov, .msg_iovlen = 1,
++      .msg_control = cmsg_buf, .msg_controllen = sizeof(cmsg_buf),
++   };
++   if (recvmsg(p->sock_fd, &msg, 0) < 0) {
++      p->result_fd = -1; return STATUS_SUCCESS;
++   }
++   struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
++   p->result_fd = (c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS)
++                  ? *(int *)CMSG_DATA(c) : -1;
++   return STATUS_SUCCESS;
++}
++
++static NTSTATUS npt_do_mmap(void *args)
++{
++   struct npt_unix_mmap_params *p = args;
++   void *r = mmap(NULL, p->size, PROT_READ | PROT_WRITE, MAP_SHARED, p->fd, 0);
++   p->result_ptr = (r == MAP_FAILED) ? NULL : r;
++   return STATUS_SUCCESS;
++}
++
++static NTSTATUS npt_do_munmap(void *args)
++{
++   struct npt_unix_munmap_params *p = args;
++   munmap(p->addr, p->size);
++   return STATUS_SUCCESS;
++}
++
++static NTSTATUS npt_do_enumerate_outputs(void *args)
++{
++   struct npt_unix_enumerate_outputs_params *p = args;
++   bool expose_all_modes = p->expose_all_modes != 0;
++   memset(&p->list, 0, sizeof(p->list));
++   (void)npt_enumerate_outputs(&p->list, expose_all_modes);
++   return STATUS_SUCCESS;
++}
++
++/* ---------------------------------------------------------------------
++ * Process-wide singleton state.  The unixlib is loaded once per Wine
++ * process and its static data is shared across all PE DLLs (d3d11.dll,
++ * dxgi.dll) that use it, so this is the natural home for the
++ * npt_device singleton.  See struct npt_unix_singleton_*_params in
++ * npt_unixlib.h for the protocol.
++ * --------------------------------------------------------------------- */
++static pthread_mutex_t g_singleton_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t g_singleton_cond = PTHREAD_COND_INITIALIZER;
++static void *g_singleton_device;
++static uint32_t g_singleton_use_count;
++static int g_singleton_creating;
++
++static NTSTATUS npt_do_singleton_acquire(void *args)
++{
++   struct npt_unix_singleton_acquire_params *p = args;
++   pthread_mutex_lock(&g_singleton_lock);
++   while (g_singleton_creating)
++      pthread_cond_wait(&g_singleton_cond, &g_singleton_lock);
++   if (g_singleton_device) {
++      g_singleton_use_count++;
++      p->device_out = g_singleton_device;
++      p->won_creation = 0;
++   } else {
++      g_singleton_creating = 1;
++      p->device_out = NULL;
++      p->won_creation = 1;
++   }
++   pthread_mutex_unlock(&g_singleton_lock);
++   return STATUS_SUCCESS;
++}
++
++static NTSTATUS npt_do_singleton_publish(void *args)
++{
++   struct npt_unix_singleton_publish_params *p = args;
++   pthread_mutex_lock(&g_singleton_lock);
++   if (p->success) {
++      g_singleton_device = p->device;
++      g_singleton_use_count = 1;
++   }
++   g_singleton_creating = 0;
++   pthread_cond_broadcast(&g_singleton_cond);
++   pthread_mutex_unlock(&g_singleton_lock);
++   return STATUS_SUCCESS;
++}
++
++static NTSTATUS npt_do_singleton_release(void *args)
++{
++   struct npt_unix_singleton_release_params *p = args;
++   p->device_out = NULL;
++   pthread_mutex_lock(&g_singleton_lock);
++   if (g_singleton_use_count > 0 && --g_singleton_use_count == 0) {
++      p->device_out = g_singleton_device;
++      g_singleton_device = NULL;
++   }
++   pthread_mutex_unlock(&g_singleton_lock);
++   return STATUS_SUCCESS;
++}
++
++/* ---------------------------------------------------------------------
++ * Process-wide guest object id allocator.  See struct
++ * npt_unix_alloc_obj_id_params in npt_unixlib.h.
++ * --------------------------------------------------------------------- */
++static pthread_mutex_t g_obj_id_lock = PTHREAD_MUTEX_INITIALIZER;
++static uint64_t g_obj_id_next = 1;  /* 0 is reserved for "no object" */
++
++static NTSTATUS npt_do_alloc_obj_id(void *args)
++{
++   struct npt_unix_alloc_obj_id_params *p = args;
++   pthread_mutex_lock(&g_obj_id_lock);
++   p->result_id = g_obj_id_next++;
++   pthread_mutex_unlock(&g_obj_id_lock);
++   return STATUS_SUCCESS;
++}
++
++extern NTSTATUS npt_do_wsi_init(void *);
++extern NTSTATUS npt_do_wsi_present(void *);
++extern NTSTATUS npt_do_wsi_destroy(void *);
++extern NTSTATUS npt_do_wsi_drain(void *);
++extern NTSTATUS npt_do_virtgpu_open(void *);
++extern NTSTATUS npt_do_virtgpu_getparam(void *);
++extern NTSTATUS npt_do_virtgpu_get_caps(void *);
++extern NTSTATUS npt_do_virtgpu_context_init(void *);
++extern NTSTATUS npt_do_virtgpu_create_blob(void *);
++extern NTSTATUS npt_do_virtgpu_map(void *);
++extern NTSTATUS npt_do_virtgpu_execbuffer(void *);
++extern NTSTATUS npt_do_virtgpu_gem_close(void *);
++extern NTSTATUS npt_do_virtgpu_prime_handle_to_fd(void *);
++
++DECLSPEC_EXPORT const unixlib_entry_t __wine_unix_call_funcs[] = {
++   npt_do_connect,
++   npt_do_read,
++   npt_do_write,
++   npt_do_close,
++   npt_do_receive_fd,
++   npt_do_mmap,
++   npt_do_munmap,
++   npt_do_wait_fd,
++   npt_do_wsi_init,
++   npt_do_wsi_present,
++   npt_do_wsi_destroy,
++   npt_do_wsi_drain,
++   npt_do_virtgpu_open,
++   npt_do_virtgpu_getparam,
++   npt_do_virtgpu_get_caps,
++   npt_do_virtgpu_context_init,
++   npt_do_virtgpu_create_blob,
++   npt_do_virtgpu_map,
++   npt_do_virtgpu_execbuffer,
++   npt_do_virtgpu_gem_close,
++   npt_do_virtgpu_prime_handle_to_fd,
++   npt_do_enumerate_outputs,
++   npt_do_dup,
++   npt_do_singleton_acquire,
++   npt_do_singleton_publish,
++   npt_do_singleton_release,
++   npt_do_alloc_obj_id,
++};
+diff --git a/dlls/nptunix/npt_unix_internal.h b/dlls/nptunix/npt_unix_internal.h
+new file mode 100644
+index 00000000000..655718bd945
+--- /dev/null
++++ b/dlls/nptunix/npt_unix_internal.h
+@@ -0,0 +1,37 @@
++/*
++ * Copyright 2026 Turing Software LLC
++ * SPDX-License-Identifier: MIT
++ *
++ * Minimal Wine unixlib ABI types so nptunix.so builds standalone
++ * without any Wine headers.  Also internal cross-file helpers shared
++ * between npt_unix*.c source files.
++ */
++#ifndef NPT_UNIX_INTERNAL_H
++#define NPT_UNIX_INTERNAL_H
++
++#include <stddef.h>
++
++typedef unsigned int NTSTATUS;
++typedef NTSTATUS (*unixlib_entry_t)(void *);
++#define STATUS_SUCCESS 0
++#define DECLSPEC_EXPORT __attribute__((visibility("default")))
++
++struct npt_output_list;
++
++/*
++ * Two-pass DRM device walk: PCI virtio-gpu first, then any other KMS
++ * device (dev-host / vtest fallback).  Returns 0 and writes the primary
++ * and (if requested) render node paths of the chosen device, or
++ * -ENOENT if no device satisfies either pass.  Warns once if more than
++ * one PCI virtio-gpu is enumerated.
++ */
++int npt_pick_drm_device_paths(char primary[], size_t primary_sz,
++                              char render[], size_t render_sz);
++
++/*
++ * Enumerate every DRM_MODE_CONNECTED connector on the picked device
++ * and populate list->outputs[].  Returns true on at least one connector.
++ */
++bool npt_enumerate_outputs(struct npt_output_list *list, bool expose_all_modes);
++
++#endif /* NPT_UNIX_INTERNAL_H */
+diff --git a/dlls/nptunix/npt_unix_virtgpu_none.c b/dlls/nptunix/npt_unix_virtgpu_none.c
+new file mode 100644
+index 00000000000..e1ab2778389
+--- /dev/null
++++ b/dlls/nptunix/npt_unix_virtgpu_none.c
+@@ -0,0 +1,29 @@
++#if 0
++#pragma makedep unix
++#endif
++/*
++ * Copyright 2026 SailOver
++ * SPDX-License-Identifier: MIT
++ *
++ * No virtio-gpu under LKD on macOS: every virtgpu entry fails, so the Neptune client takes its vtest transport.
++ */
++#include <stdbool.h>
++#include <stddef.h>
++#include "npt_unix_internal.h"
++#include "npt_unixlib.h"
++
++NTSTATUS npt_do_virtgpu_open(void *args) { ((struct npt_unix_virtgpu_open_params *)args)->result_fd = -1; return STATUS_SUCCESS; }
++NTSTATUS npt_do_virtgpu_getparam(void *args) { ((struct npt_unix_virtgpu_getparam_params *)args)->result = -1; return STATUS_SUCCESS; }
++NTSTATUS npt_do_virtgpu_get_caps(void *args) { ((struct npt_unix_virtgpu_get_caps_params *)args)->result = -1; return STATUS_SUCCESS; }
++NTSTATUS npt_do_virtgpu_context_init(void *args) { ((struct npt_unix_virtgpu_context_init_params *)args)->result = -1; return STATUS_SUCCESS; }
++NTSTATUS npt_do_virtgpu_create_blob(void *args) { ((struct npt_unix_virtgpu_create_blob_params *)args)->result = -1; return STATUS_SUCCESS; }
++NTSTATUS npt_do_virtgpu_map(void *args) { ((struct npt_unix_virtgpu_map_params *)args)->result_ptr = NULL; return STATUS_SUCCESS; }
++NTSTATUS npt_do_virtgpu_execbuffer(void *args)
++{
++   struct npt_unix_virtgpu_execbuffer_params *p = args;
++   p->result = -1;
++   p->fence_fd = -1;
++   return STATUS_SUCCESS;
++}
++NTSTATUS npt_do_virtgpu_gem_close(void *args) { (void)args; return STATUS_SUCCESS; }
++NTSTATUS npt_do_virtgpu_prime_handle_to_fd(void *args) { ((struct npt_unix_virtgpu_prime_handle_to_fd_params *)args)->result_fd = -1; return STATUS_SUCCESS; }
+diff --git a/dlls/nptunix/npt_unix_wsi_wsd.c b/dlls/nptunix/npt_unix_wsi_wsd.c
+new file mode 100644
+index 00000000000..7168e838db7
+--- /dev/null
++++ b/dlls/nptunix/npt_unix_wsi_wsd.c
+@@ -0,0 +1,350 @@
++#if 0
++#pragma makedep unix
++#endif
++/*
++ * Copyright 2026 Turing Software LLC
++ * Copyright 2026 SailOver
++ * SPDX-License-Identifier: MIT
++ *
++ * wsd WSI for nptunix.so: replaces the X11 DRI3/Present WSI (npt_unix_wsi.c). Each swapchain image is a host
++ * blob (POSIX shm created by the macOS renderer, received through vtest); its fd is attached once to the wsd
++ * window of the HWND with BUFFER_ATTACH, so wsd samples the pages DXMT rendered into (no copy). The wsd
++ * connection is the one of winesailover.drv in the same process, reached through its exported functions.
++ * The x11_window field of npt_unix_wsi_init_params carries the wsd window id (HWND property
++ * __wine_sailover_window, set by the display driver).
++ */
++#define _GNU_SOURCE
++#include <dlfcn.h>
++#include <errno.h>
++#include <poll.h>
++#include <pthread.h>
++#include <stdbool.h>
++#include <stdio.h>
++#include <string.h>
++#include <stdlib.h>
++#include <time.h>
++#include <unistd.h>
++
++#include "npt_unix_internal.h"
++#include "npt_unixlib.h"
++#include "wsd_protocol.h"
++
++typedef int BOOL32;
++static BOOL32 (*p_send)(unsigned int type, const void *payload, unsigned int len, int fd);
++static void (*p_set_release_listener)(void (*)(unsigned int, unsigned int, uint64_t));
++static void (*p_set_external)(unsigned int window_id, BOOL32 external);
++static uint64_t (*p_next_serial)(void);
++static void (*p_set_presented_listener)(void (*)(unsigned int, uint64_t, uint64_t));
++static BOOL32 (*p_client_rect)(unsigned int window_id, int *x, int *y, unsigned int *w, unsigned int *h);
++
++static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
++static unsigned int g_generation;
++
++static struct {
++   bool active;
++   uint32_t window_id;
++   uint32_t num_images;
++   uint32_t width, height;
++   uint32_t buffer_ids[NPT_WSI_MAX_IMAGES];
++   uint32_t released[NPT_WSI_MAX_IMAGES];   /* EV_RELEASE count not yet reported by drain */
++   uint64_t presents;
++   uint64_t first_present_ns;
++   uint32_t in_flight;          /* PRESENT_REGION sent, EV_PRESENTED not yet received */
++   /* statistics, logged every 300 presents (and the first one) */
++   uint64_t stat_fence_timeouts, stat_fence_ns, stat_pace_ns, stat_last_ns, stat_interval_ns, stat_pace_timeouts, stat_no_fence;
++   uint64_t stat_presented;     /* EV_PRESENTED received */
++   int rx, ry; uint32_t rw, rh; /* last overlay rectangle */
++} g_wsi;
++
++static uint64_t now_ns(void)
++{
++   struct timespec ts;
++   clock_gettime(CLOCK_MONOTONIC, &ts);
++   return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
++}
++
++static bool bind_driver(void)
++{
++   void *h;
++   if (p_send) return true;
++   if (!(h = dlopen("winesailover.so", RTLD_NOW | RTLD_NOLOAD))) {
++      fprintf(stderr, "neptune unixlib wsi (wsd): winesailover.so is not loaded (%s)\n", dlerror());
++      return false;
++   }
++   p_set_release_listener = dlsym(h, "sailover_wsd_set_release_listener");
++   p_set_external = dlsym(h, "sailover_wsd_set_external");
++   p_next_serial = dlsym(h, "sailover_wsd_next_serial");
++   p_set_presented_listener = dlsym(h, "sailover_wsd_set_presented_listener");
++   p_client_rect = dlsym(h, "sailover_wsd_client_rect");
++   p_send = dlsym(h, "sailover_wsd_send");
++   if (!p_send || !p_set_release_listener || !p_set_external || !p_next_serial || !p_set_presented_listener || !p_client_rect) {
++      fprintf(stderr, "neptune unixlib wsi (wsd): winesailover.so lacks the wsd API\n");
++      p_send = NULL;
++      return false;
++   }
++   return true;
++}
++
++/* called on the display driver's event thread */
++static void on_release(unsigned int buffer_id, unsigned int shown, uint64_t serial)
++{
++   (void)shown; (void)serial;
++   pthread_mutex_lock(&g_lock);
++   for (uint32_t i = 0; g_wsi.active && i < g_wsi.num_images; i++) {
++      if (g_wsi.buffer_ids[i] == buffer_id) {
++         g_wsi.released[i]++;
++         pthread_cond_broadcast(&g_cond);
++      }
++   }
++   pthread_mutex_unlock(&g_lock);
++}
++
++/* called on the display driver's event thread: one frame left the queue (shown or not) */
++static void on_presented(unsigned int buffer_id, uint64_t serial, uint64_t presented_ns)
++{
++   (void)serial; (void)presented_ns;
++   pthread_mutex_lock(&g_lock);
++   for (uint32_t i = 0; g_wsi.active && i < g_wsi.num_images; i++) {
++      if (g_wsi.buffer_ids[i] == buffer_id) g_wsi.stat_presented++;
++      if (g_wsi.buffer_ids[i] == buffer_id && g_wsi.in_flight) {
++         g_wsi.in_flight--;
++         pthread_cond_broadcast(&g_cond);
++      }
++   }
++   pthread_mutex_unlock(&g_lock);
++}
++
++static uint32_t wsd_format(uint32_t virgl_format)
++{
++   switch (virgl_format) {
++   case 67: return WSD_FMT_RGBA8;    /* R8G8B8A8_UNORM */
++   case 1:                           /* B8G8R8A8_UNORM */
++   case 2:                           /* B8G8R8X8_UNORM: wsd presents opaque */
++   default: return WSD_FMT_BGRA8;
++   }
++}
++
++static void detach_all(void)
++{
++   for (uint32_t i = 0; i < g_wsi.num_images; i++) {
++      if (!g_wsi.buffer_ids[i]) continue;
++      struct wsd_buffer b = { g_wsi.buffer_ids[i] };
++      p_send(WSD_BUFFER_DETACH, &b, sizeof(b), -1);
++   }
++   if (g_wsi.window_id) {
++      struct wsd_present_region r;
++      memset(&r, 0, sizeof(r));
++      r.present.window_id = g_wsi.window_id;
++      p_send(WSD_PRESENT_REGION, &r, sizeof(r), -1);  /* 0x0: remove the overlay plane */
++   }
++}
++
++NTSTATUS npt_do_wsi_init(void *args)
++{
++   struct npt_unix_wsi_init_params *p = args;
++   p->result = -1;
++
++   if (!p->num_images || p->num_images > NPT_WSI_MAX_IMAGES) return STATUS_SUCCESS;
++   if (!bind_driver()) return STATUS_SUCCESS;
++   if (!p->x11_window) {
++      fprintf(stderr, "neptune unixlib wsi (wsd): no wsd window supplied\n");
++      return STATUS_SUCCESS;
++   }
++
++   pthread_mutex_lock(&g_lock);
++   if (g_wsi.active) detach_all();
++   memset(&g_wsi, 0, sizeof(g_wsi));
++   g_generation = (g_generation + 1) & 0x7ffffff;
++   g_wsi.window_id = p->x11_window;
++   g_wsi.num_images = p->num_images;
++   g_wsi.width = p->width;
++   g_wsi.height = p->height;
++   pthread_mutex_unlock(&g_lock);
++   p_set_release_listener(on_release);
++   p_set_presented_listener(on_presented);
++
++   for (uint32_t i = 0; i < p->num_images; i++) {
++      struct wsd_buffer_attach a;
++      if (p->fds[i] < 0) continue;
++      memset(&a, 0, sizeof(a));
++      a.buffer_id = 0x80000000u | (g_generation << 4) | i;
++      a.width = p->width;
++      a.height = p->height;
++      a.stride = p->strides[i];
++      a.format = wsd_format(p->virgl_format);
++      a.offset = 0;
++      a.size = (uint64_t)p->strides[i] * p->height;
++      if (!p_send(WSD_BUFFER_ATTACH, &a, sizeof(a), p->fds[i])) {
++         fprintf(stderr, "neptune unixlib wsi (wsd): BUFFER_ATTACH failed for image %u\n", i);
++         continue;
++      }
++      g_wsi.buffer_ids[i] = a.buffer_id;
++      fprintf(stderr, "neptune unixlib wsi (wsd): image %u -> buffer %#x (%ux%u stride %u format %u)\n",
++              i, a.buffer_id, a.width, a.height, a.stride, a.format);
++   }
++   pthread_mutex_lock(&g_lock);
++   g_wsi.active = true;
++   pthread_mutex_unlock(&g_lock);
++   fprintf(stderr, "neptune unixlib wsi (wsd): initialized for wsd window %u (%u images, %ux%u)\n",
++           g_wsi.window_id, p->num_images, p->width, p->height);
++   p->result = 0;
++   return STATUS_SUCCESS;
++}
++
++/* Pacing (NPT_WSD_PACING): "after" (default) sends each frame as soon as its fence signals, then waits until wsd
++ * has shown it (EV_PRESENTED, bounded by 100 ms) before returning, so the game is held to the display rate without a
++ * ready frame waiting a whole refresh for its predecessor. "before" is the former behaviour (a ready frame waits for
++ * the previous one to be shown, then is queued in wsd for the next refresh: one more frame of input latency).
++ * "off" never waits (wsd keeps only the newest unshown frame). */
++static int pacing_mode(void)
++{
++   static int mode = -1;
++   if (mode < 0) {
++      const char *e = getenv("NPT_WSD_PACING");
++      mode = !e ? 2 : !strcmp(e, "before") ? 1 : !strcmp(e, "off") ? 0 : 2;
++      fprintf(stderr, "neptune unixlib wsi (wsd): pacing %s\n", mode == 2 ? "after send" : mode == 1 ? "before send" : "off");
++   }
++   return mode;
++}
++
++static void pace_wait(void)
++{
++   {
++      struct timespec deadline;
++      clock_gettime(CLOCK_REALTIME, &deadline);
++      deadline.tv_nsec += 100 * 1000000;
++      if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
++      pthread_mutex_lock(&g_lock);
++      uint64_t w0 = now_ns();
++      int timedout = 0;
++      while (g_wsi.in_flight && !timedout)
++         timedout = pthread_cond_timedwait(&g_cond, &g_lock, &deadline) == ETIMEDOUT;
++      if (timedout) g_wsi.stat_pace_timeouts++;
++      g_wsi.stat_pace_ns += now_ns() - w0;
++      g_wsi.in_flight = 0;
++      pthread_mutex_unlock(&g_lock);
++   }
++
++}
++
++NTSTATUS npt_do_wsi_present(void *args)
++{
++   struct npt_unix_wsi_present_params *p = args;
++   struct wsd_present pr;
++   uint64_t t0 = now_ns();
++
++   p->result = -1;
++   p->wait_fence_consumed = 0;
++
++   /* wsd has no fenced present yet: wait here for the renderer's fence (end of the frame on the host). */
++   if (p->wait_fence_fd >= 0) {
++      struct pollfd pfd = { .fd = p->wait_fence_fd, .events = POLLIN };
++      int rc;
++      /* Bounded: a fence that stays parked on the host must not freeze the swapchain (the frame is shown anyway,
++       * possibly before the GPU finished it; counted in the statistics). */
++      do rc = poll(&pfd, 1, 1000); while (rc < 0 && errno == EINTR);
++      if (rc == 0) {
++         g_wsi.stat_fence_timeouts++;
++         fprintf(stderr, "neptune unixlib wsi (wsd): fence of present %llu not signaled after 1 s (image %u)\n",
++                 (unsigned long long)g_wsi.presents + 1, p->image_index);
++      }
++      close(p->wait_fence_fd);
++      p->wait_fence_consumed = 1;
++   }
++   else g_wsi.stat_no_fence++;
++   g_wsi.stat_fence_ns += now_ns() - t0;
++   if (!g_wsi.active || p->image_index >= g_wsi.num_images || !g_wsi.buffer_ids[p->image_index]) {
++      fprintf(stderr, "neptune unixlib wsi (wsd): present of image %u ignored (active %d, %u images)\n",
++              p->image_index, g_wsi.active, g_wsi.num_images);
++      return STATUS_SUCCESS;
++   }
++
++   if (pacing_mode() == 1) pace_wait();
++
++   /* the swapchain covers the client area of the window (Wine draws the frame): present into an overlay plane */
++   {
++      struct wsd_present_region r;
++      int x = 0, y = 0; unsigned int w = g_wsi.width, h = g_wsi.height;
++      if (!p_client_rect(g_wsi.window_id, &x, &y, &w, &h)) { x = y = 0; w = g_wsi.width; h = g_wsi.height; }
++      memset(&r, 0, sizeof(r));
++      r.present.window_id = g_wsi.window_id;
++      r.present.buffer_id = g_wsi.buffer_ids[p->image_index];
++      r.present.serial = p_next_serial();
++      r.present.client_time_ns = now_ns();
++      r.x = x; r.y = y; r.width = w; r.height = h;
++      pr = r.present;
++      pthread_mutex_lock(&g_lock);
++      g_wsi.in_flight++;
++      pthread_mutex_unlock(&g_lock);
++      if (!p_send(WSD_PRESENT_REGION, &r, sizeof(r), -1)) return STATUS_SUCCESS;
++   }
++   if (pacing_mode() == 2) pace_wait();
++
++   if (!g_wsi.presents++) g_wsi.first_present_ns = pr.client_time_ns;
++   if (g_wsi.stat_last_ns) g_wsi.stat_interval_ns += pr.client_time_ns - g_wsi.stat_last_ns;
++   g_wsi.stat_last_ns = pr.client_time_ns;
++   if (g_wsi.presents <= 3 || g_wsi.presents % 60 == 0) {
++      uint64_t n = g_wsi.presents <= 3 ? 1 : (g_wsi.presents == 60 ? 57 : 60);
++      fprintf(stderr, "neptune unixlib wsi (wsd): %llu presents (%llu shown events), last %llu: interval avg %.3f ms, "
++              "fence wait avg %.3f ms, pacing wait avg %.3f ms, pacing timeouts %llu, presents without fence %llu, fence timeouts %llu\n",
++              (unsigned long long)g_wsi.presents, (unsigned long long)g_wsi.stat_presented, (unsigned long long)n,
++              g_wsi.stat_interval_ns / (double)n / 1e6, g_wsi.stat_fence_ns / (double)n / 1e6,
++              g_wsi.stat_pace_ns / (double)n / 1e6, (unsigned long long)g_wsi.stat_pace_timeouts,
++              (unsigned long long)g_wsi.stat_no_fence, (unsigned long long)g_wsi.stat_fence_timeouts);
++      g_wsi.stat_interval_ns = g_wsi.stat_fence_ns = g_wsi.stat_pace_ns = 0;
++      g_wsi.stat_pace_timeouts = g_wsi.stat_no_fence = 0;
++   }
++   p->result = 0;
++   return STATUS_SUCCESS;
++}
++
++NTSTATUS npt_do_wsi_drain(void *args)
++{
++   static uint64_t drains, last_log_ns;
++   struct npt_unix_wsi_drain_params *p = args;
++   struct timespec deadline;
++   bool any = false;
++
++   for (uint32_t i = 0; i < NPT_WSI_MAX_IMAGES; i++) p->released_count[i] = 0;
++   p->result = -1;
++   if (!g_wsi.active) return STATUS_SUCCESS;
++
++   clock_gettime(CLOCK_REALTIME, &deadline);
++   deadline.tv_sec += p->timeout_ms / 1000;
++   deadline.tv_nsec += (long)(p->timeout_ms % 1000) * 1000000;
++   if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
++
++   pthread_mutex_lock(&g_lock);
++   for (;;) {
++      for (uint32_t i = 0; i < g_wsi.num_images; i++) if (g_wsi.released[i]) any = true;
++      if (any || !p->timeout_ms) break;
++      if (pthread_cond_timedwait(&g_cond, &g_lock, &deadline) == ETIMEDOUT) break;
++   }
++   for (uint32_t i = 0; i < g_wsi.num_images; i++) {
++      p->released_count[i] = g_wsi.released[i];
++      g_wsi.released[i] = 0;
++   }
++   drains++;
++   if (now_ns() - last_log_ns > 10000000000ull) {
++      /* once every 10 s: shows whether the swapchain still presents at all */
++      last_log_ns = now_ns();
++      fprintf(stderr, "neptune unixlib wsi (wsd): alive: %llu presents, %llu shown events, %llu drains, in flight %u\n",
++              (unsigned long long)g_wsi.presents, (unsigned long long)g_wsi.stat_presented,
++              (unsigned long long)drains, g_wsi.in_flight);
++   }
++   pthread_mutex_unlock(&g_lock);
++   p->result = 0;
++   return STATUS_SUCCESS;
++}
++
++NTSTATUS npt_do_wsi_destroy(void *args)
++{
++   (void)args;
++   if (!g_wsi.active) return STATUS_SUCCESS;
++   detach_all();
++   pthread_mutex_lock(&g_lock);
++   memset(&g_wsi, 0, sizeof(g_wsi));
++   pthread_mutex_unlock(&g_lock);
++   return STATUS_SUCCESS;
++}
+diff --git a/dlls/nptunix/npt_unixlib.h b/dlls/nptunix/npt_unixlib.h
+new file mode 100644
+index 00000000000..b4d8949f7c3
+--- /dev/null
++++ b/dlls/nptunix/npt_unixlib.h
+@@ -0,0 +1,253 @@
++/*
++ * Copyright 2026 Turing Software LLC
++ * SPDX-License-Identifier: MIT
++ *
++ * Shared interface between Wine PE DLLs and the nptunix.so unixlib
++ * bridge.  enum npt_unix_funcs enumerates every operation the .so
++ * exports.
++ */
++
++#ifndef NPT_UNIXLIB_H
++#define NPT_UNIXLIB_H
++
++#include <stdint.h>
++
++#include "npt_display.h"
++
++#define NPT_WSI_MAX_IMAGES 4
++
++struct npt_unix_connect_params {
++   const char *path;
++   int result_fd;
++};
++
++struct npt_unix_rw_params {
++   int fd;
++   void *buf;
++   uint64_t size;
++   int64_t result;
++};
++
++struct npt_unix_close_params {
++   int fd;
++};
++
++struct npt_unix_dup_params {
++   int fd;
++   /* >=0 the duplicated fd, -1 on error. */
++   int result;
++};
++
++struct npt_unix_wait_fd_params {
++   int fd;
++   int timeout_ms;
++   /* >0 signaled, 0 timeout, <0 error. */
++   int result;
++};
++
++struct npt_unix_receive_fd_params {
++   int sock_fd;
++   int result_fd;
++};
++
++struct npt_unix_mmap_params {
++   uint64_t size;
++   int fd;
++   void *result_ptr;
++};
++
++struct npt_unix_munmap_params {
++   void *addr;
++   uint64_t size;
++};
++
++struct npt_unix_wsi_init_params {
++   uint32_t x11_window;
++   uint32_t num_images;
++   int fds[NPT_WSI_MAX_IMAGES];
++   uint32_t strides[NPT_WSI_MAX_IMAGES];
++   uint32_t virgl_format;
++   uint32_t width;
++   uint32_t height;
++   int result;
++};
++
++/*
++ * wait_fence_fd: sync_file (or -1) signalling host GPU done.  The
++ * unixlib must close it after passing to xcb_dri3_fence_from_fd
++ * (DRI3 >= 1.2) or after a poll(2) fallback; sets wait_fence_consumed
++ * if it did, otherwise the PE side closes via the bridge.
++ *
++ * Per-image release tracking goes through npt_unix_wsi_drain instead.
++ */
++struct npt_unix_wsi_present_params {
++   uint32_t image_index;
++   int result;
++   int wait_fence_fd;
++   uint32_t wait_fence_consumed;
++};
++
++/*
++ * Per-image release COUNTS (NOT a bitmask): a fast client can fire
++ * multiple idles for the same image between drain polls; a bitmask
++ * would collapse them and stall the host's pending_presents.
++ * timeout_ms caps the wait so the forwarder can recheck its exit flag.
++ */
++struct npt_unix_wsi_drain_params {
++   uint32_t timeout_ms;
++   uint32_t released_count[NPT_WSI_MAX_IMAGES];
++   int result;
++   uint32_t pad;
++};
++
++struct npt_unix_virtgpu_open_params {
++   int result_fd;
++};
++
++struct npt_unix_virtgpu_getparam_params {
++   int fd;
++   uint64_t param;
++   uint64_t value;
++   int result;
++};
++
++struct npt_unix_virtgpu_get_caps_params {
++   int fd;
++   uint32_t cap_set_id;
++   uint32_t cap_set_ver;
++   void *capset;
++   uint32_t size;
++   int result;
++};
++
++struct npt_unix_virtgpu_context_init_params {
++   int fd;
++   uint32_t capset_id;
++   int result;
++};
++
++struct npt_unix_virtgpu_create_blob_params {
++   int fd;
++   uint32_t blob_mem;
++   uint32_t blob_flags;
++   uint64_t size;
++   uint64_t blob_id;
++   uint32_t bo_handle;
++   uint32_t res_handle;
++   int result;
++};
++
++struct npt_unix_virtgpu_map_params {
++   int fd;
++   uint32_t gem_handle;
++   uint64_t size;
++   void *result_ptr;
++};
++
++struct npt_unix_virtgpu_execbuffer_params {
++   int fd;
++   uint32_t flags;
++   uint32_t size;
++   const void *command;
++   uint32_t ring_idx;
++   /* Out if FENCE_FD_OUT, else -1. */
++   int fence_fd;
++   int result;
++   /* With FENCE_FD_OUT: unixlib poll(2)s + closes the fence; PE has
++    * no poll(). */
++   uint32_t wait_for_fence;
++};
++
++struct npt_unix_virtgpu_gem_close_params {
++   int fd;
++   uint32_t gem_handle;
++};
++
++struct npt_unix_virtgpu_prime_handle_to_fd_params {
++   int fd;
++   uint32_t gem_handle;
++   uint32_t flags;
++   int result_fd;
++};
++
++/* Walks every connected connector on the picked DRM device (viogpu
++ * preferred, KMS fallback).  list.num_outputs == 0 if no DRM device
++ * was usable; caller fabricates a synthetic output in that case. */
++struct npt_unix_enumerate_outputs_params {
++   struct npt_output_list list;
++   /* When zero, the mode list is capped to the active CRTC scanout; the
++    * PE side sets it from NPT_DEBUG=expose_all_modes. */
++   uint32_t expose_all_modes;
++};
++
++/*
++ * Process-wide npt_device singleton bridge (see npt_device.c).
++ *
++ * acquire: caller obtains the current device.  If `won_creation=1`,
++ *   the caller has been elected to create the device and must call
++ *   publish afterwards (success or failure).  Concurrent acquirers
++ *   sleep on a cond var while creation is in flight.
++ * publish: caller (won_creation==1) reports the result of npt_device_create.
++ * release: dec refcount; if `device_out != NULL`, caller must destroy it.
++ */
++struct npt_unix_singleton_acquire_params {
++   void *device_out;
++   uint32_t won_creation;
++   uint32_t pad;
++};
++
++struct npt_unix_singleton_publish_params {
++   void *device;
++   uint32_t success;
++   uint32_t pad;
++};
++
++struct npt_unix_singleton_release_params {
++   void *device_out;
++   uint32_t pad0, pad1;
++};
++
++/*
++ * Process-wide guest object id allocator.  npt_com_allocate_next_id
++ * generates monotonically-increasing 64-bit ids that the encoder
++ * stashes into output COM-handle slots before submit.  These ids
++ * must be unique across PE DLLs in the same Wine process because
++ * they share one host context (see the singleton bridge above) and
++ * therefore one host-side object table.
++ */
++struct npt_unix_alloc_obj_id_params {
++   uint64_t result_id;
++};
++
++enum npt_unix_funcs {
++   npt_unix_connect,
++   npt_unix_read,
++   npt_unix_write,
++   npt_unix_close,
++   npt_unix_receive_fd,
++   npt_unix_mmap,
++   npt_unix_munmap,
++   npt_unix_wait_fd,
++   npt_unix_wsi_init,
++   npt_unix_wsi_present,
++   npt_unix_wsi_destroy,
++   npt_unix_wsi_drain,
++   npt_unix_virtgpu_open,
++   npt_unix_virtgpu_getparam,
++   npt_unix_virtgpu_get_caps,
++   npt_unix_virtgpu_context_init,
++   npt_unix_virtgpu_create_blob,
++   npt_unix_virtgpu_map,
++   npt_unix_virtgpu_execbuffer,
++   npt_unix_virtgpu_gem_close,
++   npt_unix_virtgpu_prime_handle_to_fd,
++   npt_unix_enumerate_outputs,
++   npt_unix_dup,
++   npt_unix_singleton_acquire,
++   npt_unix_singleton_publish,
++   npt_unix_singleton_release,
++   npt_unix_alloc_obj_id,
++   npt_unix_funcs_count,
++};
++
++#endif /* NPT_UNIXLIB_H */
+diff --git a/dlls/nptunix/nptunix.spec b/dlls/nptunix/nptunix.spec
+new file mode 100644
+index 00000000000..e69de29bb2d
+diff --git a/dlls/nptunix/nptunix_pe.c b/dlls/nptunix/nptunix_pe.c
+new file mode 100644
+index 00000000000..92224fbb720
+--- /dev/null
++++ b/dlls/nptunix/nptunix_pe.c
+@@ -0,0 +1,20 @@
++/*
++ * Copyright 2026 Turing Software LLC
++ * SPDX-License-Identifier: MIT
++ *
++ * PE carrier stub for nptunix.dll; the unixlib code lives in
++ * nptunix.so (npt_unix*.c).  Wine's loader recognizes this as a
++ * builtin via the post-link "Wine builtin DLL" DOS-stub marker.
++ */
++
++#include <windows.h>
++
++BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void *reserved);
++
++BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void *reserved)
++{
++   (void)inst;
++   (void)reason;
++   (void)reserved;
++   return TRUE;
++}
+diff --git a/dlls/nptunix/wsd_protocol.h b/dlls/nptunix/wsd_protocol.h
+new file mode 100644
+index 00000000000..349afdde9e0
+--- /dev/null
++++ b/dlls/nptunix/wsd_protocol.h
+@@ -0,0 +1,216 @@
++/*
++ * wsd_protocol.h - wire format of the SailOver window server (wsd). See PROTOCOL.md.
++ *
++ * Every message: struct wsd_hdr followed by `len` payload bytes (len <= WSD_MAX_PAYLOAD).
++ * All fields little-endian, fixed width, naturally aligned; the same layout holds for a
++ * Linux x86-64 client (checked by the static asserts below). At most one fd rides on a
++ * message (SCM_RIGHTS); only BUFFER_ATTACH carries one.
++ */
++#ifndef WSD_PROTOCOL_H
++#define WSD_PROTOCOL_H
++
++#include <stdint.h>
++
++#define WSD_PROTOCOL_VERSION 1u
++#define WSD_MAX_PAYLOAD 4096u
++#define WSD_MAX_WINDOWS 16u
++#define WSD_MAX_BUFFERS 32u
++
++struct wsd_hdr {
++  uint32_t type;
++  uint32_t len; /* payload bytes after this header */
++};
++
++/* client -> server */
++enum {
++  WSD_HELLO = 1,           /* wsd_hello */
++  WSD_WINDOW_CREATE = 2,   /* wsd_window_create + UTF-8 title (rest of payload) */
++  WSD_WINDOW_DESTROY = 3,  /* wsd_window */
++  WSD_WINDOW_SHOW = 4,     /* wsd_window_flag (value: 1 show, 0 hide) */
++  WSD_WINDOW_FULLSCREEN = 5, /* wsd_window_flag (value: 1 on, 0 off) */
++  WSD_CURSOR_VISIBLE = 6,  /* wsd_window_flag (window ignored, value: visible) */
++  WSD_CURSOR_CLIP = 7,     /* wsd_cursor_clip */
++  WSD_RELATIVE_MOUSE = 8,  /* wsd_window_flag (value: 1 relative, 0 absolute) */
++  WSD_BUFFER_ATTACH = 9,   /* wsd_buffer_attach + 1 fd */
++  WSD_BUFFER_DETACH = 10,  /* wsd_buffer */
++  WSD_PRESENT = 11,        /* wsd_present */
++  WSD_SET_TITLE = 12,      /* wsd_window + UTF-8 title */
++  WSD_SET_FRAME_RATE = 13, /* wsd_window_flag (value: preferred Hz, 0 = display default) */
++  WSD_PING = 14,           /* wsd_ping */
++  WSD_DEBUG_INJECT = 15,   /* wsd_window_flag (value: scenario); synthetic NSEvents, test only */
++  WSD_QUIT = 16,           /* no payload; server exits after flushing */
++  WSD_WINDOW_SET_FRAME = 17, /* wsd_window_frame: content position and size in screen pixels */
++  WSD_PRESENT_REGION = 18, /* wsd_present_region: present into an overlay plane at a rectangle of the window */
++  WSD_DEBUG_INPUT = 19,    /* wsd_debug_input: test only, synthetic input to the largest visible window of any client */
++  WSD_AUDIO_OPEN = 20,     /* wsd_audio_open + 1 fd: an output stream reading a shared ring (struct wsd_audio_ring) */
++  WSD_AUDIO_START = 21,    /* wsd_audio_stream: the server starts consuming the ring */
++  WSD_AUDIO_STOP = 22,     /* wsd_audio_stream: pause, unread frames stay in the ring */
++  WSD_AUDIO_RESET = 23,    /* wsd_audio_stream: (stopped) drop unread frames: read position = write position */
++  WSD_AUDIO_CLOSE = 24,    /* wsd_audio_stream */
++};
++
++/* server -> client */
++enum {
++  WSD_EV_HELLO = 101,      /* wsd_hello_reply */
++  WSD_EV_KEY = 102,        /* wsd_ev_key + UTF-8 characters */
++  WSD_EV_BUTTON = 103,     /* wsd_ev_button */
++  WSD_EV_MOTION = 104,     /* wsd_ev_motion (absolute, window pixels, top-left origin) */
++  WSD_EV_RELATIVE = 105,   /* wsd_ev_relative (raw deltas, relative mode only) */
++  WSD_EV_WHEEL = 106,      /* wsd_ev_wheel */
++  WSD_EV_FOCUS = 107,      /* wsd_window_flag (value: 1 in, 0 out) */
++  WSD_EV_RESIZE = 108,     /* wsd_ev_resize */
++  WSD_EV_CLOSE = 109,      /* wsd_window (close button pressed; window stays open) */
++  WSD_EV_PRESENTED = 110,  /* wsd_ev_presented */
++  WSD_EV_RELEASE = 111,    /* wsd_ev_release (server no longer reads the buffer) */
++  WSD_EV_PONG = 112,       /* wsd_ping */
++  WSD_EV_ERROR = 113,      /* wsd_ev_error */
++};
++
++enum { WSD_FMT_BGRA8 = 1, WSD_FMT_RGBA8 = 2 };
++
++enum {
++  WSD_STYLE_TITLED = 1u << 0,
++  WSD_STYLE_CLOSABLE = 1u << 1,
++  WSD_STYLE_RESIZABLE = 1u << 2,
++  WSD_STYLE_MINIATURIZABLE = 1u << 3,
++  WSD_STYLE_BORDERLESS = 1u << 4, /* overrides the others */
++  WSD_STYLE_TOPMOST = 1u << 5,    /* NSFloatingWindowLevel (HWND_TOPMOST) */
++};
++
++/* wsd_ev_key.flags / modifiers mirror NSEventModifierFlags bits 16..23 shifted down by 16. */
++enum { WSD_KEY_DOWN = 1u << 0, WSD_KEY_REPEAT = 1u << 1, WSD_KEY_SYNTHETIC = 1u << 31 };
++
++struct wsd_hello { uint32_t version, client_pid; };
++struct wsd_hello_reply {
++  uint32_t version, server_pid;
++  uint32_t display_width_px, display_height_px; /* main screen, backing pixels */
++  uint32_t max_refresh_hz;                      /* NSScreen.maximumFramesPerSecond */
++  uint32_t backing_scale_x1000;
++};
++struct wsd_window_create {
++  uint32_t window_id; /* chosen by the client, nonzero */
++  uint32_t width_px, height_px;
++  uint32_t style;
++};
++struct wsd_window { uint32_t window_id; };
++struct wsd_window_flag { uint32_t window_id; uint32_t value; };
++struct wsd_cursor_clip {
++  uint32_t window_id;
++  uint32_t enable;
++  int32_t x, y; /* window pixels, top-left origin */
++  uint32_t width, height;
++};
++struct wsd_buffer_attach {
++  uint32_t buffer_id; /* chosen by the client, nonzero */
++  uint32_t width, height;
++  uint32_t stride;    /* bytes per row */
++  uint32_t format;    /* WSD_FMT_* */
++  uint32_t reserved;
++  uint64_t offset;    /* byte offset of the first row within the fd */
++  uint64_t size;      /* stride * height */
++};
++struct wsd_buffer { uint32_t buffer_id; };
++struct wsd_window_frame {
++  uint32_t window_id;
++  uint32_t flags;          /* WSD_FRAME_* */
++  int32_t x, y;            /* content top-left, screen pixels, origin top-left of the main screen */
++  uint32_t width, height;  /* content size in pixels */
++};
++enum { WSD_FRAME_MOVE = 1u << 0, WSD_FRAME_SIZE = 1u << 1 };
++struct wsd_present {
++  uint32_t window_id, buffer_id;
++  uint64_t serial;
++  uint64_t client_time_ns; /* clock_gettime_nsec_np(CLOCK_UPTIME_RAW) at submit */
++};
++struct wsd_ping { uint64_t token; uint64_t time_ns; };
++struct wsd_debug_input {
++  uint32_t kind;   /* 1 key (a = mac keycode, b = 1 down / 0 up), 2 left click at window pixels (a, b) */
++  uint32_t a, b;
++  uint32_t reserved;
++};
++struct wsd_present_region {
++  struct wsd_present present;
++  int32_t x, y;            /* overlay rectangle in window pixels, top-left origin */
++  uint32_t width, height;  /* 0x0: remove the overlay plane (present.buffer_id ignored) */
++};
++
++/* Audio output (PCM, interleaved, little-endian). The client writes frames at ring frame (write_frames % ring_frames)
++ * and then publishes write_frames (release); the server's audio callback reads from read_frames and publishes it
++ * (release). Both counters only grow (64-bit frame counts); unread = write_frames - read_frames <= ring_frames.
++ * The ring data follows the 64-byte header at `offset` in the fd. */
++enum { WSD_AUDIO_S16 = 1, WSD_AUDIO_S24 = 2, WSD_AUDIO_S32 = 3, WSD_AUDIO_F32 = 4, WSD_AUDIO_U8 = 5 };
++struct wsd_audio_ring {
++  uint64_t write_frames;  /* client */
++  uint64_t read_frames;   /* server */
++  uint64_t underrun_frames; /* server: silence frames played while running with an empty ring */
++  uint64_t reserved[5];
++};
++struct wsd_audio_open {
++  uint32_t stream_id;     /* chosen by the client, nonzero */
++  uint32_t format;        /* WSD_AUDIO_* */
++  uint32_t rate;          /* frames per second */
++  uint32_t channels;
++  uint32_t frame_bytes;   /* bytes per frame (channels * sample bytes) */
++  uint32_t ring_frames;
++  uint64_t offset;        /* byte offset of struct wsd_audio_ring within the fd */
++  uint64_t size;          /* 64 + ring_frames * frame_bytes */
++};
++struct wsd_audio_stream { uint32_t stream_id; uint32_t reserved; };
++
++struct wsd_ev_key {
++  uint32_t window_id;
++  uint32_t flags;      /* WSD_KEY_* */
++  uint32_t mac_keycode; /* kVK_* virtual keycode */
++  uint32_t modifiers;
++  uint64_t time_ns;
++};
++struct wsd_ev_button {
++  uint32_t window_id;
++  uint32_t button; /* 0 left, 1 right, 2 middle, 3.. others */
++  uint32_t down;
++  uint32_t modifiers;
++  float x, y;
++  uint64_t time_ns;
++};
++struct wsd_ev_motion { uint32_t window_id; uint32_t flags; float x, y; uint64_t time_ns; };
++struct wsd_ev_relative { uint32_t window_id; uint32_t flags; float dx, dy; uint64_t time_ns; };
++struct wsd_ev_wheel { uint32_t window_id; uint32_t precise; float dx, dy; uint64_t time_ns; };
++struct wsd_ev_resize { uint32_t window_id; uint32_t width_px, height_px; uint32_t backing_scale_x1000; };
++struct wsd_ev_presented {
++  uint32_t window_id, buffer_id;
++  uint64_t serial;
++  uint64_t client_time_ns;   /* echoed */
++  uint64_t received_ns;      /* server got the PRESENT */
++  uint64_t encoded_ns;       /* display-link tick that encoded it */
++  uint64_t presented_ns;     /* CAMetalDrawable.presentedTime, 0 if never shown */
++  uint32_t replaced;         /* frames released unshown since the previous present (mailbox) */
++  uint32_t reserved;
++};
++struct wsd_ev_release { uint32_t buffer_id; uint32_t shown; uint64_t serial; };
++struct wsd_ev_error { uint32_t request_type; int32_t code; };
++
++#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
++#define WSD_ASSERT_SIZE(t, n) _Static_assert(sizeof(struct t) == (n), #t " layout")
++#elif defined(__cplusplus)
++#define WSD_ASSERT_SIZE(t, n) static_assert(sizeof(struct t) == (n), #t " layout")
++#else
++#define WSD_ASSERT_SIZE(t, n)
++#endif
++WSD_ASSERT_SIZE(wsd_hdr, 8);
++WSD_ASSERT_SIZE(wsd_hello_reply, 24);
++WSD_ASSERT_SIZE(wsd_window_create, 16);
++WSD_ASSERT_SIZE(wsd_cursor_clip, 24);
++WSD_ASSERT_SIZE(wsd_buffer_attach, 40);
++WSD_ASSERT_SIZE(wsd_present, 24);
++WSD_ASSERT_SIZE(wsd_window_frame, 24);
++WSD_ASSERT_SIZE(wsd_present_region, 40);
++WSD_ASSERT_SIZE(wsd_debug_input, 16);
++WSD_ASSERT_SIZE(wsd_audio_ring, 64);
++WSD_ASSERT_SIZE(wsd_audio_open, 40);
++WSD_ASSERT_SIZE(wsd_ev_key, 24);
++WSD_ASSERT_SIZE(wsd_ev_button, 32);
++WSD_ASSERT_SIZE(wsd_ev_motion, 24);
++WSD_ASSERT_SIZE(wsd_ev_presented, 56);
++WSD_ASSERT_SIZE(wsd_ev_release, 16);
++
++#endif

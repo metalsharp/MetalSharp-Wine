@@ -1,0 +1,69 @@
+From 60d33226188ac32bc6f3d41f33865905b1a11be4 Mon Sep 17 00:00:00 2001
+From: Zagrios <40181755+Zagrios@users.noreply.github.com>
+Date: Sat, 10 Oct 2026 13:56:10 +0200
+Subject: [PATCH 243/243] ntdll: Point GS at the TEB early in the main thread on Linux,
+ as Proton does.
+
+From Proton (aa83aa0a89, "ntdll: HACK: Set thread teb earlier in
+start_main_thread()", CW-Bug-Id #22218), for x86-64 Linux only: the main
+thread's GS base is set right after init_files instead of in
+init_syscall_frame.
+
+An anti-cheat module loaded into the process before Wine starts can run
+code during the rest of start_main_thread and read the TEB through
+%gs:0x30. ELDEN RING's EAC does: on the Linux engine, with the
+cxcompatdb.so dlopen still in place but GS set here, the game no longer
+faults on address 0x30 and goes on into steamclient.
+
+(cherry picked from commit 829f80cc1a48d253d00ba12d13d266474aa98b17)
+(cherry picked from commit 8b31d2282de9db49b9208f6c20ad8d560f1edfa8)
+---
+ dlls/ntdll/unix/loader.c        | 3 +++
+ dlls/ntdll/unix/signal_x86_64.c | 7 +++++++
+ dlls/ntdll/unix/unix_private.h  | 1 +
+ 3 files changed, 11 insertions(+)
+
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index 66294278cce..c0353ea7f84 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -2405,6 +2405,9 @@ static void start_main_thread(void)
+     virtual_map_user_shared_data();
+     init_cpu_info();
+     init_files();
++#if defined(__linux__) && defined(__x86_64__)
++    set_thread_teb( teb );
++#endif
+     init_startup_info();
+     dbg_init();
+     *(ULONG_PTR *)&peb->CloudFileFlags = get_image_address();
+diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
+index 08933dc235f..70c586e7a79 100644
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -2849,6 +2849,13 @@ void signal_init_process( TEB *teb )
+ }
+ 
+ 
++#ifdef __linux__
++void set_thread_teb( TEB *teb )
++{
++    arch_prctl( ARCH_SET_GS, teb );
++}
++#endif
++
+ /***********************************************************************
+  *           init_syscall_frame
+  */
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 455e945756a..4e05d680ba6 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -413,6 +413,7 @@ extern void *get_wow_context( CONTEXT *context );
+ extern BOOL get_thread_times( int unix_pid, int unix_tid, LARGE_INTEGER *kernel_time,
+                               LARGE_INTEGER *user_time );
+ extern NTSTATUS signal_alloc_thread( TEB *teb );
++extern void set_thread_teb( TEB *teb );
+ extern void signal_free_thread( TEB *teb );
+ extern void signal_disable_syscall_dispatch(void);
+ extern void signal_init_process( TEB *teb );

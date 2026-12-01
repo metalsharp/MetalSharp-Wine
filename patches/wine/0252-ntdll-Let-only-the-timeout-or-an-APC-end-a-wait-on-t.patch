@@ -1,0 +1,40 @@
+From f99842642f594f1cd53daa7b683ad807b2ee3161 Mon Sep 17 00:00:00 2001
+From: Zagrios <40181755+Zagrios@users.noreply.github.com>
+Date: Mon, 26 Oct 2026 16:25:21 +0100
+Subject: [PATCH 252/252] ntdll: Let only the timeout or an APC end a wait on the
+ current process.
+
+NtWaitForSingleObject(NtCurrentProcess()) went to the in-process sync:
+on the Linux engine it returned STATUS_NOT_SUPPORTED at once, and the
+server path answers STATUS_OBJECT_TYPE_MISMATCH.  The process object
+only signals when the process ends, so Windows returns STATUS_TIMEOUT,
+or STATUS_USER_APC for an alertable wait.  The THEIA packer uses this
+wait as a probe and compares the status.
+
+(cherry picked from commit e60d93c684eb0e99be668a03aeb633cabf032813)
+(cherry picked from commit eaa59cdac557bca67f05c580cdfc71f1e91df184)
+---
+ dlls/ntdll/unix/sync.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index 44459359f1a..5bc7749f679 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -2517,6 +2517,16 @@ NTSTATUS WINAPI NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const L
+ 
+     TRACE( "handle %p, alertable %u, timeout %s\n", handle, alertable, debugstr_timeout(timeout) );
+ 
++    if (handle == NtCurrentProcess())
++    {
++        /* The process object signals when the process ends: until then the wait only times out or is interrupted
++         * by an APC, as on Windows, whatever the in-process synchronization or the server do with a pseudo handle. */
++        ret = NtDelayExecution( alertable, timeout );
++        if (!ret || ret == STATUS_NO_YIELD_PERFORMED) ret = STATUS_TIMEOUT;
++        TRACE( "-> %#x\n", ret );
++        return ret;
++    }
++
+     if ((ret = msync_wait_event( handle, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
+     {
+         TRACE( "-> %#x\n", ret );

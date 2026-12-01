@@ -1,0 +1,36 @@
+From 2ede2e566b0f5a142f1cfc1196ce4b9917c7152a Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Sun, 29 Nov 2026 14:03:21 -0700
+Subject: [PATCH 269/269] ntdll: Relocate a main exe mapped away from the server's
+ address in place.
+
+map_image_view() maps an exe as is when it can't go where the server
+placed it (the Linux engine's address space ends below that address),
+its own preferred base first. The server then answers map_image_view
+with STATUS_IMAGE_NOT_AT_BASE, which load_main_exe() took as a failure:
+every exe started from a Unix command line ran through start.exe /exec,
+in a new process. Easy Anti-Cheat's Linux module, which its helper puts
+in the process it starts, never saw Rocket League's: the game ran with
+bAntiCheatEnabled=(False). The main exe is now relocated for where it
+is, as a dll is (nothing to do at its preferred base).
+
+(cherry picked from commit ef3b7f3d7bed5e9f5e559dd44d8cf7a4fa4a8516)
+---
+ dlls/ntdll/unix/virtual.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 9753c2279bd..af616a792e4 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -3969,6 +3969,10 @@ NTSTATUS virtual_map_main_module( HANDLE mapping, USHORT machine )
+     {
+         status = virtual_map_image( mapping, &main_module, &size, 0, limit_high, 0,
+                                     pe_mapping, machine, FALSE, 0 );
++        /* away from the server's address the exe is mapped as is (see map_image_view()), its own preferred base
++         * first: it is relocated for where it is, as a dll is. Left as a failure, the loader ran it through
++         * start.exe, in a new process, which Easy Anti-Cheat's Linux module, put in this one, never saw. */
++        if (status == STATUS_IMAGE_NOT_AT_BASE) status = virtual_relocate_module( main_module );
+         virtual_fill_image_information( &pe_mapping->image, &main_image_info );
+     }
+     free_pe_mapping_info( pe_mapping );

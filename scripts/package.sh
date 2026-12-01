@@ -100,6 +100,8 @@ for f in $(find $D -type f \( -name '*.dylib' -o -name '*.so' -o -perm -u+x \));
     [[ $rp == /* ]] && args+=(-delete_rpath $rp)
   done
   want=$(rpath_for $f)
+  # wine -linuxhost's runtime (stage-linuxhost.sh) keeps its own relative rpaths (@executable_path/../lib)
+  [[ $f == $D/lib/linuxhost/* ]] && want=
   [[ -n $want ]] && ! otool -l $f | grep -q "path $want " && args+=(-add_rpath $want)
   (( $#args )) && install_name_tool $args $f 2>/dev/null
   codesign -f -s - $f 2>/dev/null

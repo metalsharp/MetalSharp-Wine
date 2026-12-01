@@ -1,0 +1,39 @@
+From e86465725f1bbdfb7190308bc6a06a577deff622 Mon Sep 17 00:00:00 2001
+From: k33bs <30292003+k33bs@users.noreply.github.com>
+Date: Sat, 7 Nov 2026 17:13:23 +0100
+Subject: [PATCH 255/255] ntdll: Check the status of the TEB block commit in
+ virtual_alloc_teb(). (#11)
+
+virtual_alloc_teb() ignored the status of the MEM_COMMIT of a new TEB slot. When that commit failed, init_teb() wrote to the uncommitted page and faulted inside the system call with virtual_mutex held, and every other thread of the process then hung on that mutex. The reported hang came after a game had leaked about 1900 threads through the init_thread reply pipe (fixed by upstream 48c5aa7ffa42).
+
+The failure is now logged, the slot is given back so that the next thread retries it, and the status is returned: NtCreateThreadEx() closes the new thread handle and the request pipe, so the thread creation fails instead of hanging the process. The other half of the original change, releasing the held mutexes on an abnormal syscall exit, was left out in favour of upstream's "ntdll: Add SIGQUIT to the blocked signals." (4a9bc42a4337).
+
+(cherry picked from commit fe98acfbe96211cf9565ef172b3e69ddc11b4228)
+(cherry picked from commit 31d6a0bd756030643fb75be982e6035cc5cc9b12)
+---
+ dlls/ntdll/unix/virtual.c | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index ce2aa047003..19026fa56d2 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -4404,8 +4404,16 @@ NTSTATUS virtual_alloc_teb( struct thread_data *data )
+         }
+         ptr = ((char *)teb_block + --teb_block_pos * teb_block_size);
+         size = teb_block_size;
+-        NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&ptr, 0, &size,
+-                                 MEM_COMMIT, PAGE_READWRITE );
++        if ((status = NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&ptr, 0, &size,
++                                               MEM_COMMIT, PAGE_READWRITE )))
++        {
++            /* fail the thread creation instead of letting init_teb() write to an uncommitted page,
++             * and give the slot back so that the next thread retries it */
++            ERR( "failed to commit TEB block %p: %08x\n", ptr, status );
++            teb_block_pos++;
++            server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++            return status;
++        }
+     }
+     init_teb( data, ptr );
+ 

@@ -1,0 +1,504 @@
+#!/bin/bash
+# linuxhost: wine -linuxhost's front end. Runs a Windows program on the Linux engine (lib/linuxhost): MetalSharp's
+# Wine built for x86-64 Linux, which voile-lkd runs in native macOS arm64 processes (LKD serves its Linux system
+# calls, FEX translates its code). For games whose anti-cheat supports Linux (Easy Anti-Cheat in Rocket League).
+# The arm64 loader execs it for "wine -linuxhost ...", for a loader named wine-linuxhost, and for WINE_LINUXHOST=1; it
+# takes Wine's command line:
+#   wine -linuxhost <program.exe> [arguments...]    a program, in a session (window server, render server, input)
+#   wine -linuxhost winecfg|regedit|reg|wineboot|msiexec|cmd|start|... [arguments...]
+#   wine -linuxhost wineserver [-k|-w|...]           the prefix's wineserver, without a session
+#   wine -linuxhost --version
+#   legendary launch <app> --wine <MetalSharp Wine>/bin/wine-linuxhost --wine-prefix <folder>
+# Prefixes: WINEPREFIX, else ~/.metalsharp/linuxhost/prefix. A prefix belongs to one side (wineboot fills system32 with
+# its own Wine's modules): this one creates its prefixes through the engine and marks them (.linuxhost), takes a Linux
+# Wine prefix made before the marker (the app's Linux engine lane), and refuses one the arm64 side made. The guest sees
+# the prefix at /home/user/prefix and its home folder at /home/user: the prefix's parent folder for a prefix named
+# "prefix" (as the lane made them), else a folder beside it (<prefix>.linuxhost-home).
+# Environment:
+#   GRAPHICS_BACKEND   the lane, when the game's .metalsharp/launch.env doesn't name one (LINUXHOST_GRAPHICS_BACKEND
+#                      overrides both): neptune or dxmt (Direct3D 11 and 12 on Mullion, the default), dxvk (D3D8 to
+#                      11 on Venus), vkd3d (dxvk's, and D3D12 through VKD3D-Proton), wine (Wine's wined3d on
+#                      WineMetalGL, MetalSharp's OpenGL lane)
+#   WINEDEBUG (default -all,err+all), WINEDLLOVERRIDES (merged with the engine's own; a DLL named here wins), LC_ALL,
+#   and DXVK_*, VKD3D_*, MESA_*, VN_DEBUG are passed to the guest
+#   METALSHARP_APP_NAME (the name in the menu bar and the Dock), METALSHARP_INSTALL_DIR (the game's install folder,
+#   the guest's /opt/game), LINUXHOST_LOG (default ~/.metalsharp/logs/linuxhost; METALSHARP_LINUX_ENGINE_LOG too)
+#   LINUXHOST_CACHE    where the Debian root is unpacked (default ~/.metalsharp/linuxhost)
+#   LINUXHOST_TWIN_PREFIX=1  a prefix that isn't a Linux engine one is replaced by its twin, <prefix>-linuxhost
+#   LINUXHOST_EAC=1    start the game through Easy Anti-Cheat's launcher (start_protected_game.exe) when it has one
+#   LINUXHOST_STEAM_APPID    a Steam game's app id: the game runs under the Steam bridge (wine/share/steambridge), on
+#                      the Steam client of the arm64 side's prefix (LINUXHOST_STEAM_PREFIX, else the prefix this one
+#                      is the twin of), which must be running. Steam shows the game running; its Stop button ends it,
+#                      and Steam shows it stopped when the game or this front end ends.
+set -u
+ENGINE="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+CONTENTS="$(cd "$ENGINE/../.." && pwd)"   # the app's Contents (lib/linuxhost's grandparent)
+LOGS="${LINUXHOST_LOG:-${METALSHARP_LINUX_ENGINE_LOG:-$HOME/.metalsharp/logs/linuxhost}}"
+CACHE="${LINUXHOST_CACHE:-$HOME/.metalsharp/linuxhost}"
+me=linuxhost
+fail() { echo "$me: $*" >&2; exit 1; }
+[ $# -ge 1 ] || { echo "usage: wine -linuxhost <program.exe|wine command> [arguments...]" >&2; exit 2; }
+for f in engine/fexdarwin-run engine/wsd engine/run-with-timeout.sh graphics/bin/virgl_test_server \
+    graphics/lib/libmullion-native.dylib wine/bin/wine windows/d3d11.dll windows/dxgi.dll windows/d3d12.dll \
+    wine/lib/wine/x86_64-windows/nptunix.dll bin/launch.sh; do
+    [ -e "$ENGINE/$f" ] || fail "$ENGINE/$f is missing: this MetalSharp Wine has no whole Linux engine"
+done
+mkdir -p "$LOGS" || fail "can't make $LOGS"
+stamp=$(date +%Y%m%dT%H%M%S)-$$
+
+# The Debian root: a runtime's own root/ (a development stage), else root.tar.zst, unpacked once per archive
+if [ -d "$ENGINE/root/usr/bin" ]; then
+    root="$ENGINE/root"
+else
+    sha="$(cat "$ENGINE/root.sha256" 2>/dev/null)" || fail "$ENGINE has neither root/ nor root.tar.zst"
+    root="$CACHE/root-${sha:0:16}"
+    if [ ! -f "$root/.complete" ]; then
+        echo "$me: unpacking the Linux root into $root (once, about a minute)" >&2
+        mkdir -p "$CACHE" || fail "can't make $CACHE"
+        [ "$(shasum -a 256 "$ENGINE/root.tar.zst" | cut -d' ' -f1)" = "$sha" ] || fail "$ENGINE/root.tar.zst is damaged"
+        tmp="$CACHE/.unpack-$$"
+        rm -rf "$tmp"; mkdir -p "$tmp"
+        zstd -dc "$ENGINE/root.tar.zst" 2>/dev/null | tar -xf - -C "$tmp" ||
+            { rm -rf "$tmp"; fail "can't unpack $ENGINE/root.tar.zst"; }
+        touch "$tmp/.complete"
+        rm -rf "$root"; mv "$tmp" "$root" || fail "can't move the root to $root"
+        # roots of earlier versions
+        for old in "$CACHE"/root-*; do [ "$old" = "$root" ] || rm -rf "$old"; done
+    fi
+fi
+export LINUXHOST_ROOT="$root"
+# MetalSharp's MoltenVK, the arm64 side's, unless a runtime has its own
+moltenvk="$ENGINE/graphics/lib/libMoltenVK.dylib"
+[ -f "$moltenvk" ] || moltenvk="$CONTENTS/lib/libMoltenVK.dylib"
+export LINUXHOST_MOLTENVK="$moltenvk"
+# the game's Dock icon until it sets its own: MetalSharp Wine's
+[ -f "$CONTENTS/Resources/MetalSharp-Wine.icns" ] && export LINUXHOST_ICON="$CONTENTS/Resources/MetalSharp-Wine.icns"
+
+# The prefix and the guest's home
+prefix="${WINEPREFIX:-$CACHE/prefix}"
+case "$prefix" in /*) ;; *) prefix="$(pwd)/$prefix" ;; esac
+prefix="${prefix%/}"
+# system32's ntdll.dll tells which Wine filled a prefix: x86-64 (8664) for the Linux Wine, ARM64X (aa64) for the
+# arm64 side's
+prefix_machine() {
+    local ntdll="$1/drive_c/windows/system32/ntdll.dll" pe
+    [ -f "$ntdll" ] || return 0
+    pe=$(od -An -t u4 -j 60 -N 4 "$ntdll" | tr -d ' ')
+    od -An -t x2 -j $((pe + 4)) -N 2 "$ntdll" | tr -d ' '
+}
+# LINUXHOST_TWIN_PREFIX=1 (MetalSharp's LinuxHost, where every launch comes here): a prefix that isn't a Linux engine
+# one (the arm64 side's, or one not made yet) has a Linux engine twin beside it, <prefix>-linuxhost, so the arm64 side
+# keeps its own
+if [ "${LINUXHOST_TWIN_PREFIX:-0}" = 1 ] && [ ! -f "$prefix/.linuxhost" ] &&
+    ! { [ -f "$prefix/system.reg" ] && [ "$(prefix_machine "$prefix")" = 8664 ]; }; then
+    twin_of="$prefix"
+    prefix="$prefix-linuxhost"
+fi
+if [ -f "$prefix/system.reg" ] && [ ! -f "$prefix/.linuxhost" ]; then
+    machine=$(prefix_machine "$prefix")
+    [ "$machine" = 8664 ] ||
+        fail "$prefix is the arm64 MetalSharp Wine's prefix (machine ${machine:-unknown}); -linuxhost needs a prefix of its own (WINEPREFIX)"
+    touch "$prefix/.linuxhost"
+fi
+if [ "$(basename "$prefix")" = prefix ]; then home="$(dirname "$prefix")"; else home="$prefix.linuxhost-home"; fi
+mkdir -p "$prefix" "$home" && chmod 700 "$home" || fail "can't make $prefix"
+
+binds="/home/user/prefix=$prefix"
+# A twin's saves and settings are those of the prefix it stands for, where Steam Cloud keeps them too: the folders of
+# the user's profile that games save in are that prefix's own
+if [ -n "${twin_of:-}" ] && [ -d "$twin_of/drive_c/users" ]; then
+    profile=
+    for candidate in "$twin_of/drive_c/users/$(id -un)" "$twin_of/drive_c/users"/*; do
+        case "$(basename "$candidate")" in Public|Default|"All Users"|"Default User") continue ;; esac
+        [ -d "$candidate/AppData" ] && { profile="$candidate"; break; }
+    done
+    if [ -n "${profile:-}" ]; then
+        for sub in AppData/Roaming AppData/Local AppData/LocalLow Documents "Saved Games"; do
+            [ -d "$profile/$sub" ] || continue
+            shared="$(cd "$profile/$sub" && pwd -P)" || continue
+            mkdir -p "$prefix/drive_c/users/user/$sub"
+            binds="$binds;/home/user/prefix/drive_c/users/user/$sub=$shared"
+        done
+    fi
+fi
+for shared in mono gecko fonts; do
+    [ -d "$CONTENTS/share/wine/$shared" ] && [ -d "$ENGINE/wine/share/wine/$shared" ] &&
+        [ -z "$(ls -A "$ENGINE/wine/share/wine/$shared")" ] && binds="$binds;/opt/wine/share/wine/$shared=$CONTENTS/share/wine/$shared:ro"
+done
+
+# The game: the first argument that names a Windows program on the Mac, the program itself or a later argument
+# (MetalSharp's window-mode wrapper runs "explorer /desktop=... <game>.exe"). Its install folder is the guest's
+# /opt/game: METALSHARP_INSTALL_DIR when it holds the program (a launcher knows it), else the folder with Epic's
+# .egstore, else the one above Binaries/ (Unreal games read their content from ..\..\<Game>), else its own folder.
+game_index=-1 n=0
+for a in "$@"; do
+    case "$a" in
+    *.exe|*.EXE|*.Exe|*.msi|*.MSI|*.bat|*.BAT|*.cmd|*.lnk) [ -f "$a" ] && { game_index=$n; break; } ;;
+    esac
+    n=$((n + 1))
+done
+# LINUXHOST_EAC=1 (MetalSharp's EAC switch): a game that ships Easy Anti-Cheat's launcher starts through it, whichever
+# of its programs was named (MetalSharp's arm64 side starts ELDEN RING's eldenring.exe, without anti-cheat)
+if [ "${LINUXHOST_EAC:-0}" = 1 ] && [ "$game_index" -ge 0 ]; then
+    all=("$@")
+    named="${all[$game_index]}"
+    if [ "$(basename "$named")" != start_protected_game.exe ]; then
+        for d in "$(dirname "$named")" "${METALSHARP_INSTALL_DIR:-}"; do
+            if [ -n "$d" ] && [ -f "$d/start_protected_game.exe" ] && [ -d "$d/EasyAntiCheat" ]; then
+                all[$game_index]="$d/start_protected_game.exe"
+                set -- "${all[@]}"
+                break
+            fi
+        done
+    fi
+fi
+game_dir= install= guest_file=
+if [ "$game_index" -ge 0 ]; then
+    all=("$@")
+    file="${all[$game_index]}"
+    case "$file" in /*) ;; *) file="$(pwd)/$file" ;; esac
+    game_dir="$(cd "$(dirname "$file")" && pwd)"
+    install="$game_dir"
+    if [ -n "${METALSHARP_INSTALL_DIR:-}" ] && [ -d "$METALSHARP_INSTALL_DIR" ]; then
+        top="$(cd "$METALSHARP_INSTALL_DIR" && pwd)"
+        case "$game_dir/" in "$top"/*) install="$top" ;; esac
+    fi
+    if [ "$install" = "$game_dir" ]; then
+        probe="$game_dir"
+        while [ "$probe" != / ]; do
+            [ -d "$probe/.egstore" ] && { install="$probe"; break; }
+            probe="$(dirname "$probe")"
+        done
+    fi
+    if [ "$install" = "$game_dir" ]; then
+        case "$game_dir" in */Binaries/*) install="${game_dir%%/Binaries/*}" ;; esac
+        # an Unreal game with its engine beside it (Fortnite: FortniteGame/ and Engine/): the folder that holds both
+        [ "$install" != "$game_dir" ] && [ -d "$(dirname "$install")/Engine/Binaries" ] && install="$(dirname "$install")"
+    fi
+    file="$game_dir/$(basename "$file")"
+    guest_file="/opt/game${file#"$install"}"
+elif [ $# -ge 1 ] && { [[ "$1" == */* ]] || [[ "$1" == *\\* ]]; } && [[ "$1" != [A-Za-z]:* ]]; then
+    fail "no program at $1"
+fi
+
+# The game's MetalSharp settings: .metalsharp/launch.env beside it (or at its install folder's top), which MetalSharp
+# rewrites at each launch and the arm64 side's Wine applies, then the user's launch.local.env. The lane, its DLL
+# overrides, the Metal HUD and the DXVK_/VKD3D_ settings come from them; settings naming Mac paths don't reach the guest.
+env_lane= env_overrides= env_guest=()
+read_launch_env() {
+    local line name value
+    [ -f "$1" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in ''|'#'*|-*) continue ;; esac
+        name="${line%%=*}"; value="${line#*=}"
+        [ "$name" = "$line" ] && continue
+        case "$name" in
+        GRAPHICS_BACKEND) env_lane="$value" ;;
+        METALSHARP_PIPELINE) [ -n "$env_lane" ] || env_lane="$value" ;;
+        WINEDLLOVERRIDES) env_overrides="$value" ;;
+        MTL_HUD_ENABLED) export MTL_HUD_ENABLED="$value" ;;
+        DXVK_*|VKD3D_*|MESA_*) case "$value" in /*) ;; *) env_guest+=("$name=$value") ;; esac ;;
+        esac
+    done < "$1"
+}
+if [ -n "$game_dir" ]; then
+    for d in "$game_dir" "$install"; do
+        if [ -f "$d/.metalsharp/launch.env" ] || [ -f "$d/.metalsharp/launch.local.env" ]; then
+            read_launch_env "$d/.metalsharp/launch.env"
+            read_launch_env "$d/.metalsharp/launch.local.env"
+            break
+        fi
+    done
+fi
+
+# The graphics lane: LINUXHOST_GRAPHICS_BACKEND, else the game's launch.env, else GRAPHICS_BACKEND. MetalSharp's lanes
+# map to the engine's: Mullion (dxmt and the m9-m11 lanes) is Mullion through Neptune, with DXVK for Direct3D 9 and
+# older and for 32-bit programs; vkd3d is VKD3D-Proton with DXVK; dxvk is DXVK; the OpenGL lane (wine) is Wine's own
+# wined3d on WineMetalGL.
+lane="${LINUXHOST_GRAPHICS_BACKEND:-${env_lane:-${GRAPHICS_BACKEND:-neptune}}}"
+case "$lane" in
+dxvk) backend=dxvk ;;
+vkd3d) backend=vkd3d ;;
+wine|wine_bare|opengl|m32) backend=wine ;;
+*) backend=neptune ;;
+esac
+lane64=() lane32=()
+case "$backend" in
+neptune)
+    # Neptune is Direct3D 10 to 12 for 64-bit programs; Direct3D 9 and older, and 32-bit programs, are DXVK's
+    lane64=(windows/d3d11.dll windows/dxgi.dll windows/d3d12.dll)
+    for d in ddraw d3d8 d3d9; do
+        [ -f "$ENGINE/windows/dxvk/x86_64-windows/$d.dll" ] && lane64+=("windows/dxvk/x86_64-windows/$d.dll")
+    done
+    for d in ddraw d3d8 d3d9 d3d10core d3d11 dxgi; do
+        [ -f "$ENGINE/windows/dxvk/i386-windows/$d.dll" ] && lane32+=("windows/dxvk/i386-windows/$d.dll")
+    done
+    ;;
+dxvk|vkd3d)
+    for d in ddraw d3d8 d3d9 d3d10core d3d11 dxgi; do
+        [ -f "$ENGINE/windows/dxvk/x86_64-windows/$d.dll" ] && lane64+=("windows/dxvk/x86_64-windows/$d.dll")
+        [ -f "$ENGINE/windows/dxvk/i386-windows/$d.dll" ] && lane32+=("windows/dxvk/i386-windows/$d.dll")
+    done
+    [ "$backend" = vkd3d ] && lane64+=(windows/vkd3d-proton/x86_64-windows/d3d12.dll windows/vkd3d-proton/x86_64-windows/d3d12core.dll)
+    ;;
+esac
+lane_dlls=""
+for f in ${lane64[@]+"${lane64[@]}"} ${lane32[@]+"${lane32[@]}"}; do
+    d="$(basename "$f" .dll)"; case ",$lane_dlls," in *",$d,"*) ;; *) lane_dlls="${lane_dlls:+$lane_dlls,}$d" ;; esac
+done
+
+# The engine's DLL overrides, without those the caller or the game's launch.env names
+user_overrides="${WINEDLLOVERRIDES:-}"
+[ -n "$env_overrides" ] && user_overrides="${user_overrides:+$user_overrides;}$env_overrides"
+named=","
+IFS=';' read -r -a entries <<< "$user_overrides"
+for e in ${entries[@]+"${entries[@]}"}; do
+    IFS=',' read -r -a names <<< "${e%%=*}"
+    for n in ${names[@]+"${names[@]}"}; do named="$named$(printf '%s' "$n" | tr 'A-Z' 'a-z'),"; done
+done
+engine_overrides=""
+add_override() {  # NAMES VALUE: the names the caller didn't name
+    local kept="" n
+    IFS=',' read -r -a list <<< "$1"
+    for n in ${list[@]+"${list[@]}"}; do case "$named" in *",$n,"*) ;; *) kept="${kept:+$kept,}$n" ;; esac; done
+    [ -n "$kept" ] && engine_overrides="${engine_overrides:+$engine_overrides;}$kept=$2"
+}
+add_override winemenubuilder.exe d
+add_override "$lane_dlls,opengl32" n,b
+overrides="$engine_overrides${user_overrides:+;$user_overrides}"
+
+guest_env=(HOME=/home/user USER=user LOGNAME=user PATH=/opt/wine/bin:/usr/bin:/bin LANG=en_US.UTF-8
+    WINEPREFIX=/home/user/prefix WINEARCH=win64 "WINEDEBUG=${WINEDEBUG:--all,err+all}" "WINEDLLOVERRIDES=$overrides"
+    VTEST_SOCKET_NAME=/run/obelisk/vtest.sock NPT_DEBUG=force_vtest
+    VK_DRIVER_FILES=/opt/wine/lib/vulkan/virtio_icd.x86_64.json "VN_DEBUG=${VN_DEBUG:-vtest}")
+# Graphics settings and diagnostics, passed to the guest when set
+for v in $(compgen -v | grep -E '^(DXVK|VKD3D|MESA)_'); do
+    case "${!v}" in /*) ;; *) guest_env+=("$v=${!v}") ;; esac
+done
+guest_env+=(${env_guest[@]+"${env_guest[@]}"})
+# Wine takes its Windows locale from the guest's LC_ALL alone: the Mac's, unless the caller chose one
+locale="${LC_ALL:-}"
+if [ -z "$locale" ]; then
+    mac_locale="$(defaults read -g AppleLocale 2>/dev/null | sed 's/@.*//')"
+    [ -n "$mac_locale" ] && locale="$mac_locale.UTF-8"
+fi
+[ -n "$locale" ] && guest_env+=("LC_ALL=$locale")
+env_args=()
+for e in "${guest_env[@]}"; do env_args+=(--env "$e"); done
+
+# guest COMMAND...: a guest command without a session (no windows), under its supervisor
+guest() {
+    env -i HOME="$HOME" FEXDARWIN_LKD=1 FEXDARWIN_ROOT="$root" FEXDARWIN_ROOT_RO=1 \
+        FEXDARWIN_BIND="/opt/wine=$ENGINE/wine:ro;/home/user=$home;$binds" OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES \
+        "$ENGINE/engine/fexdarwin-run" --cwd /home/user ${env_args[@]+"${env_args[@]}"} "$@"
+}
+
+case "$1" in
+--version|-v) guest /opt/wine/bin/wine --version; exit $? ;;
+wineserver)
+    shift
+    guest /opt/wine/bin/wineserver "$@"; exit $? ;;
+esac
+
+# wineboot without Wine Mono: its installer crashes on the engine (INSTALLFAKEDLLS64), and showed its window and a
+# crash dialog for every new or updated prefix. mscoree is off only while wineboot runs.
+boot_env=()
+for e in "${guest_env[@]}"; do
+    case "$e" in WINEDLLOVERRIDES=*) e="$e;mscoree=d" ;; esac
+    boot_env+=(--env "$e")
+done
+wineboot() {  # ARGS: wineboot ARGS in the prefix, headless, under a time limit
+    env -i HOME="$HOME" FEXDARWIN_LKD=1 FEXDARWIN_ROOT="$root" FEXDARWIN_ROOT_RO=1 \
+        FEXDARWIN_BIND="/opt/wine=$ENGINE/wine:ro;/home/user=$home;$binds" \
+        "$ENGINE/engine/run-with-timeout.sh" 600 "$ENGINE/engine/fexdarwin-run" --cwd /home/user ${boot_env[@]+"${boot_env[@]}"} \
+        /bin/sh -c '/opt/wine/bin/wine wineboot "$@"; /opt/wine/bin/wineserver -w' sh "$@" > "$LOGS/$stamp-boot.log" 2>&1
+}
+# The prefix, created through the engine the first time
+if [ ! -f "$prefix/system.reg" ]; then
+    echo "$me: creating the prefix $prefix (about a minute)" >&2
+    wineboot --init
+    [ -f "$prefix/system.reg" ] || fail "the prefix wasn't created: $LOGS/$stamp-boot.log"
+    touch "$prefix/.linuxhost"
+fi
+# ...and brought up to this Wine here, as wineboot would on the first start after an update (when wine.inf is newer
+# than the prefix's .update-timestamp), but headless and without Mono
+inf="$ENGINE/wine/share/wine/wine.inf"
+if [ -f "$inf" ] && [ -f "$prefix/system.reg" ]; then
+    have="$(head -1 "$prefix/.update-timestamp" 2>/dev/null | tr -d '\r' | cut -d' ' -f1)"  # Wine ends it with CRLF
+    if [ "$have" != disable ] && [ "$have" != "$(stat -f %m "$inf")" ]; then
+        echo "$me: updating the prefix $prefix to this Wine" >&2
+        wineboot -u
+    fi
+fi
+# A twin has the programs installed in the prefix it stands for (Steam, the launchers, games installed into the
+# prefix), copied as APFS clones: the entries of Program Files, Program Files (x86) and ProgramData that Wine didn't
+# make. Saves and settings in the user's folders stay the arm64 side's.
+if [ -n "${twin_of:-}" ] && [ -d "$twin_of/drive_c" ]; then
+    for top in "Program Files" "Program Files (x86)" ProgramData; do
+        [ -d "$twin_of/drive_c/$top" ] || continue
+        mkdir -p "$prefix/drive_c/$top"
+        for entry in "$twin_of/drive_c/$top"/*; do
+            [ -e "$entry" ] || continue
+            [ -e "$prefix/drive_c/$top/$(basename "$entry")" ] && continue
+            cp -cR "$entry" "$prefix/drive_c/$top/" 2>/dev/null || cp -R "$entry" "$prefix/drive_c/$top/"
+        done
+    done
+fi
+
+# MetalSharp starts an Epic game under a stand-in for the Epic Games Launcher: Wine's start.exe, staged in the prefix
+# under the launcher's name (with a marker beside it). A twin's copy of it is the arm64 side's start.exe, which this
+# Wine can't run ("Bad format"): the stand-in is this Wine's own here.
+epic_parent="$prefix/drive_c/Program Files (x86)/Epic Games/Launcher/Portal/Binaries/Win64"
+if [ -f "$epic_parent/EpicGamesLauncher.metalsharp" ] && [ -f "$ENGINE/wine/lib/wine/x86_64-windows/start.exe" ]; then
+    cmp -s "$ENGINE/wine/lib/wine/x86_64-windows/start.exe" "$epic_parent/EpicGamesLauncher.exe" ||
+        cp -f "$ENGINE/wine/lib/wine/x86_64-windows/start.exe" "$epic_parent/EpicGamesLauncher.exe"
+fi
+
+# The lane's DLLs replace Wine's in the prefix before each launch; the other lanes' names get Wine's own back.
+# nptunix.dll, which hands Neptune's frames to the render server, needs its copy there too (Wine fills system32 once).
+system32="$prefix/drive_c/windows/system32"
+syswow64="$prefix/drive_c/windows/syswow64"
+place() { cmp -s "$1" "$2" || cp -f "$1" "$2"; }
+in_lane() {  # NAME FILE...: whether one of the lane's files is NAME.dll
+    local name=$1 f; shift
+    for f in "$@"; do [ "$(basename "$f")" = "$name.dll" ] && return 0; done
+    return 1
+}
+for d in ddraw d3d8 d3d9 d3d10core d3d11 dxgi d3d12 d3d12core; do
+    in_lane "$d" ${lane64[@]+"${lane64[@]}"} || { [ -f "$ENGINE/wine/lib/wine/x86_64-windows/$d.dll" ] && [ -f "$system32/$d.dll" ] &&
+        place "$ENGINE/wine/lib/wine/x86_64-windows/$d.dll" "$system32/$d.dll"; }
+    in_lane "$d" ${lane32[@]+"${lane32[@]}"} || { [ -d "$syswow64" ] && [ -f "$ENGINE/wine/lib/wine/i386-windows/$d.dll" ] &&
+        [ -f "$syswow64/$d.dll" ] && place "$ENGINE/wine/lib/wine/i386-windows/$d.dll" "$syswow64/$d.dll"; }
+done
+for f in ${lane64[@]+"${lane64[@]}"}; do place "$ENGINE/$f" "$system32/$(basename "$f")"; done
+[ -d "$syswow64" ] && for f in ${lane32[@]+"${lane32[@]}"}; do place "$ENGINE/$f" "$syswow64/$(basename "$f")"; done
+[ -e "$system32/nptunix.dll" ] || cp "$ENGINE/wine/lib/wine/x86_64-windows/nptunix.dll" "$system32/"
+# OpenGL is WineMetalGL's: its opengl32.dll forwards to winemetalgl.dll (Wine's own has no OpenGL here)
+if [ -f "$ENGINE/windows/opengl/opengl32.dll" ]; then
+    place "$ENGINE/windows/opengl/opengl32.dll" "$system32/opengl32.dll"
+    place "$ENGINE/wine/lib/wine/x86_64-windows/winemetalgl.dll" "$system32/winemetalgl.dll"
+    if [ -d "$syswow64" ]; then
+        place "$ENGINE/windows/opengl/opengl32-i386.dll" "$syswow64/opengl32.dll"
+        place "$ENGINE/wine/lib/wine/i386-windows/winemetalgl.dll" "$syswow64/winemetalgl.dll"
+    fi
+fi
+# ...and the prefix's registry says so: WINEDLLOVERRIDES doesn't reach every process (Easy Anti-Cheat starts the game
+# from a fresh Wine loader, which then took Wine's own dxgi and wined3d). Written before the session, while no
+# wineserver holds the registry. Neptune's and DXVK's names are native for every lane: each lane's copy, or Wine's own
+# (a builtin in system32 loads as builtin).
+reg="$prefix/user.reg"
+if ! awk '/^\[/{in_section=($0 ~ /^\[Software\\\\Wine\\\\DllOverrides\]/)} in_section && /^"opengl32"="native/{found=1} END{exit !found}' "$reg"; then
+    awk 'BEGIN{done=0}
+         {print}
+         /^\[Software\\\\Wine\\\\DllOverrides\]/ && !done {getline; print; print "\"d3d11\"=\"native,builtin\""; print "\"d3d12\"=\"native,builtin\""; print "\"dxgi\"=\"native,builtin\""; print "\"opengl32\"=\"native,builtin\""; done=1}
+         END{if (!done) {print ""; print "[Software\\\\Wine\\\\DllOverrides] 0"; print "\"d3d11\"=\"native,builtin\""; print "\"d3d12\"=\"native,builtin\""; print "\"dxgi\"=\"native,builtin\""; print "\"opengl32\"=\"native,builtin\""}}' \
+        "$reg" > "$reg.metalsharp" && mv "$reg.metalsharp" "$reg"
+fi
+# native,builtin: the lane's DLL when it has one, else Wine's own back in system32 (the OpenGL lane's wined3d). Prefixes
+# made before this had them native only, which refused Wine's own
+sed -i '' -E 's/^"(d3d11|d3d12|dxgi|opengl32)"="native"$/"\1"="native,builtin"/' "$reg"
+
+# The command line: the game's argument becomes its guest path. An argument that names a Mac file (Epic's ownership
+# token, -epicovt=<path>) is copied into the prefix and named by its Windows path: the guest sees none of the Mac's
+# folders but its own.
+# A program inside the prefix (or the one a twin stands for: Steam, a launcher, a game installed into the prefix) runs
+# from the prefix (the twin's copy), by its Windows path
+in_twin=
+source_prefix="${twin_of:-$prefix}"
+if [ -n "$game_dir" ]; then
+    case "$file" in
+    "$source_prefix/drive_c/"*)
+        relative="${file#"$source_prefix/drive_c/"}"
+        if [ -f "$prefix/drive_c/$relative" ]; then
+            in_twin=1
+            guest_file="C:\\$(printf '%s' "$relative" | tr '/' '\\')"
+            guest_dir="${relative%/*}"
+        fi
+        ;;
+    esac
+fi
+args=()
+n=0
+for a in "$@"; do
+    if [ "$n" = "$game_index" ]; then
+        a="$guest_file"
+    else
+        value="${a#*=}"
+        if [ "$value" != "$a" ] && [ "${value#/}" != "$value" ] && [ -f "$value" ]; then
+            mkdir -p "$prefix/drive_c/metalsharp"
+            cp -f "$value" "$prefix/drive_c/metalsharp/"
+            chmod 600 "$prefix/drive_c/metalsharp/$(basename "$value")"
+            a="${a%%=*}=C:\\metalsharp\\$(basename "$value")"
+        fi
+    fi
+    args+=("$a")
+    n=$((n + 1))
+done
+program="$1"
+if [ -n "$in_twin" ]; then
+    install="$home"; guest_cwd="/home/user/prefix/drive_c/$guest_dir"
+    program="$file"
+elif [ -n "$game_dir" ]; then
+    guest_cwd="/opt/game${game_dir#"$install"}"
+    program="$file"
+else
+    # a program of Wine's own (winecfg, regedit, reg, msiexec, cmd, start...), run from the prefix
+    install="$home"; guest_cwd=/home/user
+fi
+guest_program="${args[0]}"
+args=("${args[@]:1}")
+
+# A Steam game (LINUXHOST_STEAM_APPID) runs under the Steam bridge: steambridge.exe poses as steam.exe in this prefix
+# and carries Steam's client IPC to its other half, which this starts beside the Steam client of the arm64 side's
+# prefix. The game's folder gets a steam_appid.txt, without which the game restarts itself through a Steam it expects
+# in its own prefix.
+bridge_pid=
+bridge="$ENGINE/wine/share/steambridge/steambridge.exe"
+if [ -n "${LINUXHOST_STEAM_APPID:-}" ] && [ -n "$game_dir" ]; then
+    steam_prefix="${LINUXHOST_STEAM_PREFIX:-${twin_of:-}}"
+    steam_wine="${LINUXHOST_STEAM_WINE:-$CONTENTS/MacOS/wine}"
+    [ -f "$bridge" ] || fail "this MetalSharp Wine has no Steam bridge ($bridge)"
+    [ -n "$steam_prefix" ] && [ -f "$steam_prefix/system.reg" ] || fail "no Steam prefix for the Steam bridge (LINUXHOST_STEAM_PREFIX)"
+    [ -x "$steam_wine" ] || fail "no Wine for the Steam side of the bridge ($steam_wine)"
+    [ -f "$game_dir/steam_appid.txt" ] || printf '%s' "$LINUXHOST_STEAM_APPID" > "$game_dir/steam_appid.txt" ||
+        echo "$me: can't write $game_dir/steam_appid.txt" >&2
+    bridge_port=$((49152 + (RANDOM * 32768 + RANDOM) % 16000))
+    env -i HOME="$HOME" PATH=/usr/bin:/bin:/usr/sbin:/sbin WINEPREFIX="$steam_prefix" WINEDEBUG=-all \
+        ${STEAMBRIDGE_VERBOSE:+STEAMBRIDGE_VERBOSE=1} "$steam_wine" "$bridge" host "$bridge_port" --once > "$LOGS/$stamp-steambridge.log" 2>&1 &
+    bridge_pid=$!
+    args=(fake "127.0.0.1:$bridge_port" --appid "$LINUXHOST_STEAM_APPID" -- "$guest_program" ${args[@]+"${args[@]}"})
+    guest_program='Z:\opt\wine\share\steambridge\steambridge.exe'
+fi
+# The session ends with this front end, and the Steam side of the bridge with it: Steam then shows the game stopped
+session_pid=
+cleanup() {
+    trap - EXIT INT TERM HUP
+    [ -n "$session_pid" ] && kill -TERM "$session_pid" 2>/dev/null
+    if [ -n "$bridge_pid" ]; then
+        kill "$bridge_pid" 2>/dev/null
+        pkill -f "steambridge.exe host $bridge_port --once" 2>/dev/null
+    fi
+}
+trap cleanup EXIT
+trap 'cleanup; exit 143' INT TERM HUP
+
+[ -n "${STEAMBRIDGE_VERBOSE:-}" ] && env_args+=(--env STEAMBRIDGE_VERBOSE=1)   # each chunk and signal in the logs
+launch=()
+IFS=';' read -r -a bind_list <<< "$binds"
+for b in "${bind_list[@]}"; do launch+=(--bind "$b"); done
+launch+=(${env_args[@]+"${env_args[@]}"})
+export METALSHARP_APP_NAME="${METALSHARP_APP_NAME:-$(basename "$program" .exe)}"
+"$ENGINE/bin/launch.sh" "$ENGINE" "$home" "$install" "$guest_cwd" ${launch[@]+"${launch[@]}"} -- "$guest_program" ${args[@]+"${args[@]}"} \
+    > "$LOGS/$stamp.log" 2>&1 &
+session_pid=$!
+wait "$session_pid"
+status=$?
+session_pid=
+# the bridge ends with 4 when Steam isn't running on its other side
+if [ -n "$bridge_pid" ] && grep -q 'fake: Steam is not running' "$LOGS/$stamp.log" 2>/dev/null; then
+    echo "$me: Steam is not running: start Steam and log in, then start the game again" >&2
+    status=4
+elif [ "$status" != 0 ]; then
+    echo "$me: $(basename "$program") ended with $status ($LOGS/$stamp.log)" >&2
+fi
+exit $status
