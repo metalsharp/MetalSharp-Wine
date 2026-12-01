@@ -620,20 +620,6 @@ static void setup_battleye_bridge( u_ISteamClient_SteamClient017 *client, int pi
     setenv( "PROTON_BATTLEYE_RUNTIME", path, 1 );
 }
 
-static void setup_eac_bridge( u_ISteamClient_SteamClient017 *client, int pipe, int user )
-{
-    u_ISteamApps_STEAMAPPS_INTERFACE_VERSION008 *apps;
-    const unsigned int eac_runtime_appid = 1826330;
-    char path[2048];
-    int error;
-
-    apps = (u_ISteamApps_STEAMAPPS_INTERFACE_VERSION008 *)client->GetISteamApps( user, pipe, "STEAMAPPS_INTERFACE_VERSION008" );
-    if (!apps->BIsAppInstalled( eac_runtime_appid )) return;
-    if (!apps->GetAppInstallDir( eac_runtime_appid, path, sizeof(path) )) return;
-    TRACE( "Found easyanticheat runtime at %s\n", path );
-    setenv( "PROTON_EAC_RUNTIME", path, 1 );
-}
-
 static void setup_proton_voice_files( u_ISteamClient_SteamClient017 *client, int pipe, int user )
 {
     u_ISteamApps_STEAMAPPS_INTERFACE_VERSION008 *apps;
@@ -721,7 +707,6 @@ static NTSTATUS steamclient_init_registry( Params *params, bool wow64 )
 
     setup_steam_registry( client, pipe, user );
     setup_battleye_bridge( client, pipe, user );
-    setup_eac_bridge( client, pipe, user );
     setup_proton_voice_files( client, pipe, user );
     setup_proton_soundfonts( client, pipe, user );
 

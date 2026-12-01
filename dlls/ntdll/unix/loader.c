@@ -296,8 +296,8 @@ static WORD get_alt_machine( WORD machine )
 static void set_dll_path(void)
 {
     char *p, *path = getenv( "WINEDLLPATH" );
-    /* Proton: the BattlEye and EasyAntiCheat runtimes, whose bridge DLLs are loaded as builtins */
-    char *be_runtime = getenv( "PROTON_BATTLEYE_RUNTIME" ), *eac_runtime = getenv( "PROTON_EAC_RUNTIME" );
+    /* Proton: the BattlEye runtime, whose bridge DLLs are loaded as builtins */
+    char *be_runtime = getenv( "PROTON_BATTLEYE_RUNTIME" );
     int i, count = 0;
 
 #ifdef __APPLE__
@@ -364,28 +364,11 @@ static void set_dll_path(void)
             free( runtime );
         }
     }
-
-    /* default to the Linux module host bundled next to Wine's own modules (ntdll's load_linux_host) */
-    if (!getenv( "LINUXHOST_RUNTIME_DIR" ) && dll_dir)
-    {
-        char *runtime, *check;
-
-        if (asprintf( &runtime, "%s/../linuxhost", dll_dir ) != -1)
-        {
-            if (asprintf( &check, "%s/x86_64-windows/linuxhost.dll", runtime ) != -1)
-            {
-                if (!access( check, R_OK )) setenv( "LINUXHOST_RUNTIME_DIR", runtime, 0 );
-                free( check );
-            }
-            free( runtime );
-        }
-    }
 #endif
 
     if (path) for (p = path, count = 1; *p; p++) if (*p == ':') count++;
 
     if (be_runtime) count += 2;
-    if (eac_runtime) count += 2;
 
     dll_paths = malloc( (count + 2) * sizeof(*dll_paths) );
     count = 0;
@@ -403,12 +386,6 @@ static void set_dll_path(void)
     {
         if (asprintf( &p, "%s/v1/lib/wine/", be_runtime ) != -1) dll_paths[count++] = p;
         if (asprintf( &p, "%s/v1/lib64/wine/", be_runtime ) != -1) dll_paths[count++] = p;
-    }
-
-    if (eac_runtime)
-    {
-        if (asprintf( &p, "%s/v2/lib32/", eac_runtime ) != -1) dll_paths[count++] = p;
-        if (asprintf( &p, "%s/v2/lib64/", eac_runtime ) != -1) dll_paths[count++] = p;
     }
 
     for (i = 0; i < count; i++) dll_path_maxlen = max( dll_path_maxlen, strlen(dll_paths[i]) );
@@ -1266,7 +1243,7 @@ static NTSTATUS unwind_builtin_dll( void *args )
 #endif /* SO_DLLS_SUPPORTED */
 
 
-/* Proton: __wine_set_unix_env, for the EasyAntiCheat bootstrapper and launcher (kernelbase) */
+/* Proton: __wine_set_unix_env, which EOS's Easy Anti-Cheat bootstrapper looks up */
 static NTSTATUS wine_set_unix_env( void *args )
 {
     struct wine_set_unix_env_params *params = args;
