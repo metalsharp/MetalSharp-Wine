@@ -1,0 +1,28 @@
+# Shader packs the runs cover: Modrinth project slugs (shaderpacks.py fetch).
+complementary-reimagined
+complementary-unbound
+bsl-shaders
+photon-shader
+solas-shader
+bliss-shader
+makeup-ultra-fast-shaders
+rethinking-voxels
+mellow
+super-duper-vanilla
+insanity-shader
+astralex
+miniature-shader
+pastel-shaders
+nostalgia-shader
+kappa-shader
+sildurs-vibrant-shaders
+shrimple
+noble
+vanilla-plus-shader
+lux-v1
+ebin-resurrected
+soft-voxels-lite
+i-like-vanilla
+# Not loaded by Iris 1.11.7 on Minecraft 26.3, on any driver (README.md).
+arc-shader
+renderpearl

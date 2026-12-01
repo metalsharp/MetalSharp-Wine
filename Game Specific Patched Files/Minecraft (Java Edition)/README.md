@@ -4,7 +4,8 @@ Minecraft creates its window and OpenGL context through LWJGL, with SDL3 in
 26.x and with GLFW in 1.21.x and earlier, and on macOS gets Apple's OpenGL
 4.1. The glue in this folder runs it on WineMetalGL's arm64 core instead,
 natively, without Wine. Minecraft then gets an OpenGL 4.6 core context.
-Shader mods (Iris) and renderers (Sodium) load as usual.
+Shader mods (Iris) and renderers (Sodium) load as usual, and so do
+Iris's [shader packs](#shader-packs).
 
 | File | What it is |
 |---|---|
@@ -70,6 +71,65 @@ glue, so the Java installation can stay as it is. WineMetalGL Settings
 writes them into Modrinth's `app.db` (`instance_launch_overrides`) while
 Modrinth App is closed. Tested with Modrinth App 0.22.0, Minecraft 26.3,
 Fabric, Sodium 0.9.3 and Iris 1.11.7: `4.6.0 WineMetalGL Core Profile`.
+
+## Shader packs
+
+24 Iris shader packs load and render on WineMetalGL 4.6, from packs written
+for GLSL 1.20 to ones that need compute shaders, storage buffers, image
+load/store, geometry and tessellation shaders. Each was run by
+[`tests/games/minecraft-shaders`](../../tests/games/minecraft-shaders/README.md):
+Minecraft 26.3 with Fabric 0.20.1, Sodium 0.9.3 and Iris 1.11.7 on an M6 with
+16 GB (macOS 27.3), a 1280x720 window, render distance 12, the same frozen
+lake at midday, vsync off and WineMetalGL's frame rate limit at 120. A pack
+counts as working when Iris keeps it enabled (it turns shaders off when one
+program fails to compile or link), the core logs no error, and the frame
+looks right. Frame rates are medians of the second half of a 75 second run.
+
+| Pack | Version | Frame rate | |
+|---|---|---:|---|
+| Complementary Reimagined | r5.10 | 120 (limit) | |
+| Complementary Unbound | r5.10 | 120 (limit) | |
+| BSL | 10.1.8 | 120 (limit) | GLSL 1.20 |
+| Photon | 1.4 | 120 (limit) | 17 samplers in one pass; compute |
+| Bliss | 2.1.2 | 120 (limit) | |
+| Sildur's Vibrant | 2.02 | 120 (limit) | GLSL 1.20 |
+| MakeUp Ultra Fast | 9.6b | 120 (limit) | |
+| Mellow | 3.5 | 120 (limit) | |
+| Super Duper Vanilla | 1.3.8 | 120 (limit) | |
+| Insanity | 1.650 | 120 (limit) | |
+| Miniature | 2.19 | 120 (limit) | |
+| Pastel | 1.200 | 120 (limit) | |
+| Lux | 1.3 | 120 (limit) | GLSL 1.20 |
+| Vanilla Plus | 3.3 | 120 (limit) | |
+| I Like Vanilla | 1.5.0b | 120 (limit) | |
+| Nostalgia | 5.1 | 103 | |
+| Solas | 3.9 | 90 | compute |
+| Noble | 1.9.9 | 90 | compute, storage buffers |
+| AstraLex | 93.0 | 87 | |
+| Kappa | 5.3 | 71 | |
+| Ebin Resurrected | 1.5.6 | 48 | 17 samplers in one pass; compute |
+| Rethinking Voxels | r0.1-beta9 | 17 | voxel path tracing: geometry shaders, compute |
+| Shrimple | 0.12 | 17 | tessellation and geometry shaders, compute |
+| Soft Voxels Lite | 2.0 | 10 | voxel path tracing: geometry shaders |
+
+The three voxel packs are limited by the GPU (the render thread waits for
+it): they voxelize the world in a geometry shader, which Metal does not have
+and WineMetalGL runs as compute passes, and then trace it. They also take
+the most memory: about 11 GB for Soft Voxels Lite, 4 GB of it Minecraft's
+own heap.
+
+Two more packs were tried and do not load with Iris 1.11.7 on Minecraft
+26.3, on any driver, because of what Iris hands the driver:
+
+- **Arc 0.15.2**: its `begin` compute shader reads `moonPhase` without
+  declaring it.
+- **RenderPearl 2.7.2**: Iris renames the pack's `modelViewMatrix` to
+  `u_ModelViewMatrix`, which Iris's own terrain block declares too, so the
+  shader declares it twice. The pack's compute shader and its varyings,
+  which needed fixes in WineMetalGL, compile.
+
+The frames were judged by eye, pack by pack, not against another driver:
+Apple's OpenGL 4.1 cannot load most of these packs.
 
 ## Diagnostics
 
