@@ -172,6 +172,8 @@ if [ "$game_index" -ge 0 ]; then
     fi
     if [ "$install" = "$game_dir" ]; then
         case "$game_dir" in */Binaries/*) install="${game_dir%%/Binaries/*}" ;; esac
+        # an Unreal game with its engine beside it (Fortnite: FortniteGame/ and Engine/): the folder that holds both
+        [ "$install" != "$game_dir" ] && [ -d "$(dirname "$install")/Engine/Binaries" ] && install="$(dirname "$install")"
     fi
     file="$game_dir/$(basename "$file")"
     guest_file="/opt/game${file#"$install"}"
@@ -341,6 +343,15 @@ if [ -n "${twin_of:-}" ] && [ -d "$twin_of/drive_c" ]; then
             cp -cR "$entry" "$prefix/drive_c/$top/" 2>/dev/null || cp -R "$entry" "$prefix/drive_c/$top/"
         done
     done
+fi
+
+# MetalSharp starts an Epic game under a stand-in for the Epic Games Launcher: Wine's start.exe, staged in the prefix
+# under the launcher's name (with a marker beside it). A twin's copy of it is the arm64 side's start.exe, which this
+# Wine can't run ("Bad format"): the stand-in is this Wine's own here.
+epic_parent="$prefix/drive_c/Program Files (x86)/Epic Games/Launcher/Portal/Binaries/Win64"
+if [ -f "$epic_parent/EpicGamesLauncher.metalsharp" ] && [ -f "$ENGINE/wine/lib/wine/x86_64-windows/start.exe" ]; then
+    cmp -s "$ENGINE/wine/lib/wine/x86_64-windows/start.exe" "$epic_parent/EpicGamesLauncher.exe" ||
+        cp -f "$ENGINE/wine/lib/wine/x86_64-windows/start.exe" "$epic_parent/EpicGamesLauncher.exe"
 fi
 
 # The lane's DLLs replace Wine's in the prefix before each launch; the other lanes' names get Wine's own back.
