@@ -48,7 +48,7 @@ struct PipelineKey {
     uint8_t logicOp;        // GL logical operation + 1 the fragment function applies (0: none; above 16: advanced blend + 17)
     uint8_t rasterization;
     uint8_t topologyClass;  // MTLPrimitiveTopologyClass
-    uint8_t geometryPass;   // vertex function: the geometry emulation's pass-through (1), kernel (2), input expansion (3) or strip rotation (4)
+    uint8_t geometryPass;   // vertex function: the geometry emulation's pass-through (1), kernel (2), input expansion (3) or strip rotation (4); 5: a mesh pipeline, the geometry shader as its mesh function; 6: one with the vertex stage in it too
     uint8_t cull;           // cull distances the vertex function writes (LinkedProgram::fragmentVariant)
     uint8_t countFragments;  // fragment function counts its invocations (FRAGMENT_SHADER_INVOCATIONS)
     // Metal tessellation (the vertex function is the post-tessellation

@@ -103,20 +103,22 @@ looks right. Frame rates are medians of the second half of a 75 second run.
 | Vanilla Plus | 3.3 | 120 (limit) | |
 | I Like Vanilla | 1.5.0b | 120 (limit) | |
 | RenderPearl | 2.7.2 | 120 (limit) | compute with 40 KB of shared memory; varyings packed by component |
-| Nostalgia | 5.1 | 103 | |
+| Nostalgia | 5.1 | 104 | |
 | Solas | 3.9 | 90 | compute |
 | Noble | 1.9.9 | 90 | compute, storage buffers |
 | AstraLex | 93.0 | 87 | |
 | Kappa | 5.3 | 71 | |
+| Arc | 0.15.2 | 53 | 21 samplers in two passes; compute, storage buffers, geometry shaders |
 | Ebin Resurrected | 1.5.6 | 48 | 17 samplers in one pass; compute |
-| Arc | 0.15.2 | 32 | 21 samplers in two passes; compute, storage buffers, geometry shaders |
-| Rethinking Voxels | r0.1-beta9 | 17 | voxel path tracing: geometry shaders, compute |
+| Soft Voxels Lite | 2.0 | 37 | voxel path tracing: geometry shaders |
+| Rethinking Voxels | r0.1-beta9 | 32 | voxel path tracing: geometry shaders, compute |
 | Shrimple | 0.12 | 17 | tessellation and geometry shaders, compute |
-| Soft Voxels Lite | 2.0 | 10 | voxel path tracing: geometry shaders |
 
 The three voxel packs are limited by the GPU (the render thread waits for
-it): they voxelize the world in a geometry shader, which Metal does not have
-and WineMetalGL runs as compute passes, and then trace it. They also take
+it): they voxelize the world in a geometry shader and then trace it. Metal
+has no geometry shaders; WineMetalGL runs one as a mesh function, the vertex
+stage with it, and a multi-draw's chunk sections as one draw. Shrimple's
+time goes to its two dozen full-screen passes. The voxel packs also take
 the most memory: about 11 GB for Soft Voxels Lite, 4 GB of it Minecraft's
 own heap.
 

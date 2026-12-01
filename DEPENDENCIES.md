@@ -144,7 +144,8 @@ Local changes to vendored sources (each marked `WineMetalGL:` in the code):
   Standard Library's function names that GLSL does not have are renamed when
   a shader uses them (`length_squared`, `distance_squared`, `log10`, `max3`
   and others): Photon's `length_squared(vec3)` and Noble's `log10(float)` were
-  ambiguous with Metal's.
+  ambiguous with Metal's. So are the type names Metal reserves (`quad`,
+  `llong`, `ullong`, `complex`, `imaginary`).
 - SPIRV-Cross `spirv_msl.cpp`, `compile` and `type_to_glsl`: when a compute
   shader's shared variables would take more than Metal's 32768 bytes of
   threadgroup memory, its arrays of three-component vectors are declared

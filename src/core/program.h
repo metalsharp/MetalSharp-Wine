@@ -11,8 +11,11 @@
 #include <unordered_map>
 
 #include "core/shader/compiler.h"
+#include "core/shader/geometry_mesh.h"
 
 namespace wmgl {
+
+struct PipelineKey;
 
 class Program;
 
@@ -75,6 +78,18 @@ struct LinkedProgram {
     // (shader::kernelAsVertexMsl). Nil when the kernel uses other compute
     // built-ins or threadgroup memory.
     id<MTLFunction> geometryKernelVertex(uint16_t borders);
+    // The geometry shader as a mesh function (shader/geometry_mesh.h), with
+    // the kernel's clamp-to-border variant `borders`, and the input
+    // primitives each of its threadgroups takes. Nil when the shader cannot
+    // be one, or the GPU has no mesh pipelines.
+    // With `key.geometryPass` 6 the vertex stage runs in it too, its
+    // attributes fetched as the key's vertex descriptor says (`aligned`: bit
+    // l set when layout l's buffer offset is a multiple of four); `slots`
+    // then says where its resources go (shader::GeometryMesh).
+    id<MTLFunction> geometryMesh(const PipelineKey& key, uint32_t* threads, shader::GeometryMesh* slots = nullptr);
+    // The mesh did not fit with `threads` to a threadgroup: fewer from now on.
+    // False when there is nothing left to try.
+    bool shrinkGeometryMesh(uint32_t threads);
     // Compute programs.
     id<MTLComputePipelineState> computePipeline();
     // Tessellation emulation (link.tess): the control kernel, and the
@@ -109,6 +124,19 @@ struct LinkedProgram {
     std::shared_ptr<const shader::PipelineLinkResult> pipelineLink;
     std::shared_ptr<LinkedProgram> spanningTessEvaluation(std::shared_ptr<LinkedProgram> out);
 
+    // Whether the geometry shader reads gl_PrimitiveIDIn (the kernel then
+    // names it past its declaration and the statement that sets it).
+    bool geometryReadsPrimitiveId() {
+        int value = geometryReadsPrimitiveId_.load(std::memory_order_relaxed);
+        if (value < 0) {
+            const std::string& msl = link.geometry.kernel.msl;
+            int uses = 0;
+            for (size_t at = msl.find("wmgl_primitive_id_in"); at != std::string::npos; at = msl.find("wmgl_primitive_id_in", at + 1)) ++uses;
+            value = uses > 2 ? 1 : 0;
+            geometryReadsPrimitiveId_.store(value, std::memory_order_relaxed);
+        }
+        return value != 0;
+    }
     // Whether the vertex function reads gl_VertexID (draws then keep GL's
     // vertex numbering; see DrawState::issue).
     bool readsVertexId() {
@@ -137,6 +165,7 @@ struct LinkedProgram {
 private:
     std::mutex mutex_;
     std::atomic<int> readsVertexId_{-1};
+    std::atomic<int> geometryReadsPrimitiveId_{-1};
     // What the drawing vertex and fragment functions write, found once in
     // their MSL (draws ask on every call): kWrites* bits.
     enum : int { kWritesViewport = 1, kWritesLayer = 2, kWritesSampleMask = 4, kCullShift = 4 };
@@ -150,6 +179,12 @@ private:
     std::unordered_map<std::string, id<MTLFunction>> borderVertex_;
     std::unordered_map<std::string, id<MTLFunction>> postTessellation_;  // nil entries: failed
     std::unordered_map<uint16_t, id<MTLFunction>> geometryVertex_;  // nil entries: failed
+    struct MeshFunction {
+        id<MTLFunction> function = nil;  // nil: failed
+        shader::GeometryMesh slots;      // (without its source)
+    };
+    std::unordered_map<std::string, MeshFunction> geometryMesh_;
+    uint32_t geometryMeshMaxThreads_ = 32;
     std::unordered_map<std::string, id<MTLComputePipelineState>> borderKernels_;
     id<MTLFunction> passthrough_ = nil;
     id<MTLFunction> noPointSize_[2] = {};

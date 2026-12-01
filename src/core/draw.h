@@ -140,6 +140,17 @@ public:
         ~BaseInstanceScope() { draw.baseInstance_ = 0; }
         DrawState& draw;
     };
+    // A multi-draw command: its draws under a geometry shader may be drawn
+    // together, by the end of the scope (drawGeometry).
+    struct GeometryBatchScope {
+        explicit GeometryBatchScope(DrawState& d) : draw(d) { draw.geometryBatching_ = true; }
+        ~GeometryBatchScope() {
+            draw.flushGeometryBatch();
+            draw.geometryBatching_ = false;
+        }
+        DrawState& draw;
+    };
+    void flushGeometryBatch();
     // gl_DrawID of the draws in scope: their index in a multi-draw command.
     struct DrawIdScope {
         DrawIdScope(DrawState& d, GLsizei id) : draw(d) { draw.drawId_ = id; }
@@ -226,6 +237,15 @@ private:
     // `assembled`: `vertices` already lists each input primitive's vertices.
     void drawGeometry(GLenum mode, const std::vector<uint32_t>& vertices, GLsizei instances, uint32_t& primitiveBase,
                       bool assembled = false);
+    // The same for a list of whole input primitives.
+    void drawGeometryList(const std::vector<uint32_t>& list, GLsizei instances, uint32_t& primitiveBase);
+    // The draws of a multi-draw command (GeometryBatchScope) under a geometry
+    // shader, kept to be drawn as one where nothing tells them apart.
+    bool geometryBatchTakes(LinkedProgram& lp, GLsizei instances, uint32_t primitiveBase);
+    std::vector<uint32_t> geometryBatch_;
+    uint32_t geometryBatchLow_ = UINT32_MAX, geometryBatchHigh_ = 0;
+    GLuint geometryBatchBaseInstance_ = 0;
+    bool geometryBatching_ = false;
     // Fixed-function wide lines (compat/fixed_function.h): `vertices` (one
     // restart-free line stream) drawn as two triangles per segment.
     void drawWideLines(GLenum mode, const std::vector<uint32_t>& vertices, GLsizei instances);
@@ -262,6 +282,16 @@ private:
     // `stage` slots: Stage::Compute for a compute program or the geometry
     // kernel, Stage::TessControl for the tessellation control kernel).
     // `kernel`: the kernel's stage output (its storage block arguments).
+    // The geometry shader's draw as one mesh draw (shader/geometry_mesh.h):
+    // `inputs` holds the captured vertex records, `list` (null: in gl_in
+    // order already) the record of each primitive vertex. False, having
+    // drawn nothing, when the draw has to go the kernel's way.
+    bool drawGeometryMesh(LinkedProgram& lp, uint32_t primitives, uint32_t primitiveBase, id<MTLBuffer> inputs,
+                          NSUInteger inputsOffset, const uint32_t* list, size_t listCount);
+    // The same with the vertex stage in the mesh function: nothing captured.
+    bool drawGeometryMeshVertices(LinkedProgram& lp, const std::vector<uint32_t>& list, uint32_t primitives, uint32_t primitiveBase,
+                                  uint32_t low, uint32_t span);
+    bool bindingMeshStage_ = false;  // bindKernelResources binds the mesh stage's tables
     void bindKernelResources(id<MTLComputeCommandEncoder> encoder, LinkedProgram& program, bool usesDefaultUniforms,
                              int stage = static_cast<int>(shader::Stage::Compute), const shader::StageOutput* kernel = nullptr);
     // The same resources for the vertex stage of a render encoder: a kernel

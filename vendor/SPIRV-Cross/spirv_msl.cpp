@@ -14752,6 +14752,8 @@ void CompilerMSL::replace_illegal_names()
 		// (Photon's length_squared(vec3) was ambiguous with Metal's.)
 		"length_squared", "distance_squared", "log10", "fabs", "ilogb", "nextafter", "cospi", "sinpi", "tanpi",
 		"min3", "max3", "hadd", "rhadd", "isfinite", "isnormal", "isordered", "isunordered", "signbit",
+		// Type names Metal reserves (metal_types): a GLSL function named quad.
+		"quad", "llong", "ullong", "complex", "imaginary",
 	};
 	for (auto &m : ir.meta)
 		if (msl_only_functions.count(m.second.decoration.alias))
