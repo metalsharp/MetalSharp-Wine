@@ -168,7 +168,14 @@ static const UINT page_shift = 12;
 static const UINT_PTR page_mask = 0xfff;
 static const UINT_PTR granularity_mask = 0xffff;
 
-#ifdef __aarch64__
+/* Obelisk: an x86-64 Linux guest under FEXCore/LKD sees 4 KiB pages, but the hardware page is 16 KiB and its
+ * protection is the union of its 4 KiB pages. WINE_HOST_PAGE_SIZE=16384 makes Wine use its large host page code
+ * (written for 16 KiB arm64 kernels) for guard pages, stacks, write watches and file mappings. */
+#if defined(__aarch64__) || (defined(__x86_64__) && defined(__linux__))
+#define WINE_VARIABLE_HOST_PAGE
+#endif
+
+#ifdef WINE_VARIABLE_HOST_PAGE
 static UINT_PTR host_page_size;
 static UINT_PTR host_page_mask;
 #else
@@ -2402,8 +2409,10 @@ static NTSTATUS map_file_into_view( struct file_view *view, int fd, size_t start
     else
     {
         /* changes to the file are not guaranteed to be visible in read-only MAP_PRIVATE mappings,
-         * but they are on Linux so we take advantage of it */
-#ifdef __linux__
+         * but they are on Linux so we take advantage of it.
+         * Obelisk: not under LKD (Linux syscalls served on macOS), where a read-only MAP_PRIVATE file mapping is a
+         * snapshot; shared session/queue objects written by wineserver would go stale. Use the portable path. */
+#if defined(__linux__) && !defined(WINE_VARIABLE_HOST_PAGE)
         flags |= MAP_PRIVATE;
 #else
         flags |= MAP_SHARED;
@@ -2813,6 +2822,27 @@ static void *get_host_addr_space_limit(void)
         else if (errno == EEXIST) break;
         addr >>= 1;
     }
+#ifdef __linux__
+    /* Obelisk: the limit is not always a power of two (an emulated address space ends at 0x7ffffe000000, for
+     * instance): find it to 64 KiB within [addr, addr * 2) instead of letting allocations retry above it. */
+    {
+        UINT_PTR lo = addr, hi = addr << 1;
+        while (hi - lo > granularity_mask + 1)
+        {
+            UINT_PTR mid = ((lo + hi) / 2) & ~granularity_mask;
+            void *ret = mmap( (void *)mid, host_page_size, PROT_NONE, MAP_FIXED_NOREPLACE | MAP_PRIVATE | MAP_ANON, -1, 0 );
+            BOOL ok = FALSE;
+            if (ret != MAP_FAILED)
+            {
+                munmap( ret, host_page_size );
+                ok = (ret == (void *)mid);
+            }
+            else if (errno == EEXIST) ok = TRUE;
+            if (ok) lo = mid; else hi = mid;
+        }
+        if (hi != addr << 1) return (void *)(hi - (granularity_mask + 1));
+    }
+#endif
     return (void *)((addr << 1) - (granularity_mask + 1));
 #else
     if (__builtin_frame_address(0) < address_space_limit)
@@ -3187,6 +3217,9 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
         if ((sec[i].Characteristics & IMAGE_SCN_MEM_SHARED) &&
             (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE))
         {
+#ifdef __linux__
+            pos = sec[i].VirtualAddress;  /* Obelisk: the server stores each shared section at its RVA */
+#endif
             TRACE_(module)( "%s mapping shared section %.8s at %p off %x (%x) size %lx (%lx) flags %x\n",
                             debugstr_us(nt_name), sec[i].Name, ptr + sec[i].VirtualAddress,
                             sec[i].PointerToRawData, (int)pos, file_size, map_size,
@@ -3416,6 +3449,24 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
                            alloc_type, vprot, limit_low, limit_high, 0 );
         if (!status) return status;
     }
+    /* The image is relocated for the address the server chose only when it is mapped there: elsewhere it is mapped
+     * as is, and the loader relocates it for where it is. The address can be out of reach: an emulated address
+     * space (the Linux engine's) ends below the top of a 47-bit one, where the server places exes. Its own
+     * preferred base comes next, as on Windows without ASLR: Rocket League, at 0x10000 instead of 0x140000000,
+     * read a null pointer early in its start-up. Linux hosts only: macOS keeps the image relocated for map_addr. */
+#ifdef __linux__
+    if (image_info->map_addr)
+    {
+        image_info->map_addr = 0;
+        base = image_info->base;
+        if (base && (ULONG_PTR)base == base)
+        {
+            status = map_view( view_ret, wine_server_get_ptr( base ), size,
+                               alloc_type, vprot, limit_low, limit_high, 0 );
+            if (!status) return status;
+        }
+    }
+#endif
 
     /* then some appropriate address range */
 
@@ -3733,8 +3784,15 @@ void virtual_init(void)
     pthread_mutex_init( &virtual_mutex, &attr );
     pthread_mutexattr_destroy( &attr );
 
-#ifdef __aarch64__
+#ifdef WINE_VARIABLE_HOST_PAGE
     host_page_size = sysconf( _SC_PAGESIZE );
+#ifdef __linux__
+    {
+        const char *env = getenv( "WINE_HOST_PAGE_SIZE" );
+        UINT_PTR size = env ? strtoul( env, NULL, 0 ) : 0;
+        if (size > host_page_size && size <= 0x10000 && !(size & (size - 1))) host_page_size = size;
+    }
+#endif
     host_page_mask = host_page_size - 1;
     TRACE( "host page size: %uk\n", (UINT)host_page_size / 1024 );
 #endif
@@ -3917,6 +3975,12 @@ NTSTATUS virtual_map_main_module( HANDLE mapping, USHORT machine )
     {
         status = virtual_map_image( mapping, &main_module, &size, 0, limit_high, 0,
                                     pe_mapping, machine, FALSE, 0 );
+        /* away from the server's address the exe is mapped as is (see map_image_view()), its own preferred base
+         * first: it is relocated for where it is, as a dll is. Left as a failure, the loader ran it through
+         * start.exe, in a new process, which Easy Anti-Cheat's Linux module, put in this one, never saw. */
+#ifdef __linux__
+        if (status == STATUS_IMAGE_NOT_AT_BASE) status = virtual_relocate_module( main_module );
+#endif
         virtual_fill_image_information( &pe_mapping->image, &main_image_info );
     }
     free_pe_mapping_info( pe_mapping );
@@ -4248,8 +4312,18 @@ struct thread_data *virtual_alloc_first_thread_data(void)
     if (probe != (void *)user_shared_data) status = STATUS_NO_MEMORY;
     else
 #endif
-    /* reserve space for shared user data */
+    /* reserve space for shared user data. Elsewhere than on arm64 macOS, the whole 64 KiB allocation granularity
+     * block, as on Windows: the page is later remapped MAP_SHARED, and no other allocation may share a host page
+     * with it (Obelisk: hosts whose pages are larger than 4 KiB cannot give a shared page and a private one
+     * different protections). The syscall dispatcher pointer is in that block, at USD_SYSCALL_DISPATCHER_OFFSET. */
+#if defined(__APPLE__) && defined(__aarch64__)
     status = map_view( &view, user_shared_data, page_size, 0, VPROT_READ | VPROT_COMMITTED, 0, 0, 0 );
+#else
+    /* reserved, with only its first page committed: a page of the block left accessible would share the shared
+     * page's host page */
+    status = map_view( &view, user_shared_data, 0x10000, 0, 0, 0, 0, 0 );
+    if (!status) set_vprot( view, user_shared_data, page_size, VPROT_READ | VPROT_COMMITTED );
+#endif
 #if defined(__APPLE__) && defined(__aarch64__)
     if (status)
     {
@@ -4259,6 +4333,14 @@ struct thread_data *virtual_alloc_first_thread_data(void)
         status = map_view( &view, user_shared_data, page_size, 0, VPROT_READ | VPROT_COMMITTED, 0, 0, 0 );
         if (!status) WARN( "shared user data relocated to %p\n", user_shared_data );
     }
+#endif
+#ifdef __x86_64__
+    /* Obelisk: commit the syscall dispatcher page read-write, for signal_init_process() and
+     * set_process_instrumentation_callback(). Left read-only in the view, the first mprotect_range() over it
+     * (virtual_set_force_exec() when a 32-bit module lacks NX_COMPAT) took it from under every 64-bit syscall stub. */
+    if (!status)
+        set_vprot( view, (char *)user_shared_data + USD_SYSCALL_DISPATCHER_OFFSET, page_size,
+                   VPROT_READ | VPROT_WRITE | VPROT_COMMITTED );
 #endif
     if (status)
     {
@@ -4353,8 +4435,16 @@ NTSTATUS virtual_alloc_teb( struct thread_data *data )
         }
         ptr = ((char *)teb_block + --teb_block_pos * teb_block_size);
         size = teb_block_size;
-        NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&ptr, 0, &size,
-                                 MEM_COMMIT, PAGE_READWRITE );
+        if ((status = NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&ptr, 0, &size,
+                                               MEM_COMMIT, PAGE_READWRITE )))
+        {
+            /* fail the thread creation instead of letting init_teb() write to an uncommitted page,
+             * and give the slot back so that the next thread retries it */
+            ERR( "failed to commit TEB block %p: %08x\n", ptr, status );
+            teb_block_pos++;
+            server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+            return status;
+        }
     }
     init_teb( data, ptr );
 
@@ -4707,6 +4797,14 @@ void virtual_map_user_shared_data(void)
         ERR( "failed to open the USD section: %08x\n", status );
         exit(1);
     }
+    /* Obelisk: with a host page larger than 4 KiB, mprotect_range() gave the whole host page the protection of
+     * the committed USD page; the other pages of that host page are reserved PAGE_NOACCESS, make them PROT_NONE
+     * again so that the host can map the 4 KiB shared page next to them. Linux hosts only: arm64 macOS maps the
+     * shared page alone, and its view is not host-page aligned. */
+#ifdef __linux__
+    if (host_page_size > page_size)
+        anon_mmap_fixed( (char *)user_shared_data + page_size, host_page_size - page_size, PROT_NONE, 0 );
+#endif
     if ((res = server_get_unix_fd( section, 0, &fd, &needs_close, NULL, NULL )) ||
         (user_shared_data != mmap( user_shared_data, page_size, PROT_READ, MAP_SHARED|MAP_FIXED, fd, 0 )))
     {

@@ -300,6 +300,13 @@ static inline void set_context_exception_reporting_flags( DWORD *context_flags, 
 extern unsigned int xstate_get_size( UINT64 compaction_mask, UINT64 mask );
 extern void copy_xstate( XSAVE_AREA_HEADER *dst, XSAVE_AREA_HEADER *src, UINT64 mask );
 
+/* The x86-64 syscall stubs of include/wine/asm.h call through a pointer at this offset from user_shared_data
+ * (7ffe4000). It used to be the page right after KUSER_SHARED_DATA (7ffe1000); that page is MAP_SHARED with the
+ * wineserver while the pointer page is private and writable, and hosts with pages larger than 4 KiB cannot protect
+ * them differently inside one host page. The offset is therefore a multiple of the largest host page size (16 KiB)
+ * and lies inside the 64 KiB block that virtual_alloc_first_teb() reserves at user_shared_data. */
+#define USD_SYSCALL_DISPATCHER_OFFSET 0x4000
+
 extern void set_process_instrumentation_callback( void *callback );
 
 extern void *get_cpu_area( struct thread_data *data, USHORT machine );
@@ -404,6 +411,14 @@ extern BOOL vkd3d_graphics_backend_enabled(void);
 extern BOOL vkd3d_runtime_available(void);
 extern NTSTATUS load_builtin_unixlib_now( void *module );
 #endif
+#ifndef __APPLE__
+/* MetalSharp's per-game launch settings (saved_resolution.c), on every host */
+extern void metalsharp_init_trace( const char *exe );
+extern void fit_saved_resolution( const char *exe, const char *appdata, const char *localappdata,
+                                  const char *profile );
+extern int metalsharp_dlss_game(void);
+extern const char *metalsharp_launched_by(void);
+#endif
 extern NTSTATUS set_builtin_unixlib_name( void *module, const char *name );
 extern BOOL is_emulated_code( ULONG_PTR ptr );
 
@@ -413,6 +428,7 @@ extern void *get_wow_context( CONTEXT *context );
 extern BOOL get_thread_times( int unix_pid, int unix_tid, LARGE_INTEGER *kernel_time,
                               LARGE_INTEGER *user_time );
 extern NTSTATUS signal_alloc_thread( TEB *teb );
+extern void set_thread_teb( TEB *teb );
 extern void signal_free_thread( TEB *teb );
 extern void signal_disable_syscall_dispatch(void);
 extern void signal_init_process( TEB *teb );

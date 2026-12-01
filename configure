@@ -1396,6 +1396,7 @@ enable_npptools
 enable_nsi
 enable_nsiproxy_sys
 enable_ntdll
+enable_nptunix
 enable_ntdsapi
 enable_ntoskrnl_exe
 enable_ntprint
@@ -1626,6 +1627,8 @@ enable_winegstreamer
 enable_winehid_sys
 enable_winemac_drv
 enable_winemapi
+enable_wineobelisk_drv
+enable_wineobeliskaudio_drv
 enable_wineoss_drv
 enable_wineps_drv
 enable_wineps16_drv16
@@ -13026,6 +13029,16 @@ enable_winecoreaudio_drv=${enable_winecoreaudio_drv:-no}
 enable_wineandroid_drv=${enable_wineandroid_drv:-no}
 enable_winemac_drv=${enable_winemac_drv:-no}
 
+# Obelisk: the drivers of voile-lkd's Linux engine (wsd window server, Neptune) need Linux system calls
+case $host_os in
+  linux*) ;;
+  *)
+    enable_wineobeliskaudio_drv=${enable_wineobeliskaudio_drv:-no}
+    enable_nptunix=${enable_nptunix:-no}
+    enable_wineobelisk_drv=${enable_wineobelisk_drv:-no}
+    ;;
+esac
+
 
 if test "x$with_system_dllpath" != "x" -a -n "$PE_ARCHS"
 then
@@ -22568,6 +22581,7 @@ wine_fn_config_makefile dlls/nsi enable_nsi
 wine_fn_config_makefile dlls/nsi/tests enable_tests
 wine_fn_config_makefile dlls/nsiproxy.sys enable_nsiproxy_sys
 wine_fn_config_makefile dlls/ntdll enable_ntdll
+wine_fn_config_makefile dlls/nptunix enable_nptunix
 wine_fn_config_makefile dlls/ntdll/tests enable_tests
 wine_fn_config_makefile dlls/ntdsapi enable_ntdsapi
 wine_fn_config_makefile dlls/ntdsapi/tests enable_tests
@@ -22908,6 +22922,8 @@ wine_fn_config_makefile dlls/winegstreamer enable_winegstreamer
 wine_fn_config_makefile dlls/winehid.sys enable_winehid_sys
 wine_fn_config_makefile dlls/winemac.drv enable_winemac_drv
 wine_fn_config_makefile dlls/winemapi enable_winemapi
+wine_fn_config_makefile dlls/wineobelisk.drv enable_wineobelisk_drv
+wine_fn_config_makefile dlls/wineobeliskaudio.drv enable_wineobeliskaudio_drv
 wine_fn_config_makefile dlls/wineoss.drv enable_wineoss_drv
 wine_fn_config_makefile dlls/wineps.drv enable_wineps_drv
 wine_fn_config_makefile dlls/wineps16.drv16 enable_wineps16_drv16

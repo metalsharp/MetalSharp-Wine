@@ -3060,9 +3060,25 @@ static struct vulkan_funcs vulkan_funcs =
     .p_vkUnmapMemory2KHR = win32u_vkUnmapMemory2KHR,
 };
 
+/* MetalSharp's Linux engine: Venus's headless WSI (Mesa, wsi_common_headless.c) shows a swapchain of a surface that
+ * names a window of the wsd window server, which the display driver records on the top-level window. The struct is
+ * Mesa's private one; it is given only when the window has a wsd window. */
+#define WSI_WSD_SURFACE_INFO ((VkStructureType)0x4f424c4b)
+struct wsi_wsd_surface_info
+{
+    VkStructureType sType;
+    const void *pNext;
+    uint32_t window_id;
+};
+
 static VkResult nulldrv_vulkan_surface_create( struct client_surface *client, const struct vulkan_instance *instance, VkSurfaceKHR *surface )
 {
+    static const WCHAR obelisk_windowW[] = {'_','_','w','i','n','e','_','o','b','e','l','i','s','k','_','w','i','n','d','o','w',0};
     VkHeadlessSurfaceCreateInfoEXT create_info = {.sType = VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT};
+    struct wsi_wsd_surface_info wsd = {.sType = WSI_WSD_SURFACE_INFO};
+    HWND toplevel = client->toplevel ? client->toplevel : NtUserGetAncestor( client->hwnd, GA_ROOT );
+
+    if (toplevel && (wsd.window_id = HandleToULong( NtUserGetProp( toplevel, obelisk_windowW ) ))) create_info.pNext = &wsd;
     return instance->p_vkCreateHeadlessSurfaceEXT( instance->host.instance, &create_info, NULL, surface );
 }
 

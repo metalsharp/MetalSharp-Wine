@@ -1129,6 +1129,16 @@ enable_winecoreaudio_drv=${enable_winecoreaudio_drv:-no}
 enable_wineandroid_drv=${enable_wineandroid_drv:-no}
 enable_winemac_drv=${enable_winemac_drv:-no}
 
+dnl Obelisk: the drivers of voile-lkd's Linux engine (wsd window server, Neptune) need Linux system calls
+case $host_os in
+  linux*) ;;
+  *)
+    enable_wineobeliskaudio_drv=${enable_wineobeliskaudio_drv:-no}
+    enable_nptunix=${enable_nptunix:-no}
+    enable_wineobelisk_drv=${enable_wineobelisk_drv:-no}
+    ;;
+esac
+
 dnl **** External libraries ****
 
 if test "x$with_system_dllpath" != "x" -a -n "$PE_ARCHS"
@@ -3010,6 +3020,7 @@ WINE_CONFIG_MAKEFILE(dlls/nsi/tests)
 WINE_CONFIG_MAKEFILE(dlls/nsiproxy.sys)
 WINE_CONFIG_MAKEFILE(dlls/ntdll)
 WINE_CONFIG_MAKEFILE(dlls/ntdll/tests)
+WINE_CONFIG_MAKEFILE(dlls/nptunix)
 WINE_CONFIG_MAKEFILE(dlls/ntdsapi)
 WINE_CONFIG_MAKEFILE(dlls/ntdsapi/tests)
 WINE_CONFIG_MAKEFILE(dlls/ntoskrnl.exe)
@@ -3349,6 +3360,8 @@ WINE_CONFIG_MAKEFILE(dlls/winegstreamer)
 WINE_CONFIG_MAKEFILE(dlls/winehid.sys)
 WINE_CONFIG_MAKEFILE(dlls/winemac.drv)
 WINE_CONFIG_MAKEFILE(dlls/winemapi)
+WINE_CONFIG_MAKEFILE(dlls/wineobelisk.drv)
+WINE_CONFIG_MAKEFILE(dlls/wineobeliskaudio.drv)
 WINE_CONFIG_MAKEFILE(dlls/wineoss.drv)
 WINE_CONFIG_MAKEFILE(dlls/wineps.drv)
 WINE_CONFIG_MAKEFILE(dlls/wineps16.drv16)

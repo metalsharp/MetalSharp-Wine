@@ -39,7 +39,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(process);
 
-extern struct _KUSER_SHARED_DATA * DECLSPEC_IMPORT __wine_user_shared_data;
+DECLSPEC_IMPORT extern struct _KUSER_SHARED_DATA *__wine_user_shared_data;
 #define user_shared_data ((const struct _KUSER_SHARED_DATA *)__wine_user_shared_data)
 
 typedef struct
