@@ -566,3 +566,46 @@ void main() {
     glDeleteTextures(32, textures.data());
     glDeleteProgram(p);
 }
+
+// A fragment output that starts at a component other than 0 of an integer
+// attachment (RenderPearl writes one field of its RGBA32UI data buffer).
+GPU_TEST_VERSION(gpu_pack_fragment_output_component, 44) {
+    const char* fs = R"(#version 440 core
+layout(location = 1, component = 2) out uint data;
+layout(location = 0) out vec3 colour;
+void main() { data = 77u; colour = vec3(0.25, 0.5, 0.75); })";
+    GLuint p = gpu::program(kQuadVs, fs);
+    GLuint textures[2], fb = 0;
+    glGenTextures(2, textures);
+    glBindTexture(GL_TEXTURE_2D, textures[0]);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 64, 64);
+    glBindTexture(GL_TEXTURE_2D, textures[1]);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA32UI, 64, 64);
+    glGenFramebuffers(1, &fb);
+    glBindFramebuffer(GL_FRAMEBUFFER, fb);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[0], 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, textures[1], 0);
+    const GLenum buffers[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+    glDrawBuffers(2, buffers);
+    CHECK_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), static_cast<GLenum>(GL_FRAMEBUFFER_COMPLETE));
+    const GLuint zero[4] = {0, 0, 0, 0};
+    glClearBufferuiv(GL_COLOR, 1, zero);
+    glUseProgram(p);
+    GLuint vao = gpu::quad();
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    GLuint texel[4] = {9, 9, 9, 9};
+    glReadBuffer(GL_COLOR_ATTACHMENT1);
+    glReadPixels(32, 32, 1, 1, GL_RGBA_INTEGER, GL_UNSIGNED_INT, texel);
+    std::fprintf(stderr, "  data %u %u %u %u\n", texel[0], texel[1], texel[2], texel[3]);
+    CHECK_EQ(texel[2], 77u);
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+    const std::vector<uint8_t> px = gpu::readRGBA8(32, 32, 1, 1);
+    const uint8_t want[4] = {64, 128, 191, px[3]};
+    CHECK(gpu::near(px.data(), want));
+    CHECK_GL();
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fb);
+    glDeleteTextures(2, textures);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(p);
+}

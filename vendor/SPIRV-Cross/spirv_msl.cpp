@@ -4293,7 +4293,15 @@ uint32_t CompilerMSL::add_interface_block(StorageClass storage, bool patch)
 		auto &location_meta = loc.second;
 
 		uint32_t ib_mbr_idx = uint32_t(ib_type.member_types.size());
-		uint32_t type_id = build_extended_vector_type(location_meta.base_type_id, location_meta.num_components);
+		// WineMetalGL: a fragment output's location is padded here too, as
+		// one variable's is. "layout(location = 1, component = 2) out uint"
+		// (RenderPearl) was a uint3 for an RGBA32UI attachment, which Metal
+		// refuses to make a pipeline for.
+		uint32_t location_components = location_meta.num_components;
+		if (storage == StorageClassOutput && msl_options.pad_fragment_output_components &&
+		    get_entry_point().model == ExecutionModelFragment)
+			location_components = max<uint32_t>(location_components, get_target_components_for_fragment_location(location));
+		uint32_t type_id = build_extended_vector_type(location_meta.base_type_id, location_components);
 		ib_type.member_types.push_back(type_id);
 
 		set_member_name(ib_type.self, ib_mbr_idx, join("m_location_", location));

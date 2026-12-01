@@ -119,14 +119,21 @@ the most memory: about 11 GB for Soft Voxels Lite, 4 GB of it Minecraft's
 own heap.
 
 Two more packs were tried and do not load with Iris 1.11.7 on Minecraft
-26.3, on any driver, because of what Iris hands the driver:
+26.3, on any driver, because of the source Iris hands the driver. Khronos's
+reference compiler (Homebrew's `glslangValidator`, apart from the one
+WineMetalGL builds in) refuses the same shaders with the same errors:
 
-- **Arc 0.15.2**: its `begin` compute shader reads `moonPhase` without
-  declaring it.
+- **Arc 0.15.2**: its `begin` compute shaders read `moonPhase` without
+  declaring it (`'moonPhase' : undeclared identifier`), and with that
+  declared by hand its `deferred5` pass reads an undeclared `lightPos`.
 - **RenderPearl 2.7.2**: Iris renames the pack's `modelViewMatrix` to
-  `u_ModelViewMatrix`, which Iris's own terrain block declares too, so the
-  shader declares it twice. The pack's compute shader and its varyings,
-  which needed fixes in WineMetalGL, compile.
+  `u_ModelViewMatrix`, which Iris's own terrain block declares too
+  (`'u_ModelViewMatrix' : redefinition`). The pack declares it together with
+  other matrices (`uniform mat4 modelViewMatrix, projectionMatrix, ...;`);
+  with it in a declaration of its own, which Iris removes, the pack loads
+  and renders at the 120 fps limit with nothing in the core's log. Its
+  compute shader, its varyings and one of its outputs needed fixes in
+  WineMetalGL, which are in.
 
 The frames were judged by eye, pack by pack, not against another driver:
 Apple's OpenGL 4.1 cannot load most of these packs.

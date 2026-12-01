@@ -165,6 +165,10 @@ Local changes to vendored sources (each marked `WineMetalGL:` in the code):
   and to the stage structure name the block's variable as it is called when
   the function is written (a local of the same name in `main()` renames it
   after they are made).
+- SPIRV-Cross `spirv_msl.cpp`, `add_interface_block`: a fragment output
+  location that variables share by component, or that one variable writes
+  from a component other than 0, is padded to the attachment's components as
+  a plain output is (`pad_fragment_output_components`).
 
 The built dylib dynamically links only Apple system frameworks and libraries
 (Metal, Foundation, QuartzCore, CoreFoundation, libc++, libSystem and
