@@ -404,6 +404,37 @@ id<MTLRenderPipelineState> PipelineCache::build(const PipelineKey& key, LinkedPr
         }
         NSError* error = nil;
         MTLRenderPipelineDescriptor* desc = describe(key, program);
+        if (desc && key.geometryPass >= 5) {
+            // The geometry shader as a mesh function (shader/geometry_mesh.h)
+            // in place of the pass-through vertex function, the rest as
+            // described for the draw.
+            // A mesh too large for Metal is tried again with fewer input
+            // primitives to a threadgroup.
+            bool function = false;
+            for (;;) {
+                uint32_t threads = 1;
+                MTLMeshRenderPipelineDescriptor* mesh = [MTLMeshRenderPipelineDescriptor new];
+                mesh.meshFunction = program.geometryMesh(key, &threads);
+                function = mesh.meshFunction != nil;
+                if (!function) break;
+                mesh.fragmentFunction = desc.fragmentFunction;
+                mesh.maxTotalThreadsPerMeshThreadgroup = threads;
+                mesh.rasterSampleCount = desc.rasterSampleCount;
+                mesh.alphaToCoverageEnabled = desc.alphaToCoverageEnabled;
+                mesh.alphaToOneEnabled = desc.alphaToOneEnabled;
+                mesh.rasterizationEnabled = YES;
+                for (NSUInteger i = 0; i < 8; ++i) mesh.colorAttachments[i] = [desc.colorAttachments[i] copy];
+                mesh.depthAttachmentPixelFormat = desc.depthAttachmentPixelFormat;
+                mesh.stencilAttachmentPixelFormat = desc.stencilAttachmentPixelFormat;
+                error = nil;
+                state = [Device::get().mtl() newRenderPipelineStateWithMeshDescriptor:mesh
+                                                                               options:MTLPipelineOptionNone
+                                                                            reflection:nil
+                                                                                 error:&error];
+                if (state || ![error.localizedDescription containsString:@"mesh size"] || !program.shrinkGeometryMesh(threads)) break;
+            }
+            if (!function) desc = nil;  // (no function: no error to report)
+        } else
         state = desc ? PipelineArchive::get().create(desc, &error) : nil;
         if (desc && !state && !predicted) WMGL_ERR(Pipeline, "render pipeline creation failed: %s", error.localizedDescription.UTF8String);
     }
@@ -500,7 +531,9 @@ MTLRenderPipelineDescriptor* PipelineCache::describe(const PipelineKey& key, Lin
         layout.stepFunction = static_cast<MTLVertexStepFunction>(key.layouts[l].stepFunction);
         layout.stepRate = key.layouts[l].stepFunction == MTLVertexStepFunctionConstant ? 0 : key.layouts[l].stepRate;
     }
-    desc.vertexDescriptor = vd;
+    // (A mesh function that runs the vertex stage fetches the attributes
+    // itself, from layouts Metal's vertex fetch need not accept.)
+    if (key.geometryPass != 6) desc.vertexDescriptor = vd;
     desc.rasterSampleCount = key.sampleCount ? key.sampleCount : 1;
     desc.alphaToCoverageEnabled = key.alphaToCoverage;
     desc.alphaToOneEnabled = key.alphaToOne;
@@ -662,11 +695,27 @@ id<MTLSamplerState> PipelineCache::sampler(const SamplerKey& key) {
     static const SEL setLodBias = NSSelectorFromString(@"setLodBias:");
     if (key.lodBias != 0.0f && Device::get().caps().samplerLodBias)
         reinterpret_cast<void (*)(id, SEL, float)>(objc_msgSend)(desc, setLodBias, key.lodBias);
-    desc.supportArgumentBuffers = NO;
+    desc.supportArgumentBuffers = key.argument ? YES : NO;
     id<MTLSamplerState> state = [Device::get().mtl() newSamplerStateWithDescriptor:desc];
     samplers_.emplace(key, state);
-    if (state) slot = {key, state};
+    if (state) {
+        samplerKeys_.emplace((__bridge void*)state, key);
+        slot = {key, state};
+    }
     return state;
+}
+
+id<MTLSamplerState> PipelineCache::argumentSampler(id<MTLSamplerState> state) {
+    SamplerKey key;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = samplerKeys_.find((__bridge void*)state);
+        if (it == samplerKeys_.end()) return state;
+        key = it->second;
+    }
+    if (key.argument) return state;
+    key.argument = 1;
+    return sampler(key);
 }
 
 }  // namespace wmgl

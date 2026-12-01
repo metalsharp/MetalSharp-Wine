@@ -1,5 +1,7 @@
 #include "core/metal/device.h"
 
+#include "core/limits.h"
+
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -26,6 +28,13 @@ Device::Device() {
     caps_.depth24Stencil8 = device_.depth24Stencil8PixelFormatSupported;
     caps_.meshShaders = [device_ supportsFamily:MTLGPUFamilyMetal3];
     caps_.framebufferFetch = [device_ supportsFamily:MTLGPUFamilyApple1];
+    {
+        // Textures and samplers written into an argument buffer by their
+        // resource ids: a fragment or compute shader's samplers past the
+        // 16th (WINEMETALGL_ARGUMENT_SAMPLERS=0: as on a device without).
+        const char* v = std::getenv("WINEMETALGL_ARGUMENT_SAMPLERS");
+        limits::argumentSamplers().store([device_ supportsFamily:MTLGPUFamilyMetal3] && !(v && v[0] == '0'));
+    }
     caps_.samplerBorderColor = true;
     {
         // macOS 15 has the setter, but its samplers ignore the bias (measured
@@ -45,8 +54,8 @@ Device::Device() {
         caps_.sampleCountSupported[samples] = [device_ supportsTextureSampleCount:samples];
         if (caps_.sampleCountSupported[samples]) caps_.maxSamples = samples;
     }
-    WMGL_INFO(Gpu, "device %s: bc=%d mesh=%d fbfetch=%d lodBias=%d offsets16=%d maxSamples=%u", name_, caps_.bcTextures,
-              caps_.meshShaders, caps_.framebufferFetch, caps_.samplerLodBias, caps_.drawOffsets16, caps_.maxSamples);
+    WMGL_INFO(Gpu, "device %s: bc=%d mesh=%d samplers=%d fbfetch=%d lodBias=%d offsets16=%d maxSamples=%u", name_, caps_.bcTextures,
+              caps_.meshShaders, limits::maxFragmentTextureUnits(), caps_.framebufferFetch, caps_.samplerLodBias, caps_.drawOffsets16, caps_.maxSamples);
 }
 
 id<MTLLibrary> Device::utilityLibrary() {

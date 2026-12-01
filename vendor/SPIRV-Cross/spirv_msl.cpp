@@ -1552,6 +1552,35 @@ string CompilerMSL::compile()
 
 	// Convert the use of global variables to recursively-passed function parameters
 	localize_global_variables();
+	{
+		// WineMetalGL: GL counts a shared vec3 as 12 bytes (GL_MAX_COMPUTE_SHARED_MEMORY_SIZE,
+		// at least 32768) and Metal's float3 takes 16 of its 32768 bytes of threadgroup
+		// memory. When the shared variables would not fit, arrays of three-component
+		// vectors are declared packed (Photon's "shared vec3 shared_memory[256][9]").
+		uint64_t workgroup_bytes = 0;
+		ir.for_each_typed_id<SPIRVariable>([&](uint32_t, SPIRVariable &var) {
+			if (var.storage != StorageClassWorkgroup)
+				return;
+			auto &type = this->get<SPIRType>(var.basetype);
+			if (type.basetype == SPIRType::Struct)
+				return;
+			uint64_t elements = 1;
+			for (uint32_t i = 0; i < uint32_t(type.array.size()); i++)
+				elements *= type.array_size_literal[i] ? type.array[i] : 1;
+			workgroup_bytes += elements * (type.vecsize == 3 ? 4 : type.vecsize) * type.columns * (type.width / 8);
+		});
+		if (workgroup_bytes > 32768)
+		{
+			ir.for_each_typed_id<SPIRVariable>([&](uint32_t, SPIRVariable &var) {
+				if (var.storage != StorageClassWorkgroup)
+					return;
+				auto &type = this->get<SPIRType>(var.basetype);
+				if (type.basetype != SPIRType::Struct && !type.array.empty() && type.vecsize == 3 && type.columns == 1 &&
+				    type.width == 32)
+					set_extended_decoration(var.self, SPIRVCrossDecorationPhysicalTypePacked);
+			});
+		}
+	}
 	extract_global_variables_from_functions();
 
 	// Mark any non-stage-in structs to be tightly packed.
@@ -1866,10 +1895,22 @@ void CompilerMSL::extract_global_variables_from_function(uint32_t func_id, std::
 			case OpAtomicAnd:
 			case OpAtomicOr:
 			case OpAtomicXor:
+			case OpAtomicLoad:
 			case OpImageWrite:
-				if (needs_frag_discard_checks())
+			{
+				// WineMetalGL: an atomic on a global itself (a compute shader's
+				// "shared int", GLSL atomicAdd(count, 1)) uses that global, which a
+				// function other than the entry point takes as an argument.
+				if (op != OpImageWrite)
+				{
+					uint32_t pointer_id = ops[op == OpAtomicStore ? 0 : 2];
+					if (global_var_ids.find(pointer_id) != global_var_ids.end())
+						added_arg_ids.insert(pointer_id);
+				}
+				if (op != OpAtomicLoad && needs_frag_discard_checks())
 					added_arg_ids.insert(builtin_helper_invocation_id);
 				break;
+			}
 
 			// Emulate texture2D atomic operations
 			case OpImageTexelPointer:
@@ -3092,6 +3133,13 @@ void CompilerMSL::add_plain_member_variable_to_interface_block(StorageClass stor
 
 	bool flatten_stage_out = false;
 	string var_chain = var_chain_qual + "." + to_member_name(var_type, mbr_idx);
+	const string var_name_at_hook = to_name(var.self);
+	auto current_var_chain = [this](const SPIRVariable &v, const string &old_name, const string &chain) {
+		const string name = to_name(v.self);
+		if (name != old_name && chain.compare(0, old_name.size(), old_name) == 0)
+			return name + chain.substr(old_name.size());
+		return chain;
+	};
 	if (is_builtin && !meta.strip_array)
 	{
 		// For the builtin gl_PerVertex, we cannot treat it as a block anyways,
@@ -3103,16 +3151,20 @@ void CompilerMSL::add_plain_member_variable_to_interface_block(StorageClass stor
 		// Unflatten or flatten from [[stage_in]] or [[stage_out]] as appropriate.
 		switch (storage)
 		{
+		// WineMetalGL: the block's variable under the name it has when the
+		// function is written. A local of the same name declared in main()
+		// ("mat3 v_tbn" beside the input block instance v_tbn, RenderPearl)
+		// renames the block's variable after these hooks are made.
 		case StorageClassInput:
-			entry_func.fixup_hooks_in.push_back([=]() {
-				statement(var_chain, " = ", qual_var_name, ";");
+			entry_func.fixup_hooks_in.push_back([=, &var]() {
+				statement(current_var_chain(var, var_name_at_hook, var_chain), " = ", qual_var_name, ";");
 			});
 			break;
 
 		case StorageClassOutput:
 			flatten_stage_out = true;
-			entry_func.fixup_hooks_out.push_back([=]() {
-				statement(qual_var_name, " = ", var_chain, ";");
+			entry_func.fixup_hooks_out.push_back([=, &var]() {
+				statement(qual_var_name, " = ", current_var_chain(var, var_name_at_hook, var_chain), ";");
 			});
 			break;
 
@@ -3126,7 +3178,10 @@ void CompilerMSL::add_plain_member_variable_to_interface_block(StorageClass stor
 	// the nested structures will have consecutive location values. At this point,
 	// we've recursively tunnelled into structs, arrays, and matrices, and are
 	// down to a single location for each member now.
-	if (!is_builtin && location != UINT32_MAX)
+	// WineMetalGL: a member with a location of its own keeps it (a block whose
+	// members each have "layout(location = n, component = c)", RenderPearl):
+	// only members without one follow the member before them.
+	if (!is_builtin && location != UINT32_MAX && !has_member_decoration(var_type.self, mbr_idx, DecorationLocation))
 	{
 		set_member_decoration(ib_type.self, ib_mbr_idx, DecorationLocation, location);
 		mark_location_as_used_by_shader(location, get<SPIRType>(mbr_type_id), storage);
@@ -4238,7 +4293,15 @@ uint32_t CompilerMSL::add_interface_block(StorageClass storage, bool patch)
 		auto &location_meta = loc.second;
 
 		uint32_t ib_mbr_idx = uint32_t(ib_type.member_types.size());
-		uint32_t type_id = build_extended_vector_type(location_meta.base_type_id, location_meta.num_components);
+		// WineMetalGL: a fragment output's location is padded here too, as
+		// one variable's is. "layout(location = 1, component = 2) out uint"
+		// (RenderPearl) was a uint3 for an RGBA32UI attachment, which Metal
+		// refuses to make a pipeline for.
+		uint32_t location_components = location_meta.num_components;
+		if (storage == StorageClassOutput && msl_options.pad_fragment_output_components &&
+		    get_entry_point().model == ExecutionModelFragment)
+			location_components = max<uint32_t>(location_components, get_target_components_for_fragment_location(location));
+		uint32_t type_id = build_extended_vector_type(location_meta.base_type_id, location_components);
 		ib_type.member_types.push_back(type_id);
 
 		set_member_name(ib_type.self, ib_mbr_idx, join("m_location_", location));
@@ -10305,7 +10368,9 @@ void CompilerMSL::emit_glsl_op(uint32_t result_type, uint32_t id, uint32_t eop, 
 		else if (exp_type.vecsize <= 3 && exp_type.basetype == SPIRType::Half)
 			emit_unary_func_op(result_type, id, args[0], "normalize");
 		else
-			emit_unary_func_op(result_type, id, args[0], "fast::normalize");
+			// WineMetalGL: wmgl_normalize (core/shader/border.cpp) is fast::normalize
+			// that returns zero for a zero vector, where fast::normalize gives NaN.
+			emit_unary_func_op(result_type, id, args[0], "wmgl_normalize");
 		break;
 	}
 	case GLSLstd450Reflect:
@@ -14684,6 +14749,11 @@ void CompilerMSL::replace_illegal_names()
 		"sincos", "powr", "exp10", "divide", "copysign", "popcount", "ctz", "clz", "reverse_bits",
 		"extract_bits", "insert_bits", "rotate", "mulhi", "mul24", "mad24", "absdiff", "addsat", "subsat",
 		"madhi", "madsat", "as_type", "discard_fragment", "simd_sum", "quad_sum", "fast", "precise", "metal",
+		// (Photon's length_squared(vec3) was ambiguous with Metal's.)
+		"length_squared", "distance_squared", "log10", "fabs", "ilogb", "nextafter", "cospi", "sinpi", "tanpi",
+		"min3", "max3", "hadd", "rhadd", "isfinite", "isnormal", "isordered", "isunordered", "signbit",
+		// Type names Metal reserves (metal_types): a GLSL function named quad.
+		"quad", "llong", "ullong", "complex", "imaginary",
 	};
 	for (auto &m : ir.meta)
 		if (msl_only_functions.count(m.second.decoration.alias))
@@ -14956,6 +15026,12 @@ string CompilerMSL::type_to_glsl(const SPIRType &type, uint32_t id, bool member)
 	}
 
 	// Vector or Matrix?
+	// WineMetalGL: a packed threadgroup array (mark_packable_structs), declared
+	// here or taken by a function as an argument.
+	if (id && type.vecsize == 3 && type.columns == 1 && maybe_get<SPIRVariable>(id) &&
+	    has_extended_decoration(id, SPIRVCrossDecorationPhysicalTypePacked))
+		type_name = "packed_" + type_name;
+
 	if (type.vecsize > 1)
 		type_name += to_string(type.vecsize);
 

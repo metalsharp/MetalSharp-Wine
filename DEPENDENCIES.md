@@ -130,6 +130,46 @@ Local changes to vendored sources (each marked `WineMetalGL:` in the code):
   illegal function names, so a GLSL function named `vertex` or a variable
   named `new` (Minecraft's BSL shaders through Iris) is renamed instead of
   failing to compile.
+- glslang `glslang/MachineIndependent/ParseHelper.cpp`,
+  `handleFunctionDeclarator`: a desktop shader that redefines a built-in
+  function is not held to the built-in's parameter precision. Under the
+  Vulkan rules a desktop shader's parameters default to `highp` and a
+  built-in's have none, so `float round(float)` in a `#version 330` shader
+  (Miniature and Bliss shaders) was refused.
+- SPIRV-Cross `spirv_msl.cpp`, `extract_global_variables_from_function`: an
+  atomic operation on a global itself (`atomicAdd(count, 1)` on a compute
+  shader's `shared int`) counts as a use of that global, so a function other
+  than the entry point takes it as an argument (Rethinking Voxels).
+- SPIRV-Cross `spirv_msl.cpp`, `replace_illegal_names`: more of the Metal
+  Standard Library's function names that GLSL does not have are renamed when
+  a shader uses them (`length_squared`, `distance_squared`, `log10`, `max3`
+  and others): Photon's `length_squared(vec3)` and Noble's `log10(float)` were
+  ambiguous with Metal's. So are the type names Metal reserves (`quad`,
+  `llong`, `ullong`, `complex`, `imaginary`).
+- SPIRV-Cross `spirv_msl.cpp`, `compile` and `type_to_glsl`: when a compute
+  shader's shared variables would take more than Metal's 32768 bytes of
+  threadgroup memory, its arrays of three-component vectors are declared
+  packed (12 bytes an element, as GL counts them, instead of 16). Photon's
+  `shared vec3 shared_memory[256][9]` is 27648 bytes in GL and was 36864 in
+  MSL.
+- SPIRV-Cross `spirv_msl.cpp`, `emit_glsl_op`: GLSL's `normalize()` becomes
+  `wmgl_normalize()` (defined by `core/shader/border.cpp`), which returns
+  zero for a zero vector where Metal's `fast::normalize` gives NaN.
+- glslang `glslang/MachineIndependent/iomapper.cpp`,
+  `TDefaultGlslIoResolver::reserverStorageSlot`: the members of an interface
+  block that have locations of their own reserve them, as a variable with a
+  location does, so a varying without a location in the same interface is
+  given another (RenderPearl's blocks beside Iris's fog coordinate).
+- SPIRV-Cross `spirv_msl.cpp`, `add_plain_member_variable_to_interface_block`:
+  a block member with a location of its own keeps it instead of following
+  the member before it, and the statements that copy a block's members from
+  and to the stage structure name the block's variable as it is called when
+  the function is written (a local of the same name in `main()` renames it
+  after they are made).
+- SPIRV-Cross `spirv_msl.cpp`, `add_interface_block`: a fragment output
+  location that variables share by component, or that one variable writes
+  from a component other than 0, is padded to the attachment's components as
+  a plain output is (`pad_fragment_output_components`).
 
 The built dylib dynamically links only Apple system frameworks and libraries
 (Metal, Foundation, QuartzCore, CoreFoundation, libc++, libSystem and

@@ -13,7 +13,9 @@
 #include <unordered_map>
 
 #include "core/metal/device.h"
+#include "core/metal/pipeline_cache.h"
 #include "core/objects.h"
+#include "core/shader/geometry_mesh.h"
 #include "core/shader/border.h"
 #include "core/shader/tessellation.h"
 #include "core/util/log.h"
@@ -490,6 +492,170 @@ id<MTLFunction> LinkedProgram::geometryKernelVertex(uint16_t borders) {
     id<MTLFunction> function = msl.empty() ? nil : compileFunction(msl, kernel.entryPoint, static_cast<int>(shader::Stage::Geometry));
     geometryVertex_[borders] = function;
     return function;
+}
+
+namespace {
+
+// A Metal vertex format as the mesh function fetches it (false: not at all).
+bool meshInput(MTLVertexFormat format, shader::GeometryMeshVertex::Input& in) {
+    using T = shader::GeometryMeshVertex::Input;
+    struct Entry { MTLVertexFormat format; uint8_t type, components; bool normalized; };
+    static const Entry table[] = {
+        {MTLVertexFormatUChar, T::U8, 1, false}, {MTLVertexFormatUChar2, T::U8, 2, false}, {MTLVertexFormatUChar3, T::U8, 3, false}, {MTLVertexFormatUChar4, T::U8, 4, false},
+        {MTLVertexFormatChar, T::S8, 1, false}, {MTLVertexFormatChar2, T::S8, 2, false}, {MTLVertexFormatChar3, T::S8, 3, false}, {MTLVertexFormatChar4, T::S8, 4, false},
+        {MTLVertexFormatUCharNormalized, T::U8, 1, true}, {MTLVertexFormatUChar2Normalized, T::U8, 2, true}, {MTLVertexFormatUChar3Normalized, T::U8, 3, true}, {MTLVertexFormatUChar4Normalized, T::U8, 4, true},
+        {MTLVertexFormatCharNormalized, T::S8, 1, true}, {MTLVertexFormatChar2Normalized, T::S8, 2, true}, {MTLVertexFormatChar3Normalized, T::S8, 3, true}, {MTLVertexFormatChar4Normalized, T::S8, 4, true},
+        {MTLVertexFormatUShort, T::U16, 1, false}, {MTLVertexFormatUShort2, T::U16, 2, false}, {MTLVertexFormatUShort3, T::U16, 3, false}, {MTLVertexFormatUShort4, T::U16, 4, false},
+        {MTLVertexFormatShort, T::S16, 1, false}, {MTLVertexFormatShort2, T::S16, 2, false}, {MTLVertexFormatShort3, T::S16, 3, false}, {MTLVertexFormatShort4, T::S16, 4, false},
+        {MTLVertexFormatUShortNormalized, T::U16, 1, true}, {MTLVertexFormatUShort2Normalized, T::U16, 2, true}, {MTLVertexFormatUShort3Normalized, T::U16, 3, true}, {MTLVertexFormatUShort4Normalized, T::U16, 4, true},
+        {MTLVertexFormatShortNormalized, T::S16, 1, true}, {MTLVertexFormatShort2Normalized, T::S16, 2, true}, {MTLVertexFormatShort3Normalized, T::S16, 3, true}, {MTLVertexFormatShort4Normalized, T::S16, 4, true},
+        {MTLVertexFormatHalf, T::Half, 1, false}, {MTLVertexFormatHalf2, T::Half, 2, false}, {MTLVertexFormatHalf3, T::Half, 3, false}, {MTLVertexFormatHalf4, T::Half, 4, false},
+        {MTLVertexFormatFloat, T::Float, 1, false}, {MTLVertexFormatFloat2, T::Float, 2, false}, {MTLVertexFormatFloat3, T::Float, 3, false}, {MTLVertexFormatFloat4, T::Float, 4, false},
+        {MTLVertexFormatInt, T::S32, 1, false}, {MTLVertexFormatInt2, T::S32, 2, false}, {MTLVertexFormatInt3, T::S32, 3, false}, {MTLVertexFormatInt4, T::S32, 4, false},
+        {MTLVertexFormatUInt, T::U32, 1, false}, {MTLVertexFormatUInt2, T::U32, 2, false}, {MTLVertexFormatUInt3, T::U32, 3, false}, {MTLVertexFormatUInt4, T::U32, 4, false},
+        {MTLVertexFormatInt1010102Normalized, T::S1010102, 4, true}, {MTLVertexFormatUInt1010102Normalized, T::U1010102, 4, true},
+    };
+    in = {};
+    if (format == MTLVertexFormatInvalid) return true;
+    if (format == MTLVertexFormatUChar4Normalized_BGRA) {
+        in.type = T::U8;
+        in.components = 4;
+        in.normalized = in.bgra = true;
+        return true;
+    }
+    for (const Entry& e : table) {
+        if (e.format != format) continue;
+        in.type = e.type;
+        in.components = e.components;
+        in.normalized = e.normalized;
+        return true;
+    }
+    return false;
+}
+
+// How the vertex stage's attributes are fetched under `key`'s vertex
+// descriptor, and (appended to `name`) what tells one such way from another.
+// False when a format cannot be fetched by generated code.
+bool meshVertex(const PipelineKey& key, const shader::StageOutput& vertexStage, shader::GeometryMeshVertex& vertex, std::string& name) {
+    vertex.msl = &vertexStage.mslNoRaster;
+    vertex.entryPoint = vertexStage.entryPoint;
+    vertex.layoutCount = key.layoutCount;
+    for (uint32_t l = 0; l < key.layoutCount && l < 13; ++l) {
+        vertex.layouts[l].stride = key.layouts[l].stride;
+        vertex.layouts[l].step = key.layouts[l].stepFunction == MTLVertexStepFunctionConstant      ? 2
+                                 : key.layouts[l].stepFunction == MTLVertexStepFunctionPerInstance ? 1
+                                                                                                   : 0;
+        vertex.layouts[l].aligned = key.layouts[l].stride % 4 == 0 && !key.layouts[l].pad[0];
+    }
+    for (const shader::StageOutput::VertexInput& input : vertexStage.vertexInputs) {
+        if (input.location < 0 || input.location >= 31) continue;
+        const VertexAttributeKey& a = key.attributes[input.location];
+        shader::GeometryMeshVertex::Input& in = vertex.inputs[input.location];
+        if (!meshInput(static_cast<MTLVertexFormat>(a.format), in)) return false;
+        in.layout = a.layout;
+        in.offset = a.offset;
+    }
+    name.push_back('v');
+    name.append(reinterpret_cast<const char*>(vertex.inputs), sizeof(vertex.inputs));
+    for (uint32_t l = 0; l < vertex.layoutCount && l < 13; ++l) {
+        name.append(reinterpret_cast<const char*>(&vertex.layouts[l].stride), 4);
+        name.push_back(static_cast<char>(vertex.layouts[l].step | (vertex.layouts[l].aligned ? 0x10 : 0)));
+    }
+    return true;
+}
+
+}  // namespace
+
+id<MTLComputePipelineState> LinkedProgram::tessControlWithVertex(const PipelineKey& key, uint32_t patchVertices,
+                                                                 shader::GeometryMesh* slots) {
+    if (pipeline || !link.tess.active || !link.tess.hasControl) return nil;
+    const shader::StageOutput& vertexStage = stage(shader::Stage::Vertex);
+    if (vertexStage.mslNoRaster.empty()) return nil;
+    shader::GeometryMeshVertex vertex;
+    std::string name(reinterpret_cast<const char*>(&patchVertices), sizeof(patchVertices));
+    if (!meshVertex(key, vertexStage, vertex, name)) return nil;
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto found = tessControlVertex_.find(name);
+    if (found == tessControlVertex_.end()) {
+        TessControlVertex made;
+        const shader::TessellationEmulation& t = link.tess;
+        shader::GeometryMesh fused =
+            shader::tessControlWithVertex(t.control.msl, t.control.entryPoint, vertex, t.inputStride, patchVertices,
+                                          static_cast<uint32_t>(t.verticesOut), std::max(1u, t.patchesPerGroup));
+        if (!fused.msl.empty()) {
+            static const bool dump = [] {
+                const char* v = std::getenv("WINEMETALGL_DUMP_SHADERS");
+                return v && v[0] == '1';
+            }();
+            if (dump) logRawFormat(LogCategory::Shader, "winemetalgl: MSL control kernel with the vertex stage:\n%s\n", fused.msl.c_str());
+            shader::StageOutput output;
+            output.msl = std::move(fused.msl);
+            output.entryPoint = fused.entryPoint;
+            made.kernel = computePipelineFor(output, static_cast<int>(shader::Stage::TessControl));
+            fused.msl.clear();
+            made.slots = std::move(fused);
+        }
+        found = tessControlVertex_.emplace(name, std::move(made)).first;
+    }
+    if (slots) *slots = found->second.slots;
+    return found->second.kernel;
+}
+
+id<MTLFunction> LinkedProgram::geometryMesh(const PipelineKey& key, uint32_t* threads, shader::GeometryMesh* slots) {
+    if (pipeline) {
+        const auto& vs = stageExecutable[static_cast<int>(shader::Stage::Vertex)];
+        return vs && key.geometryPass == 5 ? vs->geometryMesh(key, threads, slots) : nil;
+    }
+    const uint16_t borders = key.borders[0];
+    const bool inlined = key.geometryPass == 6;
+    const shader::StageOutput& vertexStage = stage(shader::Stage::Vertex);
+    // The function is one per kernel variant and, with the vertex stage in
+    // it, per way of fetching the attributes that stage reads.
+    shader::GeometryMeshVertex vertex;
+    std::string name(reinterpret_cast<const char*>(&borders), sizeof(borders));
+    if (inlined && !meshVertex(key, vertexStage, vertex, name)) return nil;
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto found = geometryMesh_.find(name);
+    if (found == geometryMesh_.end()) {
+        MeshFunction made;
+        if (link.geometry.active && Device::get().caps().meshShaders && !(inlined && vertexStage.mslNoRaster.empty())) {
+            const shader::StageOutput& kernel = link.geometry.kernel;
+            const shader::StageOutput& passthrough = link.geometry.passthrough;
+            const std::string kernelMsl =
+                borders ? shader::mslWithBorders(kernel.msl, shader::borderVariantDefinitions(borders)) : kernel.msl;
+            shader::GeometryMesh mesh =
+                shader::geometryMesh(link.geometry, kernelMsl, kernel.entryPoint, passthrough.msl, passthrough.entryPoint,
+                                     geometryMeshMaxThreads_, inlined ? &vertex : nullptr);
+            if (!mesh.msl.empty()) {
+                static const bool dump = [] {
+                    const char* v = std::getenv("WINEMETALGL_DUMP_SHADERS");
+                    return v && v[0] == '1';
+                }();
+                if (dump) logRawFormat(LogCategory::Shader, "winemetalgl: MSL geometry mesh function:\n%s\n", mesh.msl.c_str());
+                made.function = compileFunction(mesh.msl, mesh.entryPoint, static_cast<int>(shader::Stage::Geometry));
+                mesh.msl.clear();
+                made.slots = std::move(mesh);
+            }
+        }
+        found = geometryMesh_.emplace(name, std::move(made)).first;
+    }
+    if (threads) *threads = found->second.slots.threads;
+    if (slots) *slots = found->second.slots;
+    return found->second.function;
+}
+
+bool LinkedProgram::shrinkGeometryMesh(uint32_t threads) {
+    if (pipeline) {
+        const auto& vs = stageExecutable[static_cast<int>(shader::Stage::Vertex)];
+        return vs && vs->shrinkGeometryMesh(threads);
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (threads <= 1) return false;
+    if (geometryMeshMaxThreads_ >= threads) {
+        geometryMeshMaxThreads_ = threads / 2;
+        geometryMesh_.clear();
+    }
+    return true;
 }
 
 id<MTLComputePipelineState> LinkedProgram::geometryKernel() {

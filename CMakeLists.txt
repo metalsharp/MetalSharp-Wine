@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(WineMetalGL VERSION 4.2.0 LANGUAGES C CXX OBJC OBJCXX)
+project(WineMetalGL VERSION 4.3.0 LANGUAGES C CXX OBJC OBJCXX)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 if(NOT APPLE)
@@ -93,6 +93,8 @@ add_library(wmgl_portable STATIC
     src/core/shader/link_file_cache.cpp
     src/core/shader/transform_feedback.cpp
     src/core/shader/glsl_upgrade.cpp
+    src/core/shader/geometry_mesh.cpp
+    src/core/shader/tolerance.cpp
     src/core/shader/tessellation.cpp
     src/core/tess/tessellator.cpp
     src/core/shader/spirv_input.cpp

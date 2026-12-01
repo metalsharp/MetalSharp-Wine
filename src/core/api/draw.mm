@@ -431,6 +431,7 @@ void MultiDrawElementsIndirectCount(Context& ctx, GLenum mode, GLenum type, cons
 
 void MultiDrawArrays(Context& ctx, GLenum mode, const GLint* first, const GLsizei* count, GLsizei drawcount) {
     if (drawcount < 0) return ctx.setError(GL_INVALID_VALUE);
+    DrawState::GeometryBatchScope batch(ctx.draw());
     for (GLsizei i = 0; i < drawcount; ++i) {
         DrawState::DrawIdScope id(ctx.draw(), i);
         if (compileArrays(ctx, mode, first[i], count[i])) ctx.draw().drawArrays(mode, first[i], count[i], 1);
@@ -440,6 +441,7 @@ void MultiDrawArrays(Context& ctx, GLenum mode, const GLint* first, const GLsize
 void MultiDrawElements(Context& ctx, GLenum mode, const GLsizei* count, GLenum type, const void* const* indices,
                        GLsizei drawcount) {
     if (drawcount < 0) return ctx.setError(GL_INVALID_VALUE);
+    DrawState::GeometryBatchScope batch(ctx.draw());
     for (GLsizei i = 0; i < drawcount; ++i) {
         DrawState::DrawIdScope id(ctx.draw(), i);
         if (compileElements(ctx, mode, count[i], type, indices[i], 0)) ctx.draw().drawElements(mode, count[i], type, indices[i], 1, 0);
@@ -454,6 +456,7 @@ void MultiDrawElementsBaseVertex(Context& ctx, GLenum mode, const GLsizei* count
     for (GLsizei i = 0; i < drawcount; ++i)
         if (count[i] < 0) return ctx.setError(GL_INVALID_VALUE);
     if (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_INT) return ctx.setError(GL_INVALID_ENUM);
+    DrawState::GeometryBatchScope batch(ctx.draw());
     for (GLsizei i = 0; i < drawcount; ++i) {
         DrawState::DrawIdScope id(ctx.draw(), i);
         ctx.draw().drawElements(mode, count[i], type, indices[i], 1, basevertex ? basevertex[i] : 0);

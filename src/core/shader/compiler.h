@@ -37,6 +37,16 @@ constexpr uint32_t kSlotXfbControl = 30;       // buffer 30: transform feedback 
 // fragment function counting its invocations (fragmentCountingInvocations).
 constexpr uint32_t kSlotFragmentInvocations = kSlotFirstXfbBuffer;
 constexpr uint32_t kMaxStageSamplers = 16;     // textures/samplers 0..15
+// Metal gives a function 16 sampler states. A fragment or compute function's
+// samplers past the 16th (shader packs sample 20 and more textures in one
+// pass) are entries of its argument buffer (kSlotStorageBlocks) instead,
+// after the storage blocks: the textures, then as many sampler states, then
+// the pointer to the blocks' sizes. SamplerSlotInfo::stageTexture then holds
+// kArgumentSamplerBase + the texture's id. An array is not split between the
+// two, so there is room for one of all 32 units a stage is said to have
+// (limits::maxFragmentTextureUnits).
+constexpr uint32_t kMaxStageArgumentSamplers = 32;
+constexpr int kArgumentSamplerBase = 1 << 16;
 // Tessellation emulation (tessellation.h): the control kernel reads the
 // captured vertices and writes patch records through buffers 16..18; the
 // evaluation vertex function, which has no vertex attributes, reads its
@@ -61,6 +71,13 @@ constexpr uint32_t kMaxStageAtomicCounterBuffers = 8;
 // 0..n-1) and, at id n, a pointer to the elements' sizes in bytes (for
 // .length()). A vertex function using it keeps 8 vertex buffers.
 constexpr uint32_t kSlotStorageBlocks = 28;
+// A compute function's shared variables when they do not fit Metal's 32768
+// bytes of threadgroup memory (RenderPearl's light list: 40964): buffer 29,
+// which holds the dispatch's group counts (three 32-bit words and one of
+// padding) and then StageOutput::sharedMemoryBlocks * 256 bytes for each work
+// group, in gl_WorkGroupID order (x fastest).
+constexpr uint32_t kSlotSharedMemory = 29;
+constexpr size_t kSharedMemoryHeader = 16;
 constexpr uint32_t kMaxStageStorageBlocks = 16;
 
 struct CompileResult {
@@ -243,7 +260,9 @@ struct SamplerSlotInfo {
     GLenum type = 0;           // GL sampler type
     int textureTarget = -1;    // TextureTarget index the sampler reads (core/state.h)
     bool shadow = false;
-    int stageTexture[kStageCount] = {-1, -1, -1, -1, -1, -1};  // Metal texture/sampler index per stage
+    // Metal texture/sampler index per stage, or kArgumentSamplerBase + its
+    // id in the stage's argument buffer.
+    int stageTexture[kStageCount] = {-1, -1, -1, -1, -1, -1};
     // Read through filtering lookups (texture(), textureGather()...); a
     // sampler only texelFetch reads ignores GL_SKIP_DECODE_EXT.
     bool sampled = false;
@@ -261,6 +280,9 @@ struct StageOutput {
     bool discards = false;
     bool usesPointCoord = false;  // fragment: reads gl_PointCoord (flip flag in kSlotDriverUniforms)
     bool flatInputs = false;      // fragment: has flat inputs (provoking vertex matters)
+    // Compute: 256-byte blocks of kSlotSharedMemory each work group takes (0:
+    // the shared variables are in threadgroup memory).
+    uint16_t sharedMemoryBlocks = 0;
     // Vertex stage: Metal [[attribute(n)]] -> GL location and input component type.
     // 'd' (64-bit, GL_ARB_vertex_attrib_64bit): the Metal attribute reads 16
     // raw bytes, `part` 0 or 1 of the element of GL attribute `attrib` (a
