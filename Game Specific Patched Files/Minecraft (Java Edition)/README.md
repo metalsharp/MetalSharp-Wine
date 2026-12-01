@@ -74,7 +74,7 @@ Fabric, Sodium 0.9.3 and Iris 1.11.7: `4.6.0 WineMetalGL Core Profile`.
 
 ## Shader packs
 
-24 Iris shader packs load and render on WineMetalGL 4.6, from packs written
+26 Iris shader packs load and render on WineMetalGL 4.6, from packs written
 for GLSL 1.20 to ones that need compute shaders, storage buffers, image
 load/store, geometry and tessellation shaders. Each was run by
 [`tests/games/minecraft-shaders`](../../tests/games/minecraft-shaders/README.md):
@@ -102,12 +102,14 @@ looks right. Frame rates are medians of the second half of a 75 second run.
 | Lux | 1.3 | 120 (limit) | GLSL 1.20 |
 | Vanilla Plus | 3.3 | 120 (limit) | |
 | I Like Vanilla | 1.5.0b | 120 (limit) | |
+| RenderPearl | 2.7.2 | 120 (limit) | compute with 40 KB of shared memory; varyings packed by component |
 | Nostalgia | 5.1 | 103 | |
 | Solas | 3.9 | 90 | compute |
 | Noble | 1.9.9 | 90 | compute, storage buffers |
 | AstraLex | 93.0 | 87 | |
 | Kappa | 5.3 | 71 | |
 | Ebin Resurrected | 1.5.6 | 48 | 17 samplers in one pass; compute |
+| Arc | 0.15.2 | 32 | 21 samplers in two passes; compute, storage buffers, geometry shaders |
 | Rethinking Voxels | r0.1-beta9 | 17 | voxel path tracing: geometry shaders, compute |
 | Shrimple | 0.12 | 17 | tessellation and geometry shaders, compute |
 | Soft Voxels Lite | 2.0 | 10 | voxel path tracing: geometry shaders |
@@ -118,22 +120,20 @@ and WineMetalGL runs as compute passes, and then trace it. They also take
 the most memory: about 11 GB for Soft Voxels Lite, 4 GB of it Minecraft's
 own heap.
 
-Two more packs were tried and do not load with Iris 1.11.7 on Minecraft
-26.3, on any driver, because of the source Iris hands the driver. Khronos's
-reference compiler (Homebrew's `glslangValidator`, apart from the one
-WineMetalGL builds in) refuses the same shaders with the same errors:
+Two of the packs ship GLSL that the specification does not allow and the
+drivers they were written on let through. WineMetalGL compiles such a shader
+without the text at fault, where leaving it out changes nothing the shader
+does, and says so in the shader's log and its own
+([`core/shader/tolerance.h`](../../src/core/shader/tolerance.h)):
 
-- **Arc 0.15.2**: its `begin` compute shaders read `moonPhase` without
-  declaring it (`'moonPhase' : undeclared identifier`), and with that
-  declared by hand its `deferred5` pass reads an undeclared `lightPos`.
-- **RenderPearl 2.7.2**: Iris renames the pack's `modelViewMatrix` to
-  `u_ModelViewMatrix`, which Iris's own terrain block declares too
-  (`'u_ModelViewMatrix' : redefinition`). The pack declares it together with
-  other matrices (`uniform mat4 modelViewMatrix, projectionMatrix, ...;`);
-  with it in a declaration of its own, which Iris removes, the pack loads
-  and renders at the 120 fps limit with nothing in the core's log. Its
-  compute shader, its varyings and one of its outputs needed fixes in
-  WineMetalGL, which are in.
+- **Arc** reads uniforms it never declares (`moonPhase`, `lightPos`,
+  `waterScatterColor`) in functions nothing calls: the functions `main()`
+  cannot reach are left out. Its final pass gives `textureLodOffset` an
+  offset that is a function's parameter, not a constant: the offset is
+  applied to the coordinates instead.
+- **RenderPearl** reaches the driver, through Iris 1.11.7, with
+  `u_ModelViewMatrix` declared both in Iris's uniform block and again as a
+  plain uniform: the second declaration is left out.
 
 The frames were judged by eye, pack by pack, not against another driver:
 Apple's OpenGL 4.1 cannot load most of these packs.

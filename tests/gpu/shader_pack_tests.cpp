@@ -609,3 +609,328 @@ void main() { data = 77u; colour = vec3(0.25, 0.5, 0.75); })";
     glDeleteVertexArrays(1, &vao);
     glDeleteProgram(p);
 }
+
+// Four packed vec4s in an RGBA32UI attachment, read back with texelFetch and
+// unpackUnorm4x8 (Arc's G-buffer).
+GPU_TEST_VERSION(gpu_pack_packed_unorm_gbuffer, 43) {
+    const char* write = R"(#version 430 core
+layout(location = 0) out uvec4 data;
+void main() {
+    data.r = packUnorm4x8(vec4(0.25, 0.5, 0.75, 1.0));
+    data.g = packUnorm4x8(vec4(1.0, 0.0, 1.0, 0.0));
+    data.b = packUnorm4x8(vec4(0.0));
+    data.a = packUnorm4x8(vec4(0.0, 1.0, 0.5, 1.0));
+})";
+    const char* read = R"(#version 430 core
+uniform usampler2D gbuffer;
+out vec4 o;
+void main() {
+    uvec4 data = texelFetch(gbuffer, ivec2(gl_FragCoord.xy), 0);
+    o = gl_FragCoord.x < 32.0 ? unpackUnorm4x8(data.r) : unpackUnorm4x8(data.a);
+})";
+    GLuint pw = gpu::program(kQuadVs, write), pr = gpu::program(kQuadVs, read);
+    GLuint texture = 0, fb = 0;
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA32UI, 64, 64);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glGenFramebuffers(1, &fb);
+    glBindFramebuffer(GL_FRAMEBUFFER, fb);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+    GLuint vao = gpu::quad();
+    glUseProgram(pw);
+    // Blending is on for the pass in Minecraft; it does not apply to integers.
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisable(GL_BLEND);
+    GLuint texel[4] = {};
+    glReadPixels(1, 1, 1, 1, GL_RGBA_INTEGER, GL_UNSIGNED_INT, texel);
+    std::fprintf(stderr, "  stored %08x %08x %08x %08x\n", texel[0], texel[1], texel[2], texel[3]);
+    CHECK_EQ(texel[0], 0xffbf8040u);
+    CHECK_EQ(texel[3], 0xff80ff00u);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glUseProgram(pr);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    const uint8_t first[4] = {64, 128, 191, 255}, last[4] = {0, 255, 128, 255};
+    const std::vector<uint8_t> a = gpu::readRGBA8(8, 32, 1, 1), b = gpu::readRGBA8(48, 32, 1, 1);
+    std::fprintf(stderr, "  read %u %u %u %u, %u %u %u %u\n", a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
+    CHECK(gpu::near(a.data(), first));
+    CHECK(gpu::near(b.data(), last));
+    CHECK_GL();
+    glDeleteFramebuffers(1, &fb);
+    glDeleteTextures(1, &texture);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(pw);
+    glDeleteProgram(pr);
+}
+
+// Depth written through a geometry shader under glClipControl's ZERO_TO_ONE
+// (Minecraft 26 draws that way, and Iris's shadow passes with it).
+GPU_TEST_VERSION(gpu_pack_geometry_shader_zero_to_one_depth, 45) {
+    const char* vs = R"(#version 450 core
+in vec2 position;
+void main() { gl_Position = vec4(position, 0.0, 1.0); })";
+    const char* gs = R"(#version 450 core
+layout(triangles) in;
+layout(triangle_strip, max_vertices = 3) out;
+void main() {
+    for (int v = 0; v < 3; v++) {
+        gl_Position = gl_in[v].gl_Position;
+        (gl_Position.z = 0.25, EmitVertex());
+    }
+    EndPrimitive();
+})";
+    const char* fs = R"(#version 450 core
+out vec4 o;
+void main() { o = vec4(gl_FragCoord.z, 0.0, 0.0, 1.0); })";
+    GLuint p = glCreateProgram();
+    const char* sources[3] = {vs, gs, fs};
+    const GLenum kinds[3] = {GL_VERTEX_SHADER, GL_GEOMETRY_SHADER, GL_FRAGMENT_SHADER};
+    for (int i = 0; i < 3; ++i) {
+        GLuint s = glCreateShader(kinds[i]);
+        glShaderSource(s, 1, &sources[i], nullptr);
+        glCompileShader(s);
+        GLint ok = 0;
+        glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+        CHECK(ok);
+        glAttachShader(p, s);
+        glDeleteShader(s);
+    }
+    glBindAttribLocation(p, 0, "position");
+    glLinkProgram(p);
+    GLint linked = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &linked);
+    CHECK(linked);
+    glUseProgram(p);
+    GLuint vao = gpu::quad();
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_ALWAYS);
+    for (int mode = 0; mode < 2; ++mode) {
+        glClipControl(GL_LOWER_LEFT, mode ? GL_ZERO_TO_ONE : GL_NEGATIVE_ONE_TO_ONE);
+        glClearDepth(1.0);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        // Two triangles of a list (the quad is a strip).
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glDrawArrays(GL_TRIANGLES, 1, 3);
+        const std::vector<uint8_t> px = gpu::readRGBA8(32, 32, 1, 1);
+        float depth = -1.0f;
+        glReadPixels(32, 32, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
+        std::fprintf(stderr, "  %s: gl_FragCoord.z %u/255, depth %g\n", mode ? "0..1" : "-1..1", px[0], depth);
+        const float want = mode ? 0.25f : 0.625f;
+        CHECK(depth > want - 0.01f && depth < want + 0.01f);
+        CHECK(px[0] >= static_cast<int>(want * 255) - 2 && px[0] <= static_cast<int>(want * 255) + 2);
+    }
+    glClipControl(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
+    glDisable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    CHECK_GL();
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(p);
+}
+
+// Depth drawn through a geometry shader, copied to another texture, then
+// drawn over again: the copy keeps what was there when it was made (Iris
+// copies the shadow map before the translucent shadow draws; Arc draws both
+// through a geometry shader).
+GPU_TEST_VERSION(gpu_pack_depth_copy_between_geometry_draws, 45) {
+    const char* vs = R"(#version 450 core
+in vec2 position;
+void main() { gl_Position = vec4(position, 0.0, 1.0); })";
+    const char* gs = R"(#version 450 core
+layout(triangles) in;
+layout(triangle_strip, max_vertices = 3) out;
+uniform float depth;
+void main() {
+    for (int v = 0; v < 3; v++) {
+        gl_Position = gl_in[v].gl_Position;
+        gl_Position.z = depth * 2.0 - 1.0;
+        EmitVertex();
+    }
+    EndPrimitive();
+})";
+    const char* fs = R"(#version 450 core
+void main() {})";
+    GLuint p = glCreateProgram();
+    const char* sources[3] = {vs, gs, fs};
+    const GLenum kinds[3] = {GL_VERTEX_SHADER, GL_GEOMETRY_SHADER, GL_FRAGMENT_SHADER};
+    for (int i = 0; i < 3; ++i) {
+        GLuint s = glCreateShader(kinds[i]);
+        glShaderSource(s, 1, &sources[i], nullptr);
+        glCompileShader(s);
+        glAttachShader(p, s);
+        glDeleteShader(s);
+    }
+    glBindAttribLocation(p, 0, "position");
+    glLinkProgram(p);
+    GLint linked = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &linked);
+    CHECK(linked);
+    GLuint vao = gpu::quad();
+    for (int how = 0; how < 3; ++how) {
+        GLuint depth[2], fb[2];
+        glGenTextures(2, depth);
+        glGenFramebuffers(2, fb);
+        for (int i = 0; i < 2; ++i) {
+            glBindTexture(GL_TEXTURE_2D, depth[i]);
+            glTexStorage2D(GL_TEXTURE_2D, 1, GL_DEPTH_COMPONENT32F, 64, 64);
+            glBindFramebuffer(GL_FRAMEBUFFER, fb[i]);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth[i], 0);
+            const GLenum none = GL_NONE;
+            glDrawBuffers(1, &none);
+            glClearDepth(1.0);
+            glClear(GL_DEPTH_BUFFER_BIT);
+        }
+        glUseProgram(p);
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_LEQUAL);
+        glBindFramebuffer(GL_FRAMEBUFFER, fb[0]);
+        glUniform1f(glGetUniformLocation(p, "depth"), 0.6f);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glDrawArrays(GL_TRIANGLES, 1, 3);
+        if (how == 0) {
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, fb[0]);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb[1]);
+            glBlitFramebuffer(0, 0, 64, 64, 0, 0, 64, 64, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+        } else if (how == 1) {
+            glBindTexture(GL_TEXTURE_2D, depth[1]);
+            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, 64, 64);
+        } else {
+            // What Iris uses with GL 4.3, the pass still open.
+            auto copyImage = reinterpret_cast<PFN_glCopyImageSubData>(wmgl_get_proc_address("glCopyImageSubData"));
+            copyImage(depth[0], GL_TEXTURE_2D, 0, 0, 0, 0, depth[1], GL_TEXTURE_2D, 0, 0, 0, 0, 64, 64, 1);
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, fb[0]);
+        glUniform1f(glGetUniformLocation(p, "depth"), 0.2f);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glDrawArrays(GL_TRIANGLES, 1, 3);
+        float first = -1.0f, copy = -1.0f;
+        glReadPixels(32, 32, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &first);
+        glBindFramebuffer(GL_FRAMEBUFFER, fb[1]);
+        glReadPixels(32, 32, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &copy);
+        std::fprintf(stderr, "  %s: drawn %g, copy %g (want 0.2, 0.6)\n", how == 2 ? "glCopyImageSubData" : how ? "glCopyTexSubImage2D" : "glBlitFramebuffer", first, copy);
+        CHECK(first > 0.19f && first < 0.21f);
+        CHECK(copy > 0.59f && copy < 0.61f);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDeleteFramebuffers(2, fb);
+        glDeleteTextures(2, depth);
+    }
+    glDisable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    CHECK_GL();
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(p);
+}
+
+// Where a geometry shader's primitives land in a texture: the upper half
+// (y > 0) is the upper rows, in a framebuffer object as in the window, with
+// either clip origin and depth mode.
+GPU_TEST_VERSION(gpu_pack_geometry_shader_orientation, 45) {
+    const char* vs = R"(#version 450 core
+in vec2 position;
+void main() { gl_Position = vec4(position, 0.0, 1.0); })";
+    const char* gs = R"(#version 450 core
+layout(triangles) in;
+layout(triangle_strip, max_vertices = 3) out;
+out vec2 at;
+void main() {
+    for (int v = 0; v < 3; v++) {
+        // The upper right quarter of what the vertex shader drew.
+        gl_Position = vec4(gl_in[v].gl_Position.xy * 0.5 + 0.5, 0.0, 1.0);
+        at = gl_Position.xy;
+        EmitVertex();
+    }
+    EndPrimitive();
+})";
+    const char* fs = R"(#version 450 core
+in vec2 at;
+out vec4 o;
+void main() { o = vec4(at, gl_FragCoord.y / 64.0, 1.0); })";
+    GLuint p = glCreateProgram();
+    const char* sources[3] = {vs, gs, fs};
+    const GLenum kinds[3] = {GL_VERTEX_SHADER, GL_GEOMETRY_SHADER, GL_FRAGMENT_SHADER};
+    for (int i = 0; i < 3; ++i) {
+        GLuint s = glCreateShader(kinds[i]);
+        glShaderSource(s, 1, &sources[i], nullptr);
+        glCompileShader(s);
+        glAttachShader(p, s);
+        glDeleteShader(s);
+    }
+    glBindAttribLocation(p, 0, "position");
+    glLinkProgram(p);
+    GLuint vao = gpu::quad();
+    GLuint texture = 0, fb = 0;
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 64, 64);
+    glGenFramebuffers(1, &fb);
+    glUseProgram(p);
+    for (int target = 0; target < 2; ++target)
+        for (int depthMode = 0; depthMode < 2; ++depthMode) {
+            glBindFramebuffer(GL_FRAMEBUFFER, target ? fb : 0);
+            if (target) glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+            glClipControl(GL_LOWER_LEFT, depthMode ? GL_ZERO_TO_ONE : GL_NEGATIVE_ONE_TO_ONE);
+            glClearColor(0, 0, 0, 0);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            glDrawArrays(GL_TRIANGLES, 1, 3);
+            const std::vector<uint8_t> upper = gpu::readRGBA8(48, 56, 1, 1), lower = gpu::readRGBA8(48, 8, 1, 1);
+            std::fprintf(stderr, "  %s, depth %s: upper right %u %u %u %u, lower right %u %u %u %u\n", target ? "texture" : "window",
+                         depthMode ? "0..1" : "-1..1", upper[0], upper[1], upper[2], upper[3], lower[0], lower[1], lower[2], lower[3]);
+            // (48.5, 56.5) of 64: x 0.516, y 0.766 in clip space.
+            const uint8_t want[4] = {132, 195, 225, 255}, none[4] = {0, 0, 0, 0};
+            CHECK(gpu::near(upper.data(), want, 3));
+            CHECK(gpu::near(lower.data(), none));
+        }
+    glClipControl(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    CHECK_GL();
+    glDeleteFramebuffers(1, &fb);
+    glDeleteTextures(1, &texture);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(p);
+}
+
+// A storage block the stage declares and never reads has no entry in the
+// function's argument buffer: the blocks after it, and the samplers past the
+// 16th, are found all the same (Arc's lighting passes include a light list
+// block they do not use, before 21 samplers).
+GPU_TEST_VERSION(gpu_pack_unused_storage_block_before_others, 43) {
+    std::string fs = "#version 430 core\n"
+                     "layout(std430, binding = 0) buffer Unused { vec4 nothing[]; };\n"
+                     "layout(std430, binding = 1) buffer Scene { float scale; vec3 tint; };\n"
+                     "layout(std430, binding = 2) buffer AlsoUnused { int count; };\n"
+                     "layout(std430, binding = 3) buffer Last { float bias; };\n";
+    for (int i = 0; i < 20; ++i) fs += "uniform sampler2D t" + std::to_string(i) + ";\n";
+    fs += "out vec4 o;\nvoid main() {\n    float sum = 0.0;\n";
+    for (int i = 0; i < 20; ++i) fs += "    sum += texture(t" + std::to_string(i) + ", vec2(0.5)).r;\n";
+    fs += "    o = vec4(sum * 255.0 * scale, tint.y, texture(t19, vec2(0.5)).r * 255.0 / 100.0 + bias, 1.0);\n}\n";
+    GLuint p = gpu::program(kQuadVs, fs.c_str());
+    const std::vector<GLuint> textures = unitTextures(20);
+    glUseProgram(p);
+    for (int i = 0; i < 20; ++i) glUniform1i(glGetUniformLocation(p, ("t" + std::to_string(i)).c_str()), i);
+    GLuint buffers[2];
+    glGenBuffers(2, buffers);
+    const float scene[8] = {1.0f / 400.0f, 0, 0, 0, 0.0f, 0.5f, 0.0f, 0};  // scale; tint at 16
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buffers[0]);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(scene), scene, GL_STATIC_DRAW);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, buffers[0]);
+    const float bias = 0.25f;
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buffers[1]);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, 4, &bias, GL_STATIC_DRAW);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, buffers[1]);
+    GLuint vao = gpu::quad();
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    const std::vector<uint8_t> px = gpu::readRGBA8(32, 32, 1, 1);
+    const uint8_t want[4] = {static_cast<uint8_t>(210 * 255 / 400), 128, static_cast<uint8_t>((0.2f + 0.25f) * 255), 255};
+    std::fprintf(stderr, "  %u %u %u (want %u %u %u)\n", px[0], px[1], px[2], want[0], want[1], want[2]);
+    CHECK(gpu::near(px.data(), want, 2));
+    CHECK_GL();
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(2, buffers);
+    glDeleteTextures(20, textures.data());
+    glDeleteProgram(p);
+}

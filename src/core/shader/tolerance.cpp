@@ -1,0 +1,318 @@
+#include "core/shader/tolerance.h"
+
+#include <cctype>
+#include <cstdlib>
+#include <cstring>
+#include <regex>
+#include <set>
+#include <vector>
+
+namespace wmgl::shader {
+
+namespace {
+
+// `source` with comments and preprocessor lines blanked (newlines kept), so
+// positions and line numbers stay those of the source.
+std::string codeOnly(const std::string& source) {
+    std::string out = source;
+    const size_t n = out.size();
+    bool lineStart = true;
+    for (size_t i = 0; i < n;) {
+        if (out[i] == '/' && i + 1 < n && out[i + 1] == '/') {
+            while (i < n && out[i] != '\n') out[i++] = ' ';
+        } else if (out[i] == '/' && i + 1 < n && out[i + 1] == '*') {
+            while (i < n && !(out[i] == '*' && i + 1 < n && out[i + 1] == '/')) {
+                if (out[i] != '\n') out[i] = ' ';
+                ++i;
+            }
+            if (i < n) out[i++] = ' ';
+            if (i < n) out[i++] = ' ';
+        } else if (lineStart && out[i] == '#') {
+            // A directive, with its continuation lines.
+            while (i < n && out[i] != '\n') {
+                if (out[i] == '\\' && i + 1 < n && out[i + 1] == '\n') {
+                    out[i] = ' ';
+                    i += 2;
+                    continue;
+                }
+                out[i++] = ' ';
+            }
+        } else {
+            if (out[i] == '\n') lineStart = true;
+            else if (!std::isspace(static_cast<unsigned char>(out[i]))) lineStart = false;
+            ++i;
+        }
+    }
+    return out;
+}
+
+bool word(char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; }
+
+struct Function {
+    std::string name;
+    size_t begin, bodyBegin, end;  // [begin, end): the definition; the body's '{' at bodyBegin
+};
+
+// The function definitions at global scope of `code` (codeOnly's output).
+std::vector<Function> functions(const std::string& code) {
+    std::vector<Function> out;
+    size_t statement = 0;  // where the declaration at hand starts
+    int depth = 0;
+    for (size_t i = 0; i < code.size(); ++i) {
+        const char c = code[i];
+        if (c == '{') {
+            if (depth++ != 0) continue;
+            // A function body follows the ')' of a parameter list.
+            size_t before = i;
+            while (before > statement && std::isspace(static_cast<unsigned char>(code[before - 1]))) --before;
+            if (before == statement || code[before - 1] != ')') continue;
+            int parens = 0;
+            size_t open = before;
+            while (open > statement) {
+                --open;
+                if (code[open] == ')') ++parens;
+                else if (code[open] == '(' && --parens == 0) break;
+            }
+            size_t nameEnd = open;
+            while (nameEnd > statement && std::isspace(static_cast<unsigned char>(code[nameEnd - 1]))) --nameEnd;
+            size_t nameBegin = nameEnd;
+            while (nameBegin > statement && word(code[nameBegin - 1])) --nameBegin;
+            if (nameBegin == nameEnd) continue;
+            size_t begin = statement;
+            while (begin < nameBegin && std::isspace(static_cast<unsigned char>(code[begin]))) ++begin;
+            // "layout(...) uniform Block {" and the like are not functions: a
+            // function's name follows its return type.
+            if (begin == nameBegin) continue;
+            out.push_back({code.substr(nameBegin, nameEnd - nameBegin), begin, i, 0});
+        } else if (c == '}') {
+            if (--depth != 0) continue;
+            if (!out.empty() && out.back().end == 0) out.back().end = i + 1;
+            statement = i + 1;
+        } else if (c == ';' && depth == 0) {
+            statement = i + 1;
+        }
+    }
+    while (!out.empty() && out.back().end == 0) out.pop_back();
+    return out;
+}
+
+// The names followed by '(' in code[begin, end).
+void calls(const std::string& code, size_t begin, size_t end, std::set<std::string>& out) {
+    for (size_t i = begin; i < end;) {
+        if (!word(code[i]) || (i > begin && word(code[i - 1]))) {
+            ++i;
+            continue;
+        }
+        size_t j = i;
+        while (j < end && word(code[j])) ++j;
+        size_t k = j;
+        while (k < end && std::isspace(static_cast<unsigned char>(code[k]))) ++k;
+        if (k < end && code[k] == '(') out.insert(code.substr(i, j - i));
+        i = j;
+    }
+}
+
+size_t lineStart(const std::string& text, int line) {
+    size_t at = 0;
+    for (int l = 1; l < line; ++l) {
+        at = text.find('\n', at);
+        if (at == std::string::npos) return at;
+        ++at;
+    }
+    return at;
+}
+
+}  // namespace
+
+std::string withoutUnreachableFunctions(const std::string& source, int errorLine) {
+    // #line would move the error's line, and a subroutine is called through
+    // a uniform, not by name.
+    if (source.find("#line") != std::string::npos || source.find("subroutine") != std::string::npos) return source;
+    const std::string code = codeOnly(source);
+    const std::vector<Function> all = functions(code);
+    const size_t at = lineStart(code, errorLine);
+    if (at == std::string::npos) return source;
+    const Function* faulty = nullptr;
+    for (const Function& f : all)
+        if (at >= f.bodyBegin && at < f.end) faulty = &f;
+    if (!faulty) return source;
+    // What main() reaches, by name (overloads together), and what the text
+    // outside every function names (initializers; macros are not seen here,
+    // so a shader with function-like macros keeps everything).
+    if (source.find("#define") != std::string::npos) {
+        static const std::regex functionLike("#[ \t]*define[ \t]+\\w+\\(");
+        if (std::regex_search(source, functionLike)) return source;
+    }
+    std::set<std::string> reached, pending;
+    size_t last = 0;
+    for (const Function& f : all) {
+        calls(code, last, f.begin, pending);
+        last = f.end;
+    }
+    calls(code, last, code.size(), pending);
+    pending.insert("main");
+    while (!pending.empty()) {
+        const std::string name = *pending.begin();
+        pending.erase(pending.begin());
+        if (!reached.insert(name).second) continue;
+        for (const Function& f : all)
+            if (f.name == name) {
+                std::set<std::string> inner;
+                calls(code, f.bodyBegin, f.end, inner);
+                for (const std::string& callee : inner)
+                    if (!reached.count(callee)) pending.insert(callee);
+            }
+    }
+    if (reached.count(faulty->name)) return source;
+    std::string out = source;
+    for (const Function& f : all)
+        if (!reached.count(f.name))
+            for (size_t i = f.begin; i < f.end; ++i)
+                if (out[i] != '\n') out[i] = ' ';
+    return out;
+}
+
+std::string withoutBlockMemberRedeclaration(const std::string& source, int errorLine, const std::string& name) {
+    if (source.find("#line") != std::string::npos) return source;
+    const std::string code = codeOnly(source);
+    const size_t begin = lineStart(code, errorLine);
+    if (begin == std::string::npos) return source;
+    size_t end = code.find('\n', begin);
+    if (end == std::string::npos) end = code.size();
+    const std::string line = code.substr(begin, end - begin);
+    // "uniform T a, name, b;" on one line.
+    std::smatch m;
+    static const std::regex declaration("^\\s*uniform\\s+(\\w+)\\s+([\\w\\s,]+);\\s*$");
+    if (!std::regex_match(line, m, declaration)) return source;
+    const std::string type = m[1];
+    // An unnamed uniform block before it with "T name;".
+    const std::regex block("uniform\\s+\\w+\\s*\\{[^}]*\\b" + type + "\\s+" + name + "\\s*;[^}]*\\}\\s*;");
+    const std::string before = code.substr(0, begin);
+    if (!std::regex_search(before, block)) return source;
+    std::vector<std::string> kept;
+    bool found = false;
+    const std::string list = m[2];
+    for (size_t i = 0; i <= list.size();) {
+        size_t comma = list.find(',', i);
+        if (comma == std::string::npos) comma = list.size();
+        std::string declarator = list.substr(i, comma - i);
+        declarator.erase(0, declarator.find_first_not_of(" \t"));
+        declarator.erase(declarator.find_last_not_of(" \t") + 1);
+        if (declarator == name) found = true;
+        else if (!declarator.empty()) kept.push_back(declarator);
+        i = comma + 1;
+    }
+    if (!found) return source;
+    std::string replacement;
+    if (!kept.empty()) {
+        replacement = "uniform " + type + " ";
+        for (size_t i = 0; i < kept.size(); ++i) replacement += (i ? ", " : "") + kept[i];
+        replacement += ";";
+    }
+    return source.substr(0, begin) + replacement + source.substr(end);
+}
+
+std::string withVariableTexelOffsets(const std::string& source, int errorLine) {
+    if (source.find("#line") != std::string::npos) return source;
+    const std::string code = codeOnly(source);
+    const size_t begin = lineStart(code, errorLine);
+    if (begin == std::string::npos) return source;
+    size_t end = code.find('\n', begin);
+    if (end == std::string::npos) end = code.size();
+    std::string out = source;
+    bool changed = false;
+    // Right to left, so earlier positions stay valid.
+    static const char* const kNames[] = {"textureLodOffset", "texelFetchOffset", "textureOffset"};
+    for (size_t at = end; at-- > begin;) {
+        for (const char* name : kNames) {
+            const size_t length = std::strlen(name);
+            if (code.compare(at, length, name) != 0 || (at > 0 && word(code[at - 1]))) continue;
+            size_t open = at + length;
+            while (open < end && code[open] == ' ') ++open;
+            if (open >= end || code[open] != '(') continue;
+            // The arguments, split at the commas of this call.
+            std::vector<std::string> arguments(1);
+            int depth = 0;
+            size_t close = open;
+            for (size_t i = open; i < end; ++i) {
+                const char c = code[i];
+                if (c == '(' || c == '[') {
+                    if (depth++ == 0) continue;
+                } else if (c == ')' || c == ']') {
+                    if (--depth == 0) { close = i; break; }
+                } else if (c == ',' && depth == 1) {
+                    arguments.emplace_back();
+                    continue;
+                }
+                arguments.back() += c;
+            }
+            if (close == open) continue;
+            std::string call;
+            const std::string n = name;
+            if (n == "textureLodOffset" && arguments.size() == 4)
+                call = "textureLod(" + arguments[0] + ", (" + arguments[1] + ") + vec2(" + arguments[3] + ") / vec2(textureSize(" +
+                       arguments[0] + ", int(" + arguments[2] + "))), " + arguments[2] + ")";
+            else if (n == "texelFetchOffset" && arguments.size() == 4)
+                call = "texelFetch(" + arguments[0] + ", (" + arguments[1] + ") + (" + arguments[3] + "), " + arguments[2] + ")";
+            else if (n == "textureOffset" && (arguments.size() == 3 || arguments.size() == 4))
+                call = "texture(" + arguments[0] + ", (" + arguments[1] + ") + vec2(" + arguments[2] + ") / vec2(textureSize(" +
+                       arguments[0] + ", 0))" + (arguments.size() == 4 ? ", " + arguments[3] : "") + ")";
+            if (call.empty()) continue;
+            out.replace(at, close + 1 - at, call);
+            changed = true;
+            break;
+        }
+    }
+    return changed ? out : source;
+}
+
+CompileResult compileTolerant(Stage stage, const std::string& source, std::string& repaired) {
+    repaired.clear();
+    const CompileResult first = compile(stage, source);
+    if (first.ok) return first;
+    // WINEMETALGL_STRICT_GLSL=1: the specification's errors, all of them.
+    static const bool strict = [] {
+        const char* v = std::getenv("WINEMETALGL_STRICT_GLSL");
+        return v && v[0] == '1';
+    }();
+    if (strict) return first;
+    static const std::regex error("ERROR: 0:(\\d+): '([\\w ]+)' : (undeclared identifier|redefinition|no matching overloaded function "
+                                  "found|argument must be compile-time constant)");
+    std::string current = source, notes;
+    CompileResult result = first;
+    // One fault at a time: each try reports its first error.
+    for (int tries = 0; tries < 16 && !result.ok; ++tries) {
+        std::smatch m;
+        if (!std::regex_search(result.log, m, error)) return first;
+        const int line = std::stoi(m[1]);
+        const std::string name = m[2], kind = m[3];
+        std::string next = current;
+        if (kind == "redefinition") {
+            next = withoutBlockMemberRedeclaration(current, line, name);
+            if (next != current)
+                notes += "WARNING: 0:" + std::to_string(line) + ": '" + name +
+                         "' : declared again as a uniform; the declaration in the uniform block is used\n";
+        }
+        if (kind == "argument must be compile-time constant" && name == "texel offset") {
+            next = withVariableTexelOffsets(current, line);
+            if (next != current)
+                notes += "WARNING: 0:" + std::to_string(line) +
+                         ": 'texel offset' : not a constant expression; the offset is applied to the coordinates\n";
+        }
+        if (next == current) {
+            next = withoutUnreachableFunctions(current, line);
+            if (next != current)
+                notes += "WARNING: 0:" + std::to_string(line) + ": '" + name + "' : " + kind +
+                         " in a function that is never called; the functions main() does not reach are left out\n";
+        }
+        if (next == current) return first;
+        current = next;
+        result = compile(stage, current);
+    }
+    if (!result.ok) return first;
+    result.log = notes + result.log;
+    repaired = current;
+    return result;
+}
+
+}  // namespace wmgl::shader

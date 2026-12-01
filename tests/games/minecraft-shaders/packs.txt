@@ -23,6 +23,6 @@ lux-v1
 ebin-resurrected
 soft-voxels-lite
 i-like-vanilla
-# Not loaded by Iris 1.11.7 on Minecraft 26.3, on any driver (README.md).
+# Their GLSL has faults the driver tolerates (core/shader/tolerance.h).
 arc-shader
 renderpearl

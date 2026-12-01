@@ -4269,7 +4269,14 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
             };
             uint32_t nextAtomicSlot = kSlotFirstAtomicCounterBuffer, vertexCounterBuffers = 0;
             stage.storageArgs.clear();
+            // What the stage uses. SPIRV-Cross leaves everything else out of
+            // the function and of its argument buffer, whose entries follow
+            // one another: a storage block the stage declares and never
+            // reads takes no entry (the ones after it, and the samplers
+            // there, would be read one entry off).
+            const std::unordered_set<spirv_cross::VariableID> active = msl.get_active_interface_variables();
             for (const auto& ssbo : resources.storage_buffers) {
+                if (!active.count(ssbo.id)) continue;
                 const std::string blockName = msl.get_name(ssbo.base_type_id);
                 if (isUserStorageBlock(unescapeName(blockName))) {
                     // Shader storage block: the stage's argument buffer (kSlotStorageBlocks).
@@ -4345,7 +4352,6 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
             // unused one is inactive, as in GL, and SPIRV-Cross leaves it out
             // of the function (Iris shader packs declare dozens in shared
             // headers and use a few per program).
-            const std::unordered_set<spirv_cross::VariableID> active = msl.get_active_interface_variables();
             uint32_t nextTexture = 0;
             // Past the 16th: argument buffer entries (kArgumentSamplerBase),
             // after the storage blocks and before the pointer to their sizes
