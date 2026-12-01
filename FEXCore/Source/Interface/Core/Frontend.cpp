@@ -1791,8 +1791,12 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
 
   BlockInfo.TotalInstructionCount = TotalInstructions;
 
+  // Darwin port: every block is an entry point. Its host code is then in the lookup cache, which is how an asynchronous
+  // signal finds a safe point to interrupt translated code (ContextImpl::IsHostPCAtGuestBlockEntry): only at a block's
+  // entry is no value held in the register cache. A thread spinning in a loop inside a multiblock unit otherwise never
+  // reached one, and a suspension of it never completed.
   for (auto& Block : BlockInfo.Blocks) {
-    Block.IsEntryPoint = BlockInfo.EntryPoints.contains(Block.Entry);
+    Block.IsEntryPoint = true;
   }
 
   // now that multiblock has settled down, remove any branch masks we put down that didn't end the block

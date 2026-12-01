@@ -326,6 +326,38 @@ DEF_OP(Syscall) {
 
 DEF_OP(Thunk) {
   auto Op = IROp->C<IR::IROp_Thunk>();
+  // Darwin port, a diagnostic (Context.h BlockRecordMode): 1 spills the static registers only, 2 spills and refills
+  // them, without the call.
+  if (FEXCore::Context::BlockRecordMode && Op->ThunkNameHash == FEXCore::Context::BlockRecordHash) {
+    if (FEXCore::Context::BlockRecordMode == 5) {
+      return; // the IR op only
+    }
+    if (FEXCore::Context::BlockRecordMode == 3) {
+      // the same stores into host stack scratch: the cost of a spill without its effect on the guest state
+      sub(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::rsp, 512);
+      for (size_t i = 0; i + 1 < StaticRegisters.size(); i += 2) {
+        stp<ARMEmitter::IndexType::OFFSET>(StaticRegisters[i].X(), StaticRegisters[i + 1].X(), ARMEmitter::Reg::rsp, i * 8);
+      }
+      add(ARMEmitter::Size::i64Bit, TMP1, ARMEmitter::Reg::rsp, 256);
+      for (size_t i = 0; i + 3 < StaticFPRegisters.size(); i += 4) {
+        st1<ARMEmitter::SubRegSize::i64Bit>(StaticFPRegisters[i].Q(), StaticFPRegisters[i + 1].Q(), StaticFPRegisters[i + 2].Q(),
+                                            StaticFPRegisters[i + 3].Q(), TMP1, 64);
+      }
+      add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::rsp, 512);
+      return;
+    }
+    if (FEXCore::Context::BlockRecordMode == 4) {
+      // only the FPCR round trip a spill and fill make (AFP off, then on again)
+      mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
+      msr(ARMEmitter::SystemRegister::FPCR, TMP1);
+      return;
+    }
+    SpillStaticRegs(TMP1, {.NZCV = false});
+    if (FEXCore::Context::BlockRecordMode == 2) {
+      FillStaticRegs({.NZCV = false});
+    }
+    return;
+  }
   // Arguments are passed as follows:
   // X0: CTX
   // X1: Args (from guest stack)
