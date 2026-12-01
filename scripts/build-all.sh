@@ -25,6 +25,10 @@ source $S/env.sh
 NAME=${NAME:-metalsharp-wine-11.0-arm64}
 LOG=$ROOT/logs/build-all
 
+# The Linux engine's steps are bash scripts that set up their own compilers (Linux and Windows cross builds among
+# them): env.sh's macOS compiler and linker flags must not reach them (lld refuses -headerpad_max_install_names).
+E="env -u CC -u CXX -u OBJC -u CFLAGS -u CXXFLAGS -u OBJCFLAGS -u CPPFLAGS -u LDFLAGS -u PKG_CONFIG_LIBDIR -u CONFIG_SITE"
+
 steps=(
   "pins|python3 $S/pins.py check --worktree"
   "toolchain|zsh $S/fetch-toolchain.sh"
@@ -49,12 +53,12 @@ steps=(
   "metalvr|zsh $S/build-metalvr.sh"
   "lkd|zsh $S/build-lkd.sh"
   "wine-linuxhost|bash $S/build-wine-linuxhost.sh"
-  "neptune|bash $S/build-neptune.sh"
-  "venus|bash $S/build-venus.sh"
-  "mullion-native|bash $S/build-mullion-native.sh"
-  "winemetalgl-linuxhost|bash $S/build-winemetalgl-linuxhost.sh"
-  "dxvk-vkd3d-linuxhost|bash $S/build-dxvk-vkd3d-linuxhost.sh"
-  "stage-linuxhost|bash $S/stage-linuxhost.sh"
+  "neptune|$E bash $S/build-neptune.sh"
+  "venus|$E bash $S/build-venus.sh"
+  "mullion-native|$E bash $S/build-mullion-native.sh"
+  "winemetalgl-linuxhost|$E bash $S/build-winemetalgl-linuxhost.sh"
+  "dxvk-vkd3d-linuxhost|$E bash $S/build-dxvk-vkd3d-linuxhost.sh"
+  "stage-linuxhost|$E bash $S/stage-linuxhost.sh"
   "tests|zsh $S/build-tests.sh"
   "audit|zsh $S/audit-macho.sh $ROOT/deps/prefix $ROOT/install"
   "package|zsh $S/package.sh $NAME"
