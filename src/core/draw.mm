@@ -1467,18 +1467,52 @@ void DrawState::atomicCounterBuffer(LinkedProgram& program, size_t index, __stro
     ++ib.buffer->version;
 }
 
-bool DrawState::storageArguments(const shader::StageOutput& stage, const Program* owner, StorageArguments& out) {
-    if (stage.storageArgs.empty()) return false;
+bool DrawState::storageArguments(const shader::StageOutput& stage, const Program* owner, StorageArguments& out,
+                                 LinkedProgram* program, int s) {
+    // The stage's samplers past Metal's 16 sampler states: their textures,
+    // then as many sampler states (shader/compiler.h).
+    size_t argumentSamplers = 0;
+    if (program && s >= 0)
+        for (const shader::SamplerSlotInfo& slot : program->link.samplers)
+            if (slot.stageTexture[s] >= shader::kArgumentSamplerBase) ++argumentSamplers;
+    if (stage.storageArgs.empty() && !argumentSamplers) return false;
+    const size_t ids = stage.storageArgs.size() + 1 + 2 * argumentSamplers;
     // Unbound elements point at scratch memory (GL leaves their accesses undefined).
     static id<MTLBuffer> scratch = [Device::get().mtl() newBufferWithLength:65536 options:MTLResourceStorageModePrivate];
     const size_t n = stage.storageArgs.size();
     const uint64_t serial = ctx_.stream().serial();
-    // Layout (shader/compiler.h): n device pointers, the pointer to the
-    // sizes, then the n sizes in bytes.
-    TransientAllocation alloc = transient_.allocate((n + 1) * 8 + n * 4, serial, 16);
+    // Layout (shader/compiler.h): n device pointers, the argument samplers'
+    // textures and sampler states, the pointer to the sizes, then the n sizes
+    // in bytes.
+    TransientAllocation alloc = transient_.allocate(ids * 8 + n * 4, serial, 16);
     uint64_t* pointers = static_cast<uint64_t*>(alloc.data);
-    uint32_t* sizes = reinterpret_cast<uint32_t*>(pointers + n + 1);
+    uint32_t* sizes = reinterpret_cast<uint32_t*>(pointers + ids);
+    std::memset(pointers, 0, ids * 8);
     out.resources.clear();
+    out.textures.clear();
+    if (argumentSamplers) {
+        const bool prepared = preparedProgram_ == program && preparedSamplers_.size() == program->link.samplers.size();
+        PipelineCache& cache = ctx_.share().pipelines();
+        for (size_t i = 0; i < program->link.samplers.size(); ++i) {
+            const int index = program->link.samplers[i].stageTexture[s];
+            if (index < shader::kArgumentSamplerBase) continue;
+            id<MTLTexture> view = nil;
+            id<MTLSamplerState> sampler = nil;
+            if (prepared) {
+                view = preparedSamplers_[i].view;
+                sampler = preparedSamplers_[i].sampler;
+                if (Texture* texture = preparedSamplers_[i].texture) markSampled(*texture);
+            } else {
+                samplerBinding(*program, i, view, sampler);
+            }
+            sampler = cache.argumentSampler(sampler);
+            const size_t id = static_cast<size_t>(index - shader::kArgumentSamplerBase);
+            if (id + argumentSamplers >= ids) continue;
+            std::memcpy(&pointers[id], &(const MTLResourceID&)view.gpuResourceID, 8);
+            std::memcpy(&pointers[id + argumentSamplers], &(const MTLResourceID&)sampler.gpuResourceID, 8);
+            if (view) out.textures.push_back(view);
+        }
+    }
     for (size_t i = 0; i < n; ++i) {
         const shader::StageOutput::StorageArg& arg = stage.storageArgs[i];
         id<MTLBuffer> buffer = scratch;
@@ -1512,7 +1546,7 @@ bool DrawState::storageArguments(const shader::StageOutput& stage, const Program
         sizes[i] = size;
         out.resources.emplace_back(buffer, arg.writes);
     }
-    pointers[n] = alloc.buffer.gpuAddress + alloc.offset + (n + 1) * 8;
+    pointers[ids - 1] = alloc.buffer.gpuAddress + alloc.offset + ids * 8;
     out.buffer = alloc.buffer;
     out.offset = alloc.offset;
     return true;
@@ -1520,11 +1554,12 @@ bool DrawState::storageArguments(const shader::StageOutput& stage, const Program
 
 void DrawState::bindStorageBlocks(id<MTLRenderCommandEncoder> encoder, LinkedProgram& program, int s) {
     StorageArguments args;
-    if (!storageArguments(program.link.stages[s], stageProgram(program, s), args)) return;
+    if (!storageArguments(program.link.stages[s], stageProgram(program, s), args, &program, s)) return;
     const bool vertex = s == static_cast<int>(Stage::Vertex);
     const MTLRenderStages stages = vertex ? MTLRenderStageVertex : MTLRenderStageFragment;
     for (const auto& [buffer, writes] : args.resources)
         [encoder useResource:buffer usage:writes ? MTLResourceUsageRead | MTLResourceUsageWrite : MTLResourceUsageRead stages:stages];
+    for (id<MTLTexture> texture : args.textures) [encoder useResource:texture usage:MTLResourceUsageRead stages:stages];
     if (vertex) {
         [encoder setVertexBuffer:args.buffer offset:args.offset atIndex:shader::kSlotStorageBlocks];
         // A vertex buffer slot when no storage blocks take it (vertexBufferSlots).
@@ -1535,21 +1570,25 @@ void DrawState::bindStorageBlocks(id<MTLRenderCommandEncoder> encoder, LinkedPro
     }
 }
 
-void DrawState::bindStorageBlocks(id<MTLComputeCommandEncoder> encoder, const shader::StageOutput& stage, const Program* owner) {
+void DrawState::bindStorageBlocks(id<MTLComputeCommandEncoder> encoder, const shader::StageOutput& stage, const Program* owner,
+                                  LinkedProgram* program, int s) {
     StorageArguments args;
-    if (!storageArguments(stage, owner, args)) return;
+    if (!storageArguments(stage, owner, args, program, s)) return;
     for (const auto& [buffer, writes] : args.resources)
         [encoder useResource:buffer usage:writes ? MTLResourceUsageRead | MTLResourceUsageWrite : MTLResourceUsageRead];
+    for (id<MTLTexture> texture : args.textures) [encoder useResource:texture usage:MTLResourceUsageRead];
     [encoder setBuffer:args.buffer offset:args.offset atIndex:shader::kSlotStorageBlocks];
 }
 
-void DrawState::bindStorageBlocks(id<MTLRenderCommandEncoder> encoder, const shader::StageOutput& stage, const Program* owner) {
+void DrawState::bindStorageBlocks(id<MTLRenderCommandEncoder> encoder, const shader::StageOutput& stage, const Program* owner,
+                                  LinkedProgram* program, int s) {
     StorageArguments args;
-    if (!storageArguments(stage, owner, args)) return;
+    if (!storageArguments(stage, owner, args, program, s)) return;
     for (const auto& [buffer, writes] : args.resources)
         [encoder useResource:buffer
                        usage:writes ? MTLResourceUsageRead | MTLResourceUsageWrite : MTLResourceUsageRead
                       stages:MTLRenderStageVertex];
+    for (id<MTLTexture> texture : args.textures) [encoder useResource:texture usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
     [encoder setVertexBuffer:args.buffer offset:args.offset atIndex:shader::kSlotStorageBlocks];
 }
 
@@ -1631,7 +1670,8 @@ uint16_t DrawState::borderVariant(LinkedProgram& program, int stage) {
     for (size_t i = 0; i < program.link.samplers.size(); ++i) {
         const shader::SamplerSlotInfo& slot = program.link.samplers[i];
         const int index = slot.stageTexture[stage];
-        if (index < 0 || slot.textureTarget < 0) continue;
+        // (An argument buffer's samplers get no emulation: border.h's slots are 0..15.)
+        if (index < 0 || index >= shader::kArgumentSamplerBase || slot.textureTarget < 0) continue;
         const auto [owner, ownIndex] = samplerSource(program, i);
         const GLint unit = owner && ownIndex < owner->samplerUnits.size() ? owner->samplerUnits[ownIndex] : 0;
         if (unit < 0 || unit >= ContextState::kMaxTextureUnits) continue;
@@ -1751,7 +1791,7 @@ void DrawState::bindTextures(id<MTLRenderCommandEncoder> encoder, LinkedProgram&
         }
         for (int s = 0; s < 2; ++s) {
             const int index = slot.stageTexture[s ? static_cast<int>(Stage::Fragment) : static_cast<int>(Stage::Vertex)];
-            if (index < 0) continue;
+            if (index < 0 || index >= shader::kArgumentSamplerBase) continue;  // (storageArguments binds those)
             setTexture(s, index, view);
             setSampler(s, index, sampler);
         }
@@ -2336,6 +2376,29 @@ bool DrawState::issue(GLenum mode, GLint first, GLsizei count, GLsizei instances
             ctx_.stream().noteDraw();
             return true;
         }
+    }
+    if (rotate && indexData && !points && !offsetIndices && mode == GL_TRIANGLES && count >= 3) {
+        // Triangles of CPU indices with the last vertex first (as
+        // expandProvokingLast), written where the GPU reads them: Minecraft
+        // draws its terrain from a persistently mapped index buffer, whose
+        // rewritten lists are not kept, so with a shader pack that has flat
+        // inputs every chunk section came through here every frame, and the
+        // lists built element by element were half of the render thread.
+        stats::count(&stats::Frame::cpuIndexDraws);
+        const size_t n = static_cast<size_t>(count) / 3 * 3;
+        TransientAllocation alloc = transient_.allocate(n * 4, serial, 4);
+        if (!alloc.buffer) return false;
+        uint32_t* to = static_cast<uint32_t*>(alloc.data);
+        for (size_t i = 0; i < n; i += 3) {
+            to[i] = indexData[i + 2];
+            to[i + 1] = indexData[i];
+            to[i + 2] = indexData[i + 1];
+        }
+        [encoder drawIndexedPrimitives:native indexCount:n indexType:MTLIndexTypeUInt32 indexBuffer:alloc.buffer
+                     indexBufferOffset:alloc.offset instanceCount:std::max(1, instances) baseVertex:baseVertex - rebase
+                          baseInstance:baseInstance_];
+        ctx_.stream().noteDraw();
+        return true;
     }
     if (needsIndices || rotate || points || (indexData && !indexBuffer) || offsetIndices) {
         stats::count(&stats::Frame::cpuIndexDraws);
@@ -3057,7 +3120,7 @@ void DrawState::bindKernelResourcesTo(Binder& binder, LinkedProgram& program, bo
     }
     for (size_t i = 0; i < program.link.samplers.size(); ++i) {
         const int index = program.link.samplers[i].stageTexture[cs];
-        if (index < 0) continue;
+        if (index < 0 || index >= shader::kArgumentSamplerBase) continue;  // (storageArguments binds those)
         id<MTLTexture> view = nil;
         id<MTLSamplerState> sampler = nil;
         samplerBinding(program, i, view, sampler);
@@ -3074,7 +3137,7 @@ void DrawState::bindKernelResourcesTo(Binder& binder, LinkedProgram& program, bo
     }
     // The kernel's storage blocks: a compute program's own, or the geometry
     // or tessellation control emulation kernel's (they index the program's).
-    if (kernel) bindStorageBlocks(binder.encoder, *kernel, owner);
+    if (kernel) bindStorageBlocks(binder.encoder, *kernel, owner, &program, cs);
     for (size_t i = 0; i < program.link.images.size(); ++i) {
         const int index = program.link.images[i].stageTexture[cs];
         if (index >= 0) binder.texture(imageBinding(program, i), static_cast<NSUInteger>(index));
@@ -3091,9 +3154,11 @@ void DrawState::dispatch(GLuint x, GLuint y, GLuint z, Buffer* indirect, GLintpt
     LinkedProgram& lp = *current;
     // The GPU reads the group counts of an indirect dispatch, after the
     // commands before it (serial compute encoder, tracked buffers): only a
-    // statistics query needs them on the CPU, after their writes complete.
+    // statistics query needs them on the CPU, after their writes complete
+    // (and a kernel whose shared variables are in a buffer sized by them).
     const bool countInvocations = queriesCounting(ctx_, kStatComputeShaderInvocations);
-    if (indirect && countInvocations && indirect->lastWriteSerial) ctx_.stream().waitFor(indirect->lastWriteSerial);
+    if (indirect && (countInvocations || lp.stage(Stage::Compute).sharedMemoryBlocks) && indirect->lastWriteSerial)
+        ctx_.stream().waitFor(indirect->lastWriteSerial);
     prepareSamplerStorage(lp);
     const int cs = static_cast<int>(Stage::Compute);
     const uint16_t borders = borderVariant(lp, cs);
@@ -3108,6 +3173,25 @@ void DrawState::dispatch(GLuint x, GLuint y, GLuint z, Buffer* indirect, GLintpt
                         &lp.stage(Stage::Compute));
     const uint32_t* local = lp.link.computeLocalSize;
     const MTLSize threads = MTLSizeMake(local[0], local[1], local[2]);
+    if (const uint64_t groupBytes = uint64_t{lp.stage(Stage::Compute).sharedMemoryBlocks} * 256) {
+        // The shared variables' buffer (shader::kSlotSharedMemory): the
+        // group counts, then each work group's variables. An indirect
+        // dispatch's counts are read here, after their writes complete.
+        uint32_t groups[4] = {x, y, z, 0};
+        if (indirect) {
+            std::memcpy(groups, indirect->contents() + offset, 12);  // (waited for above)
+        }
+        const uint64_t bytes = shader::kSharedMemoryHeader + uint64_t{groups[0]} * groups[1] * groups[2] * groupBytes;
+        TransientAllocation shared = bytes <= (uint64_t{1} << 30) ? transient_.allocate(static_cast<size_t>(bytes), ctx_.stream().serial(), 256)
+                                                                   : TransientAllocation{};
+        if (!shared.buffer) {
+            logOnce(LogLevel::Warn, LogCategory::Gpu, "shared-memory", "no memory for %llu bytes of shared variables: dispatch skipped",
+                    static_cast<unsigned long long>(bytes));
+            return;
+        }
+        std::memcpy(shared.data, groups, sizeof(groups));
+        [encoder setBuffer:shared.buffer offset:shared.offset atIndex:shader::kSlotSharedMemory];
+    }
     if (countInvocations) {
         uint32_t groups[3] = {x, y, z};
         if (indirect) std::memcpy(groups, indirect->contents() + offset, sizeof(groups));  // written by the GPU before the wait above
@@ -4444,7 +4528,8 @@ void DrawState::drawElements(GLenum mode, GLsizei count, GLenum type, const void
         if (values.empty()) {
             const uint8_t* p = cpuSource();
             values.resize(static_cast<size_t>(count));
-            for (GLsizei i = 0; i < count; ++i) values[static_cast<size_t>(i)] = index(p, i);
+            if (indexSize == 4) std::memcpy(values.data(), p, static_cast<size_t>(count) * 4);
+            else for (GLsizei i = 0; i < count; ++i) values[static_cast<size_t>(i)] = index(p, i);
         }
         return values;
     };

@@ -8,6 +8,8 @@ namespace wmgl::limits {
 constexpr GLint kMaxTextureSize = 16384, kMax3DTextureSize = 2048, kMaxArrayLayers = 2048;
 // Combined limits cover the five graphics stages of GL 4.0 (5 x per stage).
 constexpr GLint kMaxDrawBuffers = 8, kMaxVertexAttribs = 16, kMaxTextureUnitsPerStage = 16, kMaxCombinedTextureUnits = 96;
+// Fragment and compute stages: 16 more in an argument buffer (shader/compiler.h).
+constexpr GLint kMaxFragmentTextureUnits = 32;
 // Varying components per stage interface (GL_MAX_*_INPUT/OUTPUT_COMPONENTS;
 // four per location): the vertex outputs and geometry inputs at GL's
 // minimum, the rest at 128.
@@ -24,6 +26,11 @@ constexpr GLint kTextureBufferOffsetAlignment = 256;
 constexpr GLint kMaxComputeWorkGroupCount = 65535, kMaxComputeWorkGroupInvocations = 1024;
 constexpr GLint kMaxComputeWorkGroupSize[3] = {1024, 1024, 64};
 constexpr GLint kMaxComputeSharedMemorySize = 32768;
+// What a compute shader's shared variables may take all the same, as on the
+// desktop drivers that do not enforce the limit: past Metal's 32768 bytes of
+// threadgroup memory they live in a buffer (shader/compiler.h,
+// kSlotSharedMemory).
+constexpr GLint kMaxComputeSharedMemoryAccepted = 1 << 20;
 // Tessellation (GL 4.0): Metal allows 32 control points and factors up to 64.
 constexpr GLint kMaxPatchVertices = 32, kMaxTessGenLevel = 64;
 // GL 4.2 image load/store and atomic counters. Counters live in fragment,

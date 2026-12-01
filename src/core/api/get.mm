@@ -217,7 +217,7 @@ bool getState(Context& ctx, GLenum pname, Value& out) {
         switch (pname) {
         case GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS: out = ints({kMaxComputeWorkGroupInvocations}); break;
         case GL_MAX_COMPUTE_UNIFORM_BLOCKS: out = ints({kMaxUniformBlocksPerStage}); break;
-        case GL_MAX_COMPUTE_TEXTURE_IMAGE_UNITS: out = ints({kMaxTextureUnitsPerStage}); break;
+        case GL_MAX_COMPUTE_TEXTURE_IMAGE_UNITS: out = ints({kMaxFragmentTextureUnits}); break;
         case GL_MAX_COMPUTE_UNIFORM_COMPONENTS: out = ints({kMaxDefaultUniformComponents}); break;
         case GL_MAX_COMBINED_COMPUTE_UNIFORM_COMPONENTS:
             out = ints({kMaxDefaultUniformComponents + static_cast<int64_t>(kMaxUniformBlocksPerStage) * kMaxUniformBlockSize / 4});
@@ -443,7 +443,8 @@ bool getState(Context& ctx, GLenum pname, Value& out) {
         return true;
     case GL_DEBUG_GROUP_STACK_DEPTH: out = ints({static_cast<int64_t>(ctx.debugGroups.size())}); return true;
     case GL_CLIP_DEPTH_MODE: out = ints({s.clipDepthMode}); return true;
-    case GL_MAX_TEXTURE_IMAGE_UNITS: case GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS: case GL_MAX_GEOMETRY_TEXTURE_IMAGE_UNITS:
+    case GL_MAX_TEXTURE_IMAGE_UNITS: out = ints({kMaxFragmentTextureUnits}); return true;
+    case GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS: case GL_MAX_GEOMETRY_TEXTURE_IMAGE_UNITS:
         out = ints({kMaxTextureUnitsPerStage});
         return true;
     case GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS: out = ints({kMaxCombinedTextureUnits}); return true;

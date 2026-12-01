@@ -47,7 +47,8 @@ const TBuiltInResource* resources() {
         namespace L = wmgl::limits;
         x.maxVertexAttribs = L::kMaxVertexAttribs;
         x.maxDrawBuffers = L::kMaxDrawBuffers;
-        x.maxTextureImageUnits = x.maxVertexTextureImageUnits = x.maxGeometryTextureImageUnits = L::kMaxTextureUnitsPerStage;
+        x.maxTextureImageUnits = L::kMaxFragmentTextureUnits;
+        x.maxVertexTextureImageUnits = x.maxGeometryTextureImageUnits = L::kMaxTextureUnitsPerStage;
         x.maxTessControlTextureImageUnits = x.maxTessEvaluationTextureImageUnits = L::kMaxTextureUnitsPerStage;
         x.maxCombinedTextureImageUnits = L::kMaxCombinedTextureUnits;
         x.maxVaryingComponents = 64;
@@ -83,7 +84,7 @@ const TBuiltInResource* resources() {
         // gl_MaxVertexUniformVectors and gl_MaxFragmentUniformVectors match the
         // API's GL_MAX_*_UNIFORM_VECTORS (KHR-GL46.limits).
         x.maxVertexUniformVectors = x.maxFragmentUniformVectors = L::kMaxDefaultUniformComponents / 4;
-        x.maxComputeTextureImageUnits = L::kMaxTextureUnitsPerStage;
+        x.maxComputeTextureImageUnits = L::kMaxFragmentTextureUnits;
         x.maxComputeWorkGroupCountX = x.maxComputeWorkGroupCountY = x.maxComputeWorkGroupCountZ = L::kMaxComputeWorkGroupCount;
         x.maxComputeWorkGroupSizeX = L::kMaxComputeWorkGroupSize[0];
         x.maxComputeWorkGroupSizeY = L::kMaxComputeWorkGroupSize[1];
@@ -1041,7 +1042,7 @@ std::string checkComputeLimits(glslang::TShader& shader) {
                     symbol && symbol->getQualifier().storage == glslang::EvqShared)
                     shared += bytes(symbol->getType());
         }
-    if (shared > limits::kMaxComputeSharedMemorySize)
+    if (shared > limits::kMaxComputeSharedMemoryAccepted)
         return "ERROR: shared variables exceed GL_MAX_COMPUTE_SHARED_MEMORY_SIZE\n";
     return {};
 }
@@ -4209,6 +4210,11 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
             spirv_cross::CompilerGLSL::Options common = msl.get_common_options();
             common.vertex.flip_vert_y = true;        // GL row 0 = Metal row 0 (see docs/design/core.md)
             common.vertex.fixup_clipspace = true;    // z: [-w, w] -> [0, w]
+            // A variable read before it is written is undefined in GLSL, zero
+            // on the desktop drivers shader packs are written against, and
+            // whatever the stack held in Metal: Lux's sun was a black
+            // rectangle ("vec4 albedo; albedo *= color;").
+            common.force_zero_initialized_variables = true;
             msl.set_common_options(common);
             // Metal has no cull distance output: the shader writes a local
             // gl_CullDistance array, passed on as varyings (addCullDistances).
@@ -4335,31 +4341,36 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
                 }
                 msl.add_msl_resource_binding(b);
             }
-            if (!stage.storageArgs.empty()) {
-                // Descriptor set 1 becomes the argument buffer; set 0 keeps its discrete slots.
-                mslOptions.argument_buffers = true;
-                mslOptions.argument_buffers_tier = spirv_cross::CompilerMSL::Options::ArgumentBuffersTier::Tier2;
-                msl.set_msl_options(mslOptions);
-                msl.add_discrete_descriptor_set(0);
-                spirv_cross::MSLResourceBinding ab;
-                ab.stage = model;
-                ab.desc_set = 1;
-                ab.binding = spirv_cross::kArgumentBufferBinding;
-                ab.msl_buffer = kSlotStorageBlocks;
-                msl.add_msl_resource_binding(ab);
-                spirv_cross::MSLResourceBinding sizes;
-                sizes.stage = model;
-                sizes.desc_set = 1;
-                sizes.binding = spirv_cross::kBufferSizeBufferBinding;
-                sizes.msl_buffer = static_cast<uint32_t>(stage.storageArgs.size());
-                msl.add_msl_resource_binding(sizes);
-            }
             // Samplers. Only those the stage uses take a texture slot: an
             // unused one is inactive, as in GL, and SPIRV-Cross leaves it out
             // of the function (Iris shader packs declare dozens in shared
             // headers and use a few per program).
             const std::unordered_set<spirv_cross::VariableID> active = msl.get_active_interface_variables();
             uint32_t nextTexture = 0;
+            // Past the 16th: argument buffer entries (kArgumentSamplerBase),
+            // after the storage blocks and before the pointer to their sizes
+            // (which the function's structure leaves out when nothing asks
+            // for a size, so nothing may follow it).
+            const bool argumentSamplers = s == static_cast<int>(Stage::Fragment) || s == static_cast<int>(Stage::Compute);
+            const uint32_t firstArgumentSampler = static_cast<uint32_t>(stage.storageArgs.size());
+            uint32_t argumentSamplerCount = 0;  // elements
+            std::unordered_map<uint32_t, uint32_t> argumentSamplerIndex;  // image id -> its first element
+            if (argumentSamplers) {
+                uint32_t discrete = 0;
+                for (const auto& image : resources.sampled_images) {
+                    if (!active.count(image.id)) continue;
+                    const spirv_cross::SPIRType& type = msl.get_type(image.type_id);
+                    const uint32_t count = type.array.empty() ? 1 : std::max(1u, type.array.back());
+                    if (discrete + count <= kMaxStageSamplers) {
+                        discrete += count;
+                    } else if (argumentSamplerCount + count <= kMaxStageArgumentSamplers) {
+                        argumentSamplerIndex[image.id] = argumentSamplerCount;
+                        argumentSamplerCount += count;
+                    } else {
+                        discrete += count;  // (too many: reported below)
+                    }
+                }
+            }
             std::vector<std::pair<uint32_t, std::vector<int>>> samplerSlotsById;  // image id -> its slots
             for (const auto& image : resources.sampled_images) {
                 if (!active.count(image.id)) continue;
@@ -4367,6 +4378,29 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
                 const spirv_cross::SPIRType& type = msl.get_type(image.type_id);
                 const uint32_t count = type.array.empty() ? 1 : std::max(1u, type.array.back());
                 msl.set_decoration(image.id, spv::DecorationBinding, uniqueBinding++);
+                if (auto argument = argumentSamplerIndex.find(image.id); argument != argumentSamplerIndex.end()) {
+                    // Textures at ids first.., their sampler states after all the textures.
+                    const uint32_t id = firstArgumentSampler + argument->second;
+                    msl.set_decoration(image.id, spv::DecorationDescriptorSet, 1);
+                    spirv_cross::MSLResourceBinding b;
+                    b.stage = model;
+                    b.desc_set = 1;
+                    b.binding = msl.get_decoration(image.id, spv::DecorationBinding);
+                    b.count = count;
+                    b.msl_texture = id;
+                    b.msl_sampler = id + argumentSamplerCount;
+                    msl.add_msl_resource_binding(b);
+                    if (auto it = samplerUniformByName.find(name); it != samplerUniformByName.end()) {
+                        const auto element = samplerElement.find(name);
+                        const int first = result.uniforms[it->second].samplerSlot + (element != samplerElement.end() ? element->second : 0);
+                        samplerSlotsById.push_back({image.id, {}});
+                        for (uint32_t e = 0; e < count; ++e) {
+                            result.samplers[first + e].stageTexture[s] = kArgumentSamplerBase + static_cast<int>(id + e);
+                            samplerSlotsById.back().second.push_back(first + static_cast<int>(e));
+                        }
+                    }
+                    continue;
+                }
                 spirv_cross::MSLResourceBinding b;
                 b.stage = model;
                 b.desc_set = msl.get_decoration(image.id, spv::DecorationDescriptorSet);
@@ -4389,6 +4423,25 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
                     result.log += "error: too many samplers in one stage\n";
                     return result;
                 }
+            }
+            if (!stage.storageArgs.empty() || argumentSamplerCount) {
+                // Descriptor set 1 becomes the argument buffer; set 0 keeps its discrete slots.
+                mslOptions.argument_buffers = true;
+                mslOptions.argument_buffers_tier = spirv_cross::CompilerMSL::Options::ArgumentBuffersTier::Tier2;
+                msl.set_msl_options(mslOptions);
+                msl.add_discrete_descriptor_set(0);
+                spirv_cross::MSLResourceBinding ab;
+                ab.stage = model;
+                ab.desc_set = 1;
+                ab.binding = spirv_cross::kArgumentBufferBinding;
+                ab.msl_buffer = kSlotStorageBlocks;
+                msl.add_msl_resource_binding(ab);
+                spirv_cross::MSLResourceBinding sizes;
+                sizes.stage = model;
+                sizes.desc_set = 1;
+                sizes.binding = spirv_cross::kBufferSizeBufferBinding;
+                sizes.msl_buffer = static_cast<uint32_t>(stage.storageArgs.size()) + 2 * argumentSamplerCount;
+                msl.add_msl_resource_binding(sizes);
             }
             // Images: textures kSlotFirstImage..; at most 8 of them read_write
             // (inferStorageImageAccess).
@@ -4500,6 +4553,19 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
             }
             stage.msl = fenceTextureAtomics(finishFp64Msl(msl.compile()));
             addDefaultBorderMacros(stage.msl);
+            stage.sharedMemoryBlocks = 0;
+            if (s == static_cast<int>(Stage::Compute)) {
+                // Shared variables past Metal's threadgroup memory: in a buffer.
+                const uint64_t shared = msl.sharedMemoryBytes();
+                if (shared > static_cast<uint64_t>(limits::kMaxComputeSharedMemorySize)) {
+                    const uint64_t blocks = (shared + 255) / 256;
+                    if (blocks > UINT16_MAX || !sharedVariablesToBuffer(stage.msl, blocks * 256, kSlotSharedMemory)) {
+                        result.log += "error: shared variables exceed GL_MAX_COMPUTE_SHARED_MEMORY_SIZE\n";
+                        return result;
+                    }
+                    stage.sharedMemoryBlocks = static_cast<uint16_t>(blocks);
+                }
+            }
             // Samplers read through filtering lookups (SamplerSlotInfo::sampled).
             for (const auto& [id, slots] : samplerSlotsById) {
                 const std::regex lookup("\\b" + msl.get_name(id) + "(\\[[^\\]]*\\])*\\.(sample|gather)");

@@ -79,7 +79,9 @@ struct DepthStencilKey {
 
 struct SamplerKey {
     uint8_t minFilter, magFilter, mipFilter, sAddress, tAddress, rAddress, compare, border;
-    uint8_t maxAnisotropy, normalized, pad[2];
+    uint8_t maxAnisotropy, normalized;
+    uint8_t argument;  // usable from an argument buffer (supportArgumentBuffers)
+    uint8_t pad;
     float lodMin, lodMax;
     float lodBias;  // TEXTURE_LOD_BIAS (macOS 26+)
 };
@@ -106,6 +108,8 @@ public:
     id<MTLRenderPipelineState> render(const PipelineKey& key, LinkedProgram& program);
     id<MTLDepthStencilState> depthStencil(const DepthStencilKey& key);
     id<MTLSamplerState> sampler(const SamplerKey& key);
+    // `state` (from sampler()) as a state an argument buffer may hold.
+    id<MTLSamplerState> argumentSampler(id<MTLSamplerState> state);
     // A program that linked: the render states seen so far are predicted for it.
     void linked(const std::shared_ptr<LinkedProgram>& program);
 
@@ -146,6 +150,7 @@ private:
     std::atomic<bool> closing_{false};
     std::unordered_map<DepthStencilKey, id<MTLDepthStencilState>, Hash<DepthStencilKey>, Equal<DepthStencilKey>> depth_;
     std::unordered_map<SamplerKey, id<MTLSamplerState>, Hash<SamplerKey>, Equal<SamplerKey>> samplers_;
+    std::unordered_map<void*, SamplerKey> samplerKeys_;  // each state's key (argumentSampler)
 };
 
 }  // namespace wmgl

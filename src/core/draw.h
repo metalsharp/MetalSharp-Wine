@@ -290,12 +290,18 @@ private:
         id<MTLBuffer> buffer = nil;
         NSUInteger offset = 0;
         std::vector<std::pair<id<MTLBuffer>, bool>> resources;  // buffer, written
+        std::vector<id<MTLTexture>> textures;  // of the samplers in the argument buffer
     };
-    // `stage`'s storage block arguments index `owner`'s storage blocks.
-    bool storageArguments(const shader::StageOutput& stage, const Program* owner, StorageArguments& out);
+    // `stage`'s storage block arguments index `owner`'s storage blocks. The
+    // samplers of `program`'s stage `s` that are argument buffer entries
+    // (shader::kArgumentSamplerBase) are written too.
+    bool storageArguments(const shader::StageOutput& stage, const Program* owner, StorageArguments& out,
+                          LinkedProgram* program = nullptr, int s = -1);
     void bindStorageBlocks(id<MTLRenderCommandEncoder> encoder, LinkedProgram& program, int s);
-    void bindStorageBlocks(id<MTLComputeCommandEncoder> encoder, const shader::StageOutput& stage, const Program* owner);
-    void bindStorageBlocks(id<MTLRenderCommandEncoder> encoder, const shader::StageOutput& stage, const Program* owner);
+    void bindStorageBlocks(id<MTLComputeCommandEncoder> encoder, const shader::StageOutput& stage, const Program* owner,
+                           LinkedProgram* program = nullptr, int s = -1);
+    void bindStorageBlocks(id<MTLRenderCommandEncoder> encoder, const shader::StageOutput& stage, const Program* owner,
+                           LinkedProgram* program = nullptr, int s = -1);
     // The program object whose state feeds `stage` (pipelines: the stage's
     // program), and the owner and own index of a uniform block or sampler.
     Program* stageProgram(LinkedProgram& program, int stage);

@@ -662,11 +662,27 @@ id<MTLSamplerState> PipelineCache::sampler(const SamplerKey& key) {
     static const SEL setLodBias = NSSelectorFromString(@"setLodBias:");
     if (key.lodBias != 0.0f && Device::get().caps().samplerLodBias)
         reinterpret_cast<void (*)(id, SEL, float)>(objc_msgSend)(desc, setLodBias, key.lodBias);
-    desc.supportArgumentBuffers = NO;
+    desc.supportArgumentBuffers = key.argument ? YES : NO;
     id<MTLSamplerState> state = [Device::get().mtl() newSamplerStateWithDescriptor:desc];
     samplers_.emplace(key, state);
-    if (state) slot = {key, state};
+    if (state) {
+        samplerKeys_.emplace((__bridge void*)state, key);
+        slot = {key, state};
+    }
     return state;
+}
+
+id<MTLSamplerState> PipelineCache::argumentSampler(id<MTLSamplerState> state) {
+    SamplerKey key;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = samplerKeys_.find((__bridge void*)state);
+        if (it == samplerKeys_.end()) return state;
+        key = it->second;
+    }
+    if (key.argument) return state;
+    key.argument = 1;
+    return sampler(key);
 }
 
 }  // namespace wmgl
