@@ -47,7 +47,7 @@ const TBuiltInResource* resources() {
         namespace L = wmgl::limits;
         x.maxVertexAttribs = L::kMaxVertexAttribs;
         x.maxDrawBuffers = L::kMaxDrawBuffers;
-        x.maxTextureImageUnits = L::kMaxFragmentTextureUnits;
+        x.maxTextureImageUnits = L::maxFragmentTextureUnits();
         x.maxVertexTextureImageUnits = x.maxGeometryTextureImageUnits = L::kMaxTextureUnitsPerStage;
         x.maxTessControlTextureImageUnits = x.maxTessEvaluationTextureImageUnits = L::kMaxTextureUnitsPerStage;
         x.maxCombinedTextureImageUnits = L::kMaxCombinedTextureUnits;
@@ -84,7 +84,7 @@ const TBuiltInResource* resources() {
         // gl_MaxVertexUniformVectors and gl_MaxFragmentUniformVectors match the
         // API's GL_MAX_*_UNIFORM_VECTORS (KHR-GL46.limits).
         x.maxVertexUniformVectors = x.maxFragmentUniformVectors = L::kMaxDefaultUniformComponents / 4;
-        x.maxComputeTextureImageUnits = L::kMaxFragmentTextureUnits;
+        x.maxComputeTextureImageUnits = L::maxFragmentTextureUnits();
         x.maxComputeWorkGroupCountX = x.maxComputeWorkGroupCountY = x.maxComputeWorkGroupCountZ = L::kMaxComputeWorkGroupCount;
         x.maxComputeWorkGroupSizeX = L::kMaxComputeWorkGroupSize[0];
         x.maxComputeWorkGroupSizeY = L::kMaxComputeWorkGroupSize[1];
@@ -4357,7 +4357,8 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
             // after the storage blocks and before the pointer to their sizes
             // (which the function's structure leaves out when nothing asks
             // for a size, so nothing may follow it).
-            const bool argumentSamplers = s == static_cast<int>(Stage::Fragment) || s == static_cast<int>(Stage::Compute);
+            const bool argumentSamplers = limits::argumentSamplers().load() &&
+                                          (s == static_cast<int>(Stage::Fragment) || s == static_cast<int>(Stage::Compute));
             const uint32_t firstArgumentSampler = static_cast<uint32_t>(stage.storageArgs.size());
             uint32_t argumentSamplerCount = 0;  // elements
             std::unordered_map<uint32_t, uint32_t> argumentSamplerIndex;  // image id -> its first element

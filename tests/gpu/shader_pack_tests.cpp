@@ -56,10 +56,27 @@ void main() { gl_Position = vec4(position, 0.0, 1.0); })";
 
 }  // namespace
 
+namespace {
+
+// A fragment or compute shader may sample more than 16 textures where the
+// device's argument buffers hold textures (not the GPU of a macOS 15
+// virtual machine): the limit says which.
+bool moreThan16Samplers() {
+    GLint units = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &units);
+    if (units > 16) return true;
+    CHECK_EQ(units, 16);
+    std::printf("  skipped: GL_MAX_TEXTURE_IMAGE_UNITS is 16 on this device\n");
+    return false;
+}
+
+}  // namespace
+
 // A fragment shader samples 24 textures (Photon's deferred pass, Ebin's
 // composite): Metal gives a function 16 sampler states, so the rest go
 // through the function's argument buffer.
 GPU_TEST_VERSION(gpu_pack_fragment_24_samplers, 43) {
+    if (!moreThan16Samplers()) return;
     GLint units = 0;
     glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &units);
     CHECK(units >= 24);
@@ -108,6 +125,7 @@ GPU_TEST_VERSION(gpu_pack_fragment_24_samplers, 43) {
 // The same with a storage block in the stage, whose entry the argument
 // buffer already held, and with a sampler array past the 16th sampler.
 GPU_TEST_VERSION(gpu_pack_fragment_samplers_with_storage_block, 43) {
+    if (!moreThan16Samplers()) return;
     std::string fs = "#version 430 core\nlayout(std430, binding = 0) buffer B { float scale; float values[]; };\n";
     for (int i = 0; i < 14; ++i) fs += "uniform sampler2D t" + std::to_string(i) + ";\n";
     fs += "uniform sampler2D more[6];\nout vec4 o;\nvoid main() {\n    float sum = 0.0;\n";
@@ -142,6 +160,7 @@ GPU_TEST_VERSION(gpu_pack_fragment_samplers_with_storage_block, 43) {
 
 // And a compute shader with 20 samplers.
 GPU_TEST_VERSION(gpu_pack_compute_20_samplers, 43) {
+    if (!moreThan16Samplers()) return;
     GLint units = 0;
     glGetIntegerv(GL_MAX_COMPUTE_TEXTURE_IMAGE_UNITS, &units);
     CHECK(units >= 20);
@@ -535,6 +554,7 @@ void main() {
 // (GL_MAX_TEXTURE_IMAGE_UNITS), indexed by a uniform: it does not fit the 16
 // sampler states, and is not split.
 GPU_TEST_VERSION(gpu_pack_sampler_array_of_all_units, 43) {
+    if (!moreThan16Samplers()) return;
     GLint units = 0;
     glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &units);
     CHECK_EQ(units, 32);
@@ -898,6 +918,7 @@ void main() { o = vec4(at, gl_FragCoord.y / 64.0, 1.0); })";
 // 16th, are found all the same (Arc's lighting passes include a light list
 // block they do not use, before 21 samplers).
 GPU_TEST_VERSION(gpu_pack_unused_storage_block_before_others, 43) {
+    if (!moreThan16Samplers()) return;
     std::string fs = "#version 430 core\n"
                      "layout(std430, binding = 0) buffer Unused { vec4 nothing[]; };\n"
                      "layout(std430, binding = 1) buffer Scene { float scale; vec3 tint; };\n"

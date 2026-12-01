@@ -44,7 +44,7 @@ constexpr uint32_t kMaxStageSamplers = 16;     // textures/samplers 0..15
 // the pointer to the blocks' sizes. SamplerSlotInfo::stageTexture then holds
 // kArgumentSamplerBase + the texture's id. An array is not split between the
 // two, so there is room for one of all 32 units a stage is said to have
-// (limits::kMaxFragmentTextureUnits).
+// (limits::maxFragmentTextureUnits).
 constexpr uint32_t kMaxStageArgumentSamplers = 32;
 constexpr int kArgumentSamplerBase = 1 << 16;
 // Tessellation emulation (tessellation.h): the control kernel reads the

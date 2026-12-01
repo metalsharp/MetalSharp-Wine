@@ -1,6 +1,8 @@
 // Implementation limits reported through glGet and enforced by validation.
 #pragma once
 
+#include <atomic>
+
 #include "core/gl/types.h"
 
 namespace wmgl::limits {
@@ -8,8 +10,15 @@ namespace wmgl::limits {
 constexpr GLint kMaxTextureSize = 16384, kMax3DTextureSize = 2048, kMaxArrayLayers = 2048;
 // Combined limits cover the five graphics stages of GL 4.0 (5 x per stage).
 constexpr GLint kMaxDrawBuffers = 8, kMaxVertexAttribs = 16, kMaxTextureUnitsPerStage = 16, kMaxCombinedTextureUnits = 96;
-// Fragment and compute stages: 16 more in an argument buffer (shader/compiler.h).
+// Fragment and compute stages: 16 more in an argument buffer (shader/compiler.h),
+// on a device whose argument buffers hold textures (Metal 3: not the
+// paravirtual GPU of a macOS 15 virtual machine, which stays at 16).
 constexpr GLint kMaxFragmentTextureUnits = 32;
+inline std::atomic<bool>& argumentSamplers() {
+    static std::atomic<bool> supported{true};
+    return supported;
+}
+inline GLint maxFragmentTextureUnits() { return argumentSamplers().load() ? kMaxFragmentTextureUnits : kMaxTextureUnitsPerStage; }
 // Varying components per stage interface (GL_MAX_*_INPUT/OUTPUT_COMPONENTS;
 // four per location): the vertex outputs and geometry inputs at GL's
 // minimum, the rest at 128.
