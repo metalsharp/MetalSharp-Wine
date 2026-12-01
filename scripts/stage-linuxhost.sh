@@ -16,7 +16,7 @@
 #   root.tar.zst the Debian root, the guest's /, which the front end unpacks once into ~/.metalsharp (root.sha256)
 #   guest/       steam-hostpid.so, for the Steam host
 #   bin/         linuxhost (wine -linuxhost's front end) and launch.sh (a session)
-#   licenses/    the notices of what the runtime carries
+#   licenses/    the license of each part, and NOTICE.md, which says whose work each part is (scripts/linux-engine)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 L="$ROOT/build/linux"
@@ -95,6 +95,16 @@ chmod 755 "$O"/bin/*
 mkdir -p "$O/licenses"
 cp "$L"/neptune/licenses/* "$L"/mullion-native/licenses/* "$O/licenses/" 2>/dev/null || true
 cp "$LKD/LICENSE" "$O/licenses/voile-lkd.txt"; cp "$LKD/NOTICE" "$O/licenses/voile-lkd-NOTICE.txt"
+# Neptune's own license (its Mesa, virglrenderer and libepoxy come with build-neptune.sh's), the Linux Wine's, and the
+# notice that says whose work each part is: most of the engine is Zagrios's, from Obelisk's projects
+NEPTUNE="${NEPTUNE_SRC:-$ROOT/src/neptune}"
+WINE_SRC="${WINE_LINUX_SRC:-$ROOT/src/wine}"
+[[ -f "$NEPTUNE/LICENSE" ]] || fail "$NEPTUNE/LICENSE is missing: the runtime must carry Neptune's license"
+cp "$NEPTUNE/LICENSE" "$O/licenses/neptune.txt"   # Zagrios's changes (GPL-3.0); Neptune itself is MIT:
+cp "$ROOT/scripts/linux-engine/licenses/neptune-MIT.txt" "$O/licenses/neptune-MIT.txt"
+[[ -f "$WINE_SRC/LICENSE" && -f "$WINE_SRC/COPYING.LIB" ]] || fail "$WINE_SRC has no LICENSE and COPYING.LIB"
+cp "$WINE_SRC/LICENSE" "$O/licenses/wine.txt"; cp "$WINE_SRC/COPYING.LIB" "$O/licenses/wine-LGPL.txt"
+cp "$ROOT/scripts/linux-engine/NOTICE.md" "$O/licenses/NOTICE.md"
 cp "$LKD/fex/LICENSE" "$O/licenses/fex.txt"
 [[ -f "$LKD/input/bin/SDL3-LICENSE.txt" ]] && cp "$LKD/input/bin/SDL3-LICENSE.txt" "$O/licenses/sdl3.txt"
 [[ -f "$L/windows/dxvk/LICENSE" ]] && cp "$L/windows/dxvk/LICENSE" "$O/licenses/dxvk.txt"

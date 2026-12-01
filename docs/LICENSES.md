@@ -15,6 +15,16 @@
 - **VKD3D-Proton:** LGPL-2.1. **DXVK and DXVK-MacOS:** zlib; DXVK-MacOS's dxbc-spirv: MIT. **MoltenVK:** Apache-2.0.
 - **WineMetalGL:** LGPL-3.0.
 - **MetalVR:** MIT. It links ALVR's `server_core` (MIT), and builds OpenComposite (GPL-3.0) as a separate DLL that is not linked into it.
+- **`wine -linuxhost`'s Linux engine** (`lib/linuxhost`): most of it is the work of Zagrios and the contributors of [Obelisk](https://github.com/Zagrios/Obelisk), whose Linux engine it is. The app carries each license in `lib/linuxhost/licenses/`, with a `NOTICE.md` that says whose work each part is ([scripts/linux-engine/NOTICE.md](../scripts/linux-engine/NOTICE.md)).
+  - **voile-lkd** ([Zagrios/voile-lkd](https://github.com/Zagrios/voile-lkd): LKD, fexdarwin, the window server, the input service): GPL-3.0. It derives from HyperLinux (Apache-2.0), FEX-Emu (MIT) and the Linux uapi headers (GPL-2.0 WITH Linux-syscall-note, as numeric ABI facts only).
+  - **Its FEX** ([Zagrios/FEX](https://github.com/Zagrios/FEX), FEX-Emu with the Darwin port): MIT.
+  - **Neptune** ([Zagrios/neptune](https://github.com/Zagrios/neptune)): UTM's Direct3D driver for Windows guests, Copyright Turing Software LLC, MIT. Zagrios's changes, which adapt it to Wine on the Linux engine, are GPL-3.0. Its Mesa, virglrenderer and libepoxy are MIT.
+  - **The Linux Wine's drivers for the engine** (`wineobelisk.drv`, `wineobeliskaudio.drv`, `nptunix`, from [Zagrios/voile-wine](https://github.com/Zagrios/voile-wine)): LGPL-2.1-or-later, as Wine.
+  - **The session launcher** (`bin/launch.sh`, from [Zagrios/Obelisk](https://github.com/Zagrios/Obelisk)): GPL-3.0.
+  - **The Debian root** (Voile's Debian trixie root): each package's own license, in `usr/share/doc/*/copyright` inside it.
+  - **SDL 3** (in the input service): zlib.
+  - The front end (`bin/linuxhost`) and the Steam bridge (`tools/steambridge`) are MetalSharp Wine's own, AGPL-3.0.
+  - GPL-3.0 and AGPL-3.0 works may be combined and conveyed together (section 13 of each). Each part stays under its own license.
 - **Everything else:** each redistributed component keeps its own license, and the app carries them all in `share/licenses/`.
 - **Microsoft's VC++ and core-fonts installers and shader compilers (DXC, d3dcompiler_47)** are included unmodified under Microsoft's redistribution terms.
 - **Apple's Metal Shader Converter and, in the x86_64 build, D3DMetal (Game Porting Toolkit)** are included unmodified and Apple-signed under Apple's license.
