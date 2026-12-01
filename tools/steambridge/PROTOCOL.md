@@ -60,12 +60,27 @@ vstdlib_s64 from its own folder. It then calls `CreateInterface("SteamClientNNN"
 
 Frames are a u32 length (type byte included), a u8 type, and the payload.
 
-Each side:
-- **Writes** a frame as its 5-byte head, then the payload in writes of at most 8 KiB, setting its own "written" event
-  after each write.
-- **Reads** with `PeekNamedPipe`, resets the peer's event, then blocks in `ReadFile` for 4 bytes and for the rest.
+Both ends use one pipe class (in steamclient64.dll, its vtable at 0x1393753b0 in this build):
 
-Steam does not answer when the writes are merged. A relay must rebuild the head/payload split.
+- **Write** (0x138919840): the 5-byte head in one `WriteFile`, then the payload. The writer sets its event **once per
+  frame**: after the first payload write, which is at most 1 KiB when it signals, or after the head when there is no
+  payload. The rest of the payload follows in writes of up to 1 MiB with no further signal. A caller can ask for no
+  signal at all.
+- **Has data** (0x138919640): `PeekNamedPipe` for 5 bytes, which also gives the frame's type.
+- **Read** (0x1389196c0): resets the writer's event, then `ReadFile` for 4 bytes, which must come back whole, and
+  `ReadFile` in pieces of at most 1 KiB until the frame is complete. Both block.
+- **Wait** (0x1389197d0): waits on the writer's event.
+
+What follows for a relay:
+
+- **No signal of its own.** A signal with nothing behind it sends the reader into a blocking read of an empty pipe.
+  In Steam that reader is the `IPC:CSteamEngine` thread, which every client shares, Steam's own UI included: Steam
+  goes stale until the game's next frame. In the game it is the thread that asked.
+- **Every signal the writer gives must arrive**, after the bytes it wrote before it. Steam's "callbacks waiting"
+  notice (type 7) reaches the game's thread only through it.
+- **A signal must not wait behind a large frame.** The writer signals after the first 1 KiB and may then block until
+  the reader takes the rest.
+- **The head in one write**, because of the 4-byte read.
 
 | type | direction | content |
 |---|---|---|
@@ -73,7 +88,8 @@ Steam does not answer when the writes are merged. A relay must rebuild the head/
 | 1 | client → Steam | call: u8 interface, u32 user (0 for global), u32 method id, arguments, u32 trailer |
 | 0x0b | Steam → client | the call's result |
 | 2 | both | client: an empty poll. Steam: pushed messages (callbacks). |
-| 3, 4, 5, 7 | — | seen during setup and shutdown (pipe and user lifetime), not decoded yet |
+| 7 | Steam → client | no payload: callbacks are waiting. The client then polls with type 2. |
+| 3, 4, 5 | — | seen during setup and shutdown (pipe and user lifetime), not decoded yet |
 
 - **Method ids** are 32-bit. The server dispatch in steamclient64.dll compares them with `cmpl $id, %eax`, and the
   handler names its interface and method in strings. Seen from ELDEN RING:
@@ -82,5 +98,11 @@ Steam does not answer when the writes are merged. A relay must rebuild the head/
   - IClientUser: GetSteamID 0xd6fc3200, BIsSubscribedApp 0x8d36eb50.
   - IClientAppManager: BIsDlcEnabled 0x143d455d, GetCurrentLanguage 0x35373621.
   - IClientUserStats: GetAchievement 0x6d29a975.
+  - Going online (2026-11-30): IClientUser 0x25d6bb1c with (NULL, 0) returns an API call handle
+    (RequestEncryptedAppTicket). Steam then pushes callback 703 (SteamAPICallCompleted) naming callback 154
+    (EncryptedAppTicketResponse). The game fetches the result with IClientUtils 0x2d3d3979 and the ticket with
+    IClientUser 0xe0468cb5 (GetEncryptedAppTicket).
+  - Also seen: IClientFriends 0x8f40e116 (the persona name), IClientUser 0x65850106 (returns 1; BLoggedOn by its
+    use).
 - **Pids:** Steam takes the hello's pid as the game process ("Game process added: AppID ... ProcID"). It answers only
   when that process has steamclient64.dll loaded.

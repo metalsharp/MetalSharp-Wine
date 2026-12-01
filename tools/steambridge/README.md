@@ -33,9 +33,14 @@ Steam's handshake and stream are in `PROTOCOL.md`. In short:
   own, which are live in Steam's wineserver.
 - **steamclient64.dll loaded.** Steam answers the hello only from a process that has steamclient64.dll loaded, so host
   loads it.
-- **Write shape.** Steam needs each frame written as steamclient writes it: the 5-byte head (u32 length, u8 type) in
-  one write, then the payload in writes of at most 8 KiB, with the event set after each. Merged writes leave Steam
-  silent at a random point (`GetAppID`, the hello). The relay rebuilds that shape whatever the reads merged.
+- **Signals as given.** Each side sets an event once per frame it writes, and the reader on the other side does a
+  blocking read when the event is set (`PROTOCOL.md`). The relay never sets an event by itself: it watches the
+  writer's event on each side and passes every signal over the socket, in order with the bytes. Signalling after each
+  write, as the first version did, left Steam's shared IPC thread in a read on the game's pipe: Steam went stale and
+  the game stalled at random points or never got its callbacks.
+- **Frame heads in one write.** The reader takes the 4-byte length with one read.
+- **A handshake that waits.** Steam can take seconds to answer the master handshake, and a client that dies in it
+  keeps the master lock. host waits up to 30 s, and finishes a request it finds half done.
 - **Launcher process trees.** EAC's start_protected_game.exe starts the game and exits. fake keeps serving until the
   job object that holds everything it started is empty.
 - **steam_appid.txt.** The EOS bootstrapper starts the game without the environment fake gives it (`SteamAppId`), so
@@ -49,8 +54,8 @@ Steam's handshake and stream are in `PROTOCOL.md`. In short:
   - EAC loads in its linux64 mode: `Easy Anti-Cheat successfully loaded in-game`.
   - Steam shows the game running. App id, SteamID, ownership, DLC, language, stats and achievements all work through
     the bridge.
-  - It starts in offline mode ("failed to connect online"). It never asks Steam for a login ticket, so the failure is
-    before that, in its own connection to FromSoftware's servers from inside LKD. Not traced to the end yet.
+  - It goes online: the encrypted app ticket request, its callback and the ticket cross the bridge, and the game
+    holds its connection to the game server (2026-11-30).
 - Steam counts host's process as the game. Steam's Stop button ends that process, not the game in LinuxHost.
 - Saves: Steam Cloud syncs ELDEN RING's saves from the arm64 prefix only. A LinuxHost run writes its own.
 - `probe.c`: the handshake capture tool. `apitest.c`: SteamAPI_Init and a few calls with a game's own

@@ -40,7 +40,8 @@ static void logf_(const char *fmt, ...) {
 typedef struct {
     SOCKET s;
     HANDLE rd, wr; /* our ends: we read what the other side wrote, we write what it reads */
-    HANDLE ev;     /* set after each write of ours (the peer's "data written" event), may be NULL */
+    HANDLE ev;     /* the event the other end of our pipes waits on: set when the far side's writer set its own */
+    HANDLE ev_in;  /* the event the writer on our pipes sets: each signal crosses the socket as an empty chunk */
     const char *name;
     volatile LONG done;
     /* host side: rewrite the client's hello (patch_frames) */
@@ -52,22 +53,58 @@ typedef struct {
     int out_head, out_left;
 } Relay;
 
+static BOOL send_chunk(Relay *r, const char *buf, uint32_t n) {
+    if (send(r->s, (char *)&n, 4, 0) != 4) return FALSE;
+    for (uint32_t off = 0; off < n;) {
+        int k = send(r->s, buf + off, (int)(n - off), 0);
+        if (k <= 0) return FALSE;
+        off += k;
+    }
+    return TRUE;
+}
+
+/* Steam's pipe writer (and steamclient's, the same class) sets its event once per frame, after the head and the first
+ * 1 KiB of payload, and for some writes not at all; the reader resets the event and reads one whole frame, blocking.
+ * A signal too many makes that reader block on an empty pipe: in Steam that is the IPC thread every client shares,
+ * and Steam stops answering. So signals are not made here: each one the writer gives crosses the socket, as an empty
+ * chunk, after the bytes written before it. */
 static DWORD WINAPI pipe_to_sock(void *p) {
     Relay *r = p;
     char buf[0x2000];
     uint64_t total = 0;
     for (;;) {
-        DWORD n = 0;
-        if (!ReadFile(r->rd, buf, sizeof buf, &n, NULL) || !n) { LOG("%s: pipe read ended (%lu) after %llu bytes", r->name, GetLastError(), (unsigned long long)total); break; }
-        total += n;
-        if (getenv("STEAMBRIDGE_VERBOSE")) { char h[100] = ""; for (DWORD i = 0; i < n && i < 32; i++) sprintf(h + 3 * i, "%02x ", (unsigned char)buf[i]); LOG("%s: pipe->sock %lu bytes: %s", r->name, n, h); }
-        uint32_t len = n;
-        if (send(r->s, (char *)&len, 4, 0) != 4) { LOG("%s: socket send failed %d", r->name, WSAGetLastError()); goto out; }
-        for (DWORD off = 0; off < n;) {
-            int k = send(r->s, buf + off, (int)(n - off), 0);
-            if (k <= 0) { LOG("%s: socket send failed %d", r->name, WSAGetLastError()); goto out; }
-            off += k;
+        BOOL signalled = FALSE;
+        if (r->ev_in) {
+            signalled = WaitForSingleObject(r->ev_in, 2) == WAIT_OBJECT_0;
+            if (signalled) ResetEvent(r->ev_in);
+        } else Sleep(2);
+        /* A signal comes after its frame's head and first 1 KiB, and the writer may then block on the rest until
+         * the reader takes it: the signal follows the bytes that were in the pipe when it was seen, and goes before
+         * what comes later. */
+        BOOL any = FALSE, marked = !signalled;
+        DWORD before_mark = 0;
+        if (signalled && !PeekNamedPipe(r->rd, NULL, 0, NULL, &before_mark, NULL)) before_mark = 0;
+        if (before_mark > 5 + 0x400) before_mark = 5 + 0x400; /* what the writer wrote before it signalled */
+        for (;;) {
+            DWORD avail = 0, n = 0;
+            if (!marked && !before_mark) {
+                if (!send_chunk(r, NULL, 0)) { LOG("%s: socket send failed %d", r->name, WSAGetLastError()); goto out; }
+                marked = TRUE;
+            }
+            if (!PeekNamedPipe(r->rd, NULL, 0, NULL, &avail, NULL)) { LOG("%s: pipe ended (%lu) after %llu bytes", r->name, GetLastError(), (unsigned long long)total); goto out; }
+            if (!avail) break;
+            if (avail > sizeof buf) avail = sizeof buf;
+            if (!marked && avail > before_mark) avail = before_mark;
+            if (!ReadFile(r->rd, buf, avail, &n, NULL) || !n) { LOG("%s: pipe read ended (%lu) after %llu bytes", r->name, GetLastError(), (unsigned long long)total); goto out; }
+            total += n;
+            any = TRUE;
+            if (!marked) before_mark -= n < before_mark ? n : before_mark;
+            if (getenv("STEAMBRIDGE_VERBOSE")) { char h[100] = ""; for (DWORD i = 0; i < n && i < 32; i++) sprintf(h + 3 * i, "%02x ", (unsigned char)buf[i]); LOG("%s: pipe->sock %lu bytes: %s", r->name, n, h); }
+            if (!send_chunk(r, buf, n)) { LOG("%s: socket send failed %d", r->name, WSAGetLastError()); goto out; }
         }
+        /* without the writer's event (its duplicate failed), every batch of bytes counts as signalled */
+        if (any && !r->ev_in && !send_chunk(r, NULL, 0)) { LOG("%s: socket send failed %d", r->name, WSAGetLastError()); goto out; }
+        if (r->done) break;
     }
 out:
     shutdown(r->s, SD_SEND);
@@ -119,9 +156,9 @@ static BOOL write_pipe(Relay *r, const char *p, int n) {
         if (!WriteFile(r->wr, p + off, n - off, &k, NULL)) { LOG("%s: pipe write failed %lu", r->name, GetLastError()); return FALSE; }
         off += k;
     }
-    if (r->ev) SetEvent(r->ev);
     return TRUE;
 }
+
 
 
 static DWORD WINAPI sock_to_pipe(void *p) {
@@ -131,15 +168,18 @@ static DWORD WINAPI sock_to_pipe(void *p) {
     for (;;) {
         uint32_t len = 0;
         int n = recv_all(r->s, (char *)&len, 4);
+        if (n == 4 && !len) { /* the far writer's signal */
+            if (r->ev) SetEvent(r->ev);
+            continue;
+        }
         if (n == 4) n = len <= sizeof buf ? recv_all(r->s, buf, (int)len) : -1;
         if (n > 0 && (uint32_t)n != len) n = -1;
         if (n > 0) patch_frames(r, buf, n);
         if (n <= 0) { LOG("%s: socket closed after %llu bytes", r->name, (unsigned long long)total); break; }
         total += n;
         if (getenv("STEAMBRIDGE_VERBOSE")) { char h[100] = ""; for (int i = 0; i < n && i < 32; i++) sprintf(h + 3 * i, "%02x ", (unsigned char)buf[i]); LOG("%s: sock->pipe %d bytes: %s", r->name, n, h); }
-        /* Each frame (u32 length, u8 type, payload) reaches the pipe the way Steam and steamclient write one, whatever
-         * the reads on the other side merged or split: the 5-byte head in one write, then the payload in writes of at
-         * most 8 KiB, an event after each. Steam needs that shape. */
+        /* The reader takes a frame's u32 length with one ReadFile and fails on a short one, so the 5-byte head (u32
+         * length, u8 type) reaches the pipe in one write, whatever the reads on the other side merged or split. */
         for (int i = 0; i < n;) {
             if (r->out_head < 5) {
                 r->head[r->out_head++] = buf[i++];
@@ -185,12 +225,19 @@ static BOOL connect_real_steam(HANDLE *rd, HANDLE *wr, HANDLE *ev_mine, HANDLE *
     HANDLE map = OpenFileMappingA(FILE_MAP_WRITE, FALSE, n);
     if (!lock || !conn || !map) { LOG("host: Steam's master objects are not there (is Steam running?) %lu", GetLastError()); return FALSE; }
     BOOL ok = FALSE;
-    if (WaitForSingleObject(lock, 5000) & ~WAIT_ABANDONED) { LOG("host: master lock timeout"); goto close; }
     Sec m = MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, 0x1000);
     if (!m) { LOG("host: master view %lu", GetLastError()); goto close; }
+    if (WaitForSingleObject(lock, 5000) & ~WAIT_ABANDONED) {
+        /* A client that died in the handshake keeps the lock: Steam gives it back only on state 3. Finish that
+         * request for it (wait for Steam's answer, then take it), and the lock comes back. */
+        LOG("host: master lock timeout, state %u from pid %u: finishing that request", m[1], m[3]);
+        for (int waited = 0; m[1] == 1 && waited < 30000; waited += 100) { SetEvent(conn); Sleep(100); }
+        if (m[1] == 2) { m[1] = 3; SetEvent(conn); }
+        if (WaitForSingleObject(lock, 10000) & ~WAIT_ABANDONED) { LOG("host: master lock still held (state %u)", m[1]); goto unmap; }
+    }
     if (m[1]) LOG("host: master state %u at start", m[1]);
     /* Our side of the connection, as steamclient builds it: two events and two pipes, duplicated into Steam. */
-    HANDLE evA = CreateEventA(NULL, FALSE, FALSE, NULL); /* ours: we set it after writing, Steam waits on it */
+    HANDLE evA = CreateEventA(NULL, TRUE, FALSE, NULL); /* ours: we set it after writing; Steam waits on it and resets it once it has looked */
     HANDLE evB = CreateEventA(NULL, FALSE, FALSE, NULL); /* Steam sets it after writing */
     HANDLE c2s_rd, c2s_wr, s2c_rd, s2c_wr;
     CreatePipe(&s2c_rd, &s2c_wr, NULL, 0x2000);
@@ -216,8 +263,11 @@ static BOOL connect_real_steam(HANDLE *rd, HANDLE *wr, HANDLE *ev_mine, HANDLE *
     m[8] = dups ? 1 : 0;
     m[1] = 1;
     SetEvent(conn);
-    for (int waited = 0; m[1] != 2 && waited < 5000; waited += 25) Sleep(25);
+    /* Steam can take seconds to notice the Connect event: signal it again while waiting */
+    int waited = 0;
+    for (; m[1] != 2 && waited < 30000; waited += 25) { Sleep(25); if (waited % 100 == 75) SetEvent(conn); }
     if (m[1] != 2) { LOG("host: Steam did not answer the handshake (state %u)", m[1]); goto unmap; }
+    if (waited > 200) LOG("host: Steam answered the handshake after %d ms", waited);
     if (m[8]) {
         /* Steam uses the handles we gave it */
         *rd = s2c_rd; *wr = c2s_wr;
@@ -250,7 +300,7 @@ static DWORD WINAPI host_conn(void *p) {
     snprintf(name, sizeof name, "host#%ld", InterlockedIncrement(&ids));
     HANDLE rd, wr, mine, theirs;
     if (!connect_real_steam(&rd, &wr, &mine, &theirs)) { closesocket(s); return 0; }
-    Relay r = {.s = s, .rd = rd, .wr = wr, .ev = mine, .name = name, .patch = 1, .tid = GetCurrentThreadId()};
+    Relay r = {.s = s, .rd = rd, .wr = wr, .ev = mine, .ev_in = theirs, .name = name, .patch = 1, .tid = GetCurrentThreadId()};
     run_relay(&r);
     return 0;
 }
@@ -293,13 +343,13 @@ static SOCKET dial_host(void) {
     return s;
 }
 
-typedef struct { SOCKET s; HANDLE rd, wr, ev; DWORD client; } FakeConn;
+typedef struct { SOCKET s; HANDLE rd, wr, ev, ev_in; DWORD client; } FakeConn;
 
 static DWORD WINAPI fake_conn(void *p) {
     FakeConn *c = p;
     char name[32];
     snprintf(name, sizeof name, "fake:pid%lu", c->client);
-    Relay r = {.s = c->s, .rd = c->rd, .wr = c->wr, .ev = c->ev, .name = name};
+    Relay r = {.s = c->s, .rd = c->rd, .wr = c->wr, .ev = c->ev, .ev_in = c->ev_in, .name = name};
     run_relay(&r);
     free(c);
     return 0;
@@ -372,7 +422,7 @@ static DWORD WINAPI fake_server(void *arg) {
         HANDLE c_rd, s_wr, s_rd, c_wr;
         CreatePipe(&c_rd, &s_wr, NULL, 0x2000); /* we write, the client reads */
         CreatePipe(&s_rd, &c_wr, NULL, 0x2000); /* the client writes, we read */
-        HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL); /* set after we write */
+        HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL); /* set after we write; manual-reset as Steam's is, the client resets it */
         HANDLE o_rd = 0, o_wr = 0, o_ev = 0;
         BOOL ok = DuplicateHandle(GetCurrentProcess(), c_rd, cp, &o_rd, GENERIC_READ, FALSE, 0) &&
                   DuplicateHandle(GetCurrentProcess(), c_wr, cp, &o_wr, GENERIC_WRITE, FALSE, 0) &&
@@ -395,7 +445,10 @@ static DWORD WINAPI fake_server(void *arg) {
         m[1] = 2;
         LOG("fake: pid %lu connected (its rd %#x wr %#x event %#x)", client, m[4], m[5], m[7]);
         FakeConn *fc = malloc(sizeof *fc);
-        *fc = (FakeConn){.s = s, .rd = s_rd, .wr = s_wr, .ev = ev, .client = client};
+        /* the client's own "written" event, which it duplicated into this process (0x18) */
+        HANDLE ev_in = (m[6] && m[6] != 0xffffffff) ? (HANDLE)(uintptr_t)m[6] : NULL;
+        if (!ev_in) LOG("fake: pid %lu gave no event of its own", client);
+        *fc = (FakeConn){.s = s, .rd = s_rd, .wr = s_wr, .ev = ev, .ev_in = ev_in, .client = client};
         CloseHandle(CreateThread(NULL, 0, fake_conn, fc, 0, NULL));
     }
 }
