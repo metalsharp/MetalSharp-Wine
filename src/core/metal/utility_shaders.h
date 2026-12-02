@@ -417,6 +417,34 @@ kernel void wmgl_mdi_patch_expand(device const uint* commands [[buffer(0)]], dev
         }
     }
 }
+
+// Rotates each triangle's indices (i0, i1, i2) -> (i2, i0, i1) so GL's
+// last-vertex provoking vertex becomes Metal's first vertex while keeping
+// triangle winding unchanged. Operates on [firstTri, firstTri + triCount).
+struct RotateTrisParams {
+    uint firstTri;
+    uint triCount;
+};
+
+kernel void wmgl_rotate_tris_u32(device const uint* src [[buffer(0)]], device uint* dst [[buffer(1)]],
+                                 constant RotateTrisParams& p [[buffer(2)]], uint t [[thread_position_in_grid]]) {
+    if (t >= p.triCount) return;
+    const uint base = (p.firstTri + t) * 3u;
+    const uint i0 = src[base], i1 = src[base + 1u], i2 = src[base + 2u];
+    dst[base] = i2;
+    dst[base + 1u] = i0;
+    dst[base + 2u] = i1;
+}
+
+kernel void wmgl_rotate_tris_u16(device const ushort* src [[buffer(0)]], device ushort* dst [[buffer(1)]],
+                                 constant RotateTrisParams& p [[buffer(2)]], uint t [[thread_position_in_grid]]) {
+    if (t >= p.triCount) return;
+    const uint base = (p.firstTri + t) * 3u;
+    const ushort i0 = src[base], i1 = src[base + 1u], i2 = src[base + 2u];
+    dst[base] = i2;
+    dst[base + 1u] = i0;
+    dst[base + 2u] = i1;
+}
 )MSL";
 
 }  // namespace wmgl
