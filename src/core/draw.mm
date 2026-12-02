@@ -4431,7 +4431,7 @@ bool DrawState::metalTessellation(LinkedProgram& program, LinkedProgram& evaluat
     // WINEMETALGL_METAL_TESSELLATION=0 keeps every draw on the CPU tessellator.
     static const bool enabled = [] {
         const char* v = std::getenv("WINEMETALGL_METAL_TESSELLATION");
-        return !v || v[0] != '0';
+        return (!v || v[0] != '0') && Device::get().caps().tessellation;
     }();
     const shader::TessellationEmulation& t = program.link.tess;
     const ContextState& st = ctx_.state;

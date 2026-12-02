@@ -1,6 +1,7 @@
 #include "core/metal/pipeline_cache.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <ctime>
@@ -94,6 +95,9 @@ public:
 
 private:
     PipelineArchive() {
+#if TARGET_OS_SIMULATOR
+        return;  // the simulator's Metal cannot write binary archives (it aborts)
+#endif
         const char* v = std::getenv("WINEMETALGL_PIPELINE_CACHE");
         if (v && !std::strcmp(v, "0")) return;
         std::string dir;
@@ -375,6 +379,12 @@ id<MTLRenderPipelineState> PipelineCache::render(const PipelineKey& key, LinkedP
 }
 
 id<MTLRenderPipelineState> PipelineCache::build(const PipelineKey& key, LinkedProgram& program, bool predicted) {
+    if (!Device::get().caps().emptyPipelines && !key.depthFormat && !key.stencilFormat &&
+        std::none_of(std::begin(key.colorFormats), std::end(key.colorFormats), [](auto format) { return format != 0; })) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) WMGL_WARN(Pipeline, "this GPU draws nothing into a framebuffer with no attachments");
+        return nil;
+    }
     std::promise<id<MTLRenderPipelineState>> promise;
     {
         std::unique_lock<std::mutex> lock(mutex_);

@@ -39,13 +39,15 @@ void Context::initEsStrings() {
          "GL_EXT_debug_marker", "GL_EXT_debug_label", "GL_EXT_separate_shader_objects"});
     // Formats and compression.
     add({"GL_EXT_color_buffer_half_float", "GL_EXT_texture_compression_s3tc", "GL_EXT_texture_compression_s3tc_srgb",
-         "GL_EXT_texture_compression_rgtc", "GL_EXT_texture_compression_bptc", "GL_EXT_texture_filter_anisotropic",
+         "GL_EXT_texture_compression_rgtc", "GL_EXT_texture_filter_anisotropic",
          "GL_OES_compressed_ETC1_RGB8_texture", "GL_EXT_texture_sRGB_decode", "GL_EXT_texture_sRGB_R8",
          "GL_EXT_texture_sRGB_RG8", "GL_EXT_texture_norm16",
          "GL_EXT_render_snorm", "GL_EXT_texture_mirror_clamp_to_edge",
          "GL_EXT_depth_clamp", "GL_EXT_texture_shadow_lod"});
-    if (Device::get().caps().astcTextures)
-        add({"GL_KHR_texture_compression_astc_ldr", "GL_KHR_texture_compression_astc_sliced_3d"});
+    // BPTC needs BC on the GPU (S3TC and RGTC are decoded without it).
+    if (Device::get().caps().bcTextures) add({"GL_EXT_texture_compression_bptc"});
+    if (Device::get().caps().astcTextures) add({"GL_KHR_texture_compression_astc_ldr"});
+    if (Device::get().caps().astcTextures && Device::get().caps().astc3D) add({"GL_KHR_texture_compression_astc_sliced_3d"});
     // Advanced blending in the fragment function (framebuffer fetch, which
     // sees every earlier fragment's result: coherent).
     if (Device::get().caps().framebufferFetch)

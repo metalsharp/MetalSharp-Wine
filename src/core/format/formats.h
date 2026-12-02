@@ -90,6 +90,12 @@ bool isValidTextureInternalFormat(GLenum internalFormat, bool compatibility, boo
 uint32_t storageBytes(Storage storage);
 bool storageIsCompressed(Storage storage);
 bool storageIsAstc(Storage storage);
+// The storage S3TC and RGTC images take on a GPU without BC texture
+// compression (iPhones before the A17 Pro), from their blocks on upload
+// (format/bc_transcode.h): BC1 as ASTC 4x4 where the GPU has ASTC (`astc`:
+// twice BC1's size, a quarter of RGBA8's), BC2 and BC3 as RGBA8, RGTC as R8
+// or RG8. Invalid for other storage, BPTC included (no CPU decoder).
+Storage bcDecodedStorage(Storage storage, bool astc);
 // The block size of compressed storage (4x4 but for ASTC's), 1x1 otherwise.
 void storageBlockSize(Storage storage, int& width, int& height);
 // Blocks across `texels` texels for `storage` (texels for uncompressed storage).

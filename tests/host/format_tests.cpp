@@ -5,6 +5,9 @@
 #include <vector>
 #include <cstring>
 
+#include <cmath>
+
+#include "core/format/bc_transcode.h"
 #include "core/format/es_formats.h"
 #include "core/format/formats.h"
 #include "core/format/pixel_transfer.h"
@@ -433,4 +436,104 @@ TEST(format_bench_unpack) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() / runs;
         std::printf("  %-16s %.3f ms\n", r.name, ms);
     }
+}
+
+// The byte decoders of S3TC and RGTC (a GPU without BC texture compression)
+// give decodeS3tc's and decodeRgtc's values rounded to 8 bits, for every kind
+// of block and at sizes that are not whole blocks.
+TEST(format_bc_bytes_match_float_decoders) {
+    uint32_t seed = 99;
+    auto next = [&] { return seed = seed * 1664525u + 1013904223u; };
+    for (const auto& [w, h] : {std::tuple{16, 16}, std::tuple{7, 5}, std::tuple{1, 1}}) {
+        const size_t blocks = static_cast<size_t>((w + 3) / 4) * ((h + 3) / 4);
+        for (Storage storage : {Storage::BC1_RGBA, Storage::BC2_RGBA, Storage::BC3_RGBA_sRGB}) {
+            std::vector<uint8_t> in(blocks * storageBytes(storage));
+            for (uint8_t& b : in) b = static_cast<uint8_t>(next() >> 24);
+            std::vector<float> want(static_cast<size_t>(w) * h * 4);
+            std::vector<uint8_t> got(want.size());
+            decodeS3tc(storage, in.data(), w, h, 1, want.data());
+            decodeS3tcBytes(storage, in.data(), w, h, 1, got.data());
+            int wrong = 0;
+            for (size_t i = 0; i < want.size(); ++i) wrong += std::abs(std::lround(want[i] * 255.0f) - got[i]) > 0;
+            CHECK_EQ(wrong, 0);
+        }
+        for (Storage storage : {Storage::BC4_RUnorm, Storage::BC4_RSnorm, Storage::BC5_RGUnorm, Storage::BC5_RGSnorm}) {
+            const bool snorm = storage == Storage::BC4_RSnorm || storage == Storage::BC5_RGSnorm;
+            const int channels = storage == Storage::BC5_RGUnorm || storage == Storage::BC5_RGSnorm ? 2 : 1;
+            std::vector<uint8_t> in(blocks * storageBytes(storage));
+            for (uint8_t& b : in) b = static_cast<uint8_t>(next() >> 24);
+            std::vector<float> want(static_cast<size_t>(w) * h * 4);
+            std::vector<uint8_t> got(static_cast<size_t>(w) * h * channels);
+            decodeRgtc(storage, in.data(), w, h, 1, want.data());
+            decodeRgtcBytes(storage, in.data(), w, h, 1, got.data());
+            int wrong = 0;
+            for (size_t i = 0; i < static_cast<size_t>(w) * h; ++i)
+                for (int c = 0; c < channels; ++c) {
+                    const long expected = std::lround(want[i * 4 + c] * (snorm ? 127.0f : 255.0f));
+                    const long value = snorm ? static_cast<int8_t>(got[i * channels + c]) : got[i * channels + c];
+                    wrong += std::abs(expected - value) > 0;
+                }
+            CHECK_EQ(wrong, 0);
+        }
+    }
+}
+
+// How near ASTC holds BC2 and BC3 blocks, by the difference the transcoder
+// reports (which the GPU tests check against Metal's decoding): a block of
+// one alpha as BC1, one of one colour nearly, any other within what 4 alpha
+// levels allow.
+TEST(format_bc23_astc_difference) {
+    uint32_t seed = 99;
+    auto next = [&] { return static_cast<uint8_t>((seed = seed * 1664525u + 1013904223u) >> 24); };
+    int oneAlpha = 0, oneColor = 0, any = 0;
+    for (int n = 0; n < 20000; ++n) {
+        uint8_t b[16], out[16];
+        for (uint8_t& v : b) v = next();
+        for (Storage storage : {Storage::BC2_RGBA, Storage::BC3_RGBA})
+            any = std::max(any, transcodeBc23ToAstc(storage, b, 1, out));
+        uint8_t flat[16];
+        std::memcpy(flat, b, 16);
+        std::memset(flat + 2, 0, 6);  // BC3: every texel its first alpha
+        oneAlpha = std::max(oneAlpha, transcodeBc23ToAstc(Storage::BC3_RGBA, flat, 1, out));
+        std::memset(flat, b[0], 8);
+        flat[0] = static_cast<uint8_t>((b[0] & 15) * 17);  // BC2: one nibble throughout
+        std::memset(flat, flat[0], 8);
+        oneAlpha = std::max(oneAlpha, transcodeBc23ToAstc(Storage::BC2_RGBA, flat, 1, out));
+        b[10] = b[8], b[11] = b[9];
+        if (b[0] < b[1]) std::swap(b[0], b[1]);  // the eight-value mode
+        if (b[0] != b[1]) oneColor = std::max(oneColor, transcodeBc23ToAstc(Storage::BC3_RGBA, b, 1, out));
+    }
+    CHECK_EQ(oneAlpha, 0);
+    CHECK(oneColor <= 3);
+    CHECK(any <= 36);
+    if (std::getenv("WMGL_TEST_VERBOSE")) std::fprintf(stderr, "  one colour %d, any %d\n", oneColor, any);
+}
+
+// Decoding 1024x1024 of blocks for a GPU without BC: runs only with
+// WMGL_BENCH set; prints milliseconds per image.
+TEST(format_bench_bc_decode) {
+    if (!std::getenv("WMGL_BENCH")) return;
+    const int n = 1024;
+    const size_t blocks = static_cast<size_t>(n / 4) * (n / 4);
+    std::vector<uint8_t> in(blocks * 16);
+    uint32_t seed = 7;
+    for (uint8_t& b : in) b = static_cast<uint8_t>((seed = seed * 1664525u + 1013904223u) >> 24);
+    std::vector<float> floats(static_cast<size_t>(n) * n * 4);
+    std::vector<uint8_t> bytes(static_cast<size_t>(n) * n * 4);
+    auto time = [](const char* name, auto&& body) {
+        const auto start = std::chrono::steady_clock::now();
+        const int runs = 20;
+        for (int i = 0; i < runs; ++i) body();
+        std::printf("  %-28s %.3f ms\n", name,
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() / runs);
+    };
+    time("BC1 to floats", [&] { decodeS3tc(Storage::BC1_RGBA, in.data(), n, n, 1, floats.data()); });
+    time("BC1 to RGBA8", [&] { decodeS3tcBytes(Storage::BC1_RGBA, in.data(), n, n, 1, bytes.data()); });
+    time("BC1 to ASTC 4x4", [&] { transcodeBc1ToAstc(in.data(), blocks, bytes.data()); });
+    time("BC3 to floats", [&] { decodeS3tc(Storage::BC3_RGBA, in.data(), n, n, 1, floats.data()); });
+    time("BC3 to RGBA8", [&] { decodeS3tcBytes(Storage::BC3_RGBA, in.data(), n, n, 1, bytes.data()); });
+    time("BC3 to ASTC 4x4", [&] { transcodeBc23ToAstc(Storage::BC3_RGBA, in.data(), blocks, bytes.data()); });
+    time("BC2 to ASTC 4x4", [&] { transcodeBc23ToAstc(Storage::BC2_RGBA, in.data(), blocks, bytes.data()); });
+    time("BC5 to floats", [&] { decodeRgtc(Storage::BC5_RGUnorm, in.data(), n, n, 1, floats.data()); });
+    time("BC5 to RG8", [&] { decodeRgtcBytes(Storage::BC5_RGUnorm, in.data(), n, n, 1, bytes.data()); });
 }

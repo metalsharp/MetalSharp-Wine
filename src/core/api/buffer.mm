@@ -63,7 +63,8 @@ id<MTLBuffer> allocateStorage(GLsizeiptr size) {
     // Padded to 256 bytes, so texture views of the buffer (texture buffers,
     // buffer images) have room for Metal's aligned rows at any size.
     const NSUInteger length = (static_cast<NSUInteger>(size) + 255) & ~NSUInteger(255);
-    if (!g_bufferAllocate) return [Device::get().mtl() newBufferWithLength:length options:MTLResourceStorageModeShared];
+    if (!g_bufferAllocate || !Device::get().caps().hostMemoryBuffers)
+        return [Device::get().mtl() newBufferWithLength:length options:MTLResourceStorageModeShared];
     // In the host's memory, in whole 16 KiB (kernel) pages as Metal needs,
     // zero-filled like Metal's.
     returnReleasedMemory();
@@ -404,7 +405,8 @@ void BufferData(Context& ctx, GLenum target, GLsizeiptr size, const void* data, 
         // GL_AMD_pinned_memory: `data` (page aligned, owned by the
         // application while the buffer uses it) is the storage itself.
         const uintptr_t page = static_cast<uintptr_t>(getpagesize());
-        if (!data || reinterpret_cast<uintptr_t>(data) % page) return ctx.setError(GL_INVALID_OPERATION);
+        if (!data || reinterpret_cast<uintptr_t>(data) % page || !Device::get().caps().hostMemoryBuffers)
+            return ctx.setError(GL_INVALID_OPERATION);
         const NSUInteger length = (static_cast<NSUInteger>(size) + page - 1) & ~static_cast<NSUInteger>(page - 1);
         id<MTLBuffer> storage = size ? [Device::get().mtl() newBufferWithBytesNoCopy:const_cast<void*>(data)
                                                                                length:length

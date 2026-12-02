@@ -11,9 +11,24 @@ namespace wmgl {
 struct DeviceCaps {
     bool bcTextures = false;            // BC1-7 (S3TC, RGTC, BPTC)
     bool astcTextures = false;          // ASTC LDR (Apple GPUs)
+    bool bcAsAstc = true;               // without bcTextures: S3TC kept as ASTC (WINEMETALGL_BC_TEXTURES=rgba: as RGBA8)
+    int bcAstcDifference = 3;            // how far (of 255) BC2 and BC3 kept as ASTC may be off (WINEMETALGL_BC_ASTC_DIFFERENCE)
     bool depth24Stencil8 = false;       // never on Apple GPUs; emulated with D32F_S8
     bool meshShaders = false;           // Metal 3 mesh pipelines (geometry-shader emulation)
     bool framebufferFetch = false;      // programmable blending (logic op emulation)
+    // What every GPU the driver runs on has but the iOS simulator's, which
+    // aborts the process where one is used: without one the driver refuses
+    // or takes another path.
+    bool tessellation = true;           // Metal's tessellator (without: every patch on the CPU)
+    bool cubeArrays = true;             // cube map array textures
+    bool astc3D = true;                 // 3D textures of ASTC blocks
+    bool bufferTextures = true;         // textures over a shared buffer's memory (texture buffers, buffer images)
+    bool hostMemoryBuffers = true;      // buffers over memory the driver did not allocate
+    bool emptyPipelines = true;         // render pipelines with no attachment
+    // Views of multisample textures as R32Uint or RG32Uint (macOS; iOS GPUs
+    // do not multisample those: glClearTexImage views them as RGBA8Uint or
+    // RGBA16Uint there).
+    bool uint32Multisample = false;
     bool samplerBorderColor = false;
     // MTLSamplerDescriptor.lodBias that works (macOS 26). Without it, samplers with a
     // TEXTURE_LOD_BIAS are filtered in the shader (core/shader/border.h).

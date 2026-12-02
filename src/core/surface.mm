@@ -1,6 +1,12 @@
 #include "core/surface.h"
 
+// The iOS Simulator's SDK has no MetalFX: there, back buffers are stretched.
+#if __has_include(<MetalFX/MetalFX.h>)
 #import <MetalFX/MetalFX.h>
+#define WMGL_METALFX 1
+#else
+#define WMGL_METALFX 0
+#endif
 #include <dlfcn.h>
 #include <mach/mach_time.h>
 
@@ -19,6 +25,18 @@
 #include "core/util/thread_qos.h"
 
 namespace wmgl {
+
+namespace {
+
+bool metalFxSupported() {
+#if WMGL_METALFX
+    return [MTLFXSpatialScalerDescriptor supportsDevice:Device::get().mtl()];
+#else
+    return false;
+#endif
+}
+
+}  // namespace
 
 namespace {
 
@@ -56,7 +74,7 @@ float windowUpscale() {
         }
         const float f = metalFxFactor(settings);
         if (f <= 1.0f) return 1.0f;
-        if (![MTLFXSpatialScalerDescriptor supportsDevice:Device::get().mtl()]) {
+        if (!metalFxSupported()) {
             WMGL_WARN(Surface, "MetalFX spatial upscaling (x%.2f) is not supported on this device", f);
             return 1.0f;
         }
@@ -140,7 +158,9 @@ Surface::Surface(CAMetalLayer* layer, int format, int width, int height)
         layer_.pixelFormat = MTLPixelFormatBGRA8Unorm;
         layer_.framebufferOnly = YES;
         layer_.maximumDrawableCount = 3;
+#if TARGET_OS_OSX
         layer_.displaySyncEnabled = YES;
+#endif
     }
     if (layer_) upscale_ = windowUpscale();
     sizeDrawable();
@@ -259,7 +279,9 @@ void Surface::resize(int width, int height, CommandStream* stream) {
 
 void Surface::setSwapInterval(int interval) {
     interval_ = interval;
+#if TARGET_OS_OSX
     if (layer_) layer_.displaySyncEnabled = interval != 0;
+#endif  // iOS layers always wait for the display
 }
 
 id<MTLTexture> Surface::linearColor() {
@@ -380,12 +402,13 @@ id<MTLTexture> Surface::upscale(id<MTLCommandBuffer> commandBuffer, id<MTLTextur
     if (upscaleFailed_ || (outWidth == source.width && outHeight == source.height)) return source;
     // MetalFX only scales up.
     if (outWidth < source.width || outHeight < source.height) return source;
-    static const bool supported = [MTLFXSpatialScalerDescriptor supportsDevice:Device::get().mtl()];
+    static const bool supported = metalFxSupported();
     if (!supported) {
         WMGL_WARN(Surface, "MetalFX spatial upscaling is not supported on this device; frames are stretched");
         upscaleFailed_ = true;
         return source;
     }
+#if WMGL_METALFX
     id<MTLFXSpatialScaler> scaler = upscaler_;
     if (!scaler || scaler.inputWidth != source.width || scaler.inputHeight != source.height ||
         scaler.colorTextureFormat != source.pixelFormat || scaler.outputWidth != outWidth ||
@@ -428,6 +451,10 @@ id<MTLTexture> Surface::upscale(id<MTLCommandBuffer> commandBuffer, id<MTLTextur
     scaler.inputContentHeight = source.height;
     [scaler encodeToCommandBuffer:commandBuffer];
     return upscaled_;
+#else
+    (void)commandBuffer;
+    return source;
+#endif
 }
 
 void Surface::ensurePresentPipeline() {
@@ -541,6 +568,7 @@ bool Surface::presentToBytes(CommandStream& stream, void* bytes, size_t length, 
     for (const BytesTarget& target : bytesTargets_)
         if (target.bytes == bytes && target.length == length) buffer = target.buffer;
     if (!buffer) {
+        if (!Device::get().caps().hostMemoryBuffers || !Device::get().caps().bufferTextures) return false;
         buffer = [Device::get().mtl() newBufferWithBytesNoCopy:bytes
                                                         length:length
                                                        options:MTLResourceStorageModeShared

@@ -1,5 +1,6 @@
 // Texture specification, sampling and read-back.
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 #include "gpu.h"
@@ -236,6 +237,226 @@ in vec2 uv; uniform sampler2D tex; out vec4 o;
 void main() { o = texture(tex, uv); })";
     const uint8_t want[4] = {255, 0, 0, 255};
     CHECK(gpu::near(drawAndRead(fs).data(), want));
+    glDeleteTextures(1, &tex);
+    CHECK_GL();
+}
+
+// S3TC and RGTC blocks of every kind against a reference decoder: on a GPU
+// without BC texture compression (WINEMETALGL_BC_TEXTURES=0 forces it) S3TC
+// is transcoded to ASTC and RGTC decoded on upload, and the texels must stay
+// what the blocks say, or as near as ASTC holds DXT3 and DXT5. A three-colour
+// block's transparent texels are checked for their alpha only (as ASTC they
+// keep a colour).
+GPU_TEST(gpu_texture_bc_blocks_match_reference) {
+    const int kSide = 32, kBlocks = (kSide / 4) * (kSide / 4);
+    uint32_t seed = 12345;
+    auto next = [&] { return seed = seed * 1664525u + 1013904223u; };
+    auto bc1Reference = [](const uint8_t* in, bool fourColors, uint8_t out[16][4]) {
+        const int c0 = in[0] | in[1] << 8, c1 = in[2] | in[3] << 8;
+        double p[4][4];
+        for (int i = 0; i < 2; ++i) {
+            const int c = i ? c1 : c0;
+            p[i][0] = ((c >> 11) & 31) / 31.0, p[i][1] = ((c >> 5) & 63) / 63.0, p[i][2] = (c & 31) / 31.0, p[i][3] = 1.0;
+        }
+        const bool four = fourColors || c0 > c1;
+        for (int k = 0; k < 4; ++k) {
+            p[2][k] = four ? (2 * p[0][k] + p[1][k]) / 3 : (p[0][k] + p[1][k]) / 2;
+            p[3][k] = four ? (p[0][k] + 2 * p[1][k]) / 3 : 0.0;
+        }
+        const uint32_t bits = in[4] | in[5] << 8 | in[6] << 16 | static_cast<uint32_t>(in[7]) << 24;
+        for (int i = 0; i < 16; ++i)
+            for (int k = 0; k < 4; ++k) out[i][k] = static_cast<uint8_t>(std::lround(p[(bits >> (2 * i)) & 3][k] * 255.0));
+    };
+    auto bc4Reference = [](const uint8_t* in, uint8_t out[16]) {
+        const int r0 = in[0], r1 = in[1];
+        double p[8] = {static_cast<double>(r0), static_cast<double>(r1)};
+        if (r0 > r1) {
+            for (int k = 1; k <= 6; ++k) p[k + 1] = ((7 - k) * r0 + k * r1) / 7.0;
+        } else {
+            for (int k = 1; k <= 4; ++k) p[k + 1] = ((5 - k) * r0 + k * r1) / 5.0;
+            p[6] = 0.0, p[7] = 255.0;
+        }
+        uint64_t bits = 0;
+        for (int b = 0; b < 6; ++b) bits |= static_cast<uint64_t>(in[2 + b]) << (8 * b);
+        for (int i = 0; i < 16; ++i) out[i] = static_cast<uint8_t>(std::lround(p[(bits >> (3 * i)) & 7]));
+    };
+    enum Shape { Random, OneAlpha, OneColor, NarrowAlpha };
+    struct Case {
+        GLenum format;
+        int blockBytes;
+        int tolerance;
+        Shape shape = Random;
+    };
+    // BPTC is offered only with BC on the GPU.
+    bool bc = false;
+    GLint extensionCount = 0;
+    glGetIntegerv(GL_NUM_EXTENSIONS, &extensionCount);
+    for (GLint i = 0; i < extensionCount; ++i)
+        bc |= !std::strcmp(reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i))),
+                           "GL_ARB_texture_compression_bptc");
+    // DXT3 and DXT5 as ASTC: a block of one alpha is held as DXT1 is, one of
+    // one colour nearly; any other has 4 alpha levels for its 16 or 8, close
+    // only where its alpha varies little.
+    const int loose = bc ? 2 : 36;
+    // BC1 as ASTC: 8-bit endpoints and weights of 21/64 and 43/64 for thirds
+    // (7-bit endpoints with transparent texels). GPUs with BC interpolate
+    // BC2's and BC3's colours a little differently from the reference.
+    for (const Case& c : {Case{GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, 8, 3}, Case{GL_COMPRESSED_RGB_S3TC_DXT1_EXT, 8, 3},
+                          Case{GL_COMPRESSED_RGBA_S3TC_DXT3_EXT, 16, loose}, Case{GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, 16, loose},
+                          Case{GL_COMPRESSED_RGBA_S3TC_DXT3_EXT, 16, 3, OneAlpha},
+                          Case{GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, 16, 3, OneAlpha},
+                          Case{GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, 16, 3, OneColor},
+                          Case{GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, 16, 8, NarrowAlpha}, Case{GL_COMPRESSED_RG_RGTC2, 16, 1}}) {
+        std::vector<uint8_t> blocks(static_cast<size_t>(kBlocks) * c.blockBytes);
+        for (uint8_t& b : blocks) b = static_cast<uint8_t>(next() >> 24);
+        for (int n = 0; n < kBlocks && c.shape != Random; ++n) {
+            uint8_t* b = &blocks[static_cast<size_t>(n) * 16];
+            if (c.shape == OneAlpha && c.format == GL_COMPRESSED_RGBA_S3TC_DXT3_EXT) {
+                std::memset(b, (b[0] & 15) * 17, 8);
+            } else if (c.shape == OneAlpha) {
+                std::memset(b + 2, 0, 6);
+            } else {
+                // The eight-value alpha mode (the first above the second),
+                // whose values lie on a line.
+                if (c.shape == OneColor) b[10] = b[8], b[11] = b[9];
+                else b[1] = static_cast<uint8_t>(std::clamp(b[0] + static_cast<int>(next() >> 24) % 41 - 20, 0, 255));
+                if (b[0] < b[1]) std::swap(b[0], b[1]);
+                if (b[0] == b[1]) b[0] = static_cast<uint8_t>(b[0] ? b[0] : 1), b[1] = static_cast<uint8_t>(b[0] - 1);
+            }
+        }
+        if (c.blockBytes == 8) {
+            // A third each: four colours, three colours without and with
+            // transparent texels (none in the RGB format, where they are
+            // black: see gpu_texture_dxt1_rgb_black_texels).
+            for (int n = 0; n < kBlocks; ++n) {
+                uint8_t* b = &blocks[static_cast<size_t>(n) * 8];
+                int c0 = b[0] | b[1] << 8, c1 = b[2] | b[3] << 8;
+                const bool four = n % 3 == 0;
+                if ((c0 > c1) != four) std::swap(c0, c1);
+                if (c0 == c1) c0 = four ? c0 | 1 : c0, c1 = four ? c1 & ~1 : c1;
+                b[0] = static_cast<uint8_t>(c0), b[1] = static_cast<uint8_t>(c0 >> 8);
+                b[2] = static_cast<uint8_t>(c1), b[3] = static_cast<uint8_t>(c1 >> 8);
+                if (n % 3 == 1 || (n % 3 == 2 && c.format == GL_COMPRESSED_RGB_S3TC_DXT1_EXT))
+                    for (int k = 4; k < 8; ++k)  // no index 3
+                        for (int i = 0; i < 4; ++i)
+                            if (((b[k] >> (2 * i)) & 3) == 3) b[k] = static_cast<uint8_t>(b[k] & ~(1 << (2 * i)));
+            }
+        }
+        std::vector<uint8_t> want(static_cast<size_t>(kSide) * kSide * 4, 0);
+        for (int n = 0; n < kBlocks; ++n) {
+            const uint8_t* b = &blocks[static_cast<size_t>(n) * c.blockBytes];
+            uint8_t texels[16][4] = {};
+            if (c.format == GL_COMPRESSED_RG_RGTC2) {
+                uint8_t r[16], g[16];
+                bc4Reference(b, r);
+                bc4Reference(b + 8, g);
+                for (int i = 0; i < 16; ++i) texels[i][0] = r[i], texels[i][1] = g[i], texels[i][2] = 0, texels[i][3] = 255;
+            } else {
+                const bool bc1 = c.blockBytes == 8;
+                bc1Reference(bc1 ? b : b + 8, !bc1, texels);
+                if (c.format == GL_COMPRESSED_RGBA_S3TC_DXT3_EXT)
+                    for (int i = 0; i < 16; ++i) texels[i][3] = static_cast<uint8_t>(((b[i / 2] >> (4 * (i % 2))) & 15) * 17);
+                if (c.format == GL_COMPRESSED_RGBA_S3TC_DXT5_EXT) {
+                    uint8_t a[16];
+                    bc4Reference(b, a);
+                    for (int i = 0; i < 16; ++i) texels[i][3] = a[i];
+                }
+            }
+            const int bx = n % (kSide / 4), by = n / (kSide / 4);
+            for (int i = 0; i < 16; ++i)
+                std::memcpy(&want[(static_cast<size_t>(by * 4 + i / 4) * kSide + bx * 4 + i % 4) * 4], texels[i], 4);
+        }
+        GLuint tex = 0;
+        glGenTextures(1, &tex);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glCompressedTexImage2D(GL_TEXTURE_2D, 0, c.format, kSide, kSide, 0, static_cast<GLsizei>(blocks.size()), blocks.data());
+        CHECK_GL();
+        std::vector<uint8_t> got(want.size(), 0);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, got.data());
+        CHECK_GL();
+        int worst = 0, wrongAlpha = 0;
+        for (size_t i = 0; i < want.size(); i += 4) {
+            if (c.blockBytes == 8 && want[i + 3] == 0) {
+                wrongAlpha += got[i + 3] != 0;
+                continue;
+            }
+            for (int k = 0; k < 4; ++k) worst = std::max(worst, std::abs(static_cast<int>(got[i + k]) - static_cast<int>(want[i + k])));
+        }
+        if (std::getenv("WMGL_TEST_VERBOSE"))
+            std::fprintf(stderr, "  format 0x%x shape %d: worst difference %d\n", c.format, c.shape, worst);
+        CHECK(worst <= c.tolerance);
+        CHECK_EQ(wrongAlpha, 0);
+        if (worst > c.tolerance || wrongAlpha)
+            std::fprintf(stderr, "  format 0x%x: worst difference %d (allowed %d), %d transparent texels not transparent\n", c.format,
+                         worst, c.tolerance, wrongAlpha);
+        // A block-aligned update goes the same way.
+        glCompressedTexSubImage2D(GL_TEXTURE_2D, 0, 4, 8, 4, 4, c.format, c.blockBytes, blocks.data());
+        CHECK_GL();
+        glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, got.data());
+        int subWorst = 0;
+        for (int y = 0; y < 4; ++y)
+            for (int x = 0; x < 4; ++x) {
+                const uint8_t* g = &got[(static_cast<size_t>(8 + y) * kSide + 4 + x) * 4];
+                const uint8_t* w = &want[(static_cast<size_t>(y) * kSide + x) * 4];
+                if (c.blockBytes == 8 && w[3] == 0) continue;
+                for (int k = 0; k < 4; ++k) subWorst = std::max(subWorst, std::abs(static_cast<int>(g[k]) - static_cast<int>(w[k])));
+            }
+        CHECK(subWorst <= c.tolerance);
+        glDeleteTextures(1, &tex);
+        CHECK_GL();
+    }
+}
+
+// An RGB-format DXT1 block of three colours whose fourth entry is used:
+// opaque black. Without BC on the GPU the texture's levels are ASTC until
+// such a block arrives, which ASTC cannot hold; the texture then keeps
+// RGBA8, with the levels it already had (WINEMETALGL_BC_TEXTURES=0).
+GPU_TEST(gpu_texture_dxt1_rgb_black_texels) {
+    const uint8_t red[8] = {0x00, 0xF8, 0x1F, 0x00, 0, 0, 0, 0};    // four colours (red > blue), all red
+    const uint8_t black[8] = {0x1F, 0x00, 0x00, 0xF8, 3, 0, 0, 0};  // three colours: texel 0 black, the rest blue
+    const uint8_t green[8] = {0xE0, 0x07, 0x00, 0x00, 0, 0, 0, 0};  // four colours, all green
+    uint8_t level0[4 * 8];
+    for (int i = 0; i < 4; ++i) std::memcpy(level0 + i * 8, red, 8);
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, 8, 8, 0, sizeof(level0), level0);
+    glCompressedTexImage2D(GL_TEXTURE_2D, 2, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, 2, 2, 0, 8, green);
+    glCompressedTexImage2D(GL_TEXTURE_2D, 3, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, 1, 1, 0, 8, green);
+    uint8_t got[8 * 8 * 4] = {};
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, got);  // the levels so far are in use
+    CHECK_GL();
+    glCompressedTexImage2D(GL_TEXTURE_2D, 1, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, 4, 4, 0, 8, black);
+    CHECK_GL();
+    const uint8_t kRed[4] = {255, 0, 0, 255}, kBlue[4] = {0, 0, 255, 255}, kBlack[4] = {0, 0, 0, 255}, kGreen[4] = {0, 255, 0, 255};
+    glGetTexImage(GL_TEXTURE_2D, 1, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    CHECK(gpu::near(got, kBlack, 0));
+    for (int i = 1; i < 16; ++i) CHECK(gpu::near(got + i * 4, kBlue, 1));
+    // The levels uploaded before it are kept.
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    for (int i = 0; i < 64; i += 9) CHECK(gpu::near(got + i * 4, kRed, 3));
+    glGetTexImage(GL_TEXTURE_2D, 3, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    CHECK(gpu::near(got, kGreen, 3));
+    // Sampled, the black texel is black.
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 1);
+    const char* fs = R"(#version 330 core
+uniform sampler2D tex; out vec4 o;
+void main() { o = texelFetch(tex, ivec2(0, 0), 0); })";
+    CHECK(gpu::near(drawAndRead(fs).data(), kBlack, 0));
+    // Later uploads to it stay right, with and without such blocks.
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+    glCompressedTexSubImage2D(GL_TEXTURE_2D, 0, 4, 4, 4, 4, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, 8, black);
+    glCompressedTexSubImage2D(GL_TEXTURE_2D, 0, 0, 4, 4, 4, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, 8, green);
+    CHECK_GL();
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    CHECK(gpu::near(got + (4 * 8 + 4) * 4, kBlack, 0));
+    CHECK(gpu::near(got + (4 * 8 + 5) * 4, kBlue, 1));
+    CHECK(gpu::near(got + (4 * 8 + 0) * 4, kGreen, 1));
+    CHECK(gpu::near(got, kRed, 3));
     glDeleteTextures(1, &tex);
     CHECK_GL();
 }

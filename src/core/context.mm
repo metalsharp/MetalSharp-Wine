@@ -195,7 +195,7 @@ void Context::initStrings() {
     extensions_.push_back("GL_ARB_buffer_storage");
     // Client memory as buffer storage: Wine maps 32-bit (WoW64) guests'
     // buffers through it, and limits them to GL 4.3 without it.
-    extensions_.push_back("GL_AMD_pinned_memory");
+    if (Device::get().caps().hostMemoryBuffers) extensions_.push_back("GL_AMD_pinned_memory");
     extensions_.push_back("GL_KHR_debug");
     extensions_.push_back("GL_ARB_debug_output");
     extensions_.push_back("GL_ARB_separate_shader_objects");
@@ -218,9 +218,11 @@ void Context::initStrings() {
     if (version >= 42)
         for (const char* name :
              {"GL_ARB_conservative_depth", "GL_ARB_shader_atomic_counters", "GL_ARB_shader_image_load_store",
-              "GL_ARB_shading_language_420pack", "GL_ARB_shading_language_packing", "GL_ARB_texture_compression_bptc",
+              "GL_ARB_shading_language_420pack", "GL_ARB_shading_language_packing",
               "GL_ARB_transform_feedback_instanced"})
             extensions_.push_back(name);
+    // BPTC needs BC on the GPU (S3TC and RGTC are decoded without it).
+    if (version >= 42 && Device::get().caps().bcTextures) extensions_.push_back("GL_ARB_texture_compression_bptc");
     if (version >= 43)
         for (const char* name :
              {"GL_ARB_compute_shader", "GL_ARB_explicit_uniform_location", "GL_ARB_program_interface_query",

@@ -10,13 +10,24 @@ endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum macOS deployment target" FORCE)
+# -DCMAKE_SYSTEM_NAME=iOS builds the core alone for iOS (arm64, the device or
+# the simulator by CMAKE_OSX_SYSROOT: iphoneos or iphonesimulator), for a Wine
+# that runs inside an iOS app. Only the core is built: the tests are macOS
+# programs.
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    set(WMGL_IOS ON)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "26.0" CACHE STRING "Minimum iOS deployment target")
+    set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "iOS architecture" FORCE)
+else()
+    set(WMGL_IOS OFF)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum macOS deployment target" FORCE)
+endif()
 # The default build is x86_64, the architecture of the Wine host processes
 # that load the core. WMGL_HOST_ONLY builds the core and its tests for the
 # build machine's architecture (arm64 on Apple silicon) so they run without
 # Rosetta.
 option(WMGL_HOST_ONLY "Build the core and tests for the build machine only" OFF)
-if(NOT WMGL_HOST_ONLY)
+if(NOT WMGL_HOST_ONLY AND NOT WMGL_IOS)
     set(CMAKE_OSX_ARCHITECTURES "x86_64" CACHE STRING "Host architecture" FORCE)
     if(NOT CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64")
         message(FATAL_ERROR "WineMetalGL only supports x86_64 Mach-O output; universal and ARM targets are not supported.")
@@ -49,7 +60,13 @@ add_subdirectory(vendor/glslang)
 find_library(FOUNDATION_FRAMEWORK Foundation REQUIRED)
 find_library(METAL_FRAMEWORK Metal REQUIRED)
 find_library(QUARTZCORE_FRAMEWORK QuartzCore REQUIRED)
-find_library(METALFX_FRAMEWORK MetalFX REQUIRED)
+# The iOS Simulator's SDK has no MetalFX; the core then stretches back buffers
+# instead of upscaling them (src/core/surface.mm).
+if(WMGL_IOS)
+    find_library(METALFX_FRAMEWORK MetalFX)
+else()
+    find_library(METALFX_FRAMEWORK MetalFX REQUIRED)
+endif()
 
 # ---------------------------------------------------------------------------
 # WineMetalGL core: the OpenGL implementation on Metal. Built as
@@ -81,6 +98,7 @@ add_custom_target(wmgl_generated DEPENDS ${WMGL_GEN_OUTPUTS})
 
 # Platform-independent pieces (host-testable): formats, pixel transfer, shader compiler.
 add_library(wmgl_portable STATIC
+    src/core/format/bc_transcode.cpp
     src/core/format/block_encode.cpp
     src/core/format/formats.cpp
     src/core/format/es_formats.cpp
@@ -144,7 +162,10 @@ set_source_files_properties(
     TARGET_DIRECTORY winemetalgl_core PROPERTIES LANGUAGE OBJCXX)
 target_link_libraries(winemetalgl_core PRIVATE
     wmgl_portable
-    "${FOUNDATION_FRAMEWORK}" "${METAL_FRAMEWORK}" "${QUARTZCORE_FRAMEWORK}" "${METALFX_FRAMEWORK}")
+    "${FOUNDATION_FRAMEWORK}" "${METAL_FRAMEWORK}" "${QUARTZCORE_FRAMEWORK}")
+if(METALFX_FRAMEWORK)
+    target_link_libraries(winemetalgl_core PRIVATE "${METALFX_FRAMEWORK}")
+endif()
 target_compile_options(winemetalgl_core PRIVATE
     $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>
     -fvisibility=hidden -Wall -Wno-unused-parameter -Werror=missing-prototypes)
@@ -161,12 +182,18 @@ set_target_properties(winemetalgl_core PROPERTIES
     OUTPUT_NAME "winemetalgl"
     PREFIX "lib"
     INSTALL_NAME_DIR "@rpath")
-if(NOT WMGL_HOST_ONLY)
+if(NOT WMGL_HOST_ONLY AND NOT WMGL_IOS)
     set_target_properties(winemetalgl_core PROPERTIES OSX_ARCHITECTURES "x86_64")
 endif()
 # Only the driver ABI is exported; GL entry points are reached via wmgl_get_proc_address.
 target_link_options(winemetalgl_core PRIVATE "LINKER:-exported_symbol,_wmgl_*")
 install(TARGETS winemetalgl_core LIBRARY DESTINATION lib)
+# On iOS the tests are built only with WMGL_IOS_TESTS, for the simulator,
+# where `xcrun simctl spawn` runs them (they are command-line programs).
+option(WMGL_IOS_TESTS "Build the tests for iOS too (simulator)" OFF)
+if(WMGL_IOS AND NOT WMGL_IOS_TESTS)
+    return()
+endif()
 
 # Host tests (no GPU, no Wine).
 add_executable(wmgl_host_tests tests/host/main.cpp tests/host/shader_tests.cpp tests/host/format_tests.cpp

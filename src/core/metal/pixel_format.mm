@@ -1,8 +1,20 @@
 #include "core/metal/pixel_format.h"
 
+#include "core/metal/device.h"
+
 namespace wmgl {
 
+Storage decodedStorage(Storage storage) {
+    const DeviceCaps& caps = Device::get().caps();
+    if (caps.bcTextures) return storage;
+    const Storage decoded = bcDecodedStorage(storage, caps.astcTextures && caps.bcAsAstc);
+    return decoded == Storage::Invalid ? storage : decoded;
+}
+
+bool storedDecoded(Storage storage) { return decodedStorage(storage) != storage; }
+
 MTLPixelFormat mtlPixelFormat(Storage storage) {
+    storage = decodedStorage(storage);
     switch (storage) {
     case Storage::R8Unorm: return MTLPixelFormatR8Unorm;
     case Storage::R8Snorm: return MTLPixelFormatR8Snorm;

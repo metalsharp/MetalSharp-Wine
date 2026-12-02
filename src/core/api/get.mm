@@ -488,8 +488,8 @@ bool getState(Context& ctx, GLenum pname, Value& out) {
     case GL_NUM_COMPRESSED_TEXTURE_FORMATS: case GL_COMPRESSED_TEXTURE_FORMATS: {
         // Generic/RGTC formats are not listed (GL 3.3 excludes formats with restrictions); ETC2/EAC from GL 4.3.
         std::vector<int64_t> formats;
-        if (caps.bcTextures)
-            formats = {GL_COMPRESSED_RGB_S3TC_DXT1_EXT, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, GL_COMPRESSED_RGBA_S3TC_DXT3_EXT,
+        // S3TC: BC textures, or decoded on upload without them.
+        formats = {GL_COMPRESSED_RGB_S3TC_DXT1_EXT, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, GL_COMPRESSED_RGBA_S3TC_DXT3_EXT,
                        GL_COMPRESSED_RGBA_S3TC_DXT5_EXT};
         if (ctx.version() >= 43)
             for (int64_t f : {GL_COMPRESSED_RGB8_ETC2, GL_COMPRESSED_SRGB8_ETC2, GL_COMPRESSED_RGB8_PUNCHTHROUGH_ALPHA1_ETC2,

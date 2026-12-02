@@ -1,7 +1,10 @@
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+
+#include <unistd.h>
 
 #include "gpu.h"
 
@@ -19,6 +22,20 @@ int failures = 0;
 
 namespace gpu {
 namespace {
+
+// WMGL_GPU_QUIET_CRASH=1: a test that crashes prints "CRASH <index> <name>"
+// and the run exits, without a crash report (each of which macOS shows in a
+// dialog; the iOS Simulator's Metal aborts on what devices allow).
+// WMGL_GPU_FROM=<index> starts at that test, to go on after one.
+const char* g_currentTest = "";
+int g_currentIndex = 0;
+
+void quietCrash(int sig) {
+    char line[256];
+    const int n = std::snprintf(line, sizeof(line), "CRASH %d %s (signal %d)\n", g_currentIndex, g_currentTest, sig);
+    if (n > 0) (void)!write(STDOUT_FILENO, line, static_cast<size_t>(n) < sizeof(line) ? static_cast<size_t>(n) : sizeof(line) - 1);
+    _exit(70);
+}
 
 int pickFormat(int depthBits, bool srgb) {
     std::vector<wmgl_pixel_format> formats(256);
@@ -147,9 +164,17 @@ int main(int argc, char** argv) {
         const std::string list = std::string(",") + notRequired + ",";
         return list.find(std::string(",") + name + ",") == std::string::npos;
     };
-    int run = 0, ignored = 0;
+    if (const char* quiet = std::getenv("WMGL_GPU_QUIET_CRASH"); quiet && quiet[0] == '1')
+        for (int sig : {SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE}) std::signal(sig, gpu::quietCrash);
+    const char* fromEnv = std::getenv("WMGL_GPU_FROM");
+    const int from = fromEnv ? std::atoi(fromEnv) : 0;
+    int run = 0, ignored = 0, index = -1;
     for (const auto& test : wmgl_test::registry()) {
+        ++index;
+        if (index < from) continue;
         if (argc > 1 && !std::strstr(test.name, argv[1])) continue;
+        gpu::g_currentTest = test.name;
+        gpu::g_currentIndex = index;
         const int before = wmgl_test::failures;
         test.body();
         const bool passed = wmgl_test::failures == before;
