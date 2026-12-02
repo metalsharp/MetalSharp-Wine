@@ -4,7 +4,9 @@
   <a href="https://github.com/metalsharp/WineMetalGL/actions/workflows/metal.yml"><img alt="Metal" src="https://img.shields.io/github/actions/workflow/status/metalsharp/WineMetalGL/metal.yml?branch=main&label=Metal&color=purple"></a>
   <a href="https://github.com/metalsharp/WineMetalGL/actions/workflows/build.yml"><img alt="WineMetalGL build" src="https://img.shields.io/github/actions/workflow/status/metalsharp/WineMetalGL/build.yml?branch=main&label=WineMetalGL&color=lightblue"></a>
   <a href="https://github.com/metalsharp/WineMetalGL/actions/workflows/codeql.yml"><img alt="CodeQL" src="https://img.shields.io/github/actions/workflow/status/metalsharp/WineMetalGL/codeql.yml?branch=main&label=CodeQL&color=white"></a>
+<a href="https://discord.gg/H3YrTQ9ZJU"><img src="https://img.shields.io/badge/Discord-Join%20Chat-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord"></a>
 </p>
+
 
 ___
 
