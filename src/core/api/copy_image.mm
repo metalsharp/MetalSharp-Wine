@@ -9,6 +9,7 @@
 #include "core/context.h"
 #include "core/format/formats.h"
 #include "core/metal/device.h"
+#include "core/metal/pixel_format.h"
 #include "core/texture_storage.h"
 #include "core/util/log.h"
 #include "gl_api.gen.h"
@@ -129,6 +130,13 @@ void CopyImageSubData(Context& ctx, GLuint srcName, GLenum srcTarget, GLint srcL
     if (!aligned(src, srcX, srcY, srcWidth, srcHeight, sbw, sbh) || !aligned(dst, dstX, dstY, dstWidth, dstHeight, dbw, dbh))
         return ctx.setError(GL_INVALID_VALUE);
     if (!srcWidth || !srcHeight || !srcDepth) return;
+    // BC images kept decoded (no BC on the GPU) hold texels, not blocks: they
+    // copy texel for texel to images kept in the same format only.
+    if ((storedDecoded(src.format->storage) || storedDecoded(dst.format->storage)) && src.mtl.pixelFormat != dst.mtl.pixelFormat) {
+        logOnce(LogLevel::Warn, LogCategory::Api, "copy-image-decoded-bc",
+                "CopyImageSubData between a decoded BC image (no BC on this GPU) and another format is not supported");
+        return;
+    }
     id<MTLTexture> source = src.mtl;
     if (src.samples > 1 && src.mtl.pixelFormat != dst.mtl.pixelFormat) {
         // Multisample textures cannot go through a buffer: copy from a view

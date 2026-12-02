@@ -52,9 +52,9 @@ again by hand (from `main`) when a step failed.
 
 The notes come from `docs/release-notes/<version>.md` when that file exists,
 and are otherwise generated from the merged pull requests. Each release has
-two archives (for use with or without Wine), the install scripts, the disk
-image of WineMetalGL Settings, which carries both archives' contents, and
-`SHA256SUMS.txt`:
+archives for macOS (for use with or without Wine) and one for iOS, the install
+scripts, the disk image of WineMetalGL Settings, which carries the x86_64
+release and the arm64 core, and `SHA256SUMS.txt`:
 
 - `winemetalgl-<version>-x86_64.tar.gz`: the staged release above, with the
   evidence directory, for x86_64 Wine 11.x (under Rosetta). Its Wine evidence
@@ -88,6 +88,15 @@ image of WineMetalGL Settings, which carries both archives' contents, and
   the image (`scripts/build-settings-dmg.sh`), and signs, notarizes and
   staples that too. It adds the image to `SHA256SUMS.txt` before uploading it,
   since the app's updates look for both.
+- `winemetalgl-<version>-ios-core.tar.gz`: `scripts/stage-ios-core.sh
+  OUTPUT`, the core for iOS with the driver ABI header:
+  `lib/iphoneos/libwinemetalgl.dylib` for arm64 devices and
+  `lib/iphonesimulator/libwinemetalgl.dylib` for the simulator on Apple
+  silicon, for a Wine that runs inside an iOS app. There is no Wine module in
+  it. The workflow's `ios-core` job builds it on macOS 26 (the deployment
+  target is iOS 26) after the disk image is published, and adds it to
+  `SHA256SUMS.txt`. The script checks each library's platform, deployment
+  target, links and exports; neither library is run by the workflow.
 
 The two cores are not interchangeable: a library of the other architecture
 does not load.
@@ -109,7 +118,9 @@ packages are notarized together as a zip (`xcrun notarytool submit --wait`),
 and a release whose submission is not accepted is not published. Loose
 libraries cannot be stapled, so Gatekeeper checks the ticket online. The
 module's Windows DLLs are PE files and carry no Apple signature in the
-tarballs. In WineMetalGL Settings, every DLL (the module's and the game
+tarballs. The iOS libraries are signed ad hoc and not notarized: a Developer ID
+signature means nothing on iOS, and the app that embeds one signs it with its
+own identity. In WineMetalGL Settings, every DLL (the module's and the game
 fixes') is signed with the Developer ID: a generic signature, which codesign
 keeps in the file's extended attributes and the install scripts' copies keep. `install-wine-module.sh` keeps a valid signature on the
 copies it installs and signs ad hoc only those without one.

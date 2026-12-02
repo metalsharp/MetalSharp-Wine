@@ -13,6 +13,8 @@
 
 #include "core/context.h"
 #include "core/draw.h"
+#include "core/format/bc_transcode.h"
+#include "core/format/bptc_decode.h"
 #include "core/format/block_encode.h"
 #include "core/format/es_formats.h"
 #include "core/format/pixel_transfer.h"
@@ -438,7 +440,7 @@ bool compressedFormatSupported(Context& ctx, const FormatInfo* info) {
     if (storageIsAstc(info->storage)) return ctx.isEs() && Device::get().caps().astcTextures;
     if (info->storage >= Storage::ETC2_RGB8 && info->storage <= Storage::EAC_RG11Snorm)
         return ctx.version() >= 43 || ctx.hasExtension("GL_ARB_ES3_compatibility");  // native on Apple GPUs
-    if (!Device::get().caps().bcTextures) return false;
+    // Without BC on the GPU, BC formats are decoded on upload (storedDecoded).
     // LATC and 3Dc: luminance formats, compatibility profile only.
     if (info->baseFormat == GL_LUMINANCE || info->baseFormat == GL_LUMINANCE_ALPHA) return ctx.isCompat();
     switch (info->storage) {
@@ -454,11 +456,136 @@ bool compressedFormatSupported(Context& ctx, const FormatInfo* info) {
 
 namespace {
 
+// Texels read from an image kept decoded (RGBA8, R8 or RG8 for S3TC, RGTC
+// and BC7 without BC on the GPU, RGBA16F for BC6H) as RGBA floats in the
+// stored channels, as decodeS3tc and decodeRgtc give them.
+void unpackDecodedTexels(Storage decoded, const uint8_t* in, size_t texels, float* rgba) {
+    if (decoded == Storage::RGBA16Float) {
+        for (size_t i = 0; i < texels * 4; ++i) {
+            uint16_t half;
+            std::memcpy(&half, in + i * 2, 2);
+            rgba[i] = halfToFloat(half);
+        }
+        return;
+    }
+    const bool snorm = decoded == Storage::R8Snorm || decoded == Storage::RG8Snorm;
+    const int channels = static_cast<int>(storageBytes(decoded));
+    for (size_t i = 0; i < texels; ++i) {
+        float* t = rgba + i * 4;
+        t[0] = t[1] = t[2] = 0.0f;
+        t[3] = 1.0f;
+        for (int c = 0; c < channels; ++c) {
+            const uint8_t v = in[i * static_cast<size_t>(channels) + c];
+            t[c] = snorm ? std::max(-1.0f, static_cast<float>(static_cast<int8_t>(v)) / 127.0f) : static_cast<float>(v) / 255.0f;
+        }
+    }
+}
+
+// A format without alpha reads alpha 1. A DXT1 block's fourth entry is
+// transparent black as the GPU and decodeS3tcBytes give it; in the RGB
+// formats it is opaque black.
+void opaqueWithoutAlpha(const FormatInfo& info, float* rgba, size_t count) {
+    if (info.alphaBits) return;
+    for (size_t i = 0; i < count; ++i) rgba[i * 4 + 3] = 1.0f;
+}
+
+std::vector<float> decodedSlice(Context& ctx, Texture& tex, const FormatInfo& info, int level, uint32_t slice, int width,
+                                int height);
+
+// Makes a texture whose S3TC images are kept as ASTC keep them as RGBA8
+// (Texture::bcPlain): its storage is made again and the images it held,
+// decoded, are put back. For blocks ASTC cannot hold (uploadCompressed);
+// once per texture.
+void keepBcPlain(Context& ctx, Texture& tex) {
+    Texture& root = tex.root();
+    struct Saved {
+        int face, level, width, height, depth;
+        std::vector<uint8_t> texels;
+    };
+    std::vector<Saved> saved;
+    if (root.mtl && !root.storageDirty)
+        for (int face = 0; face < root.faceCount(); ++face)
+            for (int level = 0; level < root.mtlLevels && level < Texture::kMaxLevels; ++level) {
+                const TextureImage& image = root.image(face, level);
+                if (!image.defined() || !image.format || !storageIsAstc(keptStorage(root, image.format->storage)) ||
+                    !storedDecoded(image.format->storage) || !imageHasStorage(ctx, root, face, level))
+                    continue;
+                Saved one{face, level, image.width, image.height, std::max<int>(1, image.depth), {}};
+                one.texels.reserve(static_cast<size_t>(one.width) * one.height * one.depth * 4);
+                for (int layer = 0; layer < one.depth; ++layer) {
+                    const std::vector<float> rgba = decodedSlice(
+                        ctx, root, *image.format, level, static_cast<uint32_t>(root.faceCount() == 6 ? face : layer), one.width, one.height);
+                    for (float v : rgba) one.texels.push_back(static_cast<uint8_t>(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f)));
+                }
+                saved.push_back(std::move(one));
+            }
+    root.bcPlain = true;
+    root.storageDirty = true;
+    if (!ensureTextureStorage(ctx, root)) return;
+    for (const Saved& one : saved) {
+        const size_t rowBytes = static_cast<size_t>(one.width) * 4;
+        uploadTexels(ctx, root, one.face, one.level, 0, 0, 0, one.width, one.height, one.depth, one.texels.data(), rowBytes,
+                     rowBytes * static_cast<size_t>(one.height));
+    }
+    if (&tex != &root) ensureTextureStorage(ctx, tex);
+    imageChanged(ctx, root);
+}
+
 void uploadCompressed(Context& ctx, Texture& tex, int face, int level, int x, int y, int z, int w, int h, int d,
                       const uint8_t* src) {
     if (!src || w <= 0 || h <= 0 || d <= 0) return;
-    const TextureImage& image = tex.image(face, level);
     if (!imageHasStorage(ctx, tex, face, level)) return;
+    const size_t blockCount = ((static_cast<size_t>(w) + 3) / 4) * ((static_cast<size_t>(h) + 3) / 4) * static_cast<size_t>(d);
+    std::vector<uint8_t> astc;
+    if (const FormatInfo* format = tex.image(face, level).format;
+        storedDecoded(format->storage) && storageIsAstc(keptStorage(tex, format->storage))) {
+        // Kept as ASTC, unless ASTC cannot hold these blocks: RGB-format BC1
+        // with black texels, BC2 or BC3 too far off. The texture then keeps
+        // RGBA8.
+        bool held;
+        if (format->storage == Storage::BC1_RGBA || format->storage == Storage::BC1_RGBA_sRGB) {
+            held = format->alphaBits != 0 || !bc1HasBlackTexels(src, blockCount);
+        } else {
+            astc.resize(blockCount * 16);
+            held = transcodeBc23ToAstc(format->storage, src, blockCount, astc.data()) <= Device::get().caps().bcAstcDifference;
+        }
+        if (!held) {
+            astc.clear();
+            keepBcPlain(ctx, tex);
+            if (!imageHasStorage(ctx, tex, face, level)) return;
+        }
+    }
+    const TextureImage& image = tex.image(face, level);
+    if (storedDecoded(image.format->storage)) {
+        // No BC on the GPU: S3TC blocks become ASTC blocks, or as the others texels.
+        const Storage storage = image.format->storage;
+        const Storage decoded = keptStorage(tex, storage);
+        std::vector<uint8_t> data;
+        size_t rowBytes;
+        if (storageIsAstc(decoded)) {
+            const size_t bw = (static_cast<size_t>(w) + 3) / 4, bh = (static_cast<size_t>(h) + 3) / 4;
+            if (astc.empty()) {
+                data.resize(blockCount * 16);
+                transcodeBc1ToAstc(src, blockCount, data.data());
+            } else {
+                data = std::move(astc);
+            }
+            rowBytes = bw * 16;
+            uploadTexels(ctx, tex, face, level, x, y, z, w, h, d, data.data(), rowBytes, rowBytes * bh);
+        } else {
+            const size_t texelBytes = storageBytes(decoded);
+            data.resize(static_cast<size_t>(w) * h * d * texelBytes);
+            if (isRgtcStorage(storage)) decodeRgtcBytes(storage, src, w, h, d, data.data());
+            else if (storage == Storage::BC6H_RGBFloat || storage == Storage::BC6H_RGBUfloat)
+                decodeBc6hHalves(storage, src, w, h, d, reinterpret_cast<uint16_t*>(data.data()));
+            else if (storage == Storage::BC7_RGBAUnorm || storage == Storage::BC7_RGBAUnorm_sRGB) decodeBc7Bytes(src, w, h, d, data.data());
+            else decodeS3tcBytes(storage, src, w, h, d, data.data());
+            rowBytes = static_cast<size_t>(w) * texelBytes;
+            uploadTexels(ctx, tex, face, level, x, y, z, w, h, d, data.data(), rowBytes, rowBytes * static_cast<size_t>(h));
+        }
+        imageChanged(ctx, tex);
+        return;
+    }
     const size_t rowBytes = storageBlocksAcross(image.format->storage, static_cast<size_t>(w)) * storageBytes(image.format->storage);
     const size_t imageBytes = rowBytes * storageBlocksAcross(image.format->storage, static_cast<size_t>(h), true);
     uploadTexels(ctx, tex, face, level, x, y, z, w, h, d, src, rowBytes, imageBytes);
@@ -1909,12 +2036,22 @@ void clearMultisample(Context& ctx, Texture& tex, const FormatInfo& info, const 
     uint32_t stencil = 0;
     id<MTLTexture> view = mtl;
     if (color) {
-        const MTLPixelFormat uintFormat = bytes == 1 ? MTLPixelFormatR8Uint : bytes == 2 ? MTLPixelFormatR16Uint
-                                          : bytes == 4 ? MTLPixelFormatR32Uint : bytes == 8 ? MTLPixelFormatRG32Uint
-                                                                                            : MTLPixelFormatRGBA32Uint;
+        // The texel's bits through an unsigned integer view: of 32-bit
+        // words, or where the GPU multisamples none of those formats of 8-
+        // or 16-bit ones.
+        const bool wide = Device::get().caps().uint32Multisample || bytes > 8;
+        const MTLPixelFormat uintFormat = bytes == 1   ? MTLPixelFormatR8Uint
+                                          : bytes == 2 ? MTLPixelFormatR16Uint
+                                          : bytes == 4 ? (wide ? MTLPixelFormatR32Uint : MTLPixelFormatRGBA8Uint)
+                                          : bytes == 8 ? (wide ? MTLPixelFormatRG32Uint : MTLPixelFormatRGBA16Uint)
+                                                       : MTLPixelFormatRGBA32Uint;
         if (bytes == 1) words[0] = texel[0];
         else if (bytes == 2) words[0] = static_cast<uint32_t>(texel[0]) | static_cast<uint32_t>(texel[1]) << 8;
-        else std::memcpy(words, texel, std::min<size_t>(bytes, sizeof(words)));
+        else if (wide) std::memcpy(words, texel, std::min<size_t>(bytes, sizeof(words)));
+        else if (bytes == 4)
+            for (int k = 0; k < 4; ++k) words[k] = texel[k];
+        else
+            for (int k = 0; k < 4; ++k) words[k] = static_cast<uint32_t>(texel[2 * k]) | static_cast<uint32_t>(texel[2 * k + 1]) << 8;
         view = [mtl newTextureViewWithPixelFormat:uintFormat textureType:mtl.textureType levels:NSMakeRange(0, 1)
                                            slices:NSMakeRange(0, mtl.arrayLength)];
         if (!view) return;
@@ -2373,9 +2510,9 @@ namespace {
 // stored, encoded values).
 MTLPixelFormat linearCompressedFormat(Storage storage) {
     switch (storage) {
-    case Storage::BC1_RGBA_sRGB: return MTLPixelFormatBC1_RGBA;
-    case Storage::BC2_RGBA_sRGB: return MTLPixelFormatBC2_RGBA;
-    case Storage::BC3_RGBA_sRGB: return MTLPixelFormatBC3_RGBA;
+    case Storage::BC1_RGBA_sRGB: return mtlPixelFormat(Storage::BC1_RGBA);
+    case Storage::BC2_RGBA_sRGB: return mtlPixelFormat(Storage::BC2_RGBA);
+    case Storage::BC3_RGBA_sRGB: return mtlPixelFormat(Storage::BC3_RGBA);
     case Storage::BC7_RGBAUnorm_sRGB: return MTLPixelFormatBC7_RGBAUnorm;
     case Storage::ETC2_RGB8_sRGB: return MTLPixelFormatETC2_RGB8;
     case Storage::ETC2_RGB8A1_sRGB: return MTLPixelFormatETC2_RGB8A1;
@@ -2462,6 +2599,19 @@ void GetTexImage(Context& ctx, GLenum target, GLint level, GLenum format, GLenum
     int x = 0, y = 0, z = 0, w = image.width, h = image.height, d = image.depth;
     metalRegion(*t.tex, x, y, z, w, h, d);
     const uint32_t slice = static_cast<uint32_t>(t.tex->target == GL_TEXTURE_CUBE_MAP ? t.face : 0);
+    if (storedDecoded(info.storage)) {
+        // Kept decoded (no BC on the GPU): read slice by slice.
+        std::vector<float> rgba;
+        rgba.reserve(static_cast<size_t>(image.width) * image.height * image.depth * 4);
+        for (int layer = 0; layer < image.depth; ++layer) {
+            const std::vector<float> one =
+                decodedSlice(ctx, *t.tex, info, level, static_cast<uint32_t>(t.tex->target == GL_TEXTURE_CUBE_MAP ? t.face : layer),
+                             image.width, image.height);
+            rgba.insert(rgba.end(), one.begin(), one.end());
+        }
+        packPixels(rgba.data(), *formatInfo(GL_RGBA32F), image.width, image.height, image.depth, format, type, ps, false, dst);
+        return;
+    }
     if (isRgtcStorage(info.storage)) {
         // Read the blocks and decode them to float texels.
         const size_t rowBytes = ((static_cast<size_t>(image.width) + 3) / 4) * storageBytes(info.storage);
@@ -2491,6 +2641,7 @@ void GetTexImage(Context& ctx, GLenum target, GLint level, GLenum format, GLenum
             decodeCompressedSlice(ctx, *t.tex, info.storage, static_cast<NSUInteger>(level),
                                   static_cast<NSUInteger>(t.tex->target == GL_TEXTURE_CUBE_MAP ? t.face : layer), image.width,
                                   image.height, rgba.data() + static_cast<size_t>(layer) * image.width * image.height * 4);
+        opaqueWithoutAlpha(info, rgba.data(), rgba.size() / 4);
         packPixels(rgba.data(), *formatInfo(GL_RGBA32F), image.width, image.height, image.depth, format, type, ps, false, dst);
         return;
     }
@@ -2498,6 +2649,34 @@ void GetTexImage(Context& ctx, GLenum target, GLint level, GLenum format, GLenum
         readImageTexels(ctx, t.tex->mtl, info.storage, static_cast<uint32_t>(level), slice, x, y, z, w, h, d);
     packPixels(texels.data(), info, image.width, image.height, image.depth, format, type, ps, false, dst);
 }
+
+namespace {
+
+// The blocks of a decoded BC image's region (storedDecoded), encoded again
+// from its texels: what glGetCompressedTexImage returns without BC on the
+// GPU. Close to, not always the same as, the blocks uploaded. `slice` is the
+// Metal slice of the region's first image, or its depth in a 3D texture.
+std::vector<uint8_t> reencodedBlocks(Context& ctx, Texture& tex, const TextureImage& image, int level, int x, int y,
+                                     uint32_t slice, int width, int height, int depth) {
+    std::vector<float> rgba(static_cast<size_t>(width) * height * depth * 4);
+    for (int k = 0; k < depth; ++k) {
+        const std::vector<float> one =
+            decodedSlice(ctx, tex, *image.format, level, slice + static_cast<uint32_t>(k), image.width, image.height);
+        for (int row = 0; row < height; ++row)
+            std::memcpy(&rgba[((static_cast<size_t>(k) * height + row) * width) * 4],
+                        &one[((static_cast<size_t>(y) + row) * image.width + x) * 4], static_cast<size_t>(width) * 16);
+    }
+    return encodeTexels(*image.format, rgba, width, height, depth);
+}
+
+// `blocks` (tightly packed) written as PACK_COMPRESSED_BLOCK_* lays them out.
+void scatterBlocks(const CompressedLayout& layout, const uint8_t* from, uint8_t* dst) {
+    for (size_t z = 0; z < layout.depth; ++z)
+        for (size_t y = 0; y < layout.blocksY; ++y, from += layout.blocksX * layout.blockBytes)
+            std::memcpy(dst + layout.start + z * layout.imageStride + y * layout.rowStride, from, layout.blocksX * layout.blockBytes);
+}
+
+}  // namespace
 
 void GetCompressedTexImage(Context& ctx, GLenum target, GLint level, void* img) {
     ImageTarget t;
@@ -2513,6 +2692,14 @@ void GetCompressedTexImage(Context& ctx, GLenum target, GLint level, void* img) 
     uint8_t* dst = nullptr;
     if (!packDestination(ctx, img, layout.active ? layout.bytesNeeded() : size, 1, dst)) return;
     if (!dst || !imageHasStorage(ctx, *t.tex, t.face, level)) return;
+    if (storedDecoded(image.format->storage)) {
+        const std::vector<uint8_t> blocks =
+            reencodedBlocks(ctx, *t.tex, image, level, 0, 0, static_cast<uint32_t>(t.tex->target == GL_TEXTURE_CUBE_MAP ? t.face : 0),
+                            image.width, image.height, image.depth);
+        if (layout.active) scatterBlocks(layout, blocks.data(), dst);
+        else std::memcpy(dst, blocks.data(), std::min(size, blocks.size()));
+        return;
+    }
     const size_t blockBytes = storageBytes(image.format->storage);
     const size_t rowBytes = storageBlocksAcross(image.format->storage, static_cast<size_t>(image.width)) * blockBytes;
     const size_t imageBytes = rowBytes * storageBlocksAcross(image.format->storage, static_cast<size_t>(image.height), true);
@@ -2596,8 +2783,22 @@ uint32_t subImageSlice(const Texture& tex, int z) {
 std::vector<float> decodedSlice(Context& ctx, Texture& tex, const FormatInfo& info, int level, uint32_t slice, int width,
                                 int height) {
     std::vector<float> rgba(static_cast<size_t>(width) * height * 4);
+    if (storedDecoded(info.storage) && !storageIsAstc(keptStorage(tex, info.storage))) {
+        // Kept decoded (no BC on the GPU): the texels are read as they are.
+        // (BC1 kept as ASTC is decoded by the GPU, below.)
+        const Storage decoded = keptStorage(tex, info.storage);
+        // A 3D texture's (BPTC) `slice` is a depth.
+        const bool volume = tex.target == GL_TEXTURE_3D;
+        const std::vector<uint8_t> texels = readImageTexels(ctx, tex.mtl, decoded, static_cast<uint32_t>(level), volume ? 0 : slice, 0, 0,
+                                                            volume ? static_cast<int>(slice) : 0, width, height, 1);
+        unpackDecodedTexels(decoded, texels.data(), static_cast<size_t>(width) * height, rgba.data());
+        if (isRgtcStorage(info.storage)) mapStoredToRgba(info, rgba.data(), rgba.size() / 4);
+        else opaqueWithoutAlpha(info, rgba.data(), rgba.size() / 4);
+        return rgba;
+    }
     if (!isRgtcStorage(info.storage)) {
         decodeCompressedSlice(ctx, tex, info.storage, static_cast<NSUInteger>(level), slice, width, height, rgba.data());
+        opaqueWithoutAlpha(info, rgba.data(), rgba.size() / 4);
         return rgba;
     }
     const size_t rowBytes = ((static_cast<size_t>(width) + 3) / 4) * storageBytes(info.storage);
@@ -2699,6 +2900,13 @@ void GetCompressedTextureSubImage(Context& ctx, GLuint texture, GLint level, GLi
     for (int f = 0; f < (tex.target == GL_TEXTURE_CUBE_MAP ? 6 : 1); ++f)
         if (!imageHasStorage(ctx, tex, f, level)) return;
     if (!dst) return;
+    if (storedDecoded(image.format->storage)) {
+        const std::vector<uint8_t> blocks =
+            reencodedBlocks(ctx, tex, image, level, xoffset, yoffset, static_cast<uint32_t>(zoffset), width, height, depth);
+        if (layout.active) scatterBlocks(layout, blocks.data(), dst);
+        else std::memcpy(dst, blocks.data(), std::min(size, blocks.size()));
+        return;
+    }
     const size_t rowBytes = storageBlocksAcross(image.format->storage, static_cast<size_t>(width)) * storageBytes(image.format->storage);
     const size_t imageBytes = rowBytes * storageBlocksAcross(image.format->storage, static_cast<size_t>(height), true);
     id<MTLBuffer> staging = [Device::get().mtl() newBufferWithLength:std::max<size_t>(1, size)

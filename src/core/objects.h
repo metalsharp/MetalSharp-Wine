@@ -306,6 +306,11 @@ public:
     GLsizei mtlLevels = 0;          // levels allocated (from level 0)
     GLsizei mtlWidth = 0, mtlHeight = 0, mtlDepth = 0, mtlSamples = 0;
     bool storageDirty = true;       // images changed shape; storage must be rebuilt
+    // Without BC on the GPU, S3TC is kept as ASTC (pixel_format.h). A texture
+    // given blocks ASTC cannot hold (RGB-format BC1 of three colours with
+    // black texels; BC2 or BC3 further off than DeviceCaps::bcAstcDifference)
+    // keeps its S3TC images as RGBA8 from then on (a view: its root's).
+    bool bcPlain = false;
     // An image was defined without data (glTexStorage*, glTexImage* with a
     // null pointer, multisample images): the next new storage starts zeroed.
     bool zeroStorage = false;
@@ -321,6 +326,7 @@ public:
     // may run ahead of that command buffer (texture_storage.mm uploadStaged).
     uint64_t touchSerial = 0;
     Texture& root() { return viewOf ? *viewOf : *this; }
+    const Texture& root() const { return viewOf ? *viewOf : *this; }
     // textureComplete's last answer about the images (storage is checked
     // every time), for the version and the parameters it depends on.
     struct CompletenessMemo {
