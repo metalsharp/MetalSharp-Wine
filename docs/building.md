@@ -31,6 +31,13 @@ header and, with Homebrew's SDL2, SDL3 and GLFW (`brew install sdl2 sdl3
 glfw`), the native games' glue (`glue/`, `scripts/build-arm64-glue.sh`); the Wine module is built for x86_64 Wine only, so the arm64 core has
 not yet run inside an arm64 Wine.
 
+For iOS, `scripts/stage-ios-core.sh /path/to/output` builds the core for
+arm64 devices and for the simulator (`-DCMAKE_SYSTEM_NAME=iOS` with
+`-DCMAKE_OSX_SYSROOT=iphoneos` or `iphonesimulator`; iOS 26 or later, so
+Xcode 26 or later) and stages both with the driver ABI header. Only the core
+is built: an iOS app that carries a Wine loads it itself. `-DWMGL_IOS_TESTS=ON`
+also builds the tests, as app bundles for the simulator.
+
 For development, the core and its tests also build for the machine itself,
 without Rosetta:
 

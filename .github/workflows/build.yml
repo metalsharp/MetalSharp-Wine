@@ -83,6 +83,28 @@ jobs:
       - name: Check the architecture
         run: test "$(/usr/bin/lipo -archs build/host/libwinemetalgl.dylib)" = arm64
 
+  ios-core:
+    name: iOS core (device and simulator, build only)
+    # The iOS deployment target needs Xcode 26's SDK, as in the release.
+    runs-on: macos-26
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: 4
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      # What the release stages: both libraries, checked for their platform,
+      # deployment target, links and exports.
+      - name: Stage the iOS core
+        run: scripts/stage-ios-core.sh "$RUNNER_TEMP/winemetalgl-ios-core"
+
+      - name: Upload the iOS core
+        uses: actions/upload-artifact@v7
+        with:
+          name: winemetalgl-ios-core
+          path: ${{ runner.temp }}/winemetalgl-ios-core
+          if-no-files-found: error
+
   wine-module:
     name: Wine module (x86_64 + i386 PE, x86_64 unix)
     runs-on: macos-15

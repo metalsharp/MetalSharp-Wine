@@ -345,3 +345,42 @@ jobs:
       - name: Remove the signing keychain
         if: always()
         run: security delete-keychain "$RUNNER_TEMP/winemetalgl-signing.keychain-db" || true
+
+  # After the disk image, so that this job is the only one rewriting
+  # SHA256SUMS.txt while it runs and a failure here holds back nothing for
+  # macOS. No signing secrets: the libraries are signed ad hoc, and the app
+  # that embeds one signs it (scripts/stage-ios-core.sh).
+  ios-core:
+    name: iOS core ${{ needs.version.outputs.version }}
+    needs: [version, release, settings-app]
+    if: needs.version.outputs.release == 'true'
+    # The iOS deployment target needs Xcode 26's SDK.
+    runs-on: macos-26
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      CMAKE_BUILD_PARALLEL_LEVEL: 4
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Stage the iOS core (device and simulator)
+        run: scripts/stage-ios-core.sh "$RUNNER_TEMP/out/winemetalgl-$VERSION-ios-core"
+
+      - name: Publish the iOS core
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="winemetalgl-$VERSION"
+          name="winemetalgl-$VERSION-ios-core.tar.gz"
+          tar -czf "$RUNNER_TEMP/$name" -C "$RUNNER_TEMP/out" "winemetalgl-$VERSION-ios-core"
+          gh release download "$tag" --pattern SHA256SUMS.txt --dir "$RUNNER_TEMP/sums" --clobber
+          sums="$RUNNER_TEMP/sums/SHA256SUMS.txt"
+          grep -v "  $name\$" "$sums" > "$sums.new" || true
+          (cd "$RUNNER_TEMP" && shasum -a 256 "$name") >> "$sums.new"
+          mv "$sums.new" "$sums"
+          cat "$sums"
+          gh release upload "$tag" "$RUNNER_TEMP/$name" --clobber
+          gh release upload "$tag" "$sums" --clobber
