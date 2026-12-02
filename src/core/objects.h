@@ -54,15 +54,6 @@ public:
     // writes here instead; glUnmapBuffer copies it into place, ordered on the
     // GPU (api/buffer.mm).
     id<MTLBuffer> mapStaging = nil;
-    // Storage replaced while the GPU still used it (copy-on-write), and map
-    // staging the GPU has copied from, with the serial of their last use:
-    // reused once that completes instead of allocating (api/buffer.mm).
-    struct Retired {
-        id<MTLBuffer> mtl;
-        uint64_t serial;
-    };
-    static constexpr size_t kMaxRetired = 4;
-    std::vector<Retired> retired, retiredStaging;
     // DrawState::uniformBlockBuffer's copies of small uniform block ranges
     // into transient memory, so the GPU never reads the buffer and updates
     // between draws need no copy-on-write: valid for `serial` (one command
