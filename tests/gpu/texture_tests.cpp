@@ -287,13 +287,13 @@ GPU_TEST(gpu_texture_bc_blocks_match_reference) {
         int tolerance;
         Shape shape = Random;
     };
-    // BPTC is offered only with BC on the GPU.
+    // Every Mac's GPU has BC; an iPhone's is taken not to (the looser bound
+    // holds with BC too).
     bool bc = false;
-    GLint extensionCount = 0;
-    glGetIntegerv(GL_NUM_EXTENSIONS, &extensionCount);
-    for (GLint i = 0; i < extensionCount; ++i)
-        bc |= !std::strcmp(reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i))),
-                           "GL_ARB_texture_compression_bptc");
+#if defined(__APPLE__) && TARGET_OS_OSX
+    const char* forced = std::getenv("WINEMETALGL_BC_TEXTURES");
+    bc = !(forced && (forced[0] == '0' || !std::strcmp(forced, "rgba")));
+#endif
     // DXT3 and DXT5 as ASTC: a block of one alpha is held as DXT1 is, one of
     // one colour nearly; any other has 4 alpha levels for its 16 or 8, close
     // only where its alpha varies little.

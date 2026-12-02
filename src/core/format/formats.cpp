@@ -392,6 +392,9 @@ Storage bcDecodedStorage(Storage storage, bool astc) {
     case S::BC4_RSnorm: return S::R8Snorm;
     case S::BC5_RGUnorm: return S::RG8Unorm;
     case S::BC5_RGSnorm: return S::RG8Snorm;
+    case S::BC6H_RGBFloat: case S::BC6H_RGBUfloat: return S::RGBA16Float;
+    case S::BC7_RGBAUnorm: return S::RGBA8Unorm;
+    case S::BC7_RGBAUnorm_sRGB: return S::RGBA8Unorm_sRGB;
     default: return S::Invalid;
     }
 }

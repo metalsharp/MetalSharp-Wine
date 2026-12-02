@@ -221,8 +221,7 @@ void Context::initStrings() {
               "GL_ARB_shading_language_420pack", "GL_ARB_shading_language_packing",
               "GL_ARB_transform_feedback_instanced"})
             extensions_.push_back(name);
-    // BPTC needs BC on the GPU (S3TC and RGTC are decoded without it).
-    if (version >= 42 && Device::get().caps().bcTextures) extensions_.push_back("GL_ARB_texture_compression_bptc");
+    if (version >= 42) extensions_.push_back("GL_ARB_texture_compression_bptc");
     if (version >= 43)
         for (const char* name :
              {"GL_ARB_compute_shader", "GL_ARB_explicit_uniform_location", "GL_ARB_program_interface_query",

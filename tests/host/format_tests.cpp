@@ -8,6 +8,7 @@
 #include <cmath>
 
 #include "core/format/bc_transcode.h"
+#include "core/format/bptc_decode.h"
 #include "core/format/es_formats.h"
 #include "core/format/formats.h"
 #include "core/format/pixel_transfer.h"
@@ -482,6 +483,62 @@ TEST(format_bc_bytes_match_float_decoders) {
 // reports (which the GPU tests check against Metal's decoding): a block of
 // one alpha as BC1, one of one colour nearly, any other within what 4 alpha
 // levels allow.
+// BC7 and BC6H blocks of every mode decode to the values a GPU with BC gives
+// (checked texel for texel against an Apple GPU's decode of these same
+// random blocks, whose hashes these are), and a block of no mode to
+// transparent black or black.
+TEST(format_bptc_decoders_match_gpu) {
+    uint32_t seed = 4242;
+    auto next = [&] { return seed = seed * 1664525u + 1013904223u; };
+    auto hash = [](const void* data, size_t bytes) {
+        uint64_t h = 1469598103934665603ull;
+        for (size_t i = 0; i < bytes; ++i) h = (h ^ static_cast<const uint8_t*>(data)[i]) * 1099511628211ull;
+        return h;
+    };
+    const int kBlocks = 256, w = 4 * kBlocks - 1, h = 3;  // the last column and row are not in the image
+    std::vector<uint8_t> blocks(static_cast<size_t>(kBlocks) * 16);
+    auto fill = [&](int modeBits, int mode) {
+        for (uint8_t& b : blocks) b = static_cast<uint8_t>(next() >> 24);
+        for (int n = 0; n < kBlocks; ++n)
+            blocks[static_cast<size_t>(n) * 16] =
+                static_cast<uint8_t>((blocks[static_cast<size_t>(n) * 16] & ~((1 << modeBits) - 1)) | mode);
+    };
+    static const uint64_t kBc7[8] = {0xa2044a49ed8b54fdull, 0x55499ee08f3d9fbfull, 0xc943b33e5e68949full, 0x78a6f774a68a5be4ull,
+                                   0x2d635bf39cfcd13full, 0x38ed530ea2658494ull, 0x7a8d91518cd99d22ull, 0x7ae3826abf2f22b2ull};
+    for (int mode = 0; mode < 8; ++mode) {
+        fill(mode + 1, 1 << mode);
+        std::vector<uint8_t> texels(static_cast<size_t>(w) * h * 4);
+        decodeBc7Bytes(blocks.data(), w, h, 1, texels.data());
+        CHECK_EQ(hash(texels.data(), texels.size()), kBc7[mode]);
+    }
+    static const int kModes[14] = {0x00, 0x01, 0x02, 0x06, 0x0A, 0x0E, 0x12, 0x16, 0x1A, 0x1E, 0x03, 0x07, 0x0B, 0x0F};
+    static const uint64_t kBc6h[2][14] = {{0xa3146e87ea57b064ull, 0xe92e47fd1cf4d04full, 0x1c57c81c6d78282eull, 0x615340fd2edd6bd2ull,
+                                          0x66b17c63194c6d49ull, 0xb4d332df6925eb6eull, 0x478ad847a578c3aaull, 0x76dea12e1714deafull,
+                                          0x91b46bef32ea602cull, 0x9b41a8ec37af4a07ull, 0xea0c427bddaffa5full, 0x2e7c38810bc52231ull,
+                                          0xe02754a120de7d2aull, 0x328e2649c33691c6ull},
+                                         {0xe8ed9a0da25e8694ull, 0x2f75307c60302a88ull, 0x4d6ce70380c89897ull, 0x7764831808e5a070ull,
+                                          0xb75582536f589dccull, 0xd0bae4649ecfdc8aull, 0x1369ea20cbcab069ull, 0xace81fa372cf4edbull,
+                                          0xf3e51948499f3d12ull, 0x8d98f0a5a0fe1daaull, 0xa9c0a723f78ada93ull, 0xc08b4ab92c83b93cull,
+                                          0xd0dde8aa8995bb54ull, 0x6617aac05496ddfeull}};
+    for (int isSigned = 0; isSigned < 2; ++isSigned)
+        for (int k = 0; k < 14; ++k) {
+            fill(k < 2 ? 2 : 5, kModes[k]);
+            std::vector<uint16_t> texels(static_cast<size_t>(w) * h * 4);
+            decodeBc6hHalves(isSigned ? Storage::BC6H_RGBFloat : Storage::BC6H_RGBUfloat, blocks.data(), w, h, 1, texels.data());
+            CHECK_EQ(hash(texels.data(), texels.size() * 2), kBc6h[isSigned][k]);
+        }
+    const uint8_t noMode[16] = {0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255};
+    uint8_t rgba[16][4];
+    std::memset(rgba, 9, sizeof(rgba));
+    decodeBc7Bytes(noMode, 4, 4, 1, &rgba[0][0]);
+    for (const auto& texel : rgba) CHECK(!texel[0] && !texel[1] && !texel[2] && !texel[3]);
+    uint8_t reserved[16];
+    std::memset(reserved, 255, sizeof(reserved));  // mode bits 11111
+    uint16_t halves[16][4];
+    decodeBc6hHalves(Storage::BC6H_RGBUfloat, reserved, 4, 4, 1, &halves[0][0]);
+    for (const auto& texel : halves) CHECK(!texel[0] && !texel[1] && !texel[2] && texel[3] == 0x3C00);
+}
+
 TEST(format_bc23_astc_difference) {
     uint32_t seed = 99;
     auto next = [&] { return static_cast<uint8_t>((seed = seed * 1664525u + 1013904223u) >> 24); };

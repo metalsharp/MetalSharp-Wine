@@ -100,6 +100,7 @@ add_custom_target(wmgl_generated DEPENDS ${WMGL_GEN_OUTPUTS})
 add_library(wmgl_portable STATIC
     src/core/format/bc_transcode.cpp
     src/core/format/block_encode.cpp
+    src/core/format/bptc_decode.cpp
     src/core/format/formats.cpp
     src/core/format/es_formats.cpp
     src/core/format/pixel_transfer.cpp

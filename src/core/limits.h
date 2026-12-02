@@ -5,9 +5,20 @@
 
 #include "core/gl/types.h"
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
 namespace wmgl::limits {
 
-constexpr GLint kMaxTextureSize = 16384, kMax3DTextureSize = 2048, kMaxArrayLayers = 2048;
+// The iOS simulator's Metal refuses a texture wider than 8192 (it aborts in
+// descriptor validation); every Apple GPU WineMetalGL runs on takes 16384.
+#if defined(__APPLE__) && TARGET_OS_SIMULATOR
+constexpr GLint kMaxTextureSize = 8192;
+#else
+constexpr GLint kMaxTextureSize = 16384;
+#endif
+constexpr GLint kMax3DTextureSize = 2048, kMaxArrayLayers = 2048;
 // Combined limits cover the five graphics stages of GL 4.0 (5 x per stage).
 constexpr GLint kMaxDrawBuffers = 8, kMaxVertexAttribs = 16, kMaxTextureUnitsPerStage = 16, kMaxCombinedTextureUnits = 96;
 // Fragment and compute stages: 16 more in an argument buffer (shader/compiler.h),

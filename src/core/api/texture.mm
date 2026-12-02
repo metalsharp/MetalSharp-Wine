@@ -14,6 +14,7 @@
 #include "core/context.h"
 #include "core/draw.h"
 #include "core/format/bc_transcode.h"
+#include "core/format/bptc_decode.h"
 #include "core/format/block_encode.h"
 #include "core/format/es_formats.h"
 #include "core/format/pixel_transfer.h"
@@ -439,9 +440,7 @@ bool compressedFormatSupported(Context& ctx, const FormatInfo* info) {
     if (storageIsAstc(info->storage)) return ctx.isEs() && Device::get().caps().astcTextures;
     if (info->storage >= Storage::ETC2_RGB8 && info->storage <= Storage::EAC_RG11Snorm)
         return ctx.version() >= 43 || ctx.hasExtension("GL_ARB_ES3_compatibility");  // native on Apple GPUs
-    // Without BC on the GPU, S3TC and RGTC (and LATC, 3Dc) are decoded on
-    // upload (storedDecoded); BPTC is not offered.
-    if (!Device::get().caps().bcTextures && !storedDecoded(info->storage)) return false;
+    // Without BC on the GPU, BC formats are decoded on upload (storedDecoded).
     // LATC and 3Dc: luminance formats, compatibility profile only.
     if (info->baseFormat == GL_LUMINANCE || info->baseFormat == GL_LUMINANCE_ALPHA) return ctx.isCompat();
     switch (info->storage) {
@@ -457,10 +456,18 @@ bool compressedFormatSupported(Context& ctx, const FormatInfo* info) {
 
 namespace {
 
-// Texels read from an image kept decoded (RGBA8, R8 or RG8 for S3TC and
-// RGTC without BC on the GPU) as RGBA floats in the stored channels, as
-// decodeS3tc and decodeRgtc give them.
+// Texels read from an image kept decoded (RGBA8, R8 or RG8 for S3TC, RGTC
+// and BC7 without BC on the GPU, RGBA16F for BC6H) as RGBA floats in the
+// stored channels, as decodeS3tc and decodeRgtc give them.
 void unpackDecodedTexels(Storage decoded, const uint8_t* in, size_t texels, float* rgba) {
+    if (decoded == Storage::RGBA16Float) {
+        for (size_t i = 0; i < texels * 4; ++i) {
+            uint16_t half;
+            std::memcpy(&half, in + i * 2, 2);
+            rgba[i] = halfToFloat(half);
+        }
+        return;
+    }
     const bool snorm = decoded == Storage::R8Snorm || decoded == Storage::RG8Snorm;
     const int channels = static_cast<int>(storageBytes(decoded));
     for (size_t i = 0; i < texels; ++i) {
@@ -569,6 +576,9 @@ void uploadCompressed(Context& ctx, Texture& tex, int face, int level, int x, in
             const size_t texelBytes = storageBytes(decoded);
             data.resize(static_cast<size_t>(w) * h * d * texelBytes);
             if (isRgtcStorage(storage)) decodeRgtcBytes(storage, src, w, h, d, data.data());
+            else if (storage == Storage::BC6H_RGBFloat || storage == Storage::BC6H_RGBUfloat)
+                decodeBc6hHalves(storage, src, w, h, d, reinterpret_cast<uint16_t*>(data.data()));
+            else if (storage == Storage::BC7_RGBAUnorm || storage == Storage::BC7_RGBAUnorm_sRGB) decodeBc7Bytes(src, w, h, d, data.data());
             else decodeS3tcBytes(storage, src, w, h, d, data.data());
             rowBytes = static_cast<size_t>(w) * texelBytes;
             uploadTexels(ctx, tex, face, level, x, y, z, w, h, d, data.data(), rowBytes, rowBytes * static_cast<size_t>(h));
@@ -2645,7 +2655,7 @@ namespace {
 // The blocks of a decoded BC image's region (storedDecoded), encoded again
 // from its texels: what glGetCompressedTexImage returns without BC on the
 // GPU. Close to, not always the same as, the blocks uploaded. `slice` is the
-// Metal slice of the region's first image (S3TC and RGTC are never 3D).
+// Metal slice of the region's first image, or its depth in a 3D texture.
 std::vector<uint8_t> reencodedBlocks(Context& ctx, Texture& tex, const TextureImage& image, int level, int x, int y,
                                      uint32_t slice, int width, int height, int depth) {
     std::vector<float> rgba(static_cast<size_t>(width) * height * depth * 4);
@@ -2777,8 +2787,10 @@ std::vector<float> decodedSlice(Context& ctx, Texture& tex, const FormatInfo& in
         // Kept decoded (no BC on the GPU): the texels are read as they are.
         // (BC1 kept as ASTC is decoded by the GPU, below.)
         const Storage decoded = keptStorage(tex, info.storage);
-        const std::vector<uint8_t> texels =
-            readImageTexels(ctx, tex.mtl, decoded, static_cast<uint32_t>(level), slice, 0, 0, 0, width, height, 1);
+        // A 3D texture's (BPTC) `slice` is a depth.
+        const bool volume = tex.target == GL_TEXTURE_3D;
+        const std::vector<uint8_t> texels = readImageTexels(ctx, tex.mtl, decoded, static_cast<uint32_t>(level), volume ? 0 : slice, 0, 0,
+                                                            volume ? static_cast<int>(slice) : 0, width, height, 1);
         unpackDecodedTexels(decoded, texels.data(), static_cast<size_t>(width) * height, rgba.data());
         if (isRgtcStorage(info.storage)) mapStoredToRgba(info, rgba.data(), rgba.size() / 4);
         else opaqueWithoutAlpha(info, rgba.data(), rgba.size() / 4);
@@ -2890,7 +2902,7 @@ void GetCompressedTextureSubImage(Context& ctx, GLuint texture, GLint level, GLi
     if (!dst) return;
     if (storedDecoded(image.format->storage)) {
         const std::vector<uint8_t> blocks =
-            reencodedBlocks(ctx, tex, image, level, xoffset, yoffset, subImageSlice(tex, zoffset), width, height, depth);
+            reencodedBlocks(ctx, tex, image, level, xoffset, yoffset, static_cast<uint32_t>(zoffset), width, height, depth);
         if (layout.active) scatterBlocks(layout, blocks.data(), dst);
         else std::memcpy(dst, blocks.data(), std::min(size, blocks.size()));
         return;

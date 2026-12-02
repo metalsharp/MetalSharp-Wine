@@ -9,7 +9,7 @@
 namespace wmgl {
 
 struct DeviceCaps {
-    bool bcTextures = false;            // BC1-7 (S3TC, RGTC, BPTC)
+    bool bcTextures = false;            // BC1-7 (S3TC, RGTC, BPTC); without it they are decoded on upload
     bool astcTextures = false;          // ASTC LDR (Apple GPUs)
     bool bcAsAstc = true;               // without bcTextures: S3TC kept as ASTC (WINEMETALGL_BC_TEXTURES=rgba: as RGBA8)
     int bcAstcDifference = 3;            // how far (of 255) BC2 and BC3 kept as ASTC may be off (WINEMETALGL_BC_ASTC_DIFFERENCE)
