@@ -102,3 +102,87 @@ GPU_TEST(gpu_buffer_copy_from_staging_then_draw) {
     glDeleteProgram(p);
     CHECK_GL();
 }
+
+// Many glBufferSubData copy-on-write renames and glBufferData resizes on a
+// streaming vertex buffer within one frame (past the old 4-entry pool): every
+// draw must see its own uploaded data and partial updates must preserve the
+// untouched bytes.
+GPU_TEST(gpu_buffer_subdata_streaming_pool) {
+    GLuint p = gpu::program(
+        "#version 330 core\nlayout(location = 0) in vec2 pos; layout(location = 1) in vec4 color;\n"
+        "out vec4 vColor; void main() { vColor = color; gl_Position = vec4(pos, 0.0, 1.0); }\n",
+        "#version 330 core\nin vec4 vColor; out vec4 o; void main() { o = vColor; }\n");
+    glUseProgram(p);
+
+    GLuint vao = 0, vbo = 0;
+    glGenVertexArrays(1, &vao);
+    glGenBuffers(1, &vbo);
+    glBindVertexArray(vao);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    // 4 vertices x (vec2 pos + vec4 color) = 96 bytes, padded inside a 16 KiB buffer.
+    constexpr size_t kVertBytes = 6 * sizeof(float);
+    constexpr size_t kBufBytes = 16 * 1024;
+    std::vector<uint8_t> init(kBufBytes, 0);
+    const float quad[4][6] = {
+        {-1.0f, -1.0f, 1.0f, 0.0f, 0.0f, 1.0f},
+        { 1.0f, -1.0f, 1.0f, 0.0f, 0.0f, 1.0f},
+        {-1.0f,  1.0f, 1.0f, 0.0f, 0.0f, 1.0f},
+        { 1.0f,  1.0f, 1.0f, 0.0f, 0.0f, 1.0f},
+    };
+    std::memcpy(init.data(), quad, sizeof(quad));
+    glBufferData(GL_ARRAY_BUFFER, kBufBytes, init.data(), GL_STREAM_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, static_cast<GLsizei>(kVertBytes), reinterpret_cast<void*>(0));
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, static_cast<GLsizei>(kVertBytes),
+                          reinterpret_cast<void*>(2 * sizeof(float)));
+    glEnableVertexAttribArray(1);
+
+    // 32 busy renames per frame across 3 frames: partial updates rewrite only
+    // vertex colors while positions stay preserved from the previous storage.
+    float verts[4][6];
+    std::memcpy(verts, quad, sizeof(quad));
+    for (int frame = 0; frame < 3; ++frame) {
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        for (int i = 0; i < 32; ++i) {
+            const float r = (i == 31 && frame == 0) ? 1.0f : 0.0f;
+            const float g = (i == 31 && frame == 1) ? 1.0f : 0.0f;
+            const float b = (i == 31 && frame == 2) ? 1.0f : 0.0f;
+            for (int v = 0; v < 4; ++v) {
+                verts[v][2] = r;
+                verts[v][3] = g;
+                verts[v][4] = b;
+                verts[v][5] = 1.0f;
+            }
+            // Alternate whole-buffer and partial updates (preserving positions via offset).
+            if (i % 2 == 0) {
+                glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(verts), verts);
+            } else {
+                for (int v = 0; v < 4; ++v)
+                    glBufferSubData(GL_ARRAY_BUFFER, static_cast<GLintptr>(v * kVertBytes + 2 * sizeof(float)),
+                                    4 * sizeof(float), &verts[v][2]);
+            }
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        }
+        const uint8_t want[4] = {
+            static_cast<uint8_t>(frame == 0 ? 255 : 0),
+            static_cast<uint8_t>(frame == 1 ? 255 : 0),
+            static_cast<uint8_t>(frame == 2 ? 255 : 0),
+            255,
+        };
+        CHECK(gpu::near(gpu::readRGBA8(32, 32, 1, 1).data(), want));
+    }
+
+    // Resize via glBufferData (16 KiB -> 32 KiB -> 16 KiB) exercising pool reuse.
+    glBufferData(GL_ARRAY_BUFFER, 32 * 1024, nullptr, GL_STREAM_DRAW);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(verts), verts);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    const uint8_t blue[4] = {0, 0, 255, 255};
+    CHECK(gpu::near(gpu::readRGBA8(32, 32, 1, 1).data(), blue));
+
+    glDeleteBuffers(1, &vbo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(p);
+    CHECK_GL();
+}

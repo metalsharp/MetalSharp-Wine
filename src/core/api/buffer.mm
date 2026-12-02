@@ -1,6 +1,7 @@
 // Buffer objects (GL 3.3 section 2.9).
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <mutex>
 #include <unistd.h>
@@ -81,11 +82,46 @@ id<MTLBuffer> allocateStorage(GLsizeiptr size) {
                                              }];
 }
 
-id<MTLBuffer> newStorage(GLsizeiptr size) {
+bool usesHostBufferMemory() { return g_bufferAllocate && Device::get().caps().hostMemoryBuffers; }
+
+NSUInteger alignedStorageLength(GLsizeiptr size) {
+    if (size <= 0) return 0;
+    const NSUInteger length = (static_cast<NSUInteger>(size) + 255) & ~NSUInteger(255);
+    return usesHostBufferMemory() ? (length + 0x3fff) & ~NSUInteger(0x3fff) : length;
+}
+
+size_t retiredBucket(NSUInteger length) {
+    const size_t shift = length <= (1u << ShareGroup::RetiredBufferPool::kMinBucketShift)
+                             ? ShareGroup::RetiredBufferPool::kMinBucketShift
+                             : static_cast<size_t>(std::bit_width(length - 1));
+    return std::min(shift - ShareGroup::RetiredBufferPool::kMinBucketShift,
+                    ShareGroup::RetiredBufferPool::kBucketCount - 1);
+}
+
+void drainRetired(Context& ctx) {
+    auto& pool = ctx.share().retiredBuffers;
+    std::vector<id<MTLBuffer>> dropped;
+    {
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        for (auto& bucket : pool.buckets) {
+            for (auto& e : bucket) dropped.push_back(e.mtl);
+            bucket.clear();
+        }
+        pool.totalBytes = 0;
+    }
+    dropped.clear();
+    if (usesHostBufferMemory()) returnReleasedMemory();
+}
+
+id<MTLBuffer> newStorage(Context& ctx, GLsizeiptr size, bool warn = true) {
     id<MTLBuffer> storage = allocateStorage(size);
-    if (!storage && size > 0)
+    if (!storage && size > 0) {
+        drainRetired(ctx);
+        storage = allocateStorage(size);
+    }
+    if (warn && !storage && size > 0)
         WMGL_WARN(Buffer, "no memory for a buffer of %lld bytes (%s)", static_cast<long long>(size),
-                  g_bufferAllocate ? "the 32-bit program's address space" : "Metal");
+                  usesHostBufferMemory() ? "the 32-bit program's address space" : "Metal");
     return storage;
 }
 
@@ -93,25 +129,71 @@ bool gpuBusy(Context& ctx, const Buffer& buffer) {
     return buffer.lastUseSerial && !ctx.share().queue.isComplete(buffer.lastUseSerial);
 }
 
-// Retired storage of at least `length` bytes whose last GPU use has
-// completed, taken out of `pool`; nil if none.
-id<MTLBuffer> takeRetired(Context& ctx, std::vector<Buffer::Retired>& pool, NSUInteger length) {
-    for (size_t i = 0; i < pool.size(); ++i) {
-        if (pool[i].mtl.length < length || !ctx.share().queue.isComplete(pool[i].serial)) continue;
-        id<MTLBuffer> storage = pool[i].mtl;
-        pool.erase(pool.begin() + static_cast<std::ptrdiff_t>(i));
-        return storage;
+// Retired storage of at least `minLength` bytes (and at most ~2x larger) whose
+// last GPU use has completed, taken out of the share group's pool; nil if none.
+id<MTLBuffer> takeRetired(Context& ctx, NSUInteger minLength) {
+    if (minLength == 0 || minLength > (16u << 20)) return nil;
+    auto& pool = ctx.share().retiredBuffers;
+    Queue& queue = ctx.share().queue;
+    const NSUInteger maxLength = std::max<NSUInteger>(minLength * 2, minLength + 4096);
+    const size_t firstBucket = retiredBucket(minLength);
+    const size_t lastBucket = std::min(firstBucket + 1, ShareGroup::RetiredBufferPool::kBucketCount - 1);
+    std::lock_guard<std::mutex> lock(pool.mutex);
+    for (size_t b = firstBucket; b <= lastBucket; ++b) {
+        auto& dq = pool.buckets[b];
+        for (size_t i = 0; i < dq.size(); ++i) {
+            if (dq[i].serial && !queue.isComplete(dq[i].serial)) break;  // FIFO by serial
+            const NSUInteger len = dq[i].mtl.length;
+            if (len < minLength || len > maxLength) continue;
+            id<MTLBuffer> storage = dq[i].mtl;
+            dq.erase(dq.begin() + static_cast<std::ptrdiff_t>(i));
+            pool.totalBytes -= len;
+            return storage;
+        }
     }
     return nil;
 }
 
-// Keeps storage the GPU still uses for reuse once `serial` completes (the
-// oldest goes when the pool is full). Only for buffers of up to 16 MiB, so
-// a pool holds at most 64 MiB.
-void retire(std::vector<Buffer::Retired>& pool, id<MTLBuffer> storage, uint64_t serial) {
-    if (!storage || storage.length > (16u << 20)) return;
-    if (pool.size() >= Buffer::kMaxRetired) pool.erase(pool.begin());
-    pool.push_back({storage, serial});
+// Keeps replaced/staging storage for reuse once `serial` completes, bounded
+// globally per ShareGroup by total bytes (64 MiB native, 16 MiB for 32-bit
+// host-allocated memory).
+void retire(Context& ctx, id<MTLBuffer> storage, uint64_t serial) {
+    if (!storage) return;
+    const NSUInteger len = storage.length;
+    if (len == 0 || len > (16u << 20)) return;
+    const size_t limit = usesHostBufferMemory() ? ShareGroup::RetiredBufferPool::kMaxBytesHost
+                                                : ShareGroup::RetiredBufferPool::kMaxBytes;
+    if (len > limit) return;
+    auto& pool = ctx.share().retiredBuffers;
+    std::vector<id<MTLBuffer>> evicted;
+    {
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        while (pool.totalBytes + len > limit) {
+            size_t oldestBucket = ShareGroup::RetiredBufferPool::kBucketCount;
+            uint64_t oldestSeq = UINT64_MAX;
+            for (size_t b = 0; b < ShareGroup::RetiredBufferPool::kBucketCount; ++b) {
+                if (!pool.buckets[b].empty() && pool.buckets[b].front().seq < oldestSeq) {
+                    oldestSeq = pool.buckets[b].front().seq;
+                    oldestBucket = b;
+                }
+            }
+            if (oldestBucket == ShareGroup::RetiredBufferPool::kBucketCount) break;
+            auto& front = pool.buckets[oldestBucket].front();
+            pool.totalBytes -= front.mtl.length;
+            evicted.push_back(front.mtl);
+            pool.buckets[oldestBucket].pop_front();
+        }
+        auto& dst = pool.buckets[retiredBucket(len)];
+        if (!serial || ctx.share().queue.isComplete(serial)) {
+            dst.push_front({storage, 0, pool.nextSeq++});
+        } else {
+            // Keep each bucket sorted by serial so takeRetired's early stop
+            // never skips a completed buffer behind a newer busy one.
+            dst.push_back({storage, serial, pool.nextSeq++});
+            for (size_t i = dst.size() - 1; i > 0 && dst[i - 1].serial > dst[i].serial; --i) std::swap(dst[i - 1], dst[i]);
+        }
+        pool.totalBytes += len;
+    }
 }
 
 // Replaces the storage so in-flight work keeps the old contents: storage
@@ -120,8 +202,8 @@ void retire(std::vector<Buffer::Retired>& pool, id<MTLBuffer> storage, uint64_t 
 // (which the caller is about to overwrite) is copied over. Without memory
 // for new storage it waits for the GPU and keeps the old one.
 void rename(Context& ctx, Buffer& buffer, bool preserveContents, GLintptr skipOffset = 0, GLsizeiptr skipSize = 0) {
-    id<MTLBuffer> fresh = buffer.mtl ? takeRetired(ctx, buffer.retired, buffer.mtl.length) : nil;
-    if (!fresh) fresh = newStorage(buffer.size);
+    id<MTLBuffer> fresh = takeRetired(ctx, alignedStorageLength(buffer.size));
+    if (!fresh) fresh = newStorage(ctx, buffer.size);
     if (!fresh) {
         ctx.stream().waitFor(buffer.lastUseSerial);
         ++buffer.version;
@@ -138,18 +220,11 @@ void rename(Context& ctx, Buffer& buffer, bool preserveContents, GLintptr skipOf
         std::memcpy(to, from, skipStart);
         std::memcpy(to + skipEnd, from + skipEnd, size - skipEnd);
     }
-    if (buffer.lastUseSerial) retire(buffer.retired, buffer.mtl, buffer.lastUseSerial);
+    if (buffer.mtl && !buffer.pinned) retire(ctx, buffer.mtl, buffer.lastUseSerial);
     if (!preserveContents) buffer.shadowValid = false;  // the contents are undefined now
     buffer.mtl = fresh;
     buffer.lastUseSerial = buffer.lastWriteSerial = 0;
     ++buffer.version;
-}
-
-// Drops storage kept for reuse that no longer fits the buffer (it was
-// respecified at another size, or is immutable or client memory now).
-void dropRetired(Buffer& buffer) {
-    buffer.retired.clear();
-    buffer.retiredStaging.clear();
 }
 
 Buffer* boundBuffer(Context& ctx, GLenum target) {
@@ -418,7 +493,6 @@ void BufferData(Context& ctx, GLenum target, GLsizeiptr size, const void* data, 
         buffer->size = size;
         buffer->usage = usage;
         buffer->pinned = true;
-        dropRetired(*buffer);
         buffer->lastUseSerial = buffer->lastWriteSerial = 0;
         buffer->shadowValid = false;
         ++buffer->version;
@@ -432,15 +506,12 @@ void BufferData(Context& ctx, GLenum target, GLsizeiptr size, const void* data, 
     if (buffer->mtl && !wasPinned && buffer->size == size && !gpuBusy(ctx, *buffer)) {
         ++buffer->version;
     } else {
-        // Orphaning at the same size reuses storage retired by earlier frames.
-        id<MTLBuffer> reused = nil;
-        if (buffer->mtl && !wasPinned && buffer->size == size) {
-            reused = takeRetired(ctx, buffer->retired, buffer->mtl.length);
-            retire(buffer->retired, buffer->mtl, buffer->lastUseSerial);
-        } else {
-            dropRetired(*buffer);
-        }
-        buffer->mtl = reused ? reused : newStorage(size);
+        // Orphaning or resizing recycles storage through the share group's retired pool.
+        // Take before retiring so a resize never aliases the just-replaced MTLBuffer pointer
+        // (e.g. texture buffer views keyed by MTLBuffer pointer).
+        id<MTLBuffer> reused = size > 0 ? takeRetired(ctx, alignedStorageLength(size)) : nil;
+        if (buffer->mtl && !wasPinned) retire(ctx, buffer->mtl, buffer->lastUseSerial);
+        buffer->mtl = reused ? reused : newStorage(ctx, size);
         buffer->lastUseSerial = buffer->lastWriteSerial = 0;
         buffer->shadowValid = false;
         ++buffer->version;
@@ -468,16 +539,16 @@ void BufferStorage(Context& ctx, GLenum target, GLsizeiptr size, const void* dat
     if ((flags & GL_MAP_COHERENT_BIT) && !(flags & GL_MAP_PERSISTENT_BIT)) return ctx.setError(GL_INVALID_VALUE);
     if (buffer->immutable) return ctx.setError(GL_INVALID_OPERATION);
     if (buffer->mapped) unmapBuffer(*buffer);
-    id<MTLBuffer> storage = newStorage(size);
+    id<MTLBuffer> storage = newStorage(ctx, size);
     if (!storage) return ctx.setError(GL_OUT_OF_MEMORY);
     if (data) std::memcpy(storage.contents, data, static_cast<size_t>(size));
+    if (buffer->mtl && !buffer->pinned) retire(ctx, buffer->mtl, buffer->lastUseSerial);
     buffer->mtl = storage;
     buffer->pinned = false;
     buffer->size = size;
     buffer->usage = GL_DYNAMIC_DRAW;
     buffer->immutable = true;
     buffer->storageFlags = flags;
-    dropRetired(*buffer);
     buffer->lastUseSerial = buffer->lastWriteSerial = 0;
     buffer->shadowValid = false;
     ++buffer->version;
@@ -628,8 +699,8 @@ void* MapBufferRange(Context& ctx, GLenum target, GLintptr offset, GLsizeiptr le
             // unmap (copying the rest of the buffer for copy-on-write costs
             // more); a small one is renamed.
             if (buffer->size > (256 << 10)) {
-                staging = takeRetired(ctx, buffer->retiredStaging, static_cast<NSUInteger>(length));
-                if (!staging) staging = allocateStorage(length);
+                staging = takeRetired(ctx, alignedStorageLength(length));
+                if (!staging) staging = newStorage(ctx, length, false);
             }
             if (!staging) rename(ctx, *buffer, true, offset, length);
         } else {
@@ -687,7 +758,7 @@ GLboolean UnmapBuffer(Context& ctx, GLenum target) {
                                          size:static_cast<NSUInteger>(buffer->mapLength)];
         buffer->lastUseSerial = buffer->lastWriteSerial = serial;
         buffer->shadowWrite(buffer->mapOffset, buffer->mapLength, staging.contents);
-        retire(buffer->retiredStaging, staging, serial);
+        retire(ctx, staging, serial);
     }
     unmapBuffer(*buffer);
     ++buffer->version;
