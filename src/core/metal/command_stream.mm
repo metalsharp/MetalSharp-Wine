@@ -174,24 +174,34 @@ void CommandStream::startRender(const RenderTargetDesc& target) {
         pass.visibilityResultBuffer = visibility_;
         passVisibility_ = true;
     }
-    uint32_t sampleStart, sampleEnd;
-    if (takeSamples(sampleStart, sampleEnd)) {
-        if (passProfile()) {
+    const bool profiling = passProfile();
+    uint32_t sampleBase;
+    if (takeSamples(profiling ? 4 : 2, sampleBase)) {
+        pass.sampleBufferAttachments[0].sampleBuffer = samples_;
+        if (profiling) {
             int colors = 0;
             for (const auto& t : target.color) colors += t.texture != nil;
             profileOpen("pass " + std::to_string(target.width) + "x" + std::to_string(target.height) + " " +
                             std::to_string(colors) + "c" + (target.depth.texture ? "+d" : ""),
-                        sampleStart, sampleEnd);
+                        sampleBase, 4);
+            // Sample vertex and fragment stages separately: on a tile-based GPU,
+            // a pass's vertex stage runs ahead beside earlier passes' fragments,
+            // so endOfFragment - startOfVertex includes queue wait. Two pairs
+            // stay compatible with api/query.mm's stride-2 timedNanos scan.
+            pass.sampleBufferAttachments[0].startOfVertexSampleIndex = sampleBase;
+            pass.sampleBufferAttachments[0].endOfVertexSampleIndex = sampleBase + 1;
+            pass.sampleBufferAttachments[0].startOfFragmentSampleIndex = sampleBase + 2;
+            pass.sampleBufferAttachments[0].endOfFragmentSampleIndex = sampleBase + 3;
+        } else {
+            // From the vertex stage's start to the fragment stage's end. A
+            // tile-based GPU runs a pass's vertex stage ahead, beside the
+            // fragments of the pass before: queries start no earlier than that
+            // pass's end (api/query.mm timedNanos).
+            pass.sampleBufferAttachments[0].startOfVertexSampleIndex = sampleBase;
+            pass.sampleBufferAttachments[0].endOfVertexSampleIndex = MTLCounterDontSample;
+            pass.sampleBufferAttachments[0].startOfFragmentSampleIndex = MTLCounterDontSample;
+            pass.sampleBufferAttachments[0].endOfFragmentSampleIndex = sampleBase + 1;
         }
-        pass.sampleBufferAttachments[0].sampleBuffer = samples_;
-        // From the vertex stage's start to the fragment stage's end. A
-        // tile-based GPU runs a pass's vertex stage ahead, beside the
-        // fragments of the pass before: queries start no earlier than that
-        // pass's end (api/query.mm timedNanos).
-        pass.sampleBufferAttachments[0].startOfVertexSampleIndex = sampleStart;
-        pass.sampleBufferAttachments[0].endOfVertexSampleIndex = MTLCounterDontSample;
-        pass.sampleBufferAttachments[0].startOfFragmentSampleIndex = MTLCounterDontSample;
-        pass.sampleBufferAttachments[0].endOfFragmentSampleIndex = sampleEnd;
     }
     if (clearsApply) pending_ = PendingClear();
     id<MTLCommandBuffer> buffer;
@@ -337,17 +347,16 @@ id<MTLCounterSampleBuffer> newTimingSamples() {
 
 }  // namespace
 
-bool CommandStream::takeSamples(uint32_t& start, uint32_t& end) {
+bool CommandStream::takeSamples(uint32_t count, uint32_t& base) {
     if (!timing_ && !passProfile()) return false;
-    if (!samples_ || nextSample_ + 2 > kTimingSamples) {
+    if (!samples_ || nextSample_ + count > kTimingSamples) {
         // A query's samples straddling two buffers reads as 0 (finalize).
         samples_ = newTimingSamples();
         nextSample_ = 0;
         if (!samples_) return false;
     }
-    start = nextSample_;
-    end = nextSample_ + 1;
-    nextSample_ += 2;
+    base = nextSample_;
+    nextSample_ += count;
     return true;
 }
 
@@ -359,8 +368,8 @@ bool CommandStream::passProfile() {
     return enabled;
 }
 
-void CommandStream::profileOpen(std::string label, uint32_t start, uint32_t end) {
-    profile_.push_back({samples_, start, end, std::move(label)});
+void CommandStream::profileOpen(std::string label, uint32_t start, uint32_t count) {
+    profile_.push_back({samples_, start, count, std::move(label)});
 }
 
 void CommandStream::profileNote(const std::string& what) {
@@ -375,37 +384,68 @@ void CommandStream::profileNote(const std::string& what) {
 
 void CommandStream::profileCollect(const std::vector<ProfileEntry>& entries) {
     struct Total {
-        double nanos = 0;
+        double nanos = 0;      // fragment stage for render passes (vertex fallback if none); encoder for blit/compute
+        double vertNanos = 0;  // vertex/tiler stage for render passes
         uint64_t count = 0;
+        bool isRender = false;
     };
     static std::mutex mutex;
     static std::unordered_map<std::string, Total> totals;
     static uint64_t since = 0;
     std::lock_guard<std::mutex> lock(mutex);
     const double perTick = nanosPerGpuTick();
+    auto span = [perTick](const MTLCounterResultTimestamp& a, const MTLCounterResultTimestamp& b, double& out) {
+        if (a.timestamp == MTLCounterErrorValue || b.timestamp == MTLCounterErrorValue || b.timestamp < a.timestamp)
+            return false;
+        out = static_cast<double>(b.timestamp - a.timestamp) * perTick;
+        return true;
+    };
     for (const ProfileEntry& e : entries) {
-        NSData* data = [e.buffer resolveCounterRange:NSMakeRange(e.start, 2)];
-        if (!data || data.length < 2 * sizeof(MTLCounterResultTimestamp)) continue;
+        NSData* data = [e.buffer resolveCounterRange:NSMakeRange(e.start, e.count)];
+        if (!data || data.length < e.count * sizeof(MTLCounterResultTimestamp)) continue;
         const auto* r = static_cast<const MTLCounterResultTimestamp*>(data.bytes);
-        if (r[0].timestamp == MTLCounterErrorValue || r[1].timestamp == MTLCounterErrorValue || r[1].timestamp < r[0].timestamp)
-            continue;
-        Total& t = totals[e.label];
-        t.nanos += static_cast<double>(r[1].timestamp - r[0].timestamp) * perTick;
-        ++t.count;
+        if (e.count == 4) {
+            double v = 0, f = 0;
+            const bool okV = span(r[0], r[1], v);
+            const bool okF = span(r[2], r[3], f);
+            if (!okV && !okF) continue;
+            Total& t = totals[e.label];
+            t.isRender = true;
+            t.nanos += okF ? f : v;
+            if (okV) t.vertNanos += v;
+            ++t.count;
+        } else {
+            double d = 0;
+            if (!span(r[0], r[1], d)) continue;
+            Total& t = totals[e.label];
+            t.nanos += d;
+            ++t.count;
+        }
     }
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (!since) since = now;
     if (now - since < 3'000'000'000ull) return;
     std::vector<std::pair<std::string, Total>> sorted(totals.begin(), totals.end());
     std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.second.nanos > b.second.nanos; });
-    double all = 0;
-    for (const auto& [label, t] : sorted) all += t.nanos;
+    double all = 0, allVert = 0;
+    for (const auto& [label, t] : sorted) {
+        all += t.nanos;
+        allVert += t.vertNanos;
+    }
     const double seconds = static_cast<double>(now - since) / 1e9;
-    WMGL_INFO(Perf, "pass profile: %.1f GPU ms per second in %zu kinds of encoder", all / 1e6 / seconds, sorted.size());
-    for (size_t i = 0; i < std::min<size_t>(30, sorted.size()); ++i)
-        WMGL_INFO(Perf, "pass profile: %7.2f ms/s %5.1f%% %6.1f/s  %s", sorted[i].second.nanos / 1e6 / seconds,
-                  all > 0 ? 100.0 * sorted[i].second.nanos / all : 0.0, static_cast<double>(sorted[i].second.count) / seconds,
-                  sorted[i].first.c_str());
+    WMGL_INFO(Perf, "pass profile: %.1f GPU ms/s (vert %.1f ms/s) in %zu kinds of encoder",
+              all / 1e6 / seconds, allVert / 1e6 / seconds, sorted.size());
+    for (size_t i = 0; i < std::min<size_t>(30, sorted.size()); ++i) {
+        const Total& t = sorted[i].second;
+        if (t.isRender)
+            WMGL_INFO(Perf, "pass profile: %7.2f ms/s %5.1f%% %6.1f/s  v=%6.2f  %s", t.nanos / 1e6 / seconds,
+                      all > 0 ? 100.0 * t.nanos / all : 0.0, static_cast<double>(t.count) / seconds,
+                      t.vertNanos / 1e6 / seconds, sorted[i].first.c_str());
+        else
+            WMGL_INFO(Perf, "pass profile: %7.2f ms/s %5.1f%% %6.1f/s            %s", t.nanos / 1e6 / seconds,
+                      all > 0 ? 100.0 * t.nanos / all : 0.0, static_cast<double>(t.count) / seconds,
+                      sorted[i].first.c_str());
+    }
     totals.clear();
     since = now;
 }
@@ -415,7 +455,8 @@ bool CommandStream::beginTiming(TimingMark& first) {
     // The query times the encoders opened from now on, in one sample buffer
     // with room for 256 of them.
     endEncoder(PassEnd::Other);
-    if (!samples_ || nextSample_ + 512 > kTimingSamples) {
+    const uint32_t reserve = passProfile() ? 1024 : 512;
+    if (!samples_ || nextSample_ + reserve > kTimingSamples) {
         samples_ = newTimingSamples();
         nextSample_ = 0;
         if (!samples_) return false;
@@ -438,13 +479,13 @@ id<MTLBlitCommandEncoder> CommandStream::uploadBlit(bool keepPendingClear) {
     if (blit_ && (keepPendingClear || !pending_.any())) return blit_;
     if (!keepPendingClear) resolvePendingClear();
     endEncoder(PassEnd::Blit);
-    uint32_t start, end;
-    if (takeSamples(start, end)) {
-        if (passProfile()) profileOpen("blit", start, end);
+    uint32_t base;
+    if (takeSamples(2, base)) {
+        if (passProfile()) profileOpen("blit", base, 2);
         MTLBlitPassDescriptor* pass = [MTLBlitPassDescriptor blitPassDescriptor];
         pass.sampleBufferAttachments[0].sampleBuffer = samples_;
-        pass.sampleBufferAttachments[0].startOfEncoderSampleIndex = start;
-        pass.sampleBufferAttachments[0].endOfEncoderSampleIndex = end;
+        pass.sampleBufferAttachments[0].startOfEncoderSampleIndex = base;
+        pass.sampleBufferAttachments[0].endOfEncoderSampleIndex = base + 1;
         blit_ = [commandBuffer() blitCommandEncoderWithDescriptor:pass];
     } else {
         blit_ = [commandBuffer() blitCommandEncoder];
@@ -487,13 +528,13 @@ id<MTLComputeCommandEncoder> CommandStream::compute(bool keepPendingClear) {
     if (compute_ && (keepPendingClear || !pending_.any())) return compute_;
     if (!keepPendingClear) resolvePendingClear();
     endEncoder(PassEnd::Compute);
-    uint32_t start, end;
-    if (takeSamples(start, end)) {
-        if (passProfile()) profileOpen("compute", start, end);
+    uint32_t base;
+    if (takeSamples(2, base)) {
+        if (passProfile()) profileOpen("compute", base, 2);
         MTLComputePassDescriptor* pass = [MTLComputePassDescriptor computePassDescriptor];
         pass.sampleBufferAttachments[0].sampleBuffer = samples_;
-        pass.sampleBufferAttachments[0].startOfEncoderSampleIndex = start;
-        pass.sampleBufferAttachments[0].endOfEncoderSampleIndex = end;
+        pass.sampleBufferAttachments[0].startOfEncoderSampleIndex = base;
+        pass.sampleBufferAttachments[0].endOfEncoderSampleIndex = base + 1;
         compute_ = [commandBuffer() computeCommandEncoderWithDescriptor:pass];
     } else {
         compute_ = [commandBuffer() computeCommandEncoder];
