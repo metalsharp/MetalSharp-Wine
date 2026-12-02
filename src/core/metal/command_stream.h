@@ -271,15 +271,15 @@ private:
     id<MTLCounterSampleBuffer> samples_ = nil;
     struct ProfileEntry {
         id<MTLCounterSampleBuffer> buffer;
-        uint32_t start, end;
+        uint32_t start, count;
         std::string label;
     };
     std::vector<ProfileEntry> profile_;  // this command buffer's encoders (passProfile)
-    void profileOpen(std::string label, uint32_t start, uint32_t end);
+    void profileOpen(std::string label, uint32_t start, uint32_t count);
     static void profileCollect(const std::vector<ProfileEntry>& entries);
     uint32_t nextSample_ = 0;
-    // The two sample indices for a new encoder, or false (not timing).
-    bool takeSamples(uint32_t& start, uint32_t& end);
+    // Allocates `count` consecutive sample indices for a new encoder, or false (not timing).
+    bool takeSamples(uint32_t count, uint32_t& base);
     // invalidate(): attachments of the open pass it ends without storing,
     // and of the next pass on discardTarget_ it starts without loading.
     struct Discard {
