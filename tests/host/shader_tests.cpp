@@ -1175,3 +1175,44 @@ void main() { o = vec4(lumaOffset(uv, ivec2(1, 0))); }
           repaired.find("FetchOffset(") == std::string::npos);
     CHECK(repaired.find("textureLod(tex, ( p) + vec2( offset) / vec2(textureSize(tex, int( 0.0))),  0.0)") != std::string::npos);
 }
+
+TEST(shader_arb_derivative_control_before_400) {
+    using namespace wmgl::shader;
+    // Distant Horizons SSAO: #version 330 core with GL_ARB_derivative_control.
+    const std::string withExtension = R"(#version 330 core
+#extension GL_ARB_derivative_control : enable
+in vec3 viewPos;
+out vec4 fragColor;
+void main() {
+#ifdef GL_ARB_derivative_control
+    vec3 n = cross(dFdxFine(viewPos), dFdyFine(viewPos));
+    float w = fwidthFine(viewPos.x) + fwidthCoarse(viewPos.y);
+    vec3 c = dFdxCoarse(viewPos) + dFdyCoarse(viewPos);
+    fragColor = vec4(normalize(n) + c, w);
+#else
+    fragColor = vec4(0.0);
+#endif
+}
+)";
+    const CompileResult ok = compile(Stage::Fragment, withExtension);
+    if (!ok.ok) std::fprintf(stderr, "%s\n", ok.log.c_str());
+    CHECK(ok.ok);
+
+    LinkInput in;
+    in.shaders.push_back({Stage::Vertex, "#version 330 core\nin vec3 pos; out vec3 viewPos;\n"
+                                         "void main() { viewPos = pos; gl_Position = vec4(pos, 1.0); }\n"});
+    in.shaders.push_back({Stage::Fragment, withExtension});
+    const LinkResult linked = link(in);
+    if (!linked.ok) std::fprintf(stderr, "%s\n", linked.log.c_str());
+    CHECK(linked.ok);
+
+    // Without the extension directive, dFdxFine must still be rejected below 4.50.
+    const std::string withoutExtension = R"(#version 330 core
+in vec3 viewPos;
+out vec4 fragColor;
+void main() {
+    fragColor = vec4(dFdxFine(viewPos), 1.0);
+}
+)";
+    CHECK(!compile(Stage::Fragment, withoutExtension).ok);
+}
