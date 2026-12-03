@@ -226,6 +226,10 @@ extern ULONG session_id;
 extern ULONG64 mitigation_options[2];
 extern int main_argc;
 extern char **main_argv;
+#ifdef __APPLE__
+extern BOOL metalsharp_linuxhost_handoff;
+extern void metalsharp_handoff_to_linuxhost(void) DECLSPEC_NORETURN;
+#endif
 extern WCHAR **main_wargv;
 extern const WCHAR system_dir[];
 extern unsigned int supported_machines_count;

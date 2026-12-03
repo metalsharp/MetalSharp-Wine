@@ -2394,6 +2394,131 @@ static ULONG_PTR get_image_address(void)
     return 0;
 }
 
+#ifdef __APPLE__
+/* MetalSharp: a game whose Easy Anti-Cheat switch is on runs on the Linux engine (wine -linuxhost), which EAC supports,
+ * while the launcher that starts it stays on this Wine, where it is signed in. MetalSharp's launch.env beside the game
+ * says so (METALSHARP_LINUXHOST_HANDOFF=1, with the engine's settings: LINUXHOST_EAC, LINUXHOST_TWIN_PREFIX,
+ * METALSHARP_INSTALL_DIR). Once its parent's CreateProcess has succeeded, the process hands the program, its
+ * arguments (the launcher's sign-in among them) and its folder to bin/wine-linuxhost and stays as a stand-in
+ * until the engine's session ends, so the launcher sees the game running, and ends with its status; the session
+ * ends when the stand-in does (LINUXHOST_STANDIN_PID). Nothing of the
+ * game runs here. Only the program whose folder's launch.env asks is handed over: the request is not passed on. */
+BOOL metalsharp_linuxhost_handoff = FALSE;
+
+/* the Unix path of a DOS path (resolved), malloc'd, or NULL */
+static char *handoff_unix_path( const WCHAR *dos, USHORT length )
+{
+    WCHAR *copy = malloc( length + sizeof(WCHAR) );
+    char *unix_name = NULL, *resolved = NULL;
+
+    if (!copy) return NULL;
+    memcpy( copy, dos, length );
+    copy[length / sizeof(WCHAR)] = 0;
+    if (!ntdll_get_unix_file_name( copy, &unix_name, FILE_OPEN ))
+    {
+        resolved = realpath( unix_name, NULL );
+        if (!resolved) resolved = unix_name, unix_name = NULL;
+    }
+    free( unix_name );
+    free( copy );
+    return resolved;
+}
+
+/* one argument of a Windows command line (CommandLineToArgvW's rules after the program's name) as UTF-8, malloc'd;
+ * *pos moves past it */
+static char *handoff_next_argument( const WCHAR *cmd, size_t len, size_t *pos )
+{
+    WCHAR *arg = malloc( (len + 1) * sizeof(WCHAR) );
+    size_t i = *pos, n = 0, slashes;
+    BOOL quoted = FALSE;
+    char *utf8;
+    int size;
+
+    if (!arg) return NULL;
+    while (i < len && (cmd[i] == ' ' || cmd[i] == '\t')) i++;
+    if (i >= len) { free( arg ); *pos = len; return NULL; }
+    while (i < len && (quoted || (cmd[i] != ' ' && cmd[i] != '\t')))
+    {
+        for (slashes = 0; i < len && cmd[i] == '\\'; i++) slashes++;
+        if (i < len && cmd[i] == '"')
+        {
+            while (slashes >= 2) { arg[n++] = '\\'; slashes -= 2; }
+            if (slashes) arg[n++] = '"';
+            else if (quoted && i + 1 < len && cmd[i + 1] == '"') { arg[n++] = '"'; i++; }
+            else quoted = !quoted;
+            i++;
+        }
+        else
+        {
+            while (slashes--) arg[n++] = '\\';
+            if (i < len && (quoted || (cmd[i] != ' ' && cmd[i] != '\t'))) arg[n++] = cmd[i++];
+        }
+    }
+    *pos = i;
+    size = n * 3 + 1;
+    if ((utf8 = malloc( size )))
+    {
+        int out = ntdll_wcstoumbs( arg, n, utf8, size - 1, FALSE );
+        utf8[out < 0 ? 0 : out] = 0;
+    }
+    free( arg );
+    return utf8;
+}
+
+void metalsharp_handoff_to_linuxhost(void)
+{
+    RTL_USER_PROCESS_PARAMETERS *params = peb->ProcessParameters;
+    const WCHAR *cmd = params->CommandLine.Buffer;
+    size_t len = params->CommandLine.Length / sizeof(WCHAR), pos = 0, count = 0;
+    char *front = bin_dir ? build_path( bin_dir, "wine-linuxhost" ) : NULL;
+    char *program = handoff_unix_path( params->ImagePathName.Buffer, params->ImagePathName.Length );
+    char *folder = handoff_unix_path( params->CurrentDirectory.DosPath.Buffer,
+                                      params->CurrentDirectory.DosPath.Length );
+    const char *name = program ? strrchr( program, '/' ) : NULL;
+    char **argv = calloc( len / 2 + 4, sizeof(*argv) ), *arg, standin[16];
+    int status = 1, wstatus;
+    pid_t pid;
+
+    if (!front || access( front, X_OK ) || !program || !argv)
+    {
+        MESSAGE( "MetalSharp: this program was to run on the Linux engine, which this Wine does not have\n" );
+        NtTerminateProcess( GetCurrentProcess(), 1 );
+        exit( 1 );
+    }
+    argv[count++] = front;
+    argv[count++] = program;
+    /* the program's own name first, as CommandLineToArgvW reads it: up to the closing quote, or the first blank */
+    if (len && cmd[0] == '"')
+    {
+        for (pos = 1; pos < len && cmd[pos] != '"'; pos++) ;
+        if (pos < len) pos++;
+    }
+    else while (pos < len && cmd[pos] != ' ' && cmd[pos] != '\t') pos++;
+    while ((arg = handoff_next_argument( cmd, len, &pos ))) argv[count++] = arg;
+    argv[count] = NULL;
+
+    /* the arguments carry the launcher's sign-in: only the program's name is written */
+    MESSAGE( "MetalSharp: %s goes to the Linux engine (Easy Anti-Cheat); this process stands for it\n",
+             name ? name + 1 : program );
+    /* the engine's session ends when this stand-in does (its launcher, or MetalSharp, stopped the game) */
+    snprintf( standin, sizeof(standin), "%d", (int)getpid() );
+    setenv( "LINUXHOST_STANDIN_PID", standin, 1 );
+    if (!(pid = fork()))
+    {
+        if (folder) chdir( folder );
+        execv( front, argv );
+        _exit( 127 );
+    }
+    if (pid > 0)
+    {
+        while (waitpid( pid, &wstatus, 0 ) == -1 && errno == EINTR) ;
+        status = WIFEXITED( wstatus ) ? WEXITSTATUS( wstatus ) : 1;
+    }
+    NtTerminateProcess( GetCurrentProcess(), status );
+    exit( status );
+}
+#endif
+
 /***********************************************************************
  *           start_main_thread
  */
