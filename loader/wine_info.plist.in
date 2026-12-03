@@ -28,5 +28,7 @@
     <string>public.app-category.games</string>
     <key>LSUIElement</key>
     <string>1</string>
+    <key>NSPrefersDisplaySafeAreaCompatibilityMode</key>
+    <true/>
 </dict>
 </plist>
