@@ -89,6 +89,13 @@ int net_peer_cred(lkd_fdobj *o, struct lx_ucred *u)
     return known;
 }
 
+int net_peer_is_self(lkd_fdobj *o)
+{
+    pid_t hp = 0;
+    socklen_t pl = sizeof hp;
+    return getsockopt(o->host_fd, SOL_LOCAL, LOCAL_PEERPID, &hp, &pl) == 0 && hp == getpid();
+}
+
 int net_peer_is_family(lkd_fdobj *o)
 {
     pid_t hp = 0;
@@ -305,6 +312,7 @@ LKD_SYSCALL(setsockopt)
         case LX_SO_PASSCRED:
             if (!have_int) { r = -LX_EINVAL; goto out; }
             atomic_store(&sk->passcred, v ? 1 : 0);        /* recvmsg then adds the peer's real credentials */
+            if (sk->seq) atomic_store(&sk->seq->passcred[sk->seq_side], v ? 1 : 0);   /* the sender attaches its own */
             goto out;
         case LX_SO_SNDBUFFORCE: case LX_SO_RCVBUFFORCE:
             r = -LX_EPERM;                             /* CAP_NET_ADMIN */

@@ -101,6 +101,9 @@ int net_scm_export(lkd_fdobj *o, int *hfds, int cap, int to_family)
         if (cap < 3) return -LX_ETOOMANYREFS;
         return net_eventfd_export(o, hfds);
     }
+    /* a SEQPACKET end too: within the family it is the record and its host datagram socket, to a host program the
+     * datagram socket alone */
+    if (to_family && net_sk(o) && net_is_seqpacket(net_sk(o))) return net_seqpacket_export(o, hfds, cap);
     /* a pipe end goes with its guest flags to the family only: a host program would take the record for the pipe */
     if (o->ops && o->ops->export_fds && (to_family || o->kind != LKD_FD_PIPE)) {
         if (cap < 1) return -LX_ETOOMANYREFS;
@@ -176,6 +179,27 @@ int net_scm_import(lkd_task *t, const int *hfds, int n, lkd_fdobj **objs, int ca
                 S_ISFIFO(ps.st_mode) && lkd_fs_pipe_adopt(hfds[i + 1], rflags, &o) == 0) {
                 close(fd);                          /* a pipe end: its record, then its host pipe (fs/pipe.c) */
                 i += 1;
+                objs[k++] = o;
+                continue;
+            }
+            if (i + 1 < n && lkd_fdrec_peek(fd, &rtype, &rflags) && rtype == LKD_FDREC_SEQPACKET &&
+                fstat(hfds[i + 1], &ps) == 0 && S_ISSOCK(ps.st_mode)) {
+                /* a SEQPACKET end: its record (its side), its host datagram socket, then the pair's shared state */
+                int32_t rec[2] = { 0, 0 };          /* side, shared state follows */
+                (void)lkd_fdrec_read(fd, LKD_FDREC_SEQPACKET, rec, sizeof rec);
+                int side = rec[0];
+                close(fd);
+                i += 1;
+                int state = -1;
+                if (rec[1] && i + 1 < n) state = hfds[++i];
+                if (import_socket(hfds[i - (state >= 0)], &o) < 0) {
+                    close(hfds[i - (state >= 0)]);
+                    if (state >= 0) close(state);
+                    continue;
+                }
+                net_sk(o)->type = LX_SOCK_SEQPACKET;
+                if (state >= 0 && net_seqpacket_adopt(o, state, side) < 0) close(state);
+                atomic_store(&o->status_flags, (atomic_load(&o->status_flags) & ~LX_O_NONBLOCK) | (rflags & LX_O_NONBLOCK));
                 objs[k++] = o;
                 continue;
             }

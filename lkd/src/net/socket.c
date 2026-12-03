@@ -9,6 +9,7 @@
  */
 #include <fcntl.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <netinet/in.h>
@@ -31,6 +32,9 @@ int net_install(lkd_task *t, lkd_fdobj *o, int cloexec)
 }
 
 /* ---- Object ------------------------------------------------------------------------------------ */
+
+#define SEQPACKET_HOST_BUF (4 << 20)   /* kern.ipc.maxsockbuf is 8 MiB */
+#define SEQ_SHARED_SIZE 4096
 
 static int is_stream(const struct net_sock *sk) { return sk->type == LX_SOCK_STREAM || sk->type == LX_SOCK_SEQPACKET; }
 
@@ -57,6 +61,20 @@ static uint32_t sock_poll(lkd_fdobj *o, uint32_t want)
     if (want & LX_POLLPRI) p.events |= POLLPRI;
     if (poll(&p, 1, 0) < 0) return LX_POLLERR;
     short h = p.revents;
+    if (net_is_seqpacket(sk)) {
+        /* unix_dgram_poll: IN and OUT from the queues; a closed peer leaves SHUTDOWN_MASK: IN, RDHUP and HUP */
+        uint32_t r = 0;
+        if (h & POLLIN) r |= LX_POLLIN | LX_POLLRDNORM;
+        if (h & POLLOUT) r |= LX_POLLOUT | LX_POLLWRNORM;
+        int rcv_shut = atomic_load(&sk->shut_rd), snd_shut = atomic_load(&sk->shut_wr);
+        if (((h & POLLIN) || !(h & POLLOUT) || atomic_load(&sk->peer_gone)) && net_seqpacket_peer_gone(o, sk))
+            rcv_shut = snd_shut = 1;
+        if (rcv_shut) r |= LX_POLLIN | LX_POLLRDNORM | LX_POLLRDHUP;
+        if (snd_shut) r |= LX_POLLOUT | LX_POLLWRNORM;
+        if (rcv_shut && snd_shut) r |= LX_POLLHUP;
+        if (atomic_load(&sk->pending_err)) r |= LX_POLLERR;
+        return r;
+    }
     if (!is_stream(sk)) {
         uint32_t r = net_host_revents_to_lx(h & ~POLLHUP);
         if (atomic_load(&sk->pending_err) || atomic_load(&sk->errq_errno)) r |= LX_POLLERR;
@@ -114,6 +132,87 @@ static uint32_t sock_poll(lkd_fdobj *o, uint32_t want)
     if (rcv_shut && snd_shut) r |= LX_POLLHUP;
     if (err) r |= LX_POLLERR;
     return r;
+}
+
+int net_seqpacket_peer_gone(lkd_fdobj *o, struct net_sock *sk)
+{
+    if (atomic_load(&sk->peer_gone)) return 1;
+    struct sockaddr_storage ss;
+    socklen_t l = sizeof ss;
+    if (getpeername(o->host_fd, (struct sockaddr *)&ss, &l) < 0 && errno == ENOTCONN) {
+        atomic_store(&sk->peer_gone, 1);
+        return 1;
+    }
+    return 0;
+}
+
+static int seq_map(struct net_sock *sk, int shm_fd, int side)
+{
+    void *p = mmap(NULL, SEQ_SHARED_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
+    if (p == MAP_FAILED) return (int)LKD_HOST_ERR();
+    fcntl(shm_fd, F_SETFD, FD_CLOEXEC);
+    sk->seq = p;
+    sk->seq_fd = shm_fd;
+    sk->seq_side = side & 1;
+    return 0;
+}
+
+/* The shared state of a new pair: an unlinked shm page, mapped by each end (a descriptor each). */
+static int seq_new(struct net_sock *a, struct net_sock *b)
+{
+    static _Atomic uint32_t seq;
+    char name[40];
+    int fd = -1;
+    for (int i = 0; i < 16 && fd < 0; i++) {
+        snprintf(name, sizeof name, "/lkdseq.%d.%u", (int)getpid(), atomic_fetch_add(&seq, 1));
+        fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (fd < 0 && errno != EEXIST) return (int)LKD_HOST_ERR();
+    }
+    if (fd < 0) return -LX_ENFILE;
+    shm_unlink(name);
+    if (ftruncate(fd, SEQ_SHARED_SIZE) < 0) { int e = (int)LKD_HOST_ERR(); close(fd); return e; }
+    int fd2 = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (fd2 < 0) { int e = (int)LKD_HOST_ERR(); close(fd); return e; }
+    int e = seq_map(a, fd, 0);
+    if (e) { close(fd); close(fd2); return e; }
+    if ((e = seq_map(b, fd2, 1))) { close(fd2); return e; }   /* a keeps its own; released with it */
+    return 0;
+}
+
+int net_seqpacket_adopt(lkd_fdobj *o, int shm_fd, int side)
+{
+    struct net_sock *sk = net_sk(o);
+    if (!sk) return -LX_EINVAL;
+    sk->type = LX_SOCK_SEQPACKET;
+    return seq_map(sk, shm_fd, side);
+}
+
+int net_seqpacket_peer_passcred(const struct net_sock *sk)
+{
+    return sk->seq && atomic_load(&sk->seq->passcred[!sk->seq_side]) != 0;
+}
+
+int net_seqpacket_export(lkd_fdobj *o, int *hfds, int cap)
+{
+    struct net_sock *sk = o->priv;
+    int n = sk->seq ? 3 : 2;
+    if (cap < n) return -LX_ETOOMANYREFS;
+    int32_t rec[2] = { sk->seq_side, n == 3 };     /* the end's side; whether the shared state follows */
+    int r = lkd_fdrec_export(LKD_FDREC_SEQPACKET, atomic_load(&o->status_flags), rec, sizeof rec, &hfds[0]);
+    if (r < 0) return r;
+    hfds[1] = fcntl(o->host_fd, F_DUPFD_CLOEXEC, 0);
+    if (hfds[1] < 0) {
+        int e = (int)LKD_HOST_ERR();
+        close(hfds[0]);
+        return e;
+    }
+    if (n == 3 && (hfds[2] = fcntl(sk->seq_fd, F_DUPFD_CLOEXEC, 0)) < 0) {
+        int e = (int)LKD_HOST_ERR();
+        close(hfds[0]);
+        close(hfds[1]);
+        return e;
+    }
+    return n;
 }
 
 static int64_t sock_read(lkd_task *t, lkd_fdobj *o, uint64_t gva, uint64_t count, const int64_t *off)
@@ -199,6 +298,8 @@ static void sock_release(lkd_fdobj *o)
     if (!sk) return;
     net_abstract_release(sk);
     if (sk->nl_peer > 0) close(sk->nl_peer);
+    if (sk->seq) munmap(sk->seq, SEQ_SHARED_SIZE);
+    if (sk->seq_fd >= 0) close(sk->seq_fd);
     free(sk);
     o->priv = NULL;
 }
@@ -224,9 +325,17 @@ int net_sock_wrap(int hfd, int domain, int type, int protocol, uint32_t lx_flags
     sk->protocol = protocol;
     sk->owned_nonblock = owned;
     sk->abs_lock_fd = -1;
+    sk->seq_fd = -1;
     sk->pmtudisc = sk->pmtudisc6 = LX_IP_PMTUDISC_WANT;    /* inet_create, inet6_create (ip_no_pmtu_disc = 0) */
     int one = 1;
     setsockopt(hfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+    if (domain == LX_AF_UNIX && type == LX_SOCK_SEQPACKET) {
+        /* the host datagram limits (net.local.dgram.maxdgram 2048, recvspace 4096) to Linux's sk_sndbuf/sk_rcvbuf
+         * scale: a message up to the send buffer, and room for a burst before ENOBUFS */
+        int sz = SEQPACKET_HOST_BUF;
+        setsockopt(hfd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
+        setsockopt(hfd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
+    }
     if (owned) {
         fcntl(hfd, F_SETFL, fcntl(hfd, F_GETFL) | O_NONBLOCK);
         fcntl(hfd, F_SETFD, FD_CLOEXEC);
@@ -252,7 +361,7 @@ static int nonblocking(lkd_fdobj *o) { return (atomic_load(&o->status_flags) & L
 
 /* ---- socket / socketpair ----------------------------------------------------------------------- */
 
-static int check_create(int domain, int type, int protocol, int *htype)
+static int check_create(int domain, int type, int protocol, int pair, int *htype)
 {
     if (type & ~(LX_SOCK_TYPE_MASK | LX_SOCK_NONBLOCK | LX_SOCK_CLOEXEC)) return -LX_EINVAL;
     int base = type & LX_SOCK_TYPE_MASK;
@@ -261,9 +370,14 @@ static int check_create(int domain, int type, int protocol, int *htype)
         if (protocol && protocol != LX_AF_UNIX) return -LX_EPROTONOSUPPORT;
         if (base != LX_SOCK_STREAM && base != LX_SOCK_DGRAM && base != LX_SOCK_SEQPACKET) return -LX_ESOCKTNOSUPPORT;
         if (base == LX_SOCK_SEQPACKET) {
-            /* MESURE: macOS has no AF_UNIX SOCK_SEQPACKET (EPROTONOSUPPORT). */
-            lkd_log_once("net: AF_UNIX SOCK_SEQPACKET is not available on the host (-ESOCKTNOSUPPORT)");
-            return -LX_ESOCKTNOSUPPORT;
+            /* MESURE: macOS has no AF_UNIX SOCK_SEQPACKET (EPROTONOSUPPORT). A pair is emulated on a host datagram
+             * pair (net_priv.h); a named one would need listen and accept, which a datagram socket has not. */
+            if (!pair) {
+                lkd_log_once("net: AF_UNIX SOCK_SEQPACKET is only emulated for socketpair (-ESOCKTNOSUPPORT)");
+                return -LX_ESOCKTNOSUPPORT;
+            }
+            *htype = SOCK_DGRAM;
+            return 0;
         }
         break;
     case LX_AF_INET:
@@ -293,7 +407,7 @@ static int default_protocol(int domain, int type, int protocol)
 LKD_SYSCALL(socket)
 {
     int domain = LKD_ARGI(0), type = LKD_ARGI(1), protocol = LKD_ARGI(2), htype;
-    int e = check_create(domain, type, protocol, &htype);
+    int e = check_create(domain, type, protocol, 0, &htype);
     if (e) return e;
     if (domain == LX_AF_NETLINK) {
         lkd_fdobj *no;
@@ -313,7 +427,7 @@ LKD_SYSCALL(socket)
 LKD_SYSCALL(socketpair)
 {
     int domain = LKD_ARGI(0), type = LKD_ARGI(1), protocol = LKD_ARGI(2), htype;
-    int e = check_create(domain, type, protocol, &htype);
+    int e = check_create(domain, type, protocol, 1, &htype);
     if (e) return e;
     if (domain != LX_AF_UNIX) return -LX_EOPNOTSUPP;   /* inet_stream_ops.socketpair = sock_no_socketpair */
     int sv[2];
@@ -322,6 +436,7 @@ LKD_SYSCALL(socketpair)
     lkd_fdobj *a = NULL, *b = NULL;
     if ((e = net_sock_wrap(sv[0], domain, base, protocol, type & LX_SOCK_NONBLOCK, 1, &a))) { close(sv[0]); close(sv[1]); return e; }
     if ((e = net_sock_wrap(sv[1], domain, base, protocol, type & LX_SOCK_NONBLOCK, 1, &b))) { lkd_fdobj_put(a); close(sv[1]); return e; }
+    if (base == LX_SOCK_SEQPACKET && (e = seq_new(a->priv, b->priv))) { lkd_fdobj_put(a); lkd_fdobj_put(b); return e; }
     int fa = net_install(t, a, cloexec);
     if (fa < 0) { lkd_fdobj_put(b); return fa; }
     int fb = net_install(t, b, cloexec);

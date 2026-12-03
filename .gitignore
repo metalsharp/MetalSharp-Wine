@@ -11,3 +11,4 @@ tests/*/bin-exec/
 wsd/bin/
 input/bin/
 guest/bin/
+wayland/bin/

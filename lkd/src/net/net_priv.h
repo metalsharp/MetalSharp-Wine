@@ -69,6 +69,16 @@ struct net_sock {
     int nl_peer;                    /* AF_NETLINK: the end LKD writes answers into (ifaces.c), else 0 */
     uint32_t nl_pid, nl_groups;     /* AF_NETLINK: port id and groups of the bound address */
     char *abs_host_path;            /* host stand-in of a bound abstract name, unlinked at release */
+    _Atomic int peer_gone;          /* SOCK_SEQPACKET: the peer end is closed (net_seqpacket_peer_gone) */
+    struct net_seq_shared *seq;     /* SOCK_SEQPACKET: the pair's shared state (mapped), or NULL */
+    int seq_fd;                     /* its host shm descriptor (travels with the end), or -1 */
+    int seq_side;                   /* this end's index in it, 0 or 1 */
+};
+
+/* State both ends of a SEQPACKET pair see, wherever they are (a host shm page): SO_PASSCRED of each end, which Linux
+ * reads on the sender's side (unix_maybe_add_creds) to attach the sender's credentials to each message. */
+struct net_seq_shared {
+    _Atomic uint32_t passcred[2];
 };
 
 extern const lkd_fd_ops net_sock_ops;
@@ -76,6 +86,22 @@ static inline struct net_sock *net_sk(lkd_fdobj *o) { return o && o->ops == &net
 
 /* Wrap a host socket descriptor (takes ownership). owned: we created it (set O_NONBLOCK, NOSIGPIPE). */
 int net_sock_wrap(int hfd, int domain, int type, int protocol, uint32_t lx_flags, int owned, lkd_fdobj **out);
+/* AF_UNIX SOCK_SEQPACKET. macOS has none: a SEQPACKET pair is a host SOCK_DGRAM pair, which keeps message boundaries,
+ * order and SCM_RIGHTS (socketpair only: a host datagram socket cannot listen). What differs is emulated
+ * (MESURE, macOS 27): a full receiver fails the send with ENOBUFS while poll reports POLLOUT (the sender sleeps and
+ * retries); a closed peer gives one ECONNRESET, then EAGAIN forever and no POLLHUP (LKD keeps it as the lasting
+ * end of file and SHUTDOWN_MASK of unix_release_sock); a send to a closed peer fails with EDESTADDRREQ (-EPIPE). */
+static inline int net_is_seqpacket(const struct net_sock *sk) { return sk->domain == LX_AF_UNIX && sk->type == LX_SOCK_SEQPACKET; }
+/* 1 when the peer of a SEQPACKET end is closed: getpeername answers ENOTCONN once the host dropped the pair. */
+int net_seqpacket_peer_gone(lkd_fdobj *o, struct net_sock *sk);
+/* SCM_RIGHTS and exec within the family: the record (with the end's side), the host socket and the pair's shared
+ * state (scm.c rebuilds the SEQPACKET end with net_seqpacket_adopt). */
+int net_seqpacket_export(lkd_fdobj *o, int *hfds, int cap);
+/* Make o (a socket just imported) the SEQPACKET end `side` of the pair whose shared state is shm_fd (taken). */
+int net_seqpacket_adopt(lkd_fdobj *o, int shm_fd, int side);
+/* 1 when the peer end of SEQPACKET sk wants the sender's credentials (its SO_PASSCRED is on). */
+int net_seqpacket_peer_passcred(const struct net_sock *sk);
+
 /* Socket object of fd with a reference, or NULL and *err = -EBADF / -ENOTSOCK. */
 lkd_fdobj *net_sock_get(lkd_task *t, int fd, int *err);
 
@@ -126,6 +152,8 @@ int net_peer_cred(lkd_fdobj *o, struct lx_ucred *u);
  * host process (a guest process cohosted before its exec) gets host descriptors, as a host program does: a pipe end
  * then arrives with the host's O_NONBLOCK (documented gap). */
 int net_peer_is_family(lkd_fdobj *o);
+/* 1 when the peer of AF_UNIX socket o is this host process (both ends here, the receiver forked later). */
+int net_peer_is_self(lkd_fdobj *o);
 
 /* ---- Interfaces and NETLINK_ROUTE (ifaces.c) ------------------------------------------------- */
 int net_if_ioctl(uint32_t cmd, uint64_t arg, int64_t *ret);   /* 1 when cmd is an interface ioctl */
