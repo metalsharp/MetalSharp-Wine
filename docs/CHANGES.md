@@ -11,6 +11,7 @@ arm64 build:
 
 Both builds:
 
+- **A full-screen game fills the display below the notch** (MetalSharp#820). On a Mac with a notch, macOS puts a window that fills the built-in display below the camera housing, about 33 points shorter than the display Wine reports, so a full-screen game was cut off at the top and bottom and its cutscenes and interface didn't line up. Wine's loader, the x86_64 and FEX apps, and the Linux engine's game apps now set `NSPrefersDisplaySafeAreaCompatibilityMode`: while the game is in front, macOS gives it a display mode that ends below the housing (Wine patches 0280 (arm64) and 0109 (x86_64)).
 - **WineMetalGL 4.5.0** (from 4.2.0): Minecraft 26.2 starts in Prism Launcher with the Arm64 Fixes, Sodium 0.9 on Minecraft 26.2 draws its terrain, `GL_ARB_derivative_control` works in shaders below GLSL 4.00 (Distant Horizons' SSAO), and `glMultiDraw*` binds once and draws many instead of rewriting triangle indices on the CPU. Textures in S3TC, RGTC and BPTC are converted on upload for GPUs without BC compression.
 - **GTA Vice City on DXVK gets past its black screen** (MetalSharp#866). MoltenVK's SPIRV-Cross didn't pass a sampler's emulated reduction mode to the helper functions that sample through it, so a shader failed to compile with `undeclared identifier 's_samplersReduction'` (metalsharp/MetalVulkan#30).
 
