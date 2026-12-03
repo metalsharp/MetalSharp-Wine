@@ -370,9 +370,11 @@ static BOOL is_vulkan_lane_backend( const char *backend )
  * device list here, and by Mullion or DXVK's DXGI through MULLION_CONFIG or DXVK_CONFIG and MULLION_ENABLE_NVEXT
  * (env.c), unless its winemac.conf section names
  * another GPU. A Streamline game is hidden Wine's exports too: The Witcher 3 starts Streamline only without
- * wine_get_version. The search is kept in <program's folder>/.metalsharp/dlss while it is newer than the program. */
+ * wine_get_version. A game that ships Easy Anti-Cheat keeps them (ships_easy_anti_cheat). The search is kept in
+ * <program's folder>/.metalsharp/dlss while it is newer than the program. */
 enum { DLSS_NGX = 1, DLSS_STREAMLINE = 2 };
 static int dlss_game;
+static BOOL eac_game;
 
 static void scan_for_dlss( const char *dir, int depth, int *found, unsigned int *budget )
 {
@@ -397,18 +399,72 @@ static void scan_for_dlss( const char *dir, int depth, int *found, unsigned int 
     closedir( d );
 }
 
+/* Where a game's DLSS is looked for: a Steam game's folder in steamapps/common; Unreal Engine's
+ * <game>/<Project>/Binaries/Win64/<program>.exe has DLSS in <Project>/Plugins or Engine/, so from <game>; elsewhere
+ * the program's own folder (not its neighbours) */
+static void dlss_search_root( const char *exe, char *root, size_t size )
+{
+    const char *exe_name = strrchr( exe, '/' ), *common, *end;
+    int i;
+
+    if ((common = strcasestr( exe, "/steamapps/common/" )) && (end = strchr( common + 18, '/' )) &&
+        end - exe < size)
+    {
+        memcpy( root, exe, end - exe );
+        root[end - exe] = 0;
+        return;
+    }
+    snprintf( root, size, "%.*s", (int)(exe_name - exe), exe );
+    if ((end = strcasestr( root, "/Binaries/Win64" )) && !end[15])
+    {
+        for (i = 0; i < 3; i++)
+        {
+            char *slash = strrchr( root, '/' );
+            if (slash && slash != root) *slash = 0;
+        }
+    }
+}
+
+static BOOL has_easy_anti_cheat( const char *dir )
+{
+    char path[PATH_MAX];
+    struct stat st;
+
+    if (snprintf( path, sizeof(path), "%s/EasyAntiCheat", dir ) < sizeof(path) && !stat( path, &st ) &&
+        S_ISDIR(st.st_mode))
+        return TRUE;
+    return snprintf( path, sizeof(path), "%s/start_protected_game.exe", dir ) < sizeof(path) && !stat( path, &st );
+}
+
+/* Whether a game ships Easy Anti-Cheat (its EasyAntiCheat folder, or start_protected_game.exe, beside the program
+ * or at the game's top). EAC's bootstrapper (2.0.0, Fortnite's) tells Wine apart by wine_get_version in ntdll:
+ * with Wine's exports hidden it takes the host for Windows, fetches the win64 module and fails to start its kernel
+ * driver (StartService 1275). Such a game keeps Wine's exports even when it comes with Streamline. */
+static BOOL ships_easy_anti_cheat( const char *exe, const char *root )
+{
+    const char *exe_name = strrchr( exe, '/' );
+    char dir[PATH_MAX];
+
+    if (snprintf( dir, sizeof(dir), "%.*s", (int)(exe_name - exe), exe ) < sizeof(dir) && has_easy_anti_cheat( dir ))
+        return TRUE;
+    return strcmp( dir, root ) && has_easy_anti_cheat( root );
+}
+
 static void init_dlss_game( const char *exe )
 {
-    const char *exe_name = strrchr( exe, '/' ), *backend = getenv( "GRAPHICS_BACKEND" ), *common, *end;
+    const char *exe_name = strrchr( exe, '/' ), *backend = getenv( "GRAPHICS_BACKEND" );
     char root[PATH_MAX], cache[PATH_MAX], value[4];
     struct stat exe_st, cache_st;
     unsigned int budget = 200000;
-    int fd, found = 0, i;
+    int fd, found = 0;
     ssize_t len;
 
     dlss_game = 0;
+    eac_game = FALSE;
     if (!is_launched_game( exe )) return;
     if (!is_mullion_backend( backend ) && !is_vulkan_lane_backend( backend )) return;
+    dlss_search_root( exe, root, sizeof(root) );
+    eac_game = ships_easy_anti_cheat( exe, root );
     if (snprintf( cache, sizeof(cache), "%.*s/.metalsharp/dlss", (int)(exe_name - exe), exe ) >= sizeof(cache))
         return;
     if (!stat( exe, &exe_st ) && !stat( cache, &cache_st ) && cache_st.st_mtime >= exe_st.st_mtime &&
@@ -423,38 +479,26 @@ static void init_dlss_game( const char *exe )
         }
     }
 
-    if ((common = strcasestr( exe, "/steamapps/common/" )) && (end = strchr( common + 18, '/' )) &&
-        end - exe < sizeof(root))
-    {
-        memcpy( root, exe, end - exe );
-        root[end - exe] = 0;
-    }
-    else
-    {
-        /* Unreal Engine's <game>/<Project>/Binaries/Win64/<program>.exe has DLSS in <Project>/Plugins or Engine/,
-         * so from <game>; elsewhere the program's own folder (not its neighbours) */
-        snprintf( root, sizeof(root), "%.*s", (int)(exe_name - exe), exe );
-        if ((end = strcasestr( root, "/Binaries/Win64" )) && !end[15])
-        {
-            for (i = 0; i < 3; i++)
-            {
-                char *slash = strrchr( root, '/' );
-                if (slash && slash != root) *slash = 0;
-            }
-        }
-    }
     scan_for_dlss( root, 8, &found, &budget );
     dlss_game = found;
     value[0] = '0' + found;
     value[1] = '\n';
     write_file( cache, value, 2 );
-    if (found) MESSAGE( "MetalSharp: %s comes with %s\n", exe_name + 1, found & DLSS_STREAMLINE ? "Streamline" : "DLSS" );
+    if (found)
+        MESSAGE( "MetalSharp: %s comes with %s%s\n", exe_name + 1, found & DLSS_STREAMLINE ? "Streamline" : "DLSS",
+                 found & DLSS_STREAMLINE && eac_game ? "; it ships Easy Anti-Cheat, so it keeps Wine's exports" : "" );
 }
 
 /* the DLSS a game MetalSharp started on the Mullion or VKD3D-Proton backend comes with: 1 NGX, 3 Streamline, 0 none */
 int metalsharp_dlss_game(void)
 {
     return dlss_game;
+}
+
+/* whether the game's programs are hidden Wine's exports: a Streamline game's, unless it ships Easy Anti-Cheat */
+BOOL metalsharp_hide_wine_exports(void)
+{
+    return (dlss_game & DLSS_STREAMLINE) && !eac_game;
 }
 
 static void init_gpu_override( const char *exe )

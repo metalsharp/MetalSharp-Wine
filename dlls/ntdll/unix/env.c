@@ -1062,8 +1062,8 @@ static void set_wined3d_gpu( WCHAR **env, SIZE_T *pos, SIZE_T *size, const char 
 /* MetalSharp: a game's saved resolution follows the main display, and a DLSS game is set up for it
  * (saved_resolution.c): a game shown an NVIDIA GPU is shown one by Mullion, or DXVK's DXGI on VKD3D-Proton's lane,
  * as well (their NVIDIA extension on,
- * unless MULLION_ENABLE_NVEXT says otherwise), and a Streamline game is hidden Wine's exports
- * (METALSHARP_HIDE_WINE_EXPORTS, read by the loader; removed for programs it does not apply to) */
+ * unless MULLION_ENABLE_NVEXT says otherwise), and a Streamline game that doesn't ship Easy Anti-Cheat is hidden
+ * Wine's exports (METALSHARP_HIDE_WINE_EXPORTS, read by the loader; removed for programs it does not apply to) */
 static void fit_launch_resolution( WCHAR **env, SIZE_T *pos, SIZE_T *size, const WCHAR *image )
 {
     static const WCHAR ntprefixW[] = {'\\','?','?','\\'};
@@ -1092,7 +1092,7 @@ static void fit_launch_resolution( WCHAR **env, SIZE_T *pos, SIZE_T *size, const
 
     /* a launched game's programs are set up as it is (saved_resolution.c) */
     if (metalsharp_launched_by()) set_launch_var( env, pos, size, "METALSHARP_LAUNCHED_BY", metalsharp_launched_by() );
-    set_launch_var( env, pos, size, "METALSHARP_HIDE_WINE_EXPORTS", metalsharp_dlss_game() & 2 ? "1" : NULL );
+    set_launch_var( env, pos, size, "METALSHARP_HIDE_WINE_EXPORTS", metalsharp_hide_wine_exports() ? "1" : NULL );
     set_wined3d_gpu( env, pos, size, backend );
     if (!metalsharp_dlss_game() ||
         ntdll_get_gpu_override( &vendor, &device, &description, &driver_version ) != 1 || vendor != 0x10de)
