@@ -1770,6 +1770,9 @@ void server_init_process_done(void)
     SERVER_END_REQ;
 
     assert( !status );
+#ifdef __APPLE__
+    if (metalsharp_linuxhost_handoff) metalsharp_handoff_to_linuxhost();
+#endif
     signal_start_thread( main_image_info.TransferAddress, peb, data->teb );
 }
 

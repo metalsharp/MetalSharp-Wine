@@ -2855,6 +2855,14 @@ void init_startup_info(void)
             set_launch_moltenvk_compiles( &env, &env_pos, &env_size, image );
             add_appcompat_environment( &env, &env_pos, &env_size, image );
             add_launch_environment( &env, &env_pos, &env_size, image );
+#ifdef __APPLE__
+            {
+                /* the Linux engine's hand-over, which only this program's launch.env asks for (loader.c) */
+                const char *handoff = getenv( "METALSHARP_LINUXHOST_HANDOFF" );
+                metalsharp_linuxhost_handoff = handoff && !strcmp( handoff, "1" );
+                set_launch_var( &env, &env_pos, &env_size, "METALSHARP_LINUXHOST_HANDOFF", NULL );
+            }
+#endif
             disable_launch_ray_tracing( &env, &env_pos, &env_size, image );
             fit_launch_resolution( &env, &env_pos, &env_size, image );
             free( image );
