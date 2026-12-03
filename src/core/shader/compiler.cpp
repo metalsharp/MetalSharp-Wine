@@ -124,8 +124,15 @@ spv::ExecutionModel executionModel(Stage stage) {
 const EShMessages kMessages = static_cast<EShMessages>(EShMsgSpvRules | EShMsgVulkanRules);
 
 // Macros of extensions glslang implements without knowing their names
-// (raiseComputeVersion), predefined like its own.
-constexpr const char* kPreamble = "#define GL_ARB_cull_distance 1\n#define GL_EXT_gpu_shader4 1\n";
+// (raiseComputeVersion), predefined like its own. Codegen also configures
+// glslang with EShClientVulkan, which injects `#define VULKAN 100` into its
+// built-in preamble; OpenGL shaders must not see VULKAN defined (cross-API
+// shaders with `#ifdef VULKAN`, such as Sodium on Minecraft 26.2, would
+// otherwise emit layout(push_constant) blocks instead of default uniforms).
+constexpr const char* kPreamble =
+    "#define GL_ARB_cull_distance 1\n"
+    "#define GL_EXT_gpu_shader4 1\n"
+    "#undef VULKAN\n";
 
 // Configures a shader for codegen: relaxed Vulkan rules, one default block.
 void configure(glslang::TShader& shader, EShLanguage lang) {
