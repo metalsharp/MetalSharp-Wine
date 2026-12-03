@@ -42,6 +42,11 @@ and base vertex (measured: a vertex start of 65536 and base vertices of
 leave -32768 to 32767 take their vertex numbers from indices written on the
 CPU instead.
 
+That GPU is not a Metal 3 device either. A fragment or compute shader is
+limited to 16 samplers there, not 32 (the samplers past the 16th are
+textures in an argument buffer), and geometry shaders run as passes, not as
+mesh functions.
+
 ### Double precision
 
 Metal has no 64-bit floating-point type, so doubles (`GL_ARB_gpu_shader_fp64`,

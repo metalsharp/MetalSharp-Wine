@@ -1,29 +1,34 @@
 # Minecraft: Java Edition: native glue for WineMetalGL
 
 Minecraft creates its window and OpenGL context through LWJGL, with SDL3 in
-26.x and with GLFW in 1.21.x and earlier, and on macOS gets Apple's OpenGL
+26.3 and later and with GLFW in 26.2 and earlier, and on macOS gets Apple's OpenGL
 4.1. The glue in this folder runs it on WineMetalGL's arm64 core instead,
 natively, without Wine. Minecraft then gets an OpenGL 4.6 core context.
-Shader mods (Iris) and renderers (Sodium) load as usual.
+Shader mods (Iris) and renderers (Sodium) load as usual, and so do
+Iris's [shader packs](#shader-packs).
 
 | File | What it is |
 |---|---|
-| `glue.m` | `SDL_GL_*` (SDL3, Minecraft 26.x) on WineMetalGL: a `CAMetalLayer` on SDL's window, a WineMetalGL surface and contexts, swaps |
-| `glue_glfw.m` | GLFW's context functions (Minecraft 1.21.x) on WineMetalGL: windows created without a context (`GLFW_NO_API`), each given a `CAMetalLayer`, surface and context from the OpenGL hints |
+| `glue.m` | `SDL_GL_*` (SDL3, Minecraft 26.3 and later) on WineMetalGL: a `CAMetalLayer` on SDL's window, a WineMetalGL surface and contexts, swaps |
+| `glue_glfw.m` | GLFW's context functions (Minecraft 26.2 and earlier) on WineMetalGL: windows created without a context (`GLFW_NO_API`), each given a `CAMetalLayer`, surface and context from the OpenGL hints |
 | `install.sh` | Builds the glue and the GL stubs, and installs them with the core into one folder |
 
 The GL stubs come from the OpenMW folder's `gen_stubs.py`. LWJGL is pointed
 at the libraries with two JVM arguments, so the game, the launcher and the
 Java runtime are not modified:
 
-- 26.x: `-Dorg.lwjgl.sdl.libname=…/libSDL3.dylib` loads the glue. It re-exports
+- 26.3 and later: `-Dorg.lwjgl.sdl.libname=…/libSDL3.dylib` loads the glue. It re-exports
   LWJGL's own SDL3, which it keeps as `libSDL3-real.dylib`, and overrides
   `SDL_GL_*`.
-- 1.21.x: `-Dorg.lwjgl.glfw.libname=…/libglfw.dylib` loads the GLFW glue
+- 26.2 and earlier: `-Dorg.lwjgl.glfw.libname=…/libglfw.dylib` loads the GLFW glue
   instead. It re-exports LWJGL's own GLFW (`libglfw-real.dylib`) and
   overrides window creation, the context calls and swaps.
 - `-Dorg.lwjgl.opengl.libname=…/libwmglhost.dylib` replaces
   `OpenGL.framework`: each `gl*` symbol jumps to the core's function.
+
+The window library's argument must be the one the game loads: with the other,
+or none, no glue makes a context, and the first `gl*` call says so on stderr
+and aborts. Both arguments may be given together.
 
 ## Installing
 
@@ -70,6 +75,75 @@ glue, so the Java installation can stay as it is. WineMetalGL Settings
 writes them into Modrinth's `app.db` (`instance_launch_overrides`) while
 Modrinth App is closed. Tested with Modrinth App 0.22.0, Minecraft 26.3,
 Fabric, Sodium 0.9.3 and Iris 1.11.7: `4.6.0 WineMetalGL Core Profile`.
+
+## Shader packs
+
+26 Iris shader packs load and render on WineMetalGL 4.6, from packs written
+for GLSL 1.20 to ones that need compute shaders, storage buffers, image
+load/store, geometry and tessellation shaders. Each was run by
+[`tests/games/minecraft-shaders`](../../tests/games/minecraft-shaders/README.md):
+Minecraft 26.3 with Fabric 0.20.1, Sodium 0.9.3 and Iris 1.11.7 on an M6 with
+16 GB (macOS 27.3), a 1280x720 window, render distance 12, the same frozen
+lake at midday, vsync off and WineMetalGL's frame rate limit at 120. A pack
+counts as working when Iris keeps it enabled (it turns shaders off when one
+program fails to compile or link), the core logs no error, and the frame
+looks right. Frame rates are medians of the second half of a 75 second run.
+
+| Pack | Version | Frame rate | |
+|---|---|---:|---|
+| Complementary Reimagined | r5.10 | 120 (limit) | |
+| Complementary Unbound | r5.10 | 120 (limit) | |
+| BSL | 10.1.8 | 120 (limit) | GLSL 1.20 |
+| Photon | 1.4 | 120 (limit) | 17 samplers in one pass; compute |
+| Bliss | 2.1.2 | 120 (limit) | |
+| Sildur's Vibrant | 2.02 | 120 (limit) | GLSL 1.20 |
+| MakeUp Ultra Fast | 9.6b | 120 (limit) | |
+| Mellow | 3.5 | 120 (limit) | |
+| Super Duper Vanilla | 1.3.8 | 120 (limit) | |
+| Insanity | 1.650 | 120 (limit) | |
+| Miniature | 2.19 | 120 (limit) | |
+| Pastel | 1.200 | 120 (limit) | |
+| Lux | 1.3 | 120 (limit) | GLSL 1.20 |
+| Vanilla Plus | 3.3 | 120 (limit) | |
+| I Like Vanilla | 1.5.0b | 120 (limit) | |
+| RenderPearl | 2.7.2 | 120 (limit) | compute with 40 KB of shared memory; varyings packed by component |
+| Nostalgia | 5.1 | 104 | |
+| Solas | 3.9 | 90 | compute |
+| Noble | 1.9.9 | 90 | compute, storage buffers |
+| AstraLex | 93.0 | 87 | |
+| Kappa | 5.3 | 71 | |
+| Shrimple | 0.12 | 65 | tessellation and geometry shaders, compute |
+| Arc | 0.15.2 | 57 | 21 samplers in two passes; compute, storage buffers, geometry shaders |
+| Soft Voxels Lite | 2.0 | 50 | voxel path tracing: geometry shaders |
+| Ebin Resurrected | 1.5.6 | 48 | 17 samplers in one pass; compute |
+| Rethinking Voxels | r0.1-beta9 | 33 | voxel path tracing: geometry shaders, compute |
+
+The voxel packs voxelize the world in a geometry shader and then trace it,
+and Shrimple tessellates the terrain as well. Metal has no geometry shaders:
+WineMetalGL runs one as a mesh function, the vertex stage with it. A
+tessellation control shader runs as a kernel, the vertex stage with it, in
+front of Metal's tessellator. Sodium draws the terrain as multi-draws of
+about a thousand chunk sections a frame, which are drawn as one each.
+Rethinking Voxels is limited by the GPU. The voxel packs also take the most
+memory: about 11 GB for Soft Voxels Lite, 4 GB of it Minecraft's own heap.
+
+Two of the packs ship GLSL that the specification does not allow and the
+drivers they were written on let through. WineMetalGL compiles such a shader
+without the text at fault, where leaving it out changes nothing the shader
+does, and says so in the shader's log and its own
+([`core/shader/tolerance.h`](../../src/core/shader/tolerance.h)):
+
+- **Arc** reads uniforms it never declares (`moonPhase`, `lightPos`,
+  `waterScatterColor`) in functions nothing calls: the functions `main()`
+  cannot reach are left out. Its final pass gives `textureLodOffset` an
+  offset that is a function's parameter, not a constant: the offset is
+  applied to the coordinates instead.
+- **RenderPearl** reaches the driver, through Iris 1.11.7, with
+  `u_ModelViewMatrix` declared both in Iris's uniform block and again as a
+  plain uniform: the second declaration is left out.
+
+The frames were judged by eye, pack by pack, not against another driver:
+Apple's OpenGL 4.1 cannot load most of these packs.
 
 ## Diagnostics
 

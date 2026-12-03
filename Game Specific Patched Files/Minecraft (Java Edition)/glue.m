@@ -1,5 +1,5 @@
 /* Native macOS host for WineMetalGL under SDL3 programs (Minecraft Java
- * Edition 26.x, through LWJGL): stands in for libSDL3 (re-exporting the real
+ * Edition 26.3 and later, through LWJGL): stands in for libSDL3 (re-exporting the real
  * one, renamed libSDL3-real.dylib) and fills libwmglhost.dylib's GL stubs.
  * Like the OpenMW glue (SDL2), SDL_GL_* put a CAMetalLayer on SDL's content
  * view, make WineMetalGL contexts current on a window surface, and swap

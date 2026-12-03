@@ -35,6 +35,9 @@ private:
     Queue& queue_;
     std::vector<Chunk> chunks_;
     size_t current_ = SIZE_MAX;
+    size_t bytes_ = 0;  // of all chunks
+    // What the chunks may take before allocations wait for the GPU.
+    static size_t budget();
 };
 
 }  // namespace wmgl

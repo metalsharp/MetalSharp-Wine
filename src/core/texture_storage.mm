@@ -1,6 +1,7 @@
 #include "core/texture_storage.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -160,7 +161,7 @@ bool ensureViewStorage(Context& ctx, Texture& tex) {
     }
     const TextureImage& base = tex.image(0, 0);
     if (!base.format) return false;
-    const MTLPixelFormat pixelFormat = mtlPixelFormat(base.format->storage);
+    const MTLPixelFormat pixelFormat = mtlPixelFormat(keptStorage(tex, base.format->storage));
     if (pixelFormat == MTLPixelFormatInvalid) return false;
     const bool threeD = tex.target == GL_TEXTURE_3D;
     id<MTLTexture> view = [root.mtl newTextureViewWithPixelFormat:pixelFormat
@@ -215,6 +216,11 @@ void writePendingImages(Context& ctx, Texture& tex) {
 
 }  // namespace
 
+Storage keptStorage(const Texture& tex, Storage storage) {
+    const Storage kept = decodedStorage(storage);
+    return storageIsAstc(kept) && kept != storage && tex.root().bcPlain ? bcDecodedStorage(storage, false) : kept;
+}
+
 bool ensureTextureStorage(Context& ctx, Texture& tex) {
     if (tex.viewOf) return ensureViewStorage(ctx, tex);
     if (tex.mtl && !tex.storageDirty) return true;
@@ -222,8 +228,14 @@ bool ensureTextureStorage(Context& ctx, Texture& tex) {
     const FormatInfo* format = nullptr;
     if (!baseDimensions(tex, w0, h0, d0, format, samples) || !format) return false;
     if (w0 <= 0 || h0 <= 0 || d0 <= 0) return false;  // zero-sized images have no storage
-    const MTLPixelFormat pixelFormat = mtlPixelFormat(format->storage);
+    const MTLPixelFormat pixelFormat = mtlPixelFormat(keptStorage(tex, format->storage));
     if (pixelFormat == MTLPixelFormatInvalid) return false;
+    if ((tex.target == GL_TEXTURE_CUBE_MAP_ARRAY && !Device::get().caps().cubeArrays) ||
+        (tex.target == GL_TEXTURE_3D && storageIsAstc(format->storage) && !Device::get().caps().astc3D)) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) WMGL_WARN(Gpu, "this GPU has no cube map array or 3D ASTC textures: such a texture has no storage");
+        return false;
+    }
     GLsizei levels = tex.immutable ? tex.immutableLevels
                      : (tex.target == GL_TEXTURE_RECTANGLE || samples > 1) ? 1
                                                                            : fullMipCount(w0, tex.target == GL_TEXTURE_1D || tex.target == GL_TEXTURE_1D_ARRAY ? 1 : h0,
@@ -245,7 +257,8 @@ bool ensureTextureStorage(Context& ctx, Texture& tex) {
             ? MTLTextureUsagePixelFormatView
             : 0;
     // Reuse the existing storage if it already has this shape.
-    if (tex.mtl && tex.storage == format->storage && tex.mtlWidth == w0 && tex.mtlHeight == h0 && tex.mtlDepth == d0 &&
+    if (tex.mtl && tex.storage == format->storage && tex.mtl.pixelFormat == pixelFormat && tex.mtlWidth == w0 &&
+        tex.mtlHeight == h0 && tex.mtlDepth == d0 &&
         tex.mtlSamples == samples && tex.mtlLevels >= levels &&
         (tex.mtl.usage & writeUsage & ~MTLTextureUsageShaderAtomic) == (writeUsage & ~MTLTextureUsageShaderAtomic) &&
         (!(writeUsage & MTLTextureUsageShaderAtomic) || tex.mtlAtomics) && (tex.mtl.usage & viewUsage) == viewUsage) {
@@ -285,8 +298,8 @@ bool ensureTextureStorage(Context& ctx, Texture& tex) {
         initStorage(ctx, texture, MTLClearColorMake(0, 0, 0, 0));
     tex.zeroStorage = false;
     // Keep existing contents of levels that still match.
-    if (tex.mtl && tex.storage == format->storage && tex.mtl.textureType == texture.textureType &&
-        tex.mtl.sampleCount == texture.sampleCount) {
+    if (tex.mtl && tex.storage == format->storage && tex.mtl.pixelFormat == texture.pixelFormat &&
+        tex.mtl.textureType == texture.textureType && tex.mtl.sampleCount == texture.sampleCount) {
         id<MTLBlitCommandEncoder> blit = ctx.stream().uploadBlit();
         tex.root().touchSerial = ctx.stream().serial();  // copied in order: later uploads follow
         // Slices are faces for cube maps and cube map arrays.
@@ -427,6 +440,11 @@ id<MTLTexture> bufferTextureView(Context& ctx, Texture& tex) {
     auto rowBytes = [&](NSUInteger w) { return (w * texel + alignment - 1) / alignment * alignment; };
     while (width > 0 && rowBytes(width) > available) --width;
     if (width == 0) return nil;
+    if (!Device::get().caps().bufferTextures) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) WMGL_WARN(Gpu, "this GPU has no textures over buffer memory: texture buffers and buffer images are empty");
+        return nil;
+    }
     MTLTextureDescriptor* desc = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:pixelFormat
                                                                                        width:width
                                                                              resourceOptions:buffer->mtl.resourceOptions
@@ -842,11 +860,14 @@ id<MTLTexture> dummyTexture(GLenum samplerType) {
         const uint32_t texel[4] = {0, 0, 0, format == MTLPixelFormatRGBA8Unorm ? 0xffu : 1u};
         const uint32_t rgba8 = 0xff000000u;
         const bool unorm = format == MTLPixelFormatRGBA8Unorm;
-        id<MTLBuffer> storage = [Device::get().mtl() newBufferWithLength:256 options:MTLResourceStorageModeShared];
-        std::memcpy(storage.contents, unorm ? static_cast<const void*>(&rgba8) : texel, unorm ? 4 : 16);
+        // (Without textures over shared buffers: over a private one, zeroed.)
+        const MTLResourceOptions options =
+            Device::get().caps().bufferTextures ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate;
+        id<MTLBuffer> storage = [Device::get().mtl() newBufferWithLength:256 options:options];
+        if (storage.contents) std::memcpy(storage.contents, unorm ? static_cast<const void*>(&rgba8) : texel, unorm ? 4 : 16);
         MTLTextureDescriptor* desc = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:format
                                                                                             width:1
-                                                                                  resourceOptions:MTLResourceStorageModeShared
+                                                                                  resourceOptions:options
                                                                                             usage:MTLTextureUsageShaderRead];
         id<MTLTexture> texture = [storage newTextureWithDescriptor:desc offset:0 bytesPerRow:256];
         cache[samplerType] = texture;
@@ -1134,7 +1155,7 @@ id<MTLTexture> imageView(Context& ctx, const ImageUnit& unit, GLenum imageType, 
         NSUInteger width = static_cast<NSUInteger>(std::min<size_t>(std::min(requested, available) / texel, 1u << 27));
         auto rowBytes = [&](NSUInteger w) { return (w * texel + alignment - 1) / alignment * alignment; };
         while (width > 0 && rowBytes(width) > available) --width;
-        if (width == 0 || offset % alignment) return nil;
+        if (width == 0 || offset % alignment || !Device::get().caps().bufferTextures) return nil;
         const bool atomics = pixelFormat == MTLPixelFormatR32Uint || pixelFormat == MTLPixelFormatR32Sint;
         MTLTextureDescriptor* desc = [MTLTextureDescriptor
             textureBufferDescriptorWithPixelFormat:pixelFormat

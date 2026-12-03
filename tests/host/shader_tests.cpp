@@ -1095,3 +1095,158 @@ TEST(shader_border_variant_cache) {
     }
     CHECK(wmgl::shader::borderVariantIdFor(a, true) != wmgl::shader::borderVariantIdFor(b, true));
 }
+
+// Faults desktop drivers let through (core/shader/tolerance.h).
+#include "core/shader/tolerance.h"
+
+TEST(shader_tolerates_errors_in_uncalled_functions) {
+    using namespace wmgl::shader;
+    // Arc: a function nothing calls reads a uniform that is not declared.
+    const std::string source = R"(#version 430 core
+layout(local_size_x = 1) in;
+const float levels[5] = float[](0.1, 0.4, 0.7, 0.9, 1.0);
+float unused() {
+    return levels[abs(moonPhase - 4)];
+}
+float alsoUnused() { return unused() * 2.0; }
+float used(float x) { return x * 2.0; }
+layout(std430, binding = 0) buffer B { float value; };
+void main() { value = used(1.0); }
+)";
+    CHECK(!compile(Stage::Compute, source).ok);
+    std::string repaired;
+    const CompileResult result = compileTolerant(Stage::Compute, source, repaired);
+    if (!result.ok) std::fprintf(stderr, "%s\n", result.log.c_str());
+    CHECK(result.ok);
+    CHECK(result.log.find("never called") != std::string::npos);
+    CHECK(repaired.find("moonPhase") == std::string::npos && repaired.find("used(float x)") != std::string::npos);
+    // The lines stay where they were.
+    CHECK_EQ(std::count(repaired.begin(), repaired.end(), '\n'), std::count(source.begin(), source.end(), '\n'));
+    // The same fault in a function main() reaches is an error still.
+    std::string reached = source;
+    reached.replace(reached.find("value = used(1.0)"), 17, "value = alsoUnused()");
+    CHECK(!compileTolerant(Stage::Compute, reached, repaired).ok);
+    CHECK(repaired.empty());
+}
+
+TEST(shader_tolerates_uniform_redeclared_from_block) {
+    using namespace wmgl::shader;
+    // RenderPearl through Iris 1.11.7: the block's member, declared again.
+    const std::string source = R"(#version 460 core
+layout(std140) uniform u_Globals {
+    mat4 u_ProjectionMatrix;
+    mat4 u_ModelViewMatrix;
+};
+in vec3 position;
+uniform mat4 u_ModelViewMatrix, projectionMatrix, textureMatrix;
+void main() { gl_Position = projectionMatrix * textureMatrix * u_ModelViewMatrix * vec4(position, 1.0); }
+)";
+    CHECK(!compile(Stage::Vertex, source).ok);
+    std::string repaired;
+    const CompileResult result = compileTolerant(Stage::Vertex, source, repaired);
+    if (!result.ok) std::fprintf(stderr, "%s\n", result.log.c_str());
+    CHECK(result.ok);
+    CHECK(repaired.find("uniform mat4 projectionMatrix, textureMatrix;") != std::string::npos);
+    // Another type than the block's member has is an error still.
+    std::string other = source;
+    other.replace(other.find("uniform mat4 u_ModelViewMatrix, projectionMatrix"), 48, "uniform mat3 u_ModelViewMatrix; uniform mat4 projectionMatrix");
+    CHECK(!compileTolerant(Stage::Vertex, other, repaired).ok);
+}
+
+TEST(shader_tolerates_variable_texel_offsets) {
+    using namespace wmgl::shader;
+    // Arc's final pass: the offset is a function's parameter.
+    const std::string source = R"(#version 330 core
+uniform sampler2D tex;
+in vec2 uv;
+out vec4 o;
+float lumaOffset(const in vec2 p, const in ivec2 offset) {
+    float l = textureLodOffset(tex, p, 0.0, offset).r;
+    return l + textureOffset(tex, p, offset).g + texelFetchOffset(tex, ivec2(p), 0, offset).b;
+}
+void main() { o = vec4(lumaOffset(uv, ivec2(1, 0))); }
+)";
+    CHECK(!compile(Stage::Fragment, source).ok);
+    std::string repaired;
+    const CompileResult result = compileTolerant(Stage::Fragment, source, repaired);
+    if (!result.ok) std::fprintf(stderr, "%s\n", result.log.c_str());
+    CHECK(result.ok);
+    CHECK(repaired.find("textureOffset(") == std::string::npos && repaired.find("LodOffset(") == std::string::npos &&
+          repaired.find("FetchOffset(") == std::string::npos);
+    CHECK(repaired.find("textureLod(tex, ( p) + vec2( offset) / vec2(textureSize(tex, int( 0.0))),  0.0)") != std::string::npos);
+}
+
+TEST(shader_arb_derivative_control_before_400) {
+    using namespace wmgl::shader;
+    // Distant Horizons SSAO: #version 330 core with GL_ARB_derivative_control.
+    const std::string withExtension = R"(#version 330 core
+#extension GL_ARB_derivative_control : enable
+in vec3 viewPos;
+out vec4 fragColor;
+void main() {
+#ifdef GL_ARB_derivative_control
+    vec3 n = cross(dFdxFine(viewPos), dFdyFine(viewPos));
+    float w = fwidthFine(viewPos.x) + fwidthCoarse(viewPos.y);
+    vec3 c = dFdxCoarse(viewPos) + dFdyCoarse(viewPos);
+    fragColor = vec4(normalize(n) + c, w);
+#else
+    fragColor = vec4(0.0);
+#endif
+}
+)";
+    const CompileResult ok = compile(Stage::Fragment, withExtension);
+    if (!ok.ok) std::fprintf(stderr, "%s\n", ok.log.c_str());
+    CHECK(ok.ok);
+
+    LinkInput in;
+    in.shaders.push_back({Stage::Vertex, "#version 330 core\nin vec3 pos; out vec3 viewPos;\n"
+                                         "void main() { viewPos = pos; gl_Position = vec4(pos, 1.0); }\n"});
+    in.shaders.push_back({Stage::Fragment, withExtension});
+    const LinkResult linked = link(in);
+    if (!linked.ok) std::fprintf(stderr, "%s\n", linked.log.c_str());
+    CHECK(linked.ok);
+
+    // Without the extension directive, dFdxFine must still be rejected below 4.50.
+    const std::string withoutExtension = R"(#version 330 core
+in vec3 viewPos;
+out vec4 fragColor;
+void main() {
+    fragColor = vec4(dFdxFine(viewPos), 1.0);
+}
+)";
+    CHECK(!compile(Stage::Fragment, withoutExtension).ok);
+}
+
+TEST(shader_link_undefines_vulkan_macro) {
+    const std::string vs = R"(#version 330 core
+in vec3 pos;
+#ifdef VULKAN
+layout(push_constant) uniform PC {
+    vec3 u_RegionOffset;
+    int u_CurrentTime;
+    uint u_RegionID;
+};
+#else
+uniform vec3 u_RegionOffset;
+uniform int u_CurrentTime;
+uniform uint u_RegionID;
+#endif
+void main() {
+    gl_Position = vec4(pos + u_RegionOffset + float(u_CurrentTime) + float(u_RegionID), 1.0);
+}
+)";
+    CHECK(compile(Stage::Vertex, vs).ok);
+    LinkInput in;
+    in.shaders.push_back({Stage::Vertex, vs});
+    in.shaders.push_back({Stage::Fragment, kFs});
+    LinkResult r = link(in);
+    if (!r.ok) std::fprintf(stderr, "%s\n", r.log.c_str());
+    CHECK(r.ok);
+    const UniformInfo* regionOffset = findUniform(r, "u_RegionOffset");
+    const UniformInfo* currentTime = findUniform(r, "u_CurrentTime");
+    const UniformInfo* regionId = findUniform(r, "u_RegionID");
+    CHECK(regionOffset && regionOffset->blockIndex < 0 && regionOffset->location >= 0);
+    CHECK(currentTime && currentTime->blockIndex < 0 && currentTime->location >= 0);
+    CHECK(regionId && regionId->blockIndex < 0 && regionId->location >= 0);
+    CHECK(r.stages[0].msl.find("struct PC") == std::string::npos);
+}

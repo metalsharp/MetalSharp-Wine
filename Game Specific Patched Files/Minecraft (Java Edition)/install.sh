@@ -8,10 +8,10 @@
 # The output holds libwmglhost.dylib (every gl* name, for
 # -Dorg.lwjgl.opengl.libname), libwinemetalgl.dylib, and the glue for each
 # windowing library found in Minecraft's LWJGL libraries:
-# - 26.x: libSDL3.dylib (the SDL_GL_* glue, for -Dorg.lwjgl.sdl.libname)
+# - 26.3 and later: libSDL3.dylib (the SDL_GL_* glue, for -Dorg.lwjgl.sdl.libname)
 #   over libSDL3-real.dylib, LWJGL's own SDL3. Needs SDL3's headers
 #   (brew install sdl3).
-# - 1.21.x and older: libglfw.dylib (the GLFW context glue, for
+# - 26.2 and older: libglfw.dylib (the GLFW context glue, for
 #   -Dorg.lwjgl.glfw.libname) over libglfw-real.dylib, LWJGL's own GLFW.
 #   Needs GLFW's headers (brew install glfw).
 set -eu
@@ -56,7 +56,7 @@ if test -n "$sdl_jar" && test -e "$sdl_include/SDL3/SDL.h"; then
         -Wl,-reexport_library,"$out/libSDL3-real.dylib" \
         -install_name @loader_path/libSDL3.dylib
     args="$args
-26.x: -Dorg.lwjgl.sdl.libname=$out/libSDL3.dylib -Dorg.lwjgl.opengl.libname=$out/libwmglhost.dylib"
+26.3 and later: -Dorg.lwjgl.sdl.libname=$out/libSDL3.dylib -Dorg.lwjgl.opengl.libname=$out/libwmglhost.dylib"
 elif test -n "$sdl_jar"; then
     printf '%s\n' "skipping the SDL3 glue: no SDL3 headers (brew install sdl3)" >&2
 fi
@@ -69,7 +69,7 @@ if test -n "$glfw_jar" && test -e "$glfw_include/GLFW/glfw3.h"; then
         -Wl,-reexport_library,"$out/libglfw-real.dylib" \
         -install_name @loader_path/libglfw.dylib
     args="$args
-1.21.x: -Dorg.lwjgl.glfw.libname=$out/libglfw.dylib -Dorg.lwjgl.opengl.libname=$out/libwmglhost.dylib"
+26.2 and earlier: -Dorg.lwjgl.glfw.libname=$out/libglfw.dylib -Dorg.lwjgl.opengl.libname=$out/libwmglhost.dylib"
 elif test -n "$glfw_jar"; then
     printf '%s\n' "skipping the GLFW glue: no GLFW headers (brew install glfw)" >&2
 fi

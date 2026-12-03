@@ -40,11 +40,20 @@ public:
     // library's function objects (plus, minus, less, ...), which MSL finds
     // ambiguous with metal::plus once "using namespace metal" is in effect.
     void renameMetalFunctionObjects();
+    // An upper bound of the bytes the stage's shared (Workgroup) variables
+    // take in MSL, each rounded up to 32: float3 takes 16 (12 in the arrays
+    // SPIRV-Cross packs when the plain ones would not fit threadgroup memory).
+    uint64_t sharedMemoryBytes();
 
 protected:
     std::string to_texture_op(const spirv_cross::Instruction& i, bool sparse, bool* forward,
                               spirv_cross::SmallVector<uint32_t>& inherited_expressions) override;
 };
+
+// Moves a compute function's shared variables from threadgroup memory into
+// buffer `slot` (kSlotSharedMemory), `groupBytes` for each work group. False
+// when the MSL is not of the shape this rewrites.
+bool sharedVariablesToBuffer(std::string& msl, uint64_t groupBytes, uint32_t slot);
 
 // Defines the wrapping macros the MSL uses (after "using namespace metal;"),
 // and the cube-map gradient level function (wmgl_cube_lod) when it is used.

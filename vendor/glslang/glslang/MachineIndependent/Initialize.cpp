@@ -4628,8 +4628,11 @@ void TBuiltIns::initialize(int version, EProfile profile, const SpvVersion& spvV
             "\n");
     }
 
-    // GL_ARB_derivative_control
-    if (profile != EEsProfile && version >= 400) {
+    // WineMetalGL: GL_ARB_derivative_control is defined in every desktop GLSL
+    // version (Versions.cpp) and gated by the extension below 4.50, so declare
+    // its functions before 4.00 too (desktop drivers accept them in #version 330
+    // shaders, such as Distant Horizons' SSAO pass).
+    if (profile != EEsProfile && version >= 110) {
         stageBuiltins[EShLangFragment].append(derivativeControls);
         stageBuiltins[EShLangFragment].append("\n");
     }
@@ -10174,7 +10177,8 @@ void TBuiltIns::identifyBuiltIns(int version, EProfile profile, const SpvVersion
         break;
 
     case EShLangFragment:
-        if (profile != EEsProfile && version >= 400) {
+        // WineMetalGL: match the pre-4.00 GL_ARB_derivative_control declarations above.
+        if (profile != EEsProfile && version >= 110) {
             symbolTable.relateToOperator("dFdxFine",     EOpDPdxFine);
             symbolTable.relateToOperator("dFdyFine",     EOpDPdyFine);
             symbolTable.relateToOperator("fwidthFine",   EOpFwidthFine);

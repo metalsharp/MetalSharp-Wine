@@ -384,6 +384,21 @@ bool storageIsCompressed(Storage storage) {
 
 bool storageIsAstc(Storage storage) { return storage >= S::ASTC_4x4 && storage <= S::ASTC_12x12_sRGB; }
 
+Storage bcDecodedStorage(Storage storage, bool astc) {
+    switch (storage) {
+    case S::BC1_RGBA: case S::BC2_RGBA: case S::BC3_RGBA: return astc ? S::ASTC_4x4 : S::RGBA8Unorm;
+    case S::BC1_RGBA_sRGB: case S::BC2_RGBA_sRGB: case S::BC3_RGBA_sRGB: return astc ? S::ASTC_4x4_sRGB : S::RGBA8Unorm_sRGB;
+    case S::BC4_RUnorm: return S::R8Unorm;
+    case S::BC4_RSnorm: return S::R8Snorm;
+    case S::BC5_RGUnorm: return S::RG8Unorm;
+    case S::BC5_RGSnorm: return S::RG8Snorm;
+    case S::BC6H_RGBFloat: case S::BC6H_RGBUfloat: return S::RGBA16Float;
+    case S::BC7_RGBAUnorm: return S::RGBA8Unorm;
+    case S::BC7_RGBAUnorm_sRGB: return S::RGBA8Unorm_sRGB;
+    default: return S::Invalid;
+    }
+}
+
 void storageBlockSize(Storage storage, int& width, int& height) {
     if (storageIsAstc(storage)) {
         static const int kSizes[][2] = {{4, 4}, {5, 4}, {5, 5}, {6, 5},  {6, 6},   {8, 5},   {8, 6},

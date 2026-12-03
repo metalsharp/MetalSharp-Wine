@@ -2,7 +2,7 @@
 #pragma once
 
 #include <atomic>
-
+#include <deque>
 #include <map>
 #include <mutex>
 #include <string>
@@ -47,6 +47,25 @@ public:
 
     Queue queue;
     PipelineCache& pipelines() { return *pipelines_; }
+    // Retired MTLBuffers (from copy-on-write rename, orphaning, and map staging)
+    // pooled by size bucket so streaming buffers updated many times per frame
+    // reuse completed storage instead of allocating from Metal every call.
+    struct RetiredBufferPool {
+        static constexpr size_t kMinBucketShift = 8;   // 256 B
+        static constexpr size_t kMaxBucketShift = 24;  // 16 MiB
+        static constexpr size_t kBucketCount = kMaxBucketShift - kMinBucketShift + 1;
+        static constexpr size_t kMaxBytes = size_t{64} << 20;
+        static constexpr size_t kMaxBytesHost = size_t{16} << 20;
+        struct Entry {
+            id<MTLBuffer> mtl = nil;
+            uint64_t serial = 0;
+            uint64_t seq = 0;
+        };
+        std::mutex mutex;
+        std::deque<Entry> buckets[kBucketCount];
+        size_t totalBytes = 0;
+        uint64_t nextSeq = 1;
+    } retiredBuffers;
     // Contexts of the group current on some thread (wmgl_make_current):
     // with one, nothing else can see its commands before it commits.
     // (Every context of the Wine module shares a hidden root context's
