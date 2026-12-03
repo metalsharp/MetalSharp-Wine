@@ -94,7 +94,7 @@ release and the arm64 core, and `SHA256SUMS.txt`:
   `lib/iphonesimulator/libwinemetalgl.dylib` for the simulator on Apple
   silicon, for a Wine that runs inside an iOS app. There is no Wine module in
   it. The workflow's `ios-core` job builds it on macOS 26 (the deployment
-  target is iOS 26) after the disk image is published, and adds it to
+  target is iOS 17) after the disk image is published, and adds it to
   `SHA256SUMS.txt`. The script checks each library's platform, deployment
   target, links and exports; neither library is run by the workflow.
 

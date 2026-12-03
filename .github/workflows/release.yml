@@ -354,7 +354,6 @@ jobs:
     name: iOS core ${{ needs.version.outputs.version }}
     needs: [version, release, settings-app]
     if: needs.version.outputs.release == 'true'
-    # The iOS deployment target needs Xcode 26's SDK.
     runs-on: macos-26
     permissions:
       contents: write
