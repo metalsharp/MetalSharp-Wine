@@ -16,7 +16,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # programs.
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
     set(WMGL_IOS ON)
-    set(CMAKE_OSX_DEPLOYMENT_TARGET "26.0" CACHE STRING "Minimum iOS deployment target")
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "17.0" CACHE STRING "Minimum iOS deployment target")
     set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "iOS architecture" FORCE)
 else()
     set(WMGL_IOS OFF)

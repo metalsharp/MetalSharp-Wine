@@ -151,7 +151,18 @@ id<MTLFunction> compileFunctionUncached(const std::string& msl, const std::strin
         const char* v = std::getenv("WINEMETALGL_SAFE_MATH");
         return v && v[0] == '1' ? 1 : v && v[0] == '0' ? 0 : -1;
     }();
-    options.mathMode = mathSetting == 1 ? MTLMathModeSafe : MTLMathModeRelaxed;
+    if (@available(iOS 18.0, macOS 15.0, *)) {
+        options.mathMode = mathSetting == 1 ? MTLMathModeSafe : MTLMathModeRelaxed;
+    } else {
+        // iOS 17 has no relaxed math, only fast math (which assumes no
+        // infinities or NaN, and reassociates) or none: safe math there,
+        // slower in arithmetic-heavy shaders, and fast math only when
+        // WINEMETALGL_SAFE_MATH=0 asks for reassociation.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        options.fastMathEnabled = mathSetting == 0;
+#pragma clang diagnostic pop
+    }
     const char* const orderedPrefix = mathSetting < 0 ? "#pragma clang fp reassociate(off)\n" : "";
     // Positions are computed the same way in every vertex shader, declared
     // `invariant` or not: with relaxed math the
