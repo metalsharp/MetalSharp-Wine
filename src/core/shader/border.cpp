@@ -1,9 +1,13 @@
 #include "core/shader/border.h"
 
+#include "core/shader/compiler.h"
+
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <mutex>
+#include <regex>
 #include <set>
 
 namespace wmgl::shader {
@@ -442,7 +446,108 @@ std::string BorderMsl::to_texture_op(const spirv_cross::Instruction& i, bool spa
            ", " + gx + ", " + gy + ", " + ref + ")";
 }
 
+uint64_t BorderMsl::sharedMemoryBytes() {
+    using spirv_cross::SPIRType;
+    const std::function<uint64_t(const SPIRType&, bool)> bytes = [&](const SPIRType& type, bool packed) -> uint64_t {
+        uint64_t elements = 1;
+        for (size_t i = 0; i < type.array.size(); ++i) elements *= type.array_size_literal[i] ? std::max(1u, type.array[i]) : 1;
+        if (type.basetype == SPIRType::Struct) {
+            uint64_t sum = 0;
+            for (const spirv_cross::TypeID& member : type.member_types) sum += (bytes(get<SPIRType>(member), false) + 31) / 32 * 32;
+            return elements * sum;
+        }
+        const uint64_t scalar = std::max<uint64_t>(4, type.width / 8);
+        const uint64_t rows = type.vecsize == 3 && !packed ? 4 : type.vecsize;
+        return elements * rows * std::max(1u, type.columns) * scalar;
+    };
+    uint64_t plain = 0, withPacking = 0;
+    ir.for_each_typed_id<spirv_cross::SPIRVariable>([&](uint32_t, spirv_cross::SPIRVariable& var) {
+        if (var.storage != spv::StorageClassWorkgroup) return;
+        const SPIRType& type = get<SPIRType>(get<SPIRType>(var.basetype).parent_type ? get<SPIRType>(var.basetype).parent_type
+                                                                                       : var.basetype);
+        const bool packable = type.basetype != SPIRType::Struct && !type.array.empty() && type.vecsize == 3 &&
+                              type.columns == 1 && type.width == 32;
+        plain += (bytes(type, false) + 31) / 32 * 32;
+        withPacking += (bytes(type, packable) + 31) / 32 * 32;
+    });
+    return plain > 32768 ? withPacking : plain;
+}
+
+bool sharedVariablesToBuffer(std::string& msl, uint64_t groupBytes, uint32_t slot) {
+    const size_t mainAt = msl.find("kernel void main0(");
+    if (mainAt == std::string::npos) return false;
+    // The shared variables: threadgroup declarations at the top of main0.
+    static const std::regex declaration("\\n    threadgroup ([^;=\\n]+?) (\\w+)((?:\\[\\w+\\])*);");
+    struct Variable { std::string type, name, dims; };
+    std::vector<Variable> variables;
+    std::string body = msl.substr(mainAt), rewritten;
+    size_t last = 0;
+    for (std::sregex_iterator it(body.begin(), body.end(), declaration), end; it != end; ++it) {
+        const std::smatch& m = *it;
+        variables.push_back({m[1], m[2], m[3]});
+        rewritten += body.substr(last, static_cast<size_t>(m.position()) - last);
+        const Variable& v = variables.back();
+        rewritten += "\n    device " + v.type + (v.dims.empty() ? "& " + v.name : " (&" + v.name + ")" + v.dims) + " = wmgl_shared." + v.name + ";";
+        last = static_cast<size_t>(m.position() + m.length());
+    }
+    if (variables.empty()) return false;
+    rewritten += body.substr(last);
+    // main0 takes the buffer and its work group's place in the dispatch.
+    const size_t open = rewritten.find("\n{\n");
+    if (open == std::string::npos || open == 0 || rewritten[open - 1] != ')') return false;
+    std::string group = "wmgl_SharedGroup";
+    static const std::regex groupArgument("(\\w+) \\[\\[threadgroup_position_in_grid\\]\\]");
+    std::smatch found;
+    const std::string signature = rewritten.substr(0, open);
+    std::string arguments = ", device uint* wmgl_SharedBuffer [[buffer(" + std::to_string(slot) + ")]]";
+    if (std::regex_search(signature, found, groupArgument)) group = found[1];
+    else arguments += ", uint3 wmgl_SharedGroup [[threadgroup_position_in_grid]]";
+    const std::string bytes = std::to_string(groupBytes);
+    const std::string locate =
+        "    const ulong wmgl_shared_group = (ulong(" + group + ".z) * wmgl_SharedBuffer[1] + " + group +
+        ".y) * wmgl_SharedBuffer[0] + " + group + ".x;\n"
+        "    device wmgl_SharedVariables& wmgl_shared = *(device wmgl_SharedVariables*)((device uchar*)wmgl_SharedBuffer + " +
+        std::to_string(kSharedMemoryHeader) + " + wmgl_shared_group * " + bytes + "ul);\n";
+    rewritten.insert(open + 3, locate);
+    rewritten.insert(open - 1, arguments);
+    std::string block = "struct wmgl_SharedVariables\n{\n";
+    for (const Variable& v : variables) block += "    " + v.type + " " + v.name + v.dims + ";\n";
+    block += "};\nstatic_assert(sizeof(wmgl_SharedVariables) <= " + bytes + ", \"shared variables\");\n\n";
+    // The functions that take the variables, and the atomics on them, name
+    // the address space; SPIRV-Cross's own templates (before the first
+    // function or structure that does) keep theirs.
+    std::string head = msl.substr(0, mainAt);
+    size_t from = 0;
+    if (const size_t array = head.find("struct spvUnsafeArray"); array != std::string::npos)
+        if (const size_t close = head.find("\n};\n", array); close != std::string::npos) from = close;
+    static const std::regex space("\\bthreadgroup (?=[\\w(])");
+    head = head.substr(0, from) + std::regex_replace(head.substr(from), space, "device ");
+    rewritten = std::regex_replace(rewritten, space, "device ");
+    msl = head + block + rewritten;
+    // barrier() orders the shared variables' accesses: device memory now.
+    static const std::regex barrier("threadgroup_barrier\\(mem_flags::mem_threadgroup\\)");
+    msl = std::regex_replace(msl, barrier, "threadgroup_barrier(mem_flags::mem_device)");
+    return true;
+}
+
 void addDefaultBorderMacros(std::string& msl) {
+    if (msl.find("wmgl_normalize(") != std::string::npos) {
+        // GLSL's normalize(). Normalizing a zero vector is undefined in GLSL
+        // and NaN with Metal's fast::normalize (0 * rsqrt(0)); shaders written
+        // against desktop drivers get away with it: Soft Voxels Lite's sky
+        // light, pow(normalize(vec3(0.0)), ...) scaled by zero, came out NaN
+        // and its sky black. A zero vector stays zero here.
+        static const char* const kNormalize =
+            "\ntemplate<typename T>\n"
+            "static inline __attribute__((always_inline)) T wmgl_normalize(T v)\n"
+            "{\n"
+            "    const auto d = dot(v, v);\n"
+            "    return d > 0 ? T(v * rsqrt(d)) : T(0);\n"
+            "}\n";
+        const std::string anchor = "using namespace metal;\n";
+        const size_t at = msl.find(anchor);
+        msl.insert(at == std::string::npos ? 0 : at + anchor.size(), kNormalize);
+    }
     if (msl.find("wmgl_cube_lod(") != std::string::npos) {
         // The level of cube-map gradients (BorderMsl::to_texture_op): the
         // derivatives of the face coordinates (sc / |ma|, tc / |ma|).

@@ -24,6 +24,7 @@ body:
         - MetalSharp
         - Release package in MetalSharp's Wine
         - Wine module installed into my own Wine (install-wine-module.sh)
+        - Arm64 Fixes in WineMetalGL Settings (Minecraft, OpenMW; no Wine)
     validations:
       required: true
   - type: input

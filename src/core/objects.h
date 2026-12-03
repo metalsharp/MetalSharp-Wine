@@ -54,15 +54,6 @@ public:
     // writes here instead; glUnmapBuffer copies it into place, ordered on the
     // GPU (api/buffer.mm).
     id<MTLBuffer> mapStaging = nil;
-    // Storage replaced while the GPU still used it (copy-on-write), and map
-    // staging the GPU has copied from, with the serial of their last use:
-    // reused once that completes instead of allocating (api/buffer.mm).
-    struct Retired {
-        id<MTLBuffer> mtl;
-        uint64_t serial;
-    };
-    static constexpr size_t kMaxRetired = 4;
-    std::vector<Retired> retired, retiredStaging;
     // DrawState::uniformBlockBuffer's copies of small uniform block ranges
     // into transient memory, so the GPU never reads the buffer and updates
     // between draws need no copy-on-write: valid for `serial` (one command
@@ -151,6 +142,41 @@ public:
     // while `version` is maxIndexScanVersion[0 for 16-bit, 1 for 32-bit].
     uint64_t maxIndexScanVersion[2] = {~0ull, ~0ull};
     bool hasMaxIndex[2] = {};
+    // GPU-rotated copy of this element buffer for GL_TRIANGLES with
+    // GL_LAST_VERTEX_CONVENTION (flat inputs): each triangle (i0, i1, i2)
+    // becomes (i2, i0, i1) at the same byte offset, indexed by 0 = 16-bit,
+    // 1 = 32-bit. Static buffers rotate whole once per `version`; persistently
+    // mapped writable (or pinned) buffers track triangle-aligned chunks by
+    // content hash so unchanged chunks skip GPU work.
+    struct RotatedTriangles {
+        static constexpr size_t kChunkTris = 4096;  // 48 KiB (U32) / 24 KiB (U16)
+        struct Chunk {
+            uint64_t hash = 0;
+            uint64_t usedSerial = 0;
+            size_t inFlightStart = 0;  // triangle range [start, end) read by in-flight `usedSerial`
+            size_t inFlightEnd = 0;
+            bool valid = false;
+        };
+        id<MTLBuffer> mtl = nil;
+        size_t bytes = 0;
+        uint64_t version = ~0ull;
+        uint64_t lastUseSerial = 0;
+        bool wholeValid = false;
+        std::vector<Chunk> chunks;
+        void clear() {
+            if (bytes) {
+                convertedBytes() -= bytes;
+                bytes = 0;
+            }
+            mtl = nil;
+            version = ~0ull;
+            lastUseSerial = 0;
+            wholeValid = false;
+            chunks.clear();
+        }
+        ~RotatedTriangles() { clear(); }
+    };
+    RotatedTriangles rotatedTriangles[2];
 
     uint8_t* contents() const { return mtl ? static_cast<uint8_t*>(mtl.contents) : nullptr; }
     // Mapped in a way that forbids GPU use (persistent mappings allow it).
@@ -271,6 +297,11 @@ public:
     GLsizei mtlLevels = 0;          // levels allocated (from level 0)
     GLsizei mtlWidth = 0, mtlHeight = 0, mtlDepth = 0, mtlSamples = 0;
     bool storageDirty = true;       // images changed shape; storage must be rebuilt
+    // Without BC on the GPU, S3TC is kept as ASTC (pixel_format.h). A texture
+    // given blocks ASTC cannot hold (RGB-format BC1 of three colours with
+    // black texels; BC2 or BC3 further off than DeviceCaps::bcAstcDifference)
+    // keeps its S3TC images as RGBA8 from then on (a view: its root's).
+    bool bcPlain = false;
     // An image was defined without data (glTexStorage*, glTexImage* with a
     // null pointer, multisample images): the next new storage starts zeroed.
     bool zeroStorage = false;
@@ -286,6 +317,7 @@ public:
     // may run ahead of that command buffer (texture_storage.mm uploadStaged).
     uint64_t touchSerial = 0;
     Texture& root() { return viewOf ? *viewOf : *this; }
+    const Texture& root() const { return viewOf ? *viewOf : *this; }
     // textureComplete's last answer about the images (storage is checked
     // every time), for the version and the parameters it depends on.
     struct CompletenessMemo {

@@ -119,8 +119,8 @@ private:
     float upscale_ = 1.0f;
     int outputWidth_ = 0, outputHeight_ = 0;  // setOutputSize
     bool upscaleFailed_ = false;
-    id upscaler_ = nil;  // id<MTLFXSpatialScaler>
-    id<MTLTexture> upscaled_ = nil;
+    [[maybe_unused]] id upscaler_ = nil;  // id<MTLFXSpatialScaler> (none without MetalFX)
+    [[maybe_unused]] id<MTLTexture> upscaled_ = nil;
     void sizeDrawable();
     // `source` scaled to `width` x `height` by MetalFX (itself when the sizes
     // match, or MetalFX cannot: the present pass then stretches it).

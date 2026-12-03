@@ -1185,7 +1185,12 @@ TFunction* TParseContext::handleFunctionDeclarator(const TSourceLoc& loc, TFunct
             if ((*prevDec)[i].type->getQualifier().storage != function[i].type->getQualifier().storage)
                 error(loc, "overloaded functions must have the same parameter storage qualifiers for argument", function[i].type->getStorageQualifierString(), "%d", i+1);
 
-            if ((*prevDec)[i].type->getQualifier().precision != function[i].type->getQualifier().precision)
+            // WineMetalGL: desktop GLSL lets a shader redefine a built-in function, and
+            // precision qualifiers mean nothing there. Under the Vulkan rules a desktop
+            // shader's parameters default to highp while the built-in's have none, so
+            // "float round(float)" in a #version 330 shader was refused.
+            if (!(builtIn && !isEsProfile()) &&
+                (*prevDec)[i].type->getQualifier().precision != function[i].type->getQualifier().precision)
                 error(loc, "overloaded functions must have the same parameter precision qualifiers for argument", function[i].type->getPrecisionQualifierString(), "%d", i+1);
         }
     }

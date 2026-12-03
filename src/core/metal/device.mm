@@ -1,5 +1,7 @@
 #include "core/metal/device.h"
 
+#include "core/limits.h"
+
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -23,9 +25,37 @@ Device::Device() {
     std::strncpy(name_, device_.name.UTF8String, sizeof(name_) - 1);
     caps_.bcTextures = device_.supportsBCTextureCompression;
     caps_.astcTextures = [device_ supportsFamily:MTLGPUFamilyApple2];
+    if (const char* v = std::getenv("WINEMETALGL_BC_TEXTURES"); v && (v[0] == '0' || !std::strcmp(v, "rgba"))) {
+        // As on a GPU without BC: S3TC and RGTC are decoded or transcoded on
+        // upload ("rgba": BC1 decoded too, not kept as ASTC).
+        caps_.bcTextures = false;
+        caps_.bcAsAstc = v[0] == '0';
+    }
+    if (const char* v = std::getenv("WINEMETALGL_BC_ASTC_DIFFERENCE"); v && *v) caps_.bcAstcDifference = std::clamp(std::atoi(v), 0, 255);
+#if TARGET_OS_OSX
     caps_.depth24Stencil8 = device_.depth24Stencil8PixelFormatSupported;
+#else
+    caps_.depth24Stencil8 = false;  // iOS has no Depth24Unorm_Stencil8
+#endif
     caps_.meshShaders = [device_ supportsFamily:MTLGPUFamilyMetal3];
+#if TARGET_OS_OSX
+    caps_.uint32Multisample = true;
+#endif
+#if TARGET_OS_SIMULATOR
+    caps_.tessellation = caps_.cubeArrays = caps_.astc3D = caps_.bufferTextures = caps_.hostMemoryBuffers = caps_.emptyPipelines = false;
+    // The simulator reports an Apple GPU family but cannot read a render
+    // target in a shader ("reading from a rendertarget is not supported").
+    caps_.framebufferFetch = false;
+#else
     caps_.framebufferFetch = [device_ supportsFamily:MTLGPUFamilyApple1];
+#endif
+    {
+        // Textures and samplers written into an argument buffer by their
+        // resource ids: a fragment or compute shader's samplers past the
+        // 16th (WINEMETALGL_ARGUMENT_SAMPLERS=0: as on a device without).
+        const char* v = std::getenv("WINEMETALGL_ARGUMENT_SAMPLERS");
+        limits::argumentSamplers().store([device_ supportsFamily:MTLGPUFamilyMetal3] && !(v && v[0] == '0'));
+    }
     caps_.samplerBorderColor = true;
     {
         // macOS 15 has the setter, but its samplers ignore the bias (measured
@@ -36,17 +66,23 @@ Device::Device() {
         caps_.samplerLodBias = [NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){16, 0, 0}] &&
                                [sampler respondsToSelector:NSSelectorFromString(@"setLodBias:")] &&
                                !(env && std::strcmp(env, "0") == 0);
+#if TARGET_OS_SIMULATOR
+        caps_.samplerLodBias = false;  // the simulator's samplers ignore the bias
+#endif
         const char* offsets = std::getenv("WINEMETALGL_VERTEX_OFFSETS16");
         caps_.drawOffsets16 = std::strstr(name_, "Paravirtual") != nullptr || (offsets && std::strcmp(offsets, "1") == 0);
     }
     caps_.primitiveId = [device_ supportsFamily:MTLGPUFamilyApple7] || [device_ supportsFamily:MTLGPUFamilyMac2];
     caps_.workingSetBytes = device_.recommendedMaxWorkingSetSize;
+    // A device that recommends nothing (the iOS simulator) is taken to have
+    // half the memory there is, so no program is told the GPU has none.
+    if (!caps_.workingSetBytes) caps_.workingSetBytes = NSProcessInfo.processInfo.physicalMemory / 2;
     for (uint32_t samples : {1u, 2u, 4u, 8u}) {
         caps_.sampleCountSupported[samples] = [device_ supportsTextureSampleCount:samples];
         if (caps_.sampleCountSupported[samples]) caps_.maxSamples = samples;
     }
-    WMGL_INFO(Gpu, "device %s: bc=%d mesh=%d fbfetch=%d lodBias=%d offsets16=%d maxSamples=%u", name_, caps_.bcTextures,
-              caps_.meshShaders, caps_.framebufferFetch, caps_.samplerLodBias, caps_.drawOffsets16, caps_.maxSamples);
+    WMGL_INFO(Gpu, "device %s: bc=%d mesh=%d samplers=%d fbfetch=%d lodBias=%d offsets16=%d maxSamples=%u", name_, caps_.bcTextures,
+              caps_.meshShaders, limits::maxFragmentTextureUnits(), caps_.framebufferFetch, caps_.samplerLodBias, caps_.drawOffsets16, caps_.maxSamples);
 }
 
 id<MTLLibrary> Device::utilityLibrary() {

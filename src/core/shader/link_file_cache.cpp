@@ -37,7 +37,7 @@ static_assert(sizeof(UniformInfo) == 80 && sizeof(AtomicCounterBufferInfo) == 64
               sizeof(SamplerSlotInfo) == 40,
               "serialize the new reflection field");
 
-constexpr uint32_t kFormat = 1;
+constexpr uint32_t kFormat = 2;
 constexpr char kMagic[8] = {'W', 'M', 'G', 'L', 'L', 'N', 'K', '1'};
 
 // ------------------------------------------------------------ the format
@@ -177,7 +177,8 @@ WMGL_IO(InterfaceVariableInfo, s.name, s.type, s.size, s.location, s.locationInd
 WMGL_IO(ImageSlotInfo, s.type, s.format, s.stageTexture)
 WMGL_IO(SamplerSlotInfo, s.type, s.textureTarget, s.shadow, s.stageTexture, s.sampled)
 WMGL_IO(StageOutput, s.present, s.msl, s.mslNoRaster, s.entryPoint, s.spirv, s.usesDefaultUniforms, s.usesDriverUniforms,
-        s.writesPointSize, s.discards, s.usesPointCoord, s.flatInputs, s.vertexInputs, s.fragOutputs, s.storageArgs)
+        s.writesPointSize, s.discards, s.usesPointCoord, s.flatInputs, s.sharedMemoryBlocks, s.vertexInputs, s.fragOutputs,
+        s.storageArgs)
 WMGL_IO(TransformFeedbackVarying, s.name, s.type, s.size, s.components, s.buffer, s.offset, s.expression, s.array, s.source,
         s.stream, s.sourceOffset)
 WMGL_IO(GeometryField, s.name, s.type, s.size, s.offset, s.stream)

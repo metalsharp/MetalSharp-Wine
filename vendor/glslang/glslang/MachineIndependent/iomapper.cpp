@@ -1304,6 +1304,19 @@ void TDefaultGlslIoResolver::reserverStorageSlot(TVarEntryInfo& ent, TInfoSink& 
         break;
     case EvqVaryingIn:
     case EvqVaryingOut:
+        // WineMetalGL: the members of an interface block with locations of
+        // their own ("out Data { layout(location = 0) flat uint tint; } v;",
+        // RenderPearl) take those locations too: a varying without a
+        // location in the same interface (Iris's fog coordinate) was given
+        // location 0 as well.
+        if (type.getBasicType() == EbtBlock && !type.getQualifier().hasLocation() && type.getStruct()) {
+            stage = storage == EvqVaryingIn ? preStage : currentStage;
+            const int storageKey = buildStorageKey(stage, EvqInOut);
+            for (const TTypeLoc& member : *type.getStruct())
+                if (member.type->getQualifier().hasLocation())
+                    reserveSlot(storageKey, member.type->getQualifier().layoutLocation,
+                                computeTypeLocationSize(*member.type, currentStage));
+        }
         //
         // Reserve the slots for the inout who has explicit location
         if (type.getQualifier().hasLocation()) {

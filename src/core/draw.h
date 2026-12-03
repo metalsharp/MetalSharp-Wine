@@ -58,6 +58,15 @@ public:
 
     void drawArrays(GLenum mode, GLint first, GLsizei count, GLsizei instances);
     void drawElements(GLenum mode, GLsizei count, GLenum type, const void* indices, GLsizei instances, GLint baseVertex);
+    // Batched multi-draw fast paths (glMultiDrawArrays, glMultiDrawElements,
+    // glMultiDrawElementsBaseVertex): validate and bind pipeline/vertex/shader
+    // state once, then encode one Metal draw per non-empty sub-draw. Returns
+    // false without drawing when the state or arguments require the per-draw
+    // fallback path (emulated stages, converted attributes, restart indices,
+    // counting queries, gl_DrawID / gl_BaseVertex uniforms, errors, etc.).
+    bool multiDrawArrays(GLenum mode, const GLint* first, const GLsizei* count, GLsizei drawcount);
+    bool multiDrawElements(GLenum mode, const GLsizei* count, GLenum type, const void* const* indices, GLsizei drawcount,
+                           const GLint* baseVertex);
     void clear(GLbitfield mask);
     // glClearBuffer*: buffer is GL_COLOR (drawbuffer = draw buffer index),
     // GL_DEPTH, GL_STENCIL or GL_DEPTH_STENCIL. Colour values are converted
@@ -140,6 +149,17 @@ public:
         ~BaseInstanceScope() { draw.baseInstance_ = 0; }
         DrawState& draw;
     };
+    // A multi-draw command: its draws under a geometry shader may be drawn
+    // together, by the end of the scope (drawGeometry).
+    struct GeometryBatchScope {
+        explicit GeometryBatchScope(DrawState& d) : draw(d) { draw.geometryBatching_ = true; }
+        ~GeometryBatchScope() {
+            draw.flushGeometryBatch();
+            draw.geometryBatching_ = false;
+        }
+        DrawState& draw;
+    };
+    void flushGeometryBatch();
     // gl_DrawID of the draws in scope: their index in a multi-draw command.
     struct DrawIdScope {
         DrawIdScope(DrawState& d, GLsizei id) : draw(d) { draw.drawId_ = id; }
@@ -163,13 +183,35 @@ private:
         NSUInteger offset;
         NSUInteger count = 1, stride = 0;
     };
+    // CPU-supplied arrays for batched glMultiDraw* commands sharing one
+    // validated pipeline/state bind inside issue().
+    struct MultiDrawSource {
+        const GLint* first = nullptr;            // multiDrawArrays
+        const GLsizei* count = nullptr;
+        const void* const* indices = nullptr;    // multiDrawElements
+        const GLint* baseVertex = nullptr;
+        GLsizei drawcount = 0;
+        size_t indexSize = 0;
+        size_t bufferSize = 0;
+        bool rotated = false;
+    };
     // Encodes one draw. indexData (CPU, uint32) or indexBuffer select indexed drawing.
     // minVertex/vertexSpan is the vertex range attribute conversion must cover.
     // With `indirect`, the GPU reads the command (count, instances, first and
     // base vertex) from it instead (draws indirectCpuReason allows).
+    // With `multi`, encodes all non-empty sub-draws after binding state once.
     bool issue(GLenum mode, GLint first, GLsizei count, GLsizei instances, const uint32_t* indexData,
                id<MTLBuffer> indexBuffer, NSUInteger indexOffset, MTLIndexType indexType, GLint baseVertex,
-               GLint minVertex, GLsizei vertexSpan, bool listed = false, const IndirectSource* indirect = nullptr);
+               GLint minVertex, GLsizei vertexSpan, bool listed = false, const IndirectSource* indirect = nullptr,
+               const MultiDrawSource* multi = nullptr);
+    // Returns a GPU-rotated copy of `elements` for GL_TRIANGLES with
+    // GL_LAST_VERTEX_CONVENTION covering byte range [minByte, maxByte)
+    // (triangle-aligned), dispatching the rotation compute kernel only when
+    // the source changed. Returns nil when a Metal restart index (0xffff /
+    // 0xffffffff) is present in the covered range or the buffer cannot be
+    // rotated (e.g. budget exceeded or pending unshadowed GPU write).
+    id<MTLBuffer> rotatedTriangleIndices(Buffer& elements, GLenum type, size_t minByte, size_t maxByte);
+    void markRotatedTrianglesUsed(Buffer& elements, GLenum type, size_t minByte, size_t maxByte, uint64_t serial);
     // Why a draw of `mode` (`type`: of indices, or GL_NONE) with the current
     // state cannot take its command from the GPU: something needs the
     // command's values on the CPU (vertex ranges to convert, indices to
@@ -226,6 +268,15 @@ private:
     // `assembled`: `vertices` already lists each input primitive's vertices.
     void drawGeometry(GLenum mode, const std::vector<uint32_t>& vertices, GLsizei instances, uint32_t& primitiveBase,
                       bool assembled = false);
+    // The same for a list of whole input primitives.
+    void drawGeometryList(const std::vector<uint32_t>& list, GLsizei instances, uint32_t& primitiveBase);
+    // The draws of a multi-draw command (GeometryBatchScope) under a geometry
+    // shader, kept to be drawn as one where nothing tells them apart.
+    bool geometryBatchTakes(LinkedProgram& lp, GLsizei instances, uint32_t primitiveBase);
+    std::vector<uint32_t> geometryBatch_;
+    uint32_t geometryBatchLow_ = UINT32_MAX, geometryBatchHigh_ = 0;
+    GLuint geometryBatchBaseInstance_ = 0;
+    bool geometryBatching_ = false;
     // Fixed-function wide lines (compat/fixed_function.h): `vertices` (one
     // restart-free line stream) drawn as two triangles per segment.
     void drawWideLines(GLenum mode, const std::vector<uint32_t>& vertices, GLsizei instances);
@@ -243,6 +294,17 @@ private:
     // patches start, with its base instance; their vertices are captured per
     // command, the rest of the pipeline runs once for all of them.
     struct PatchBase { size_t first; uint32_t baseInstance; };
+    // The vertex and control stages of `patches` patches as one kernel
+    // (LinkedProgram::tessControlWithVertex), then Metal's tessellator. False,
+    // having done nothing, when the draw has to capture its vertices.
+    bool drawPatchesVertexControl(LinkedProgram& lp, LinkedProgram& evaluation, const std::vector<uint32_t>& list, uint64_t patches,
+                                  uint32_t cycle, uint32_t patchVertices, bool prelude);
+    // drawPatches, or (in a GeometryBatchScope) kept to be drawn with the
+    // command's other draws.
+    void drawPatchesOrBatch(const std::vector<uint32_t>& vertices, GLsizei instances);
+    std::vector<uint32_t> patchBatch_;
+    std::vector<uint32_t> batchIndices_;  // one draw's vertices on their way into a batch
+    GLuint patchBatchBaseInstance_ = 0;
     void drawPatches(const std::vector<uint32_t>& vertices, GLsizei instances, uint32_t primitiveCycle = 0,
                      const std::vector<PatchBase>* bases = nullptr);
     // Whether a draw of `program`'s patches can use Metal's tessellator
@@ -262,6 +324,23 @@ private:
     // `stage` slots: Stage::Compute for a compute program or the geometry
     // kernel, Stage::TessControl for the tessellation control kernel).
     // `kernel`: the kernel's stage output (its storage block arguments).
+    // The geometry shader's draw as one mesh draw (shader/geometry_mesh.h):
+    // `inputs` holds the captured vertex records, `list` (null: in gl_in
+    // order already) the record of each primitive vertex. False, having
+    // drawn nothing, when the draw has to go the kernel's way.
+    bool drawGeometryMesh(LinkedProgram& lp, uint32_t primitives, uint32_t primitiveBase, id<MTLBuffer> inputs,
+                          NSUInteger inputsOffset, const uint32_t* list, size_t listCount);
+    // The same with the vertex stage in the mesh function: nothing captured.
+    bool drawGeometryMeshVertices(LinkedProgram& lp, const std::vector<uint32_t>& list, uint32_t primitives, uint32_t primitiveBase,
+                                  uint32_t low, uint32_t span);
+    NSUInteger meshStorageSlot_ = shader::kSlotStorageBlocks;  // where the mesh stage's storage arguments go
+    // bindVertexInputs for a function that fetches the attributes itself:
+    // any buffer's attribute is read in place, whatever its alignment.
+    bool manualFetch_ = false;
+    // Whether such a function reads every array attribute of `lp` in place
+    // (none converted on the CPU).
+    bool fetchedInPlace(LinkedProgram& lp);
+    bool bindingMeshStage_ = false;  // bindKernelResources binds the mesh stage's tables
     void bindKernelResources(id<MTLComputeCommandEncoder> encoder, LinkedProgram& program, bool usesDefaultUniforms,
                              int stage = static_cast<int>(shader::Stage::Compute), const shader::StageOutput* kernel = nullptr);
     // The same resources for the vertex stage of a render encoder: a kernel
@@ -290,12 +369,18 @@ private:
         id<MTLBuffer> buffer = nil;
         NSUInteger offset = 0;
         std::vector<std::pair<id<MTLBuffer>, bool>> resources;  // buffer, written
+        std::vector<id<MTLTexture>> textures;  // of the samplers in the argument buffer
     };
-    // `stage`'s storage block arguments index `owner`'s storage blocks.
-    bool storageArguments(const shader::StageOutput& stage, const Program* owner, StorageArguments& out);
+    // `stage`'s storage block arguments index `owner`'s storage blocks. The
+    // samplers of `program`'s stage `s` that are argument buffer entries
+    // (shader::kArgumentSamplerBase) are written too.
+    bool storageArguments(const shader::StageOutput& stage, const Program* owner, StorageArguments& out,
+                          LinkedProgram* program = nullptr, int s = -1);
     void bindStorageBlocks(id<MTLRenderCommandEncoder> encoder, LinkedProgram& program, int s);
-    void bindStorageBlocks(id<MTLComputeCommandEncoder> encoder, const shader::StageOutput& stage, const Program* owner);
-    void bindStorageBlocks(id<MTLRenderCommandEncoder> encoder, const shader::StageOutput& stage, const Program* owner);
+    void bindStorageBlocks(id<MTLComputeCommandEncoder> encoder, const shader::StageOutput& stage, const Program* owner,
+                           LinkedProgram* program = nullptr, int s = -1);
+    void bindStorageBlocks(id<MTLRenderCommandEncoder> encoder, const shader::StageOutput& stage, const Program* owner,
+                           LinkedProgram* program = nullptr, int s = -1);
     // The program object whose state feeds `stage` (pipelines: the stage's
     // program), and the owner and own index of a uniform block or sampler.
     Program* stageProgram(LinkedProgram& program, int stage);

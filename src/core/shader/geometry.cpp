@@ -660,11 +660,16 @@ GeometrySources geometrySources(const GeometryShaderInfo& info, const LinkResult
     c += "buffer wmgl_GsInput { uint wmgl_gs_in[]; };\n"
          "buffer wmgl_GsOutput { uint wmgl_gs_out[]; };\n"
          "buffer wmgl_GsIndices { uint wmgl_gs_indices[]; };\n"
-         "buffer wmgl_GsControl { uint wmgl_gs_prim_count, wmgl_gs_prims_per_instance, wmgl_gs_prim_base, wmgl_gs_pad; };\n"
-         "uint wmgl_gs_thread, wmgl_gs_emitted, wmgl_gs_cursor;\n";
+         // wmgl_gs_flags (the mesh function sets them, geometry.h): 1, the
+         // thread's output slots and index region start at 0; 2, the inputs
+         // of primitive vertex k are record wmgl_gs_list[k] of wmgl_gs_in; 8,
+         // wmgl_gs_in holds this primitive's records alone.
+         "buffer wmgl_GsControl { uint wmgl_gs_prim_count, wmgl_gs_prims_per_instance, wmgl_gs_prim_base, wmgl_gs_flags;\n"
+         "    uint wmgl_gs_list[]; };\n"
+         "uint wmgl_gs_thread, wmgl_gs_emitted, wmgl_gs_cursor, wmgl_gs_slots;\n";
     c += "void wmgl_EmitStreamVertex(int wmgl_stream) {\n"
          "    if (wmgl_gs_emitted >= " + maxS + "u) return;\n"
-         "    uint wmgl_slot = wmgl_gs_thread * " + maxS + "u + wmgl_gs_emitted;\n"
+         "    uint wmgl_slot = wmgl_gs_slots * " + maxS + "u + wmgl_gs_emitted;\n"
          "    uint wmgl_o = wmgl_slot * " + stride + "u;\n";
     for (const Field& f : fields) {
         uint32_t w = f.offset;
@@ -672,15 +677,15 @@ GeometrySources geometrySources(const GeometryShaderInfo& info, const LinkResult
             c += "    wmgl_gs_out[wmgl_o + " + std::to_string(w++) + "u] = " + word + ";\n";
     }
     if (info.streams) c += "    wmgl_gs_out[wmgl_o + " + std::to_string(out.streamOffset) + "u] = uint(wmgl_stream);\n";
-    c += "    wmgl_gs_indices[wmgl_gs_thread * " + region + "u + wmgl_gs_cursor++] = wmgl_slot;\n";
+    c += "    wmgl_gs_indices[wmgl_gs_slots * " + region + "u + wmgl_gs_cursor++] = wmgl_slot;\n";
     c += "    wmgl_gs_emitted++;\n}\n";
     c += "void wmgl_EmitVertex() { wmgl_EmitStreamVertex(0); }\n";
     c += "void wmgl_EndPrimitive();\n"
          "void wmgl_EndStreamPrimitive(int wmgl_stream) { wmgl_EndPrimitive(); }\n";
     c += "void wmgl_EndPrimitive() {\n";
     if (strips)
-        c += "    if (wmgl_gs_cursor > 0u && wmgl_gs_indices[wmgl_gs_thread * " + region + "u + wmgl_gs_cursor - 1u] != 0xFFFFFFFFu)\n"
-             "        wmgl_gs_indices[wmgl_gs_thread * " + region + "u + wmgl_gs_cursor++] = 0xFFFFFFFFu;\n";
+        c += "    if (wmgl_gs_cursor > 0u && wmgl_gs_indices[wmgl_gs_slots * " + region + "u + wmgl_gs_cursor - 1u] != 0xFFFFFFFFu)\n"
+             "        wmgl_gs_indices[wmgl_gs_slots * " + region + "u + wmgl_gs_cursor++] = 0xFFFFFFFFu;\n";
     c += "}\n";
     c += info.functions;
     // One thread per (input primitive, invocation); its output slots and
@@ -689,13 +694,17 @@ GeometrySources geometrySources(const GeometryShaderInfo& info, const LinkResult
     const std::string invocations = std::to_string(info.invocations);
     c += "void main() {\n"
          "    wmgl_gs_thread = gl_GlobalInvocationID.x;\n"
+         "    wmgl_gs_slots = (wmgl_gs_flags & 1u) != 0u ? 0u : wmgl_gs_thread;\n"
          "    if (wmgl_gs_thread >= wmgl_gs_prim_count * " + invocations + "u) return;\n"
          "    uint wmgl_gs_prim = wmgl_gs_thread / " + invocations + "u;\n"
          "    wmgl_invocation_id = int(wmgl_gs_thread % " + invocations + "u);\n"
          "    wmgl_out_viewport = 0;\n    wmgl_out_layer = 0;\n"
          "    wmgl_gs_emitted = 0u;\n    wmgl_gs_cursor = 0u;\n"
          "    for (uint wmgl_j = 0u; wmgl_j < " + std::to_string(n) + "u; ++wmgl_j) {\n"
-         "        uint wmgl_b = (wmgl_gs_prim * " + std::to_string(n) + "u + wmgl_j) * " + inStride + "u;\n";
+         "        uint wmgl_b = wmgl_gs_prim * " + std::to_string(n) + "u + wmgl_j;\n"
+         "        if ((wmgl_gs_flags & 2u) != 0u) wmgl_b = wmgl_gs_list[wmgl_b];\n"
+         "        if ((wmgl_gs_flags & 8u) != 0u) wmgl_b = wmgl_j;\n"
+         "        wmgl_b *= " + inStride + "u;\n";
     if (const TransformFeedbackVarying* p = captured("gl_Position"))
         c += "        wmgl_in_position[wmgl_j] = " + loadValue("vec4", GL_FLOAT_VEC4, "wmgl_gs_in", "wmgl_b + " + std::to_string(p->offset) + "u") + ";\n";
     if (const TransformFeedbackVarying* p = info.readsPointSize ? captured("gl_PointSize") : nullptr)
@@ -727,13 +736,13 @@ GeometrySources geometrySources(const GeometryShaderInfo& info, const LinkResult
     c += "    }\n"
          "    wmgl_primitive_id_in = int(wmgl_gs_prim_base + wmgl_gs_prim % wmgl_gs_prims_per_instance);\n"
          "    wmgl_gs_main();\n";
-    c += "    for (; wmgl_gs_cursor < " + region + "u; ++wmgl_gs_cursor) wmgl_gs_indices[wmgl_gs_thread * " + region +
+    c += "    for (; wmgl_gs_cursor < " + region + "u; ++wmgl_gs_cursor) wmgl_gs_indices[wmgl_gs_slots * " + region +
          "u + wmgl_gs_cursor] = 0xFFFFFFFFu;\n";
     if (!strips)
         // Points are drawn without the index list: unused slots get a
         // position outside the clip volume.
         c += "    for (uint wmgl_k = wmgl_gs_emitted; wmgl_k < " + maxS + "u; ++wmgl_k) {\n"
-             "        uint wmgl_o = (wmgl_gs_thread * " + maxS + "u + wmgl_k) * " + stride + "u;\n"
+             "        uint wmgl_o = (wmgl_gs_slots * " + maxS + "u + wmgl_k) * " + stride + "u;\n"
              "        wmgl_gs_out[wmgl_o] = floatBitsToUint(2.0); wmgl_gs_out[wmgl_o + 1u] = floatBitsToUint(2.0);\n"
              "        wmgl_gs_out[wmgl_o + 2u] = floatBitsToUint(2.0); wmgl_gs_out[wmgl_o + 3u] = floatBitsToUint(1.0);\n"
              "    }\n";

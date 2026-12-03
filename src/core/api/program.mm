@@ -14,6 +14,7 @@
 #include "core/metal/pipeline_cache.h"
 #include "core/program.h"
 #include "core/shader/spirv_input.h"
+#include "core/shader/tolerance.h"
 #include "core/stats.h"
 #include "core/util/log.h"
 #include "gl_api.gen.h"
@@ -385,13 +386,16 @@ void CompileShader(Context& ctx, GLuint shader) {
             desktop = std::move(es.desktop);
             result = std::move(es);
         } else {
-            result = shader::compile(stage, source);
+            // (`desktop`: the source without what was tolerated, if anything.)
+            result = shader::compileTolerant(stage, source, desktop);
         }
     }
     s->desktopSource = std::move(desktop);
     s->compiled = true;
     s->compileStatus = result.ok;
     s->infoLog = result.log;
+    if (result.ok && !ctx.isEs() && !s->desktopSource.empty())
+        WMGL_WARN(Shader, "shader %u compiled with parts left out:\n%s", shader, result.log.c_str());
     if (!result.ok) {
         WMGL_WARN(Shader, "shader %u failed to compile:\n%s", shader, result.log.c_str());
         // WINEMETALGL_DUMP_SHADERS=1 also prints the source.
