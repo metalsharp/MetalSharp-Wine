@@ -1,7 +1,7 @@
 # Minecraft: Java Edition: native glue for WineMetalGL
 
 Minecraft creates its window and OpenGL context through LWJGL, with SDL3 in
-26.x and with GLFW in 1.21.x and earlier, and on macOS gets Apple's OpenGL
+26.3 and later and with GLFW in 26.2 and earlier, and on macOS gets Apple's OpenGL
 4.1. The glue in this folder runs it on WineMetalGL's arm64 core instead,
 natively, without Wine. Minecraft then gets an OpenGL 4.6 core context.
 Shader mods (Iris) and renderers (Sodium) load as usual, and so do
@@ -9,22 +9,26 @@ Iris's [shader packs](#shader-packs).
 
 | File | What it is |
 |---|---|
-| `glue.m` | `SDL_GL_*` (SDL3, Minecraft 26.x) on WineMetalGL: a `CAMetalLayer` on SDL's window, a WineMetalGL surface and contexts, swaps |
-| `glue_glfw.m` | GLFW's context functions (Minecraft 1.21.x) on WineMetalGL: windows created without a context (`GLFW_NO_API`), each given a `CAMetalLayer`, surface and context from the OpenGL hints |
+| `glue.m` | `SDL_GL_*` (SDL3, Minecraft 26.3 and later) on WineMetalGL: a `CAMetalLayer` on SDL's window, a WineMetalGL surface and contexts, swaps |
+| `glue_glfw.m` | GLFW's context functions (Minecraft 26.2 and earlier) on WineMetalGL: windows created without a context (`GLFW_NO_API`), each given a `CAMetalLayer`, surface and context from the OpenGL hints |
 | `install.sh` | Builds the glue and the GL stubs, and installs them with the core into one folder |
 
 The GL stubs come from the OpenMW folder's `gen_stubs.py`. LWJGL is pointed
 at the libraries with two JVM arguments, so the game, the launcher and the
 Java runtime are not modified:
 
-- 26.x: `-Dorg.lwjgl.sdl.libname=…/libSDL3.dylib` loads the glue. It re-exports
+- 26.3 and later: `-Dorg.lwjgl.sdl.libname=…/libSDL3.dylib` loads the glue. It re-exports
   LWJGL's own SDL3, which it keeps as `libSDL3-real.dylib`, and overrides
   `SDL_GL_*`.
-- 1.21.x: `-Dorg.lwjgl.glfw.libname=…/libglfw.dylib` loads the GLFW glue
+- 26.2 and earlier: `-Dorg.lwjgl.glfw.libname=…/libglfw.dylib` loads the GLFW glue
   instead. It re-exports LWJGL's own GLFW (`libglfw-real.dylib`) and
   overrides window creation, the context calls and swaps.
 - `-Dorg.lwjgl.opengl.libname=…/libwmglhost.dylib` replaces
   `OpenGL.framework`: each `gl*` symbol jumps to the core's function.
+
+The window library's argument must be the one the game loads: with the other,
+or none, no glue makes a context, and the first `gl*` call says so on stderr
+and aborts. Both arguments may be given together.
 
 ## Installing
 

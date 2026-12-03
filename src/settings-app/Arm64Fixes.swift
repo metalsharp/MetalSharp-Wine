@@ -7,8 +7,11 @@
 //     minecraft, beside the SDL3 and GLFW of the player's LWJGL (from its
 //     natives jars), and each Prism Launcher instance, official launcher
 //     installation and Modrinth App instance gets the JVM arguments that load
-//     them: the SDL3 glue for LWJGL 3.4 and later (Minecraft 26.x), the GLFW
-//     glue before it. Their earlier arguments are kept, and recorded
+//     them: the SDL3 glue where the game's LWJGL has SDL3 (Minecraft 26.3
+//     and later), the GLFW glue where it has GLFW (26.2 and earlier), and
+//     both for a Prism instance whose LWJGL has both (3.4.1: Prism lists
+//     LWJGL's libraries apart from the game, which loads one of the two).
+//     Their earlier arguments are kept, and recorded
 //     (NativeFixes.json) so that turning the fix off restores them. A
 //     launcher that is running would write its settings over the change: the
 //     fix waits until it quits. (Modrinth's Java, Zulu, loads the glue as
@@ -103,9 +106,17 @@ struct NativePatcher: Sendable {
 
     /// The JVM arguments that load the glue: Java options split at spaces,
     /// so the libraries' folder must have none.
-    func arguments(_ glue: Glue) -> [String] {
-        ["-D\(glue.property)=\(minecraftLibraries.path)/\(glue.library)",
-         "-Dorg.lwjgl.opengl.libname=\(minecraftLibraries.path)/libwmglhost.dylib"]
+    func arguments(_ glue: Glue) -> [String] { arguments([glue]) }
+
+    /// The same for an LWJGL with more than one window library: the game
+    /// loads one of them, and whichever it loads must be the glue.
+    func arguments(_ glues: [Glue]) -> [String] {
+        glues.map { "-D\($0.property)=\(minecraftLibraries.path)/\($0.library)" }
+            + ["-Dorg.lwjgl.opengl.libname=\(minecraftLibraries.path)/libwmglhost.dylib"]
+    }
+
+    static func title(_ glues: [Glue]) -> String {
+        glues.map { $0 == .sdl3 ? "SDL3" : "GLFW" }.joined(separator: " and ")
     }
 
     /// Whether a JVM argument is one of the fix's (any glue, any version of it).
@@ -211,17 +222,19 @@ struct NativePatcher: Sendable {
 
         for instance in instances {
             let name = "Prism · " + instance.name
-            guard let glue = instance.glue else {
+            let glues = instance.glues
+            guard !glues.isEmpty else {
                 results.append(GameFix(game: Self.minecraftTitle, place: name, state: .notApplicable,
                                        detail: "Its LWJGL is not one the glue is for (LWJGL 3.3 or later)."))
                 continue
             }
-            guard available.contains(glue.module) else {
+            let missing = glues.filter { !available.contains($0.module) }
+            guard missing.isEmpty else {
                 results.append(GameFix(game: Self.minecraftTitle, place: name, state: .waiting,
-                                       detail: "LWJGL's \(glue == .sdl3 ? "SDL3" : "GLFW") is not downloaded yet: launch the instance once."))
+                                       detail: "LWJGL's \(Self.title(missing)) is not downloaded yet: launch the instance once."))
                 continue
             }
-            if prismHasArguments(instance.cfg, glue) {
+            if prismHasArguments(instance.cfg, glues) {
                 results.append(GameFix(game: Self.minecraftTitle, place: name, state: .inPlace, detail: "In place."))
                 continue
             }
@@ -232,10 +245,10 @@ struct NativePatcher: Sendable {
             }
             do {
                 try backUp(instance.cfg)
-                let saved = try setPrism(instance.cfg, glue)
+                let saved = try setPrism(instance.cfg, glues)
                 if record.prism[instance.cfg.path] == nil { record.prism[instance.cfg.path] = saved }
                 results.append(GameFix(game: Self.minecraftTitle, place: name, state: .applied,
-                                       detail: "Added the JVM arguments for the \(glue == .sdl3 ? "SDL3" : "GLFW") glue."))
+                                       detail: "Added the JVM arguments for the \(Self.title(glues)) glue."))
             } catch {
                 results.append(GameFix(game: Self.minecraftTitle, place: name, state: .failed, detail: error.localizedDescription))
             }
@@ -356,7 +369,7 @@ struct NativePatcher: Sendable {
     struct Instance {
         let name: String
         let cfg: URL
-        let glue: Glue?
+        let glues: [Glue]
     }
 
     private func prismInstances() -> [Instance] {
@@ -367,45 +380,51 @@ struct NativePatcher: Sendable {
             let cfg = dir.appendingPathComponent("instance.cfg")
             guard fm.fileExists(atPath: cfg.path) else { continue }
             let name = Ini(cfg).value("name") ?? dir.lastPathComponent
-            var glue: Glue?
+            var glues: [Glue] = []
             if let data = try? Data(contentsOf: dir.appendingPathComponent("mmc-pack.json")),
                let pack = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let components = pack["components"] as? [[String: Any]],
                let lwjgl = components.first(where: { $0["uid"] as? String == "org.lwjgl3" }),
                let version = lwjgl["version"] as? String {
-                glue = prismGlue(version)
+                glues = prismGlues(version)
             }
-            found.append(Instance(name: name, cfg: cfg, glue: glue))
+            found.append(Instance(name: name, cfg: cfg, glues: glues))
         }
         return found.sorted { $0.name < $1.name }
     }
 
-    /// The glue for an LWJGL 3 version: by its libraries in Prism's metadata,
-    /// else by its version (LWJGL 3.4 brought SDL3, and Minecraft took it).
-    private func prismGlue(_ version: String) -> Glue? {
+    /// The glues for an LWJGL 3 version: every window library in Prism's
+    /// metadata for it, else by its version. Prism lists LWJGL's libraries
+    /// apart from the game's, so those of 3.4.1 have SDL3 and GLFW both,
+    /// while Minecraft 26.2 on it loads GLFW: an instance gets the glue for
+    /// each, since the one the game loads is the one that makes the context.
+    /// (3.4.2 and later have SDL3 alone, 3.3 GLFW alone.)
+    private func prismGlues(_ version: String) -> [Glue] {
         let meta = prismHome.appendingPathComponent("meta/org.lwjgl3/\(version).json")
         if let data = try? Data(contentsOf: meta),
            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let libraries = json["libraries"] as? [[String: Any]] {
             let names = libraries.compactMap { $0["name"] as? String }
-            if names.contains(where: { $0.hasPrefix("org.lwjgl:lwjgl-sdl:") }) { return .sdl3 }
-            if names.contains(where: { $0.hasPrefix("org.lwjgl:lwjgl-glfw:") }) { return .glfw }
+            let listed = [Glue.sdl3, .glfw].filter { glue in names.contains { $0.hasPrefix("org.lwjgl:\(glue.module):") } }
+            if !listed.isEmpty { return listed }
         }
-        let parts = version.split(separator: ".").compactMap { Int($0) }
-        guard parts.count >= 2, parts[0] == 3 else { return nil }
-        return parts[1] >= 4 ? .sdl3 : parts[1] >= 3 ? .glfw : nil
+        let parts = version.split(separator: ".").compactMap { Int($0.prefix { $0.isNumber }) }
+        guard parts.count >= 2, parts[0] == 3, parts[1] >= 3 else { return [] }
+        if parts[1] == 3 { return [.glfw] }
+        if parts[1] == 4, parts.count >= 3, parts[2] < 2 { return [.sdl3, .glfw] }
+        return [.sdl3]
     }
 
-    private func prismHasArguments(_ cfg: URL, _ glue: Glue) -> Bool {
+    private func prismHasArguments(_ cfg: URL, _ glues: [Glue]) -> Bool {
         let ini = Ini(cfg)
         guard ini.value("OverrideJavaArgs") == "true" else { return false }
-        let words = Set((ini.value("JvmArgs") ?? "").split(separator: " ").map(String.init))
-        return Set(arguments(glue)).isSubset(of: words)
+        let words = (ini.value("JvmArgs") ?? "").split(separator: " ")
+        return Set(words.filter { isOurs($0) }.map(String.init)) == Set(arguments(glues))
     }
 
     /// Sets the instance's JVM arguments: its own, or Prism's global ones
     /// it used, and the glue's. Returns what it had (for restorePrism).
-    private func setPrism(_ cfg: URL, _ glue: Glue) throws -> [String: String] {
+    private func setPrism(_ cfg: URL, _ glues: [Glue]) throws -> [String: String] {
         var ini = Ini(cfg)
         var saved: [String: String] = [:]
         if let value = ini.value("OverrideJavaArgs") { saved["OverrideJavaArgs"] = value }
@@ -414,7 +433,7 @@ struct NativePatcher: Sendable {
                                                             : Ini(prismHome.appendingPathComponent("prismlauncher.cfg")).value("JvmArgs") ?? ""
         let kept = base.split(separator: " ").filter { !isOurs($0) }.map(String.init)
         ini.set("OverrideJavaArgs", "true")
-        ini.set("JvmArgs", (kept + arguments(glue)).joined(separator: " "))
+        ini.set("JvmArgs", (kept + arguments(glues)).joined(separator: " "))
         try ini.write()
         return saved
     }

@@ -204,8 +204,9 @@ Applications.
     `~/.local/share/winemetalgl/minecraft`, beside LWJGL's own SDL3 and GLFW
     (from its natives jars), and each Prism Launcher instance, Minecraft
     Launcher installation and Modrinth App instance gets the JVM arguments that
-    load them (the SDL3 glue for LWJGL 3.4, Minecraft 26.x; the GLFW glue for
-    3.3, 1.21.x), after its own. What they had is recorded in
+    load them (the SDL3 glue for Minecraft 26.3 and later; the GLFW glue for
+    26.2 and earlier; both for a Prism instance on LWJGL 3.4.1, whose
+    libraries Prism lists with SDL3 and GLFW alike), after its own. What they had is recorded in
     `~/Library/Application Support/WineMetalGL/NativeFixes.json`, and turning
     the fix off puts it back. A launcher that is running waits until it quits.
   - OpenMW: an `OpenMW.app` in `/Applications` or `~/Applications` gets what
