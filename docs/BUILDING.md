@@ -54,7 +54,7 @@ MACOS15_SDK=<path>/MacOSX15.5.sdk SIGN_IDENTITY=<Developer ID> zsh scripts/build
 ```
 
 That builds `dist/MetalSharp-Wine.app`, with everything the release carries, in this order (`build-all.sh --list`):
-1. The toolchain (llvm-mingw 20261020, `fetch-toolchain.sh`), the dependencies, and the ARM64X runtimes.
+1. The toolchain (llvm-mingw 20261020, `fetch-toolchain.sh`), and the dependencies.
 2. Wine, then FEX.
 3. Mullion, with its NGX core and NVAPI.
 4. WineMetalGL and WFDXCompat.
@@ -77,8 +77,8 @@ Some steps take what this repository does not build:
 WineMetalGL's `opengl32.dll` is installed as the builtin `opengl32` (`lib/wine`), as Mullion's DLLs are, so a prefix's System32 copy is WineMetalGL's. Wine's own is in `lib/wine-opengl`, for `OPENGL_BACKEND=wine`. Run `build-winemetalgl.sh` again after `build-wine.sh install`, which puts Wine's back.
 
 Each step is also its own script:
-- `build-deps.sh`, `build-arm64ec-runtimes.sh`, `build-wine.sh` and `build-fex.sh`
-- `build-llvm15.sh` (which `build-mullion.sh` runs when needed) and `build-mullion.sh`
+- `build-deps.sh`, `build-wine.sh` and `build-fex.sh`
+- `build-llvm15.sh` (which `build-mullion.sh` runs when needed; it fetches LLVM 15.0.7's sources) and `build-mullion.sh`
 - `build-winemetalgl.sh`
 - `build-wfdxcompat.sh` (after `build-mullion.sh`)
 - `wine -linuxhost`'s Linux engine (`SKIP=linuxhost` leaves all of it out; needs `zig` and `meson`):
