@@ -1,5 +1,5 @@
 /* Native macOS host for WineMetalGL under GLFW programs (Minecraft Java
- * Edition up to 1.21.x, through LWJGL 3.3): stands in for libglfw
+ * Edition up to 26.2, through LWJGL 3.3 and 3.4.1): stands in for libglfw
  * (re-exporting the real one, renamed libglfw-real.dylib) and fills
  * libwmglhost.dylib's GL stubs. Windows are created by the real GLFW without
  * a context (GLFW_NO_API); the OpenGL hints given are kept and make a

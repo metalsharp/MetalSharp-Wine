@@ -6,9 +6,9 @@
 #   scripts/build-arm64-glue.sh /absolute/path/to/output
 #
 #   minecraft/libwmglhost.dylib   every gl* name, for -Dorg.lwjgl.opengl.libname
-#   minecraft/libSDL3.dylib       the SDL3 glue (Minecraft 26.x), re-exporting
+#   minecraft/libSDL3.dylib       the SDL3 glue (Minecraft 26.3 on), re-exporting
 #                                 libSDL3-real.dylib beside it
-#   minecraft/libglfw.dylib       the GLFW glue (Minecraft 1.21.x), re-exporting
+#   minecraft/libglfw.dylib       the GLFW glue (to Minecraft 26.2), re-exporting
 #                                 libglfw-real.dylib beside it
 #   openmw/libwmglhost.dylib      every gl* name, for OpenMW.app's Frameworks
 #   openmw/libSDL2-2.0.0.dylib    the SDL2 glue, re-exporting libSDL2-real.dylib
