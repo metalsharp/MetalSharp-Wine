@@ -2,6 +2,12 @@
 
 The [release notes](https://github.com/metalsharp/MetalSharp-Wine/releases) have the full list for each release.
 
+## Unreleased
+
+arm64 build:
+
+- **Easy Anti-Cheat games that ship NVIDIA Streamline start on the Linux engine.** Wine's exports are hidden from a game that comes with Streamline (The Witcher 3 starts Streamline only without `wine_get_version`), and EAC's bootstrapper tells Wine apart by that same export. Fortnite's bootstrapper (EAC 2.0.0) then took the Mac for Windows, fetched EAC's `win64` module instead of `linux64`, and stopped on "StartService failed with 1275" when its kernel driver could not load. A game with an `EasyAntiCheat` folder or `start_protected_game.exe` beside its program or at its top now keeps Wine's exports, with or without Streamline (patch 0278).
+
 ## 11.12
 
 arm64 build:
