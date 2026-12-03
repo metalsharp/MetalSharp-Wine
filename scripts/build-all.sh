@@ -1,5 +1,5 @@
 #!/bin/zsh
-# The whole of MetalSharp-Wine.app from a fresh clone, in order: the dependencies, the ARM64X runtimes, Wine, FEX,
+# The whole of MetalSharp-Wine.app from a fresh clone, in order: the dependencies, Wine, FEX,
 # every graphics lane and add-on the release carries, the tests, then the audit, the package and the signed app
 # (dist/MetalSharp-Wine.app). docs/BUILDING.md has what it needs. Each step logs to logs/build-all/<n>-<step>.log;
 # the first failure stops the run and names its log.
@@ -33,7 +33,6 @@ steps=(
   "pins|python3 $S/pins.py check --worktree"
   "toolchain|zsh $S/fetch-toolchain.sh"
   "deps|zsh $S/build-deps.sh"
-  "arm64ec-runtimes|[[ -e $ROOT/deps/stamps/arm64ec-runtimes ]] || { zsh $S/build-arm64ec-runtimes.sh && touch $ROOT/deps/stamps/arm64ec-runtimes; }"
   "wine|zsh $S/build-wine.sh"
   "fex|zsh $S/build-fex.sh"
   "mullion|zsh $S/build-mullion.sh"

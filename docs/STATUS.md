@@ -61,7 +61,7 @@ Last updated: 2026-10-23.
 - **No LTO:** lld can't resolve ARM64EC symbols from archives under ThinLTO, and LTO drops `BTCpuSimulateImpl` in the WoW64 build. FEX's own CI also builds without LTO.
 - **Generic armv8 host tuning:** `-mcpu=apple-m1` triggers an LLVM ARM64EC SEH unwind bug. The JIT picks instructions from the detected CPU features regardless.
 - **llvm-mingw tools first:** `scripts/env.sh` puts `toolchain/mingw-shims` (every `*-w64-mingw32-*` tool from llvm-mingw) ahead of Homebrew. Homebrew's GNU `i686-w64-mingw32-dlltool` used to win. It writes long-format import libraries, and lld silently ignores `-delayload` for those, so every i386 delay import became a load-time import. One result was an init cycle (ucrtbase → user32 → … → secur32 → ucrtbase) that crashed every 32-bit process.
-- **llvm-mingw:** the release's aarch64 runtimes have no ARM64EC objects. `scripts/build-arm64ec-runtimes.sh` rebuilds the CRT, compiler-rt and libc++ as ARM64X using llvm-mingw's own scripts at the same tag.
+- **llvm-mingw:** release 20261020's aarch64 CRT, compiler-rt and libc++ already hold ARM64EC objects beside the ARM64 ones, so the toolchain is used as released.
 
 ## Test results
 
