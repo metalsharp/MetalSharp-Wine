@@ -170,6 +170,12 @@ Local changes to vendored sources (each marked `WineMetalGL:` in the code):
   location that variables share by component, or that one variable writes
   from a component other than 0, is padded to the attachment's components as
   a plain output is (`pad_fragment_output_components`).
+- glslang `glslang/MachineIndependent/Initialize.cpp`: `GL_ARB_derivative_control`
+  functions (`dFdxFine`, `dFdyFine`, `fwidthFine`, `dFdxCoarse`, `dFdyCoarse`,
+  `fwidthCoarse`) are declared in desktop fragment shaders before GLSL 4.00 as
+  well (still requiring the extension below 4.50), matching `Versions.cpp`'s
+  unconditional macro and desktop drivers that accept them in `#version 330`
+  shaders.
 
 The built dylib dynamically links only Apple system frameworks and libraries
 (Metal, Foundation, QuartzCore, CoreFoundation, libc++, libSystem and
