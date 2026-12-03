@@ -41,7 +41,7 @@ LT_TEST(socket_creation_errors)
     LT_ERRNO(SC(T, socket, LX_AF_NETLINK, LX_SOCK_RAW, 15 /* NETLINK_KOBJECT_UEVENT */), LX_EPROTONOSUPPORT);
     LT_ERRNO(SC(T, socket, LX_AF_NETLINK, LX_SOCK_STREAM, 0), LX_ESOCKTNOSUPPORT);
     LT_ERRNO(SC(T, socket, LX_AF_PACKET, LX_SOCK_RAW, 0), LX_EPERM);
-    /* SOCK_SEQPACKET on AF_UNIX: honest ESOCKTNOSUPPORT (the host has none) */
+    /* a named SOCK_SEQPACKET on AF_UNIX: honest ESOCKTNOSUPPORT (the host has none; only pairs are emulated) */
     LT_ERRNO(SC(T, socket, LX_AF_UNIX, LX_SOCK_SEQPACKET, 0), LX_ESOCKTNOSUPPORT);
     int fd = (int)SC(T, socket, LX_AF_UNIX, LX_SOCK_STREAM | LX_SOCK_CLOEXEC | LX_SOCK_NONBLOCK, 0);
     LT_CHECK(fd >= 0);
@@ -614,6 +614,181 @@ LT_TEST(sockopts)
     SC(T, close, sv[0]); SC(T, close, sv[1]);
 }
 
+/* socketpair(2) SOCK_SEQPACKET, emulated on a host datagram pair (net_priv.h): message boundaries, MSG_TRUNC, large
+ * messages, then the closed peer: the queue first, then a lasting end of file, HUP and RDHUP, and -EPIPE without
+ * SIGPIPE (unix_dgram_sendmsg). WebKitGTK's IPC runs on these. */
+LT_TEST(socketpair_seqpacket)
+{
+    int32_t sv[2];
+    LT_EQ(SC(T, socketpair, LX_AF_UNIX, LX_SOCK_SEQPACKET | LX_SOCK_CLOEXEC, 0, P(sv)), 0);
+    int32_t v = 0, vl = 4;
+    LT_EQ(SC(T, getsockopt, sv[0], LX_SOL_SOCKET, LX_SO_TYPE, P(&v), P(&vl)), 0);
+    LT_EQ(v, LX_SOCK_SEQPACKET);
+    struct lx_pollfd pf = { sv[1], LX_POLLIN | LX_POLLOUT | LX_POLLRDHUP, 0 };
+    LT_EQ(SC(T, poll, P(&pf), 1, 0), 1);
+    LT_EQ(pf.revents, LX_POLLOUT);
+    LT_EQ(SC(T, write, sv[0], P("ab"), 2), 2);
+    LT_EQ(SC(T, write, sv[0], P("cde"), 3), 3);
+    LT_EQ(SC(T, poll, P(&pf), 1, 0), 1);
+    LT_EQ(pf.revents, LX_POLLIN | LX_POLLOUT);
+    char b[16] = { 0 };
+    LT_EQ(SC(T, read, sv[1], P(b), sizeof b), 2);           /* one message per read */
+    LT_EQ(SC(T, read, sv[1], P(b), sizeof b), 3);
+    LT_CHECK(!memcmp(b, "cde", 3));
+    /* MSG_TRUNC: the real length; the rest of the message is gone */
+    LT_EQ(SC(T, write, sv[0], P("hello"), 5), 5);
+    LT_EQ(SC(T, recvfrom, sv[1], P(b), 2, LX_MSG_TRUNC, 0, 0), 5);
+    SC(T, fcntl, sv[1], LX_F_SETFL, LX_O_NONBLOCK);
+    LT_ERRNO(SC(T, read, sv[1], P(b), sizeof b), LX_EAGAIN);
+    /* a message far over the host datagram default (2048) arrives whole */
+    static char big[200000], got[200000];
+    for (size_t i = 0; i < sizeof big; i++) big[i] = (char)(i * 7);
+    LT_EQ(SC(T, write, sv[0], P(big), sizeof big), (int64_t)sizeof big);
+    LT_EQ(SC(T, read, sv[1], P(got), sizeof got), (int64_t)sizeof got);
+    LT_CHECK(!memcmp(big, got, sizeof big));
+    /* the peer closes with a message queued: the message, then end of file for good */
+    LT_EQ(SC(T, write, sv[0], P("z"), 1), 1);
+    SC(T, close, sv[0]);
+    LT_EQ(SC(T, poll, P(&pf), 1, 0), 1);
+    LT_CHECK((pf.revents & (LX_POLLIN | LX_POLLHUP | LX_POLLRDHUP)) == (LX_POLLIN | LX_POLLHUP | LX_POLLRDHUP));
+    LT_EQ(SC(T, read, sv[1], P(b), sizeof b), 1);
+    LT_EQ(b[0], 'z');
+    LT_EQ(SC(T, read, sv[1], P(b), sizeof b), 0);
+    LT_EQ(SC(T, read, sv[1], P(b), sizeof b), 0);
+    SC(T, fcntl, sv[1], LX_F_SETFL, 0);
+    LT_EQ(SC(T, read, sv[1], P(b), sizeof b), 0);           /* blocking: no wait for a peer that is gone */
+    LT_EQ(SC(T, poll, P(&pf), 1, 0), 1);
+    LT_CHECK((pf.revents & (LX_POLLIN | LX_POLLHUP | LX_POLLRDHUP)) == (LX_POLLIN | LX_POLLHUP | LX_POLLRDHUP));
+    LT_ERRNO(SC(T, write, sv[1], P("x"), 1), LX_EPIPE);
+    LT_CHECK(take_sigpipe() < 0);
+    clear_signals(T);
+    SC(T, close, sv[1]);
+}
+
+/* A SEQPACKET end sent with SCM_RIGHTS to another process stays SEQPACKET there (the record, scm.c). */
+static int32_t g_seq_carrier;
+static void child_seqpacket_receiver(void *arg)
+{
+    (void)arg;
+    lkd_set_current(T);
+    int32_t got[2];
+    int n;
+    char b[4];
+    if (recv_fds(g_seq_carrier, got, 2, b, sizeof b, &n, 0, NULL) < 0 || n != 1) _exit(1);
+    int32_t v = 0, vl = 4;
+    if (SC(T, getsockopt, got[0], LX_SOL_SOCKET, LX_SO_TYPE, P(&v), P(&vl)) != 0 || v != LX_SOCK_SEQPACKET) _exit(2);
+    if (SC(T, write, got[0], P("kid"), 3) != 3) _exit(3);
+    _exit(0);
+}
+
+LT_TEST(scm_rights_seqpacket_across_fork)
+{
+    int32_t carrier[2], seq[2], on = 1;
+    LT_EQ(SC(T, socketpair, LX_AF_UNIX, LX_SOCK_STREAM, 0, P(carrier)), 0);
+    LT_EQ(SC(T, socketpair, LX_AF_UNIX, LX_SOCK_SEQPACKET, 0, P(seq)), 0);
+    LT_EQ(SC(T, setsockopt, seq[0], LX_SOL_SOCKET, LX_SO_PASSCRED, P(&on), 4), 0);
+    int32_t send[1] = { seq[1] };
+    LT_EQ(send_fds(carrier[0], send, 1, "go"), 2);
+    g_seq_carrier = carrier[1];
+    SC(T, close, seq[1]);                                   /* the child's copy is the only other end */
+    LT_EQ(lt_run_child(child_seqpacket_receiver, NULL, 10), 0);
+    /* the child's write carries its credentials, though the end crossed processes after SO_PASSCRED was set */
+    char r[8] = { 0 };
+    union { struct lx_cmsghdr h; char b[LX_CMSG_SPACE(12)]; } rc;
+    memset(&rc, 0, sizeof rc);
+    struct lx_iovec riov = { P(r), sizeof r };
+    struct lx_msghdr rm = { .msg_iov = P(&riov), .msg_iovlen = 1, .msg_control = P(&rc), .msg_controllen = sizeof rc };
+    LT_EQ(SC(T, recvmsg, seq[0], P(&rm), 0), 3);
+    LT_STREQ(r, "kid");
+    LT_EQ(rm.msg_controllen, LX_CMSG_SPACE(12));
+    LT_EQ(rc.h.cmsg_type, LX_SCM_CREDENTIALS);
+    LT_EQ(SC(T, read, seq[0], P(r), sizeof r), 0);          /* the child exited: its end is closed */
+    SC(T, close, carrier[0]); SC(T, close, carrier[1]); SC(T, close, seq[0]);
+}
+
+/* WebKitGTK's PID socket: a child sends one byte with its SCM_CREDENTIALS on a SEQPACKET pair, the launcher reads them
+ * with SO_PASSCRED. The sender's claim reaches the receiver (a record, sockmsg.c), also beside descriptors. */
+LT_TEST(scm_credentials_seqpacket)
+{
+    int32_t sv[2], p[2];
+    LT_EQ(SC(T, socketpair, LX_AF_UNIX, LX_SOCK_SEQPACKET | LX_SOCK_CLOEXEC, 0, P(sv)), 0);
+    int32_t on = 1;
+    LT_EQ(SC(T, setsockopt, sv[0], LX_SOL_SOCKET, LX_SO_PASSCRED, P(&on), 4), 0);
+    struct { struct lx_cmsghdr h; struct lx_ucred u; } sc;
+    memset(&sc, 0, sizeof sc);
+    sc.h.cmsg_len = LX_CMSG_LEN(12);
+    sc.h.cmsg_level = LX_SOL_SOCKET;
+    sc.h.cmsg_type = LX_SCM_CREDENTIALS;
+    sc.u.pid = T->proc->pid;
+    sc.u.uid = T->proc->cred.uid;
+    sc.u.gid = T->proc->cred.gid;
+    struct lx_iovec iov = { P("p"), 1 };
+    struct lx_msghdr m = { .msg_iov = P(&iov), .msg_iovlen = 1, .msg_control = P(&sc), .msg_controllen = LX_CMSG_SPACE(12) };
+    LT_EQ(SC(T, sendmsg, sv[1], P(&m), 0), 1);
+    union { struct lx_cmsghdr h; char b[LX_CMSG_SPACE(12)]; } rc;
+    memset(&rc, 0, sizeof rc);
+    char b[1];
+    struct lx_iovec riov = { P(b), 1 };
+    struct lx_msghdr rm = { .msg_iov = P(&riov), .msg_iovlen = 1, .msg_control = P(&rc), .msg_controllen = sizeof rc };
+    LT_EQ(SC(T, recvmsg, sv[0], P(&rm), LX_MSG_CMSG_CLOEXEC), 1);
+    LT_EQ(rm.msg_controllen, LX_CMSG_SPACE(12));
+    LT_EQ(rc.h.cmsg_type, LX_SCM_CREDENTIALS);
+    struct lx_ucred got;
+    memcpy(&got, rc.b + sizeof(struct lx_cmsghdr), sizeof got);
+    LT_EQ(got.pid, T->proc->pid);
+    LT_EQ(got.uid, T->proc->cred.uid);
+    /* sendPIDToPeer sends no credentials: the receiver's SO_PASSCRED makes them arrive (unix_maybe_add_creds) */
+    LT_EQ(SC(T, write, sv[1], P("q"), 1), 1);
+    memset(&rc, 0, sizeof rc);
+    rm.msg_controllen = sizeof rc;
+    LT_EQ(SC(T, recvmsg, sv[0], P(&rm), 0), 1);
+    LT_EQ(rm.msg_controllen, LX_CMSG_SPACE(12));
+    LT_EQ(rc.h.cmsg_type, LX_SCM_CREDENTIALS);
+    memcpy(&got, rc.b + sizeof(struct lx_cmsghdr), sizeof got);
+    LT_EQ(got.pid, T->proc->pid);
+    /* credentials and a descriptor in one message: both arrive, the credentials first (scm_recv) */
+    LT_EQ(SC(T, pipe, P(p)), 0);
+    struct { struct lx_cmsghdr h; int32_t fd; int32_t pad; struct lx_cmsghdr h2; struct lx_ucred u; } both;
+    memset(&both, 0, sizeof both);
+    both.h.cmsg_len = LX_CMSG_LEN(4);
+    both.h.cmsg_level = LX_SOL_SOCKET;
+    both.h.cmsg_type = LX_SCM_RIGHTS;
+    both.fd = p[1];
+    both.h2.cmsg_len = LX_CMSG_LEN(12);
+    both.h2.cmsg_level = LX_SOL_SOCKET;
+    both.h2.cmsg_type = LX_SCM_CREDENTIALS;
+    both.u = sc.u;
+    m.msg_control = P(&both);
+    m.msg_controllen = sizeof both;
+    LT_EQ(SC(T, sendmsg, sv[1], P(&m), 0), 1);
+    union { struct lx_cmsghdr h; char b[64]; } rb;
+    memset(&rb, 0, sizeof rb);
+    rm.msg_control = P(&rb);
+    rm.msg_controllen = sizeof rb;
+    LT_EQ(SC(T, recvmsg, sv[0], P(&rm), 0), 1);
+    LT_EQ(rm.msg_controllen, LX_CMSG_SPACE(12) + LX_CMSG_SPACE(4));
+    LT_EQ(rb.h.cmsg_type, LX_SCM_CREDENTIALS);
+    struct lx_cmsghdr second;
+    memcpy(&second, rb.b + LX_CMSG_SPACE(12), sizeof second);
+    LT_EQ(second.cmsg_type, LX_SCM_RIGHTS);
+    int32_t wfd;
+    memcpy(&wfd, rb.b + LX_CMSG_SPACE(12) + sizeof(struct lx_cmsghdr), 4);
+    LT_EQ(SC(T, write, wfd, P("!"), 1), 1);
+    char c = 0;
+    LT_EQ(SC(T, read, p[0], P(&c), 1), 1);
+    LT_EQ(c, '!');
+    /* without SO_PASSCRED the record is dropped and nothing arrives */
+    on = 0;
+    LT_EQ(SC(T, setsockopt, sv[0], LX_SOL_SOCKET, LX_SO_PASSCRED, P(&on), 4), 0);
+    m.msg_control = P(&sc);
+    m.msg_controllen = LX_CMSG_SPACE(12);
+    LT_EQ(SC(T, sendmsg, sv[1], P(&m), 0), 1);
+    rm.msg_controllen = sizeof rb;
+    LT_EQ(SC(T, recvmsg, sv[0], P(&rm), 0), 1);
+    LT_EQ(rm.msg_controllen, 0);
+    SC(T, close, wfd); SC(T, close, p[0]); SC(T, close, p[1]); SC(T, close, sv[0]); SC(T, close, sv[1]);
+}
+
 /* ---- poll on sockets ----------------------------------------------------------------------------- */
 
 LT_TEST(poll_states)
@@ -695,6 +870,42 @@ LT_TEST(blocking_read_wakes)
     SC(T, close, sv[0]); SC(T, close, sv[1]);
 }
 
+static void *closer_thread(void *a)
+{
+    struct hlp *h = a;
+    lkd_set_current(h->t);
+    usleep((useconds_t)h->delay_ms * 1000);
+    SC(h->t, close, h->fd);
+    return NULL;
+}
+
+/* Rust's Command::spawn: the parent blocks reading a SEQPACKET end until the child's exec closes the other
+ * (CLOEXEC). A read already asleep when the peer closes sees the end of file; SO_RCVTIMEO still expires. */
+LT_TEST(seqpacket_blocking_read_sees_close)
+{
+    int32_t sv[2];
+    LT_EQ(SC(T, socketpair, LX_AF_UNIX, LX_SOCK_SEQPACKET | LX_SOCK_CLOEXEC, 0, P(sv)), 0);
+    lkd_task *th = fake_make_thread(T);
+    lkd_set_current(T);
+    struct hlp h = { th, sv[1], 60, NULL };
+    pthread_t pt;
+    pthread_create(&pt, NULL, closer_thread, &h);
+    char b[8];
+    int64_t t0 = lkd_host_mono_ns();
+    LT_EQ(SC(T, read, sv[0], P(b), sizeof b), 0);
+    int64_t took = lkd_host_mono_ns() - t0;
+    LT_CHECK(took >= 40000000 && took < 1000000000);
+    pthread_join(pt, NULL);
+    SC(T, close, sv[0]);
+    LT_EQ(SC(T, socketpair, LX_AF_UNIX, LX_SOCK_SEQPACKET, 0, P(sv)), 0);
+    int64_t tv[2] = { 0, 50000 };
+    LT_EQ(SC(T, setsockopt, sv[0], LX_SOL_SOCKET, LX_SO_RCVTIMEO, P(tv), 16), 0);
+    t0 = lkd_host_mono_ns();
+    LT_ERRNO(SC(T, read, sv[0], P(b), sizeof b), LX_EAGAIN);
+    LT_CHECK(lkd_host_mono_ns() - t0 >= 40000000);
+    SC(T, close, sv[0]); SC(T, close, sv[1]);
+}
+
 int main(void)
 {
     make_tmpdir(ROOT, sizeof ROOT, "netunix");
@@ -708,6 +919,7 @@ int main(void)
     LT_RUN(socket_creation_errors);
     LT_RUN(socketpair_stream);
     LT_RUN(socketpair_dgram);
+    LT_RUN(socketpair_seqpacket);
     LT_RUN(bind_listen_accept_connect);
     LT_RUN(dgram_named);
     LT_RUN(abstract_namespace);
@@ -716,11 +928,14 @@ int main(void)
     LT_RUN(scm_rights_truncated);
     LT_RUN(scm_rights_socket_and_eventfd);
     LT_RUN(scm_rights_across_fork);
+    LT_RUN(scm_rights_seqpacket_across_fork);
     LT_RUN(scm_rights_directory_across_fork);
     LT_RUN(scm_credentials);
+    LT_RUN(scm_credentials_seqpacket);
     LT_RUN(sockopts);
     LT_RUN(poll_states);
     LT_RUN(blocking_read_wakes);
+    LT_RUN(seqpacket_blocking_read_sees_close);
     rm_rf(ROOT);
     return lt_finish();
 }

@@ -141,6 +141,8 @@ enum {
     LKD_FDREC_PROCFS = 3,      /* procfs: a generated file of /proc or /sys, or /proc/<pid>/mem, with its position */
     LKD_FDREC_SIGNALFD = 4,    /* sig: a signalfd with its mask (reads the receiver's own signals, as on Linux) */
     LKD_FDREC_PIPE = 5,        /* fs: the guest status flags of a pipe end, sent right before its host pipe */
+    LKD_FDREC_SEQPACKET = 6,   /* net: an AF_UNIX SOCK_SEQPACKET end, sent right before its host datagram socket */
+    LKD_FDREC_CREDS = 7,       /* net: the SCM_CREDENTIALS a sender attached, last of a message's descriptors */
     LKD_FDREC_TYPES
 };
 #define LKD_FDREC_MAX_DATA (16384u - 32u)
@@ -157,5 +159,7 @@ void lkd_fdrec_register(uint32_t type, lkd_fdrec_import_fn fn);
 int lkd_fdrec_import(lkd_task *t, int host_fd, lkd_fdobj **out);
 /* 1 with its type and status flags when host_fd is a record, else 0. Reads only. */
 int lkd_fdrec_peek(int host_fd, uint32_t *type, uint32_t *status_flags);
+/* The data of host_fd when it is a record of type `type`: its length (at most cap bytes copied), else -1. Reads only. */
+int64_t lkd_fdrec_read(int host_fd, uint32_t type, void *data, size_t cap);
 
 #endif /* LKD_FD_H */

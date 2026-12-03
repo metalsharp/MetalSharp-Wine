@@ -75,6 +75,23 @@ int lkd_fdrec_peek(int host_fd, uint32_t *type, uint32_t *status_flags)
     return 1;
 }
 
+int64_t lkd_fdrec_read(int host_fd, uint32_t type, void *data, size_t cap)
+{
+    struct stat st;
+    if (fstat(host_fd, &st) < 0 || (st.st_mode & S_IFMT) != 0 || st.st_size != REC_SIZE) return -1;
+    const uint8_t *p = mmap(NULL, REC_SIZE, PROT_READ, MAP_SHARED, host_fd, 0);
+    if (p == MAP_FAILED) return -1;
+    struct rec_hdr h;
+    memcpy(&h, p, sizeof h);
+    int64_t r = -1;
+    if (memcmp(h.magic, REC_MAGIC, 8) == 0 && h.version == 1 && h.len <= LKD_FDREC_MAX_DATA && h.type == type) {
+        memcpy(data, p + sizeof h, h.len < cap ? h.len : cap);
+        r = h.len;
+    }
+    munmap((void *)p, REC_SIZE);
+    return r;
+}
+
 int lkd_fdrec_import(lkd_task *t, int host_fd, lkd_fdobj **out)
 {
     struct stat st;

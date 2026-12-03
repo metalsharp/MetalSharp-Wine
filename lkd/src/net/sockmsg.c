@@ -112,6 +112,51 @@ static int64_t errq_take(struct net_sock *sk, struct lx_sock_extended_err *ee, u
     return 0;
 }
 
+static int64_t send_loop(lkd_task *t, lkd_fdobj *o, struct net_sock *sk, struct iovec *iov, int iovcnt, uint64_t total,
+                         int nb, int hf, int nosig, struct net_haddr *to, void *ctl, socklen_t ctllen);
+
+/* unix_maybe_add_creds for a SEQPACKET end: when the peer has SO_PASSCRED, the message carries the sender's
+ * credentials (a record, last among the host descriptors) unless it already has some. *ctl and *ctllen become a new
+ * host control buffer (*owned, freed by the caller) and *rec the record to close after the send. */
+static int seq_auto_creds(lkd_task *t, struct net_sock *sk, void **ctl, socklen_t *ctllen, void **owned, int *rec)
+{
+    *owned = NULL;
+    *rec = -1;
+    if (!net_is_seqpacket(sk) || !net_seqpacket_peer_passcred(sk)) return 0;
+    struct cmsghdr *rights = NULL;
+    uint8_t *h = *ctl;
+    for (struct cmsghdr *c = *ctllen ? (struct cmsghdr *)h : NULL; c;) {
+        if ((uint8_t *)c + sizeof *c > h + *ctllen || c->cmsg_len < sizeof *c) break;
+        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) rights = c;
+        uint8_t *next = (uint8_t *)c + __DARWIN_ALIGN32(c->cmsg_len);
+        if (next >= h + *ctllen) break;
+        c = (struct cmsghdr *)next;
+    }
+    int k = rights ? (int)((rights->cmsg_len - CMSG_LEN(0)) / sizeof(int)) : 0;
+    if (k) {
+        int last;
+        struct lx_ucred u;
+        memcpy(&last, CMSG_DATA(rights) + (size_t)(k - 1) * sizeof(int), sizeof last);
+        if (lkd_fdrec_read(last, LKD_FDREC_CREDS, &u, sizeof u) == (int64_t)sizeof u) return 0;   /* explicit */
+    }
+    struct lx_ucred u = { .pid = t->proc->pid, .uid = t->proc->cred.uid, .gid = t->proc->cred.gid };
+    int r = lkd_fdrec_export(LKD_FDREC_CREDS, 0, &u, sizeof u, rec);
+    if (r < 0) return r;
+    socklen_t sz = (socklen_t)CMSG_SPACE((size_t)(k + 1) * sizeof(int));
+    uint8_t *n = calloc(1, sz);
+    if (!n) { close(*rec); *rec = -1; return -LX_ENOMEM; }
+    struct cmsghdr *c = (struct cmsghdr *)n;
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = (socklen_t)CMSG_LEN((size_t)(k + 1) * sizeof(int));
+    if (k) memcpy(CMSG_DATA(c), CMSG_DATA(rights), (size_t)k * sizeof(int));
+    memcpy(CMSG_DATA(c) + (size_t)k * sizeof(int), rec, sizeof(int));
+    *owned = n;
+    *ctl = n;
+    *ctllen = sz;
+    return 0;
+}
+
 /* Core of every send: iov already built. to may be NULL. Control (host) may be NULL. */
 static int64_t send_core(lkd_task *t, lkd_fdobj *o, struct iovec *iov, int iovcnt, uint64_t total, int lx_flags,
                          struct net_haddr *to, void *ctl, socklen_t ctllen)
@@ -135,6 +180,19 @@ static int64_t send_core(lkd_task *t, lkd_fdobj *o, struct iovec *iov, int iovcn
     if (!sk->owned_nonblock) hf |= MSG_DONTWAIT;
     int err = atomic_exchange(&sk->pending_err, 0);
     if (err) return -err;
+    void *auto_ctl = NULL;
+    int auto_rec = -1;
+    int ae = seq_auto_creds(t, sk, &ctl, &ctllen, &auto_ctl, &auto_rec);
+    if (ae < 0) return ae;
+    int64_t res = send_loop(t, o, sk, iov, iovcnt, total, nb, hf, nosig, to, ctl, ctllen);
+    free(auto_ctl);
+    if (auto_rec >= 0) close(auto_rec);
+    return res;
+}
+
+static int64_t send_loop(lkd_task *t, lkd_fdobj *o, struct net_sock *sk, struct iovec *iov, int iovcnt, uint64_t total,
+                         int nb, int hf, int nosig, struct net_haddr *to, void *ctl, socklen_t ctllen)
+{
     uint64_t sent = 0;
     struct msghdr m = { 0 };
     if (to) { m.msg_name = &to->ss; m.msg_namelen = to->len; }
@@ -153,6 +211,20 @@ static int64_t send_core(lkd_task *t, lkd_fdobj *o, struct iovec *iov, int iovcn
             continue;
         }
         if (errno == EINTR) continue;
+        if (net_is_seqpacket(sk)) {
+            if (errno == EDESTADDRREQ || errno == ECONNRESET || errno == ENOTCONN || errno == EPIPE) {
+                /* the peer is closed: unix_dgram_sendmsg on a SEQPACKET end gives -EPIPE (no SIGPIPE there) */
+                atomic_store(&sk->peer_gone, 1);
+                return -LX_EPIPE;
+            }
+            if (errno == EAGAIN || errno == ENOBUFS) {
+                /* the receiver is full, though the host poll says writable: wait as sock_alloc_send_pskb would */
+                if (nb) return -LX_EAGAIN;
+                int w = lkd_block_sleep(t, lkd_host_mono_ns() + 1000000);
+                if (w < 0) return w;
+                continue;
+            }
+        }
         if (errno == EAGAIN || errno == ENOBUFS) {
             if (nb) return sent ? (int64_t)sent : -LX_EAGAIN;
             int w = net_sock_wait(t, o, POLLOUT, 0, sk->sndtimeo_ns);
@@ -188,6 +260,27 @@ struct rcvout {
     socklen_t ctllen;
 };
 
+/* A blocking read on a SEQPACKET end. Its host datagram socket wakes no one when the peer closes
+ * (MESURE: no POLLHUP, nothing readable), so the wait is cut in slices and the peer looked at after each:
+ * a closed peer is the end of file, as unix_dgram_recvmsg sees SHUTDOWN_MASK. Returns 0 when the read is to
+ * be tried again, -LX_EAGAIN when SO_RCVTIMEO passes, or -LX_EINTR / -LX_ERESTARTSYS. */
+#define SEQPACKET_WAIT_SLICE_NS 20000000ll
+static int seqpacket_wait_readable(lkd_task *t, lkd_fdobj *o, struct net_sock *sk)
+{
+    int64_t timeo = sk->rcvtimeo_ns;
+    int64_t end = timeo > 0 ? lkd_host_mono_ns() + timeo : -1;
+    for (;;) {
+        int64_t dl = lkd_host_mono_ns() + SEQPACKET_WAIT_SLICE_NS;
+        if (end >= 0 && dl > end) dl = end;
+        int r = lkd_block_wait_fd(t, o->host_fd, POLLIN, dl);
+        if (r > 0) return 0;
+        if (r == -LX_ERESTARTSYS && timeo > 0) return -LX_EINTR;   /* sock_intr_errno(timeo) */
+        if (r < 0) return r;
+        if (atomic_load(&sk->shut_rd) || net_seqpacket_peer_gone(o, sk)) return 0;   /* the read sees the EOF */
+        if (end >= 0 && lkd_host_mono_ns() >= end) return -LX_EAGAIN;
+    }
+}
+
 static int64_t recv_core(lkd_task *t, lkd_fdobj *o, struct iovec *iov, int iovcnt, uint64_t total, int lx_flags,
                          struct rcvout *out)
 {
@@ -199,9 +292,11 @@ static int64_t recv_core(lkd_task *t, lkd_fdobj *o, struct iovec *iov, int iovcn
     hf |= MSG_DONTWAIT;
     int err = atomic_exchange(&sk->pending_err, 0);
     if (err) return -err;
-    int waitall = (lx_flags & LX_MSG_WAITALL) && is_stream(sk) && !(lx_flags & LX_MSG_PEEK) && !nb;
+    /* SEQPACKET reads one message like a datagram socket (unix_seqpacket_recvmsg is unix_dgram_recvmsg) */
+    int seq = net_is_seqpacket(sk);
+    int waitall = (lx_flags & LX_MSG_WAITALL) && is_stream(sk) && !seq && !(lx_flags & LX_MSG_PEEK) && !nb;
     /* MSG_TRUNC on a datagram socket returns the real datagram length (udp_recvmsg, unix_dgram_recvmsg) */
-    int want_real = (lx_flags & LX_MSG_TRUNC) && !is_stream(sk);
+    int want_real = (lx_flags & LX_MSG_TRUNC) && (!is_stream(sk) || seq);
     uint64_t got = 0;
     for (;;) {
         int real = 0;
@@ -234,8 +329,18 @@ static int64_t recv_core(lkd_task *t, lkd_fdobj *o, struct iovec *iov, int iovcn
             continue;
         }
         if (errno == EINTR) continue;
+        if (seq && errno == ECONNRESET) {
+            atomic_store(&sk->peer_gone, 1);         /* the queue is read; the closed peer is the end of file */
+            return 0;
+        }
         if (errno == EAGAIN) {
+            if (seq && (atomic_load(&sk->shut_rd) || net_seqpacket_peer_gone(o, sk))) return 0;
             if (nb) return got ? (int64_t)got : -LX_EAGAIN;
+            if (seq) {
+                int w = seqpacket_wait_readable(t, o, sk);
+                if (w < 0) return w;
+                continue;
+            }
             int w = net_sock_wait(t, o, POLLIN, 0, sk->rcvtimeo_ns);
             if (w < 0) return got ? (int64_t)got : w;
             continue;
@@ -324,7 +429,8 @@ static int64_t build_send_ctl(lkd_task *t, lkd_fdobj *so, struct net_sock *sk, u
     if (lkd_user_read(ctl_gva, buf, ctl_len) < 0) { free(buf); return -LX_EFAULT; }
     int64_t ret = 0;
     int nguest = 0;
-    int to_family = -1;                             /* looked up at the first SCM_RIGHTS */
+    int to_family = -1, to_self = 0;                /* looked up at the first SCM_RIGHTS or SCM_CREDENTIALS */
+    int cred_fd = -1;                               /* the sender's credentials record, sent after the rights */
     for (uint64_t off = 0; off + sizeof(struct lx_cmsghdr) <= ctl_len;) {
         struct lx_cmsghdr ch;
         memcpy(&ch, buf + off, sizeof ch);
@@ -334,13 +440,15 @@ static int64_t build_send_ctl(lkd_task *t, lkd_fdobj *so, struct net_sock *sk, u
             if (ch.cmsg_type == LX_SCM_RIGHTS) {
                 int n = (int)((ch.cmsg_len - sizeof ch) / sizeof(int32_t));
                 if (nguest + n > LX_SCM_MAX_FD) { ret = -LX_EINVAL; break; }
-                if (to_family < 0) to_family = net_peer_is_family(so);
+                if (to_family < 0) { to_family = net_peer_is_family(so); to_self = net_peer_is_self(so); }
                 for (int i = 0; i < n; i++) {
                     int32_t gfd;
                     memcpy(&gfd, buf + off + sizeof ch + (size_t)i * 4, 4);
                     lkd_fdobj *x = lkd_fd_get(t, gfd, NULL);
                     if (!x) { ret = -LX_EBADF; break; }
-                    int k = net_scm_export(x, hfds + *nh, HOST_MAX_FDS - *nh, to_family);
+                    /* a SEQPACKET end keeps its record when it stays in LKD: the family, or this process */
+                    int fam = to_family || (to_self && net_sk(x) && net_is_seqpacket(net_sk(x)));
+                    int k = net_scm_export(x, hfds + *nh, HOST_MAX_FDS - *nh, fam);
                     lkd_fdobj_put(x);
                     if (k < 0) { ret = k; break; }
                     *nh += k;
@@ -348,9 +456,10 @@ static int64_t build_send_ctl(lkd_task *t, lkd_fdobj *so, struct net_sock *sk, u
                 }
                 if (ret < 0) break;
             } else if (ch.cmsg_type == LX_SCM_CREDENTIALS) {
-                /* scm_check_creds: the sender may only claim its own identity (or any, with CAP_SETUID).
-                 * The receiver's credentials come from the host's view of the peer, which is the same
-                 * process, so the message itself carries nothing. */
+                /* scm_check_creds: the sender may only claim its own identity (or any, with CAP_SETUID). The
+                 * claim travels with the message as a record (to LKD only), as Linux gives the receiver the
+                 * sender's credentials per message: the host's view of the peer names whoever made the socket
+                 * pair, not a child that inherited the end and sends (WebKitGTK's PID socket). */
                 struct lx_ucred u;
                 if (ch.cmsg_len < LX_CMSG_LEN(sizeof u)) { ret = -LX_EINVAL; break; }
                 memcpy(&u, buf + off + sizeof ch, sizeof u);
@@ -359,6 +468,11 @@ static int64_t build_send_ctl(lkd_task *t, lkd_fdobj *so, struct net_sock *sk, u
                 int uid_ok = u.uid == c->uid || u.uid == c->euid || u.uid == c->suid;
                 int gid_ok = u.gid == c->gid || u.gid == c->egid || u.gid == c->sgid;
                 if (!priv && (u.pid != t->proc->pid || !uid_ok || !gid_ok)) { ret = -LX_EPERM; break; }
+                if (to_family < 0) { to_family = net_peer_is_family(so); to_self = net_peer_is_self(so); }
+                if ((to_family || to_self) && cred_fd < 0) {
+                    int r = lkd_fdrec_export(LKD_FDREC_CREDS, 0, &u, sizeof u, &cred_fd);
+                    if (r < 0) { ret = r; break; }
+                }
             } else {
                 ret = -LX_EINVAL;
                 break;
@@ -373,6 +487,10 @@ static int64_t build_send_ctl(lkd_task *t, lkd_fdobj *so, struct net_sock *sk, u
         off += LX_CMSG_ALIGN(ch.cmsg_len);
     }
     free(buf);
+    if (cred_fd >= 0) {
+        if (ret >= 0 && *nh < HOST_MAX_FDS) hfds[(*nh)++] = cred_fd;
+        else close(cred_fd);
+    }
     if (ret < 0) {
         for (int i = 0; i < *nh; i++) close(hfds[i]);
         *nh = 0;
@@ -478,15 +596,39 @@ static int64_t deliver_rights(lkd_task *t, uint8_t *hctl, socklen_t hlen, uint64
     return (int64_t)used;
 }
 
-/* scm_recv: credentials first (when SO_PASSCRED is on and the peer is known), then the descriptors. */
+/* The credentials record a sender put last among a message's descriptors (build_send_ctl): taken out of the
+ * host control data in every case, its credentials returned when there was one. */
+static int take_creds_record(uint8_t *hctl, socklen_t hlen, struct lx_ucred *u)
+{
+    struct cmsghdr *last = NULL;
+    for (struct cmsghdr *c = hlen ? (struct cmsghdr *)hctl : NULL; c;) {
+        if ((uint8_t *)c + sizeof *c > hctl + hlen || c->cmsg_len < sizeof *c) break;
+        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS && c->cmsg_len >= CMSG_LEN(sizeof(int))) last = c;
+        uint8_t *next = (uint8_t *)c + __DARWIN_ALIGN32(c->cmsg_len);
+        if (next >= hctl + hlen) break;
+        c = (struct cmsghdr *)next;
+    }
+    if (!last) return 0;
+    int k = (int)((last->cmsg_len - CMSG_LEN(0)) / sizeof(int)), fd;
+    memcpy(&fd, CMSG_DATA(last) + (size_t)(k - 1) * sizeof(int), sizeof fd);
+    if (lkd_fdrec_read(fd, LKD_FDREC_CREDS, u, sizeof *u) != (int64_t)sizeof *u) return 0;
+    close(fd);
+    last->cmsg_len -= sizeof(int);
+    return 1;
+}
+
+/* scm_recv: credentials first (when SO_PASSCRED is on: the sender's own, else the peer's), then the descriptors. */
 static int64_t deliver_ctl(lkd_task *t, lkd_fdobj *o, uint8_t *hctl, socklen_t hlen, uint64_t ctl_gva,
                            uint64_t ctl_cap, int cloexec, int *ctrunc)
 {
     struct net_sock *sk = o->priv;
     uint64_t used0 = 0;
+    struct lx_ucred sent;
+    int have_sent = take_creds_record(hctl, hlen, &sent);
     if (atomic_load(&sk->passcred) && sk->domain == LX_AF_UNIX) {
         struct lx_ucred u;
-        if (net_peer_cred(o, &u)) {
+        if (have_sent) u = sent;
+        if (have_sent || net_peer_cred(o, &u)) {
             if (ctl_cap >= LX_CMSG_LEN(sizeof u)) {
                 struct lx_cmsghdr ch = { LX_CMSG_LEN(sizeof u), LX_SOL_SOCKET, LX_SCM_CREDENTIALS };
                 if (lkd_user_write(ctl_gva, &ch, sizeof ch) < 0 || lkd_user_write(ctl_gva + sizeof ch, &u, sizeof u) < 0) return -LX_EFAULT;
