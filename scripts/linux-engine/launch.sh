@@ -126,6 +126,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.games</string>$game_mode_key$icon_key
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSPrefersDisplaySafeAreaCompatibilityMode</key><true/>
 </dict>
 </plist>
 PLIST

@@ -473,6 +473,7 @@ cat > "$C/Info.plist" <<EOF
   <key>LSArchitecturePriority</key><array><string>x86_64</string></array>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.games</string>
+  <key>NSPrefersDisplaySafeAreaCompatibilityMode</key><true/>
 </dict></plist>
 EOF
 

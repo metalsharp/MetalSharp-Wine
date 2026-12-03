@@ -1,0 +1,31 @@
+From 9f4a411250420043165d03b3cbb4b2a02d2cdc27 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Thu, 3 Dec 2026 13:42:59 -0700
+Subject: [PATCH 109/109] loader: Ask macOS for a display without the camera housing.
+
+On a Mac with a notch, macOS moves a window that fills the built-in display
+below the camera housing, which leaves it about 33 points shorter than the
+display, while winemac.drv still reports the whole display. A full-screen
+game then draws a full-height picture into the shorter window: its top and
+bottom are cut off, and its cutscenes and interface do not line up
+(metalsharp/MetalSharp#820).
+
+NSPrefersDisplaySafeAreaCompatibilityMode has macOS give the app a display
+mode that ends below the housing while it is in front, so the size Wine
+reports and the window it gets agree.
+---
+ loader/wine_info.plist.in | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/loader/wine_info.plist.in b/loader/wine_info.plist.in
+index 03864c42477..af312b71427 100644
+--- a/loader/wine_info.plist.in
++++ b/loader/wine_info.plist.in
+@@ -28,5 +28,7 @@
+     <string>public.app-category.games</string>
+     <key>LSUIElement</key>
+     <string>1</string>
++    <key>NSPrefersDisplaySafeAreaCompatibilityMode</key>
++    <true/>
+ </dict>
+ </plist>

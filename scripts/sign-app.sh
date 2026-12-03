@@ -83,6 +83,7 @@ cat > $APP/Contents/Info.plist <<EOF
   <key>CFBundleGetInfoString</key><string>MetalSharp Wine 11.12 (Wine 11.22, arm64, FEX)</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.games</string>
+  <key>NSPrefersDisplaySafeAreaCompatibilityMode</key><true/>
 </dict></plist>
 EOF
 
