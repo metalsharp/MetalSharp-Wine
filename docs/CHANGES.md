@@ -2,6 +2,13 @@
 
 The [release notes](https://github.com/metalsharp/MetalSharp-Wine/releases) have the full list for each release.
 
+## Unreleased
+
+arm64 build:
+
+- **Easy Anti-Cheat games that ship NVIDIA Streamline start on the Linux engine.** Wine's exports are hidden from a game that comes with Streamline (The Witcher 3 starts Streamline only without `wine_get_version`), and EAC's bootstrapper tells Wine apart by that same export. Fortnite's bootstrapper (EAC 2.0.0) then took the Mac for Windows, fetched EAC's `win64` module instead of `linux64`, and stopped on "StartService failed with 1275" when its kernel driver could not load. A game with an `EasyAntiCheat` folder or `start_protected_game.exe` beside its program or at its top now keeps Wine's exports, with or without Streamline (patch 0278).
+- **A launcher's Easy Anti-Cheat game runs on the Linux engine, signed in through the launcher.** When MetalSharp's `launch.env` beside a game sets `METALSHARP_LINUXHOST_HANDOFF=1`, the game the Epic Games Launcher starts on this Wine is handed to `wine-linuxhost` with the launcher's arguments, its sign-in among them, and its install folder becomes the engine's `/opt/game`. The Wine process stays as a stand-in, so the launcher sees the game running, and the engine's session ends with it (`LINUXHOST_STANDIN_PID`). Only the program's name is logged. Rocket League, installed on an external drive, plays online with EAC on (patch 0279).
+
 ## 11.12
 
 arm64 build:

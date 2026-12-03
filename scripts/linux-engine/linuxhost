@@ -26,6 +26,8 @@
 #   LINUXHOST_CACHE    where the Debian root is unpacked (default ~/.metalsharp/linuxhost)
 #   LINUXHOST_TWIN_PREFIX=1  a prefix that isn't a Linux engine one is replaced by its twin, <prefix>-linuxhost
 #   LINUXHOST_EAC=1    start the game through Easy Anti-Cheat's launcher (start_protected_game.exe) when it has one
+#   LINUXHOST_STANDIN_PID    the arm64 side's process that stands for the game (MetalSharp Wine's hand-over of an EAC
+#                      game a launcher started there): the session ends when it does
 #   LINUXHOST_STEAM_APPID    a Steam game's app id: the game runs under the Steam bridge (wine/share/steambridge), on
 #                      the Steam client of the arm64 side's prefix (LINUXHOST_STEAM_PREFIX, else the prefix this one
 #                      is the twin of), which must be running. Steam shows the game running; its Stop button ends it,
@@ -471,9 +473,10 @@ if [ -n "${LINUXHOST_STEAM_APPID:-}" ] && [ -n "$game_dir" ]; then
     guest_program='Z:\opt\wine\share\steambridge\steambridge.exe'
 fi
 # The session ends with this front end, and the Steam side of the bridge with it: Steam then shows the game stopped
-session_pid=
+session_pid= standin_watch=
 cleanup() {
     trap - EXIT INT TERM HUP
+    [ -n "$standin_watch" ] && kill "$standin_watch" 2>/dev/null
     [ -n "$session_pid" ] && kill -TERM "$session_pid" 2>/dev/null
     if [ -n "$bridge_pid" ]; then
         kill "$bridge_pid" 2>/dev/null
@@ -492,6 +495,15 @@ export METALSHARP_APP_NAME="${METALSHARP_APP_NAME:-$(basename "$program" .exe)}"
 "$ENGINE/bin/launch.sh" "$ENGINE" "$home" "$install" "$guest_cwd" ${launch[@]+"${launch[@]}"} -- "$guest_program" ${args[@]+"${args[@]}"} \
     > "$LOGS/$stamp.log" 2>&1 &
 session_pid=$!
+# The arm64 side's stand-in (LINUXHOST_STANDIN_PID) ended, as when its launcher or MetalSharp stopped the game: so
+# does this session
+case "${LINUXHOST_STANDIN_PID:-}" in
+''|*[!0-9]*) ;;
+*)
+    ( while kill -0 "$LINUXHOST_STANDIN_PID" 2>/dev/null; do sleep 1; done; kill -TERM $$ 2>/dev/null ) &
+    standin_watch=$!
+    ;;
+esac
 wait "$session_pid"
 status=$?
 session_pid=
