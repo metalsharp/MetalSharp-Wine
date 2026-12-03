@@ -1175,3 +1175,37 @@ void main() { o = vec4(lumaOffset(uv, ivec2(1, 0))); }
           repaired.find("FetchOffset(") == std::string::npos);
     CHECK(repaired.find("textureLod(tex, ( p) + vec2( offset) / vec2(textureSize(tex, int( 0.0))),  0.0)") != std::string::npos);
 }
+
+TEST(shader_link_undefines_vulkan_macro) {
+    const std::string vs = R"(#version 330 core
+in vec3 pos;
+#ifdef VULKAN
+layout(push_constant) uniform PC {
+    vec3 u_RegionOffset;
+    int u_CurrentTime;
+    uint u_RegionID;
+};
+#else
+uniform vec3 u_RegionOffset;
+uniform int u_CurrentTime;
+uniform uint u_RegionID;
+#endif
+void main() {
+    gl_Position = vec4(pos + u_RegionOffset + float(u_CurrentTime) + float(u_RegionID), 1.0);
+}
+)";
+    CHECK(compile(Stage::Vertex, vs).ok);
+    LinkInput in;
+    in.shaders.push_back({Stage::Vertex, vs});
+    in.shaders.push_back({Stage::Fragment, kFs});
+    LinkResult r = link(in);
+    if (!r.ok) std::fprintf(stderr, "%s\n", r.log.c_str());
+    CHECK(r.ok);
+    const UniformInfo* regionOffset = findUniform(r, "u_RegionOffset");
+    const UniformInfo* currentTime = findUniform(r, "u_CurrentTime");
+    const UniformInfo* regionId = findUniform(r, "u_RegionID");
+    CHECK(regionOffset && regionOffset->blockIndex < 0 && regionOffset->location >= 0);
+    CHECK(currentTime && currentTime->blockIndex < 0 && currentTime->location >= 0);
+    CHECK(regionId && regionId->blockIndex < 0 && regionId->location >= 0);
+    CHECK(r.stages[0].msl.find("struct PC") == std::string::npos);
+}
