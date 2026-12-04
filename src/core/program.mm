@@ -240,6 +240,68 @@ std::string positionOnlyMsl(const std::string& msl) {
     }
     return out;
 }
+
+// Rewrites `struct main0_in` so attributes with bits set in `signFlip` are
+// fetched with the opposite integer signedness (int* <-> uint*) and bit-cast
+// back to the shader's declared type at entry, letting Metal fetch narrow
+// integer formats (GL_BYTE/GL_UNSIGNED_BYTE/GL_SHORT/GL_UNSIGNED_SHORT) into
+// mismatched ivec*/uvec* inputs without CPU vertex conversion.
+std::string flipIntegerSignMsl(const std::string& msl, uint32_t signFlip) {
+    if (!signFlip) return msl;
+    const size_t start = msl.find("struct main0_in\n{\n");
+    if (start == std::string::npos) return "";
+    const size_t end = msl.find("\n};\n", start);
+    if (end == std::string::npos) return "";
+    // Find the stage_in parameter so we preserve whatever name SPIRV-Cross gave it.
+    static const std::regex stageInParam("main0_in\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+\\[\\[stage_in\\]\\]");
+    std::smatch pm;
+    if (!std::regex_search(msl.begin() + static_cast<std::ptrdiff_t>(end), msl.end(), pm, stageInParam)) return "";
+    const std::string paramName = pm[1].str();
+    const size_t paramPos = end + static_cast<size_t>(pm.position(0));
+    const size_t paramLen = static_cast<size_t>(pm.length(0));
+
+    const std::string body = msl.substr(start + 18, end - start - 18);
+    std::string plain, raw, unpack;
+    std::istringstream lines(body);
+    static const std::regex member("^\\s*([A-Za-z_][A-Za-z0-9_]*)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+\\[\\[attribute\\((\\d+)\\)\\]\\]\\s*;\\s*$");
+    static const std::regex intType("^(u?)int([234]?)$");
+    uint32_t flipped = 0;
+    for (std::string line; std::getline(lines, line);) {
+        std::smatch m;
+        if (!std::regex_match(line, m, member)) return "";
+        const std::string type = m[1].str();
+        const std::string name = m[2].str();
+        const int attr = std::stoi(m[3].str());
+        plain += "    " + type + " " + name + ";\n";
+        if (attr >= 0 && attr < 31 && (signFlip & (1u << attr))) {
+            std::smatch tm;
+            if (!std::regex_match(type, tm, intType)) return "";
+            const std::string other = (tm[1].str().empty() ? "uint" : "int") + tm[2].str();
+            raw += "    " + other + " " + name + " [[attribute(" + std::to_string(attr) + ")]];\n";
+            unpack += "    " + paramName + "." + name + " = as_type<" + type + ">(wmgl_in_raw." + name + ");\n";
+            flipped |= 1u << attr;
+        } else {
+            raw += "    " + type + " " + name + " [[attribute(" + std::to_string(attr) + ")]];\n";
+            unpack += "    " + paramName + "." + name + " = wmgl_in_raw." + name + ";\n";
+        }
+    }
+    if ((flipped & signFlip) != signFlip) return "";
+
+    // Find the opening brace of the entry point body after the parameter list.
+    const size_t openBrace = msl.find("{\n", paramPos + paramLen);
+    if (openBrace == std::string::npos) return "";
+
+    std::string out;
+    out.reserve(msl.size() + raw.size() + unpack.size() + 64);
+    out.append(msl, 0, start);
+    out += "struct main0_in\n{\n" + plain + "};\n\nstruct main0_in_raw\n{\n" + raw + "};\n";
+    out.append(msl, end + 4, paramPos - (end + 4));
+    out += "main0_in_raw wmgl_in_raw [[stage_in]]";
+    out.append(msl, paramPos + paramLen, (openBrace + 2) - (paramPos + paramLen));
+    out += "    main0_in " + paramName + ";\n" + unpack;
+    out.append(msl, openBrace + 2, std::string::npos);
+    return out;
+}
 }  // namespace
 
 id<MTLFunction> LinkedProgram::function(shader::Stage stage) {
@@ -424,6 +486,28 @@ id<MTLFunction> LinkedProgram::vertexWithBorders(bool rasterization, bool pointS
     if (!msl.empty()) msl = shader::mslWithBorders(msl, shader::borderVariantDefinitions(borders));
     id<MTLFunction> function = msl.empty() ? nil : compileFunction(msl, output.entryPoint, vs);
     borderVertex_[key] = function;
+    return function;
+}
+
+id<MTLFunction> LinkedProgram::vertexWithSignFlip(bool rasterization, bool pointSize, uint16_t borders,
+                                                  uint32_t signFlip, bool positionOnly) {
+    const int vs = static_cast<int>(shader::Stage::Vertex);
+    if (pipeline)
+        return stageExecutable[vs]
+                   ? stageExecutable[vs]->vertexWithSignFlip(rasterization, pointSize, borders, signFlip, positionOnly)
+                   : nil;
+    const std::string key = std::string(rasterization ? "r" : "-") + (pointSize ? "p" : "-") +
+                            (positionOnly ? "o" : "-") + std::to_string(borders) + "s" + std::to_string(signFlip);
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (auto it = signFlipVertex_.find(key); it != signFlipVertex_.end()) return it->second;
+    const shader::StageOutput& output = link.stages[vs];
+    std::string msl = output.present ? (rasterization ? output.msl : output.mslNoRaster) : "";
+    if (!msl.empty() && rasterization && !pointSize) msl = withoutPointSize(msl);
+    if (!msl.empty() && borders) msl = shader::mslWithBorders(msl, shader::borderVariantDefinitions(borders));
+    if (!msl.empty() && positionOnly) msl = positionOnlyMsl(msl);
+    if (!msl.empty() && signFlip) msl = flipIntegerSignMsl(msl, signFlip);
+    id<MTLFunction> function = msl.empty() ? nil : compileFunction(msl, output.entryPoint, vs);
+    signFlipVertex_[key] = function;
     return function;
 }
 

@@ -474,6 +474,8 @@ MTLRenderPipelineDescriptor* PipelineCache::describe(const PipelineKey& key, Lin
                              : key.geometryPass == 3 ? expandVertex
                              : key.geometryPass == 4 ? rotateVertex
                              : key.tessellation ? program.postTessellationVertex(key.tessellation & 2, key.borders[0])
+                             : key.vertexSignFlip && !key.geometryPass
+                                 ? program.vertexWithSignFlip(key.rasterization, pointSizeAllowed, key.borders[0], key.vertexSignFlip)
                              : key.borders[0] && !key.geometryPass
                                  ? program.vertexWithBorders(key.rasterization, pointSizeAllowed, key.borders[0])
                              : !key.rasterization ? program.vertexNoRaster()
@@ -519,8 +521,11 @@ MTLRenderPipelineDescriptor* PipelineCache::describe(const PipelineKey& key, Lin
                 return !v || v[0] != '0';
             }();
             if (positionOnly && key.positionOnly && !key.borders[0] && !key.geometryPass) {
-                id<MTLFunction> reduced = key.tessellation ? program.postTessellationVertex(key.tessellation & 2, 0, true)
-                                                           : program.positionOnlyVertex(pointSizeAllowed);
+                id<MTLFunction> reduced = key.tessellation
+                                              ? program.postTessellationVertex(key.tessellation & 2, 0, true)
+                                              : key.vertexSignFlip
+                                                  ? program.vertexWithSignFlip(true, pointSizeAllowed, 0, key.vertexSignFlip, true)
+                                                  : program.positionOnlyVertex(pointSizeAllowed);
                 if (reduced) {
                     desc.vertexFunction = reduced;
                     stats::count(&stats::Frame::positionOnlyPipelines);
