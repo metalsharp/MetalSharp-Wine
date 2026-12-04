@@ -38,8 +38,8 @@ fi
 unset CFLAGS CXXFLAGS OBJCFLAGS LDFLAGS CPPFLAGS CC CXX OBJC  # macOS flags would reach the PE cross compilers
 M=$ROOT/src/mullion
 I=$ROOT/install
-[[ -d $ROOT/deps/llvm15/lib ]] || zsh $ROOT/scripts/build-llvm15.sh
-mkdir -p $M/toolchains && ln -sfn $ROOT/deps/llvm15 $M/toolchains/llvm
+[[ -f $ROOT/deps/llvm23/bin/llvm-config ]] || zsh $ROOT/scripts/build-llvm23.sh arm64
+mkdir -p $M/toolchains && ln -sfn $ROOT/deps/llvm23 $M/toolchains/llvm
 
 build() {  # build <dir> <cross-file> [meson options]
   local dir=$1 cross=$2; shift 2
@@ -47,7 +47,7 @@ build() {  # build <dir> <cross-file> [meson options]
     (( $# )) && meson configure $M/$dir "$@" >/dev/null
   else
     meson setup $M/$dir $M --cross-file $M/$cross --buildtype release \
-      -Dwine_build_path=$ROOT/src/wine -Dnative_llvm_path=$ROOT/deps/llvm15 "$@"
+      -Dwine_build_path=$ROOT/src/wine -Dnative_llvm_path=$ROOT/deps/llvm23 "$@"
   fi
   ninja -C $M/$dir -j$JOBS
 }

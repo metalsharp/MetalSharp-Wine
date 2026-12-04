@@ -78,7 +78,7 @@ WineMetalGL's `opengl32.dll` is installed as the builtin `opengl32` (`lib/wine`)
 
 Each step is also its own script:
 - `build-deps.sh`, `build-wine.sh` and `build-fex.sh`
-- `build-llvm15.sh` (which `build-mullion.sh` runs when needed; it fetches LLVM 15.0.7's sources) and `build-mullion.sh`
+- `build-llvm23.sh` (which `build-mullion.sh` and `build-mullion-x86_64.sh` run when needed; it fetches LLVM 23.1.7's sources) and `build-mullion.sh`
 - `build-winemetalgl.sh`
 - `build-wfdxcompat.sh` (after `build-mullion.sh`)
 - `wine -linuxhost`'s Linux engine (`SKIP=linuxhost` leaves all of it out; needs `zig` and `meson`):

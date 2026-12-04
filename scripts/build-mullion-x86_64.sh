@@ -13,12 +13,12 @@ source ${0:A:h}/env.sh
 unset CFLAGS CXXFLAGS OBJCFLAGS LDFLAGS CPPFLAGS CC CXX OBJC  # macOS flags would reach the PE cross compilers
 M=$ROOT/src/mullion
 W=${X86_WINE_BUILD:?set X86_WINE_BUILD to the x86_64 Wine build tree (see build-wine-x86_64.sh)}
-LLVM=$ROOT/deps/llvm15-x86_64
+LLVM=$ROOT/deps/llvm23-x86_64
 OUT=$ROOT/install-x86_64/lib/dxmt
 # The Metal shader compiler (Mullion's own .metal kernels) comes with Xcode, not the command line tools.
 xcrun -sdk macosx -f metal >/dev/null 2>&1 || export DEVELOPER_DIR=${DEVELOPER_DIR:-$HOME/Downloads/Xcode-beta.app/Contents/Developer}
 [[ -f $W/dlls/winemac.drv/winemac.so ]] || { echo "no x86_64 Wine build tree at $W" >&2; exit 1; }
-[[ -f $LLVM/lib/libLLVMCore.a ]] || { echo "no x86_64 LLVM 15 at $LLVM" >&2; exit 1; }
+[[ -f $LLVM/bin/llvm-config ]] || zsh $ROOT/scripts/build-llvm23.sh x86_64
 
 build() {  # build <dir> <cross-file> [meson options]
   local dir=$1 cross=$2; shift 2

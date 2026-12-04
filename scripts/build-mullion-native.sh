@@ -3,16 +3,16 @@
 # with the embedder API of DXMT's native build: dxmt_event_*, shared textures, dxmt_open_existing_heap_from_fd), which
 # Neptune's render server draws the Linux engine's Direct3D with. From src/mullion, or MULLION_NATIVE_SRC.
 #   build/linux/mullion-native/libmullion-native.dylib
-# Needs meson, ninja, Homebrew's llvm@15 and zstd, and Xcode's Metal toolchain.
+# Needs meson, ninja, Homebrew's llvm@23 and zstd, and Xcode's Metal toolchain.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SOURCES="${MULLION_NATIVE_SRC:-$ROOT/src/mullion}"
 OBJECTS="$ROOT/build/linux/obj/mullion-native"
 OUT="$ROOT/build/linux/mullion-native"
-LLVM=/opt/homebrew/opt/llvm@15
+LLVM=/opt/homebrew/opt/llvm@23
 fail() { echo "!! $*" >&2; exit 1; }
 [[ -f "$SOURCES/src/mullion-native/meson.build" ]] || fail "$SOURCES has no native build (src/mullion-native)"
-[[ -f "$LLVM/lib/libLLVMCore.a" && -f /opt/homebrew/opt/zstd/lib/libzstd.a ]] || fail "LLVM 15 is missing: brew install llvm@15 zstd"
+[[ -f "$LLVM/lib/libLLVMCore.a" && -f /opt/homebrew/opt/zstd/lib/libzstd.a ]] || fail "LLVM 23 is missing: brew install llvm@23 zstd"
 [[ -f "$SOURCES/include/native/directx/d3d11.h" ]] || git -C "$SOURCES" submodule update --init include/native/directx
 export MACOSX_DEPLOYMENT_TARGET=15.0
 echo "==> Mullion native $(git -C "$SOURCES" rev-parse --short=10 HEAD)"
