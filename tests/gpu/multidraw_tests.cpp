@@ -337,3 +337,95 @@ GPU_TEST_VERSION(gpu_multidraw_arrays_batched, 46) {
     glDeleteProgram(p);
     CHECK_GL();
 }
+
+// Narrow integer vertex attributes whose signedness differs from the shader's
+// ivec*/uvec* input (e.g. GL_UNSIGNED_SHORT read as ivec*, as Embeddium/Oculus
+// chunk shaders do) must fetch natively via stage_in sign-flip variants without
+// CPU vertex conversion, keeping glMultiDrawElementsBaseVertex on its fast path.
+GPU_TEST(gpu_narrow_int_vertex_sign_flip_multidraw) {
+    GLuint p = gpu::program(
+        "#version 330 core\n"
+        "layout(location = 0) in vec2 pos;\n"
+        "layout(location = 1) in ivec4 u16AsSigned;\n"
+        "layout(location = 2) in uvec4 s16AsUnsigned;\n"
+        "layout(location = 3) in ivec4 u8AsSigned;\n"
+        "layout(location = 4) in uvec4 s8AsUnsigned;\n"
+        "flat out vec4 vColor;\n"
+        "void main() {\n"
+        "    bool u16Ok = (u16AsSigned == ivec4(65535, 40000, 0, 1));\n"
+        "    bool s16Ok = (s16AsUnsigned == uvec4(0xffffffffu, 0xfffffffeu, 0u, 1u));\n"
+        "    bool u8Ok  = (u8AsSigned == ivec4(255, 200, 128, 1));\n"
+        "    bool s8Ok  = (s8AsUnsigned == uvec4(0xffffffffu, 0xffffff80u, 127u, 0u));\n"
+        "    bool allOk = u16Ok && s16Ok && u8Ok && s8Ok;\n"
+        "    vColor = allOk ? (pos.x < 0.0 ? vec4(0, 1, 0, 1) : vec4(0, 0, 1, 1)) : vec4(1, 0, 0, 1);\n"
+        "    gl_Position = vec4(pos, 0.0, 1.0);\n"
+        "}\n",
+        "#version 330 core\n"
+        "flat in vec4 vColor;\n"
+        "out vec4 frag;\n"
+        "void main() { frag = vColor; }\n");
+
+    struct NarrowIntVertex {
+        float x, y;
+        uint16_t u16[2];
+        int16_t s16[2];
+        uint8_t u8[4];
+        int8_t s8[4];
+    };
+    static_assert(sizeof(NarrowIntVertex) == 24);
+    const NarrowIntVertex verts[6] = {
+        {-1.0f, -1.0f, {65535, 40000}, {-1, -2}, {255, 200, 128, 1}, {-1, -128, 127, 0}},
+        { 0.0f, -1.0f, {65535, 40000}, {-1, -2}, {255, 200, 128, 1}, {-1, -128, 127, 0}},
+        {-0.5f,  1.0f, {65535, 40000}, {-1, -2}, {255, 200, 128, 1}, {-1, -128, 127, 0}},
+        { 0.0f, -1.0f, {65535, 40000}, {-1, -2}, {255, 200, 128, 1}, {-1, -128, 127, 0}},
+        { 1.0f, -1.0f, {65535, 40000}, {-1, -2}, {255, 200, 128, 1}, {-1, -128, 127, 0}},
+        { 0.5f,  1.0f, {65535, 40000}, {-1, -2}, {255, 200, 128, 1}, {-1, -128, 127, 0}},
+    };
+    const uint32_t indices[6] = {0, 1, 2, 0, 1, 2};
+
+    GLuint vao = 0, vbo = 0, ebo = 0;
+    glGenVertexArrays(1, &vao);
+    glGenBuffers(1, &vbo);
+    glGenBuffers(1, &ebo);
+    glBindVertexArray(vao);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STATIC_DRAW);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
+
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(NarrowIntVertex), reinterpret_cast<void*>(offsetof(NarrowIntVertex, x)));
+    glEnableVertexAttribArray(0);
+    glVertexAttribIPointer(1, 2, GL_UNSIGNED_SHORT, sizeof(NarrowIntVertex), reinterpret_cast<void*>(offsetof(NarrowIntVertex, u16)));
+    glEnableVertexAttribArray(1);
+    glVertexAttribIPointer(2, 2, GL_SHORT, sizeof(NarrowIntVertex), reinterpret_cast<void*>(offsetof(NarrowIntVertex, s16)));
+    glEnableVertexAttribArray(2);
+    glVertexAttribIPointer(3, 4, GL_UNSIGNED_BYTE, sizeof(NarrowIntVertex), reinterpret_cast<void*>(offsetof(NarrowIntVertex, u8)));
+    glEnableVertexAttribArray(3);
+    glVertexAttribIPointer(4, 4, GL_BYTE, sizeof(NarrowIntVertex), reinterpret_cast<void*>(offsetof(NarrowIntVertex, s8)));
+    glEnableVertexAttribArray(4);
+
+    const GLsizei counts[2] = {3, 3};
+    const void* offsets[2] = {reinterpret_cast<void*>(0), reinterpret_cast<void*>(3 * sizeof(uint32_t))};
+    const GLint bases[2] = {0, 3};
+    const uint8_t green[4] = {0, 255, 0, 255};
+    const uint8_t blue[4] = {0, 0, 255, 255};
+
+    glUseProgram(p);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    {
+        gpu::Counters counters;
+        glMultiDrawElementsBaseVertex(GL_TRIANGLES, counts, GL_UNSIGNED_INT, offsets, 2, bases);
+        CHECK_EQ(counters["convertedVertices"], 0ull);
+        CHECK_EQ(counters["draws"], 2ull);
+        CHECK_EQ(counters["passes"], 1ull);
+    }
+    CHECK(gpu::near(gpu::readRGBA8(16, 16, 1, 1).data(), green));
+    CHECK(gpu::near(gpu::readRGBA8(48, 16, 1, 1).data(), blue));
+
+    glDeleteBuffers(1, &ebo);
+    glDeleteBuffers(1, &vbo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(p);
+    CHECK_GL();
+}
