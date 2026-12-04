@@ -9,6 +9,9 @@
 #                                                   ActiveRuntime (scripts/metalvr-prefix.sh), and its manifest
 #     openvr_api.dll                                OpenComposite: OpenVR (SteamVR) on OpenXR, which replaces a
 #                                                   game's own openvr_api.dll. GPL-3.0, its own DLL
+#   install/lib/metalvr/steamvr/metalvr/            the SteamVR driver (driver_metalvr.dll and its manifest), which
+#                                                   MetalVR's `metalvr steamvr` registers with the prefix's SteamVR:
+#                                                   without it SteamVR finds no headset
 # The runtime is x86_64 Windows code, which FEX runs: VR games are x86_64. It hands Direct3D 11 swapchain images to
 # metalvrd as Mullion shared textures, so a game has to be on the Mullion lane.
 #
@@ -41,17 +44,19 @@ cmake --build $V/build/win64 -j$JOBS
 bash $V/scripts/build-opencomposite.sh
 
 for f in $V/build/native/daemon/metalvrd $V/build/win64/runtime/metalvr_openxr.dll \
-         $V/build/win64/runtime/metalvr_openxr.json $V/build/opencomposite/openvr_api.dll; do
+         $V/build/win64/runtime/metalvr_openxr.json $V/build/opencomposite/openvr_api.dll \
+         $V/build/win64/steamvr/metalvr/driver.vrdrivermanifest $V/build/win64/steamvr/metalvr/bin/win64/driver_metalvr.dll; do
   [[ -f $f ]] || { echo >&2 "!! not built: $f"; exit 1; }
 done
 # metalvrd without ALVR has only the simulated headset
 $V/build/native/daemon/metalvrd --help 2>&1 | grep -q -- '--trust' ||
   { echo >&2 "!! metalvrd was built without the ALVR driver"; exit 1; }
 
-rm -rf $R; mkdir -p $R/x86_64-windows $ROOT/install/bin
+rm -rf $R; mkdir -p $R/x86_64-windows $R/steamvr $ROOT/install/bin
 cp $V/build/native/daemon/metalvrd $ROOT/install/bin/metalvrd
 cp $V/build/win64/runtime/metalvr_openxr.dll $V/build/win64/runtime/metalvr_openxr.json $R/x86_64-windows/
 cp $V/build/opencomposite/openvr_api.dll $R/x86_64-windows/
+cp -R $V/build/win64/steamvr/metalvr $R/steamvr/
 # What is redistributed, with its license: MetalVR (MIT), ALVR's server_core inside metalvrd (MIT), and
 # OpenComposite (GPL-3.0) with the Khronos loader and OpenVR headers compiled into it
 cp $V/LICENSE $R/LICENSE
