@@ -1544,6 +1544,9 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
                 foreign_thread_signal( signal, siginfo, (void *)PC_sig(sigcontext) );
                 return;
             }
+            /* in a system call the context is Wine's own, on the kernel stack: end the call with the
+             * exception, as other faults there do, rather than dispatch it from there */
+            if (handle_syscall_fault( data, sigcontext, &rec )) return;
             save_context( &context, sigcontext );
             setup_raise_exception( data, sigcontext, &rec, &context );
             return;

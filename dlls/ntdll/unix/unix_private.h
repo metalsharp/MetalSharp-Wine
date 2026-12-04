@@ -610,6 +610,20 @@ static inline BOOL in_wow64_call(void)
     return is_win64 && is_wow64();
 }
 
+/* Store the status of an I/O status block last, with release semantics. The block is the
+ * application's and may be at any address: on arm64 a store-release (stlr) whose bytes cross a
+ * 16-byte boundary takes an alignment fault, so a misaligned status is a plain store after a
+ * release fence, which orders the same. */
+static inline void write_iosb_status( NTSTATUS *ptr, NTSTATUS status )
+{
+    if ((ULONG_PTR)ptr & (sizeof(*ptr) - 1))
+    {
+        __atomic_thread_fence( __ATOMIC_RELEASE );
+        memcpy( ptr, &status, sizeof(status) );
+    }
+    else WriteRelease( ptr, status );
+}
+
 static inline void set_async_iosb( client_ptr_t iosb, NTSTATUS status, ULONG_PTR info )
 {
     if (!iosb) return;
@@ -636,13 +650,13 @@ static inline void set_async_iosb( client_ptr_t iosb, NTSTATUS status, ULONG_PTR
     {
         IO_STATUS_BLOCK32 *io = wine_server_get_ptr( iosb );
         io->Information = info;
-        WriteRelease( &io->Status, status );
+        write_iosb_status( &io->Status, status );
     }
     else
     {
         IO_STATUS_BLOCK *io = wine_server_get_ptr( iosb );
         io->Information = info;
-        WriteRelease( &io->Status, status );
+        write_iosb_status( &io->Status, status );
     }
 }
 
