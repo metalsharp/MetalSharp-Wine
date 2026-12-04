@@ -632,15 +632,19 @@ static inline void set_async_iosb( client_ptr_t iosb, NTSTATUS status, ULONG_PTR
      *                                   read Information
      */
 
+    /* Windows completes a request into a status block its caller has freed or protected since without a fault;
+     * a write here faulted inside a system APC instead, in a thread of the game's (Phantom Blade Zero's I/O) */
     if (in_wow64_call())
     {
         IO_STATUS_BLOCK32 *io = wine_server_get_ptr( iosb );
+        if (!virtual_check_buffer_for_write( io, sizeof(*io) )) return;
         io->Information = info;
         WriteRelease( &io->Status, status );
     }
     else
     {
         IO_STATUS_BLOCK *io = wine_server_get_ptr( iosb );
+        if (!virtual_check_buffer_for_write( io, sizeof(*io) )) return;
         io->Information = info;
         WriteRelease( &io->Status, status );
     }
