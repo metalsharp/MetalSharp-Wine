@@ -56,6 +56,27 @@ struct LinkedProgram {
     // The vertex function (with rasterization, with or without [[point_size]],
     // or without rasterization) with clamp-to-border emulation variant `borders`.
     id<MTLFunction> vertexWithBorders(bool rasterization, bool pointSize, uint16_t borders);
+    // Vertex function with narrow-integer stage_in sign flips (`signFlip`, bit l
+    // flips attribute l between int* and uint* so Metal fetches narrow integer
+    // formats natively without CPU vertex conversion), combined with the other
+    // vertex variants.
+    id<MTLFunction> vertexWithSignFlip(bool rasterization, bool pointSize, uint16_t borders, uint32_t signFlip,
+                                       bool positionOnly = false);
+    // Whether the vertex stage's MSL has a main0_in struct that vertexWithSignFlip can rewrite.
+    bool canFlipVertexSign() {
+        const int vs = static_cast<int>(shader::Stage::Vertex);
+        if (pipeline) return stageExecutable[vs] && stageExecutable[vs]->canFlipVertexSign();
+        int value = canFlipVertexSign_.load(std::memory_order_relaxed);
+        if (value < 0) {
+            const shader::StageOutput& out = stage(shader::Stage::Vertex);
+            const bool ok = hasStage(shader::Stage::Vertex) &&
+                            out.msl.find("struct main0_in\n{\n") != std::string::npos &&
+                            (out.mslNoRaster.empty() || out.mslNoRaster.find("struct main0_in\n{\n") != std::string::npos);
+            value = ok ? 1 : 0;
+            canFlipVertexSign_.store(value, std::memory_order_relaxed);
+        }
+        return value != 0;
+    }
     // A kernel (the compute stage, or the geometry or tessellation control
     // emulation's: `output`) with clamp-to-border emulation variant `borders`.
     id<MTLComputePipelineState> kernelWithBorders(const shader::StageOutput& output, int stage, uint16_t borders);
@@ -170,6 +191,7 @@ struct LinkedProgram {
 private:
     std::mutex mutex_;
     std::atomic<int> readsVertexId_{-1};
+    std::atomic<int> canFlipVertexSign_{-1};
     std::atomic<int> geometryReadsPrimitiveId_{-1};
     // What the drawing vertex and fragment functions write, found once in
     // their MSL (draws ask on every call): kWrites* bits.
@@ -182,6 +204,7 @@ private:
     bool vertexNoRasterFailed_ = false;
     std::unordered_map<std::string, id<MTLFunction>> fragmentVariants_;  // nil entries: failed
     std::unordered_map<std::string, id<MTLFunction>> borderVertex_;
+    std::unordered_map<std::string, id<MTLFunction>> signFlipVertex_;
     std::unordered_map<std::string, id<MTLFunction>> postTessellation_;  // nil entries: failed
     std::unordered_map<uint16_t, id<MTLFunction>> geometryVertex_;  // nil entries: failed
     struct MeshFunction {

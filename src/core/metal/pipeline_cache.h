@@ -38,6 +38,7 @@ struct PipelineKey {
     uint64_t programId;
     VertexAttributeKey attributes[31];  // VertexArray::kAttribSlots
     VertexLayoutKey layouts[13];
+    uint32_t vertexSignFlip;  // bit l set: attribute l's stage_in integer sign is flipped (narrow int/uint fetch)
     uint8_t layoutCount;
     uint8_t sampleCount;
     uint8_t alphaToCoverage;

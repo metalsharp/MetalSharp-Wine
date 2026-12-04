@@ -551,13 +551,17 @@ struct VertexFetch {
     MTLVertexFormat format = MTLVertexFormatInvalid;
     NSUInteger offset = 0;
     uint32_t bytes = 0;
+    bool flipIntegerSign = false;
 };
 
 // Metal fetches integer formats only into shader inputs of the same
 // signedness; GL reinterprets the bits (an unsigned array read as ivec4).
 // 32-bit formats swap signedness bit for bit. Narrower ones would extend
-// differently (UChar as Char sign-extends), so they are converted on the CPU.
-MTLVertexFormat matchSignedness(MTLVertexFormat format, char kind) {
+// differently (UChar as Char sign-extends), so when the vertex shader can flip
+// its stage_in integer sign (LinkedProgram::vertexWithSignFlip) Metal still
+// fetches the array natively and bit-casts at entry; otherwise CPU conversion.
+MTLVertexFormat matchSignedness(MTLVertexFormat format, char kind, bool allowSignFlip, bool& flipSign) {
+    flipSign = false;
     static const std::pair<MTLVertexFormat, MTLVertexFormat> words[] = {
         {MTLVertexFormatInt, MTLVertexFormatUInt}, {MTLVertexFormatInt2, MTLVertexFormatUInt2},
         {MTLVertexFormatInt3, MTLVertexFormatUInt3}, {MTLVertexFormatInt4, MTLVertexFormatUInt4}};
@@ -572,7 +576,13 @@ MTLVertexFormat matchSignedness(MTLVertexFormat format, char kind) {
         if (format == signedFormat || format == unsignedFormat) return kind == 'i' ? signedFormat : unsignedFormat;
     }
     const auto& wrong = kind == 'i' ? unsignedNarrow : signedNarrow;
-    if (std::find(std::begin(wrong), std::end(wrong), format) != std::end(wrong)) return MTLVertexFormatInvalid;
+    if (std::find(std::begin(wrong), std::end(wrong), format) != std::end(wrong)) {
+        if (allowSignFlip) {
+            flipSign = true;
+            return format;
+        }
+        return MTLVertexFormatInvalid;
+    }
     return format;
 }
 
@@ -597,16 +607,23 @@ struct FixedList {
 
 // `manual`: for a function that fetches the attribute itself (shader/
 // geometry_mesh.h), which reads an integer of either sign into either.
-VertexFetch vertexFetch(const shader::StageOutput::VertexInput& input, const VertexAttrib& a, bool manual = false) {
+VertexFetch vertexFetch(const shader::StageOutput::VertexInput& input, const VertexAttrib& a, bool manual = false,
+                        bool allowSignFlip = false) {
     if (input.kind == 'd') {
         const uint32_t element = a.isDouble ? a.elementBytes() : 0,
                        start = 16u * static_cast<uint32_t>(input.part) + static_cast<uint32_t>(input.byteOffset);
-        if (element <= start) return {MTLVertexFormatInvalid, static_cast<NSUInteger>(a.offset), 0};
+        if (element <= start) return {MTLVertexFormatInvalid, static_cast<NSUInteger>(a.offset), 0, false};
         const uint32_t bytes = std::min({16u, element - start, static_cast<uint32_t>(input.components) * 4u});
-        return {bytes == 8 ? MTLVertexFormatUInt2 : MTLVertexFormatUInt4, static_cast<NSUInteger>(a.offset) + start, bytes};
+        return {bytes == 8 ? MTLVertexFormatUInt2 : MTLVertexFormatUInt4, static_cast<NSUInteger>(a.offset) + start, bytes, false};
     }
     const MTLVertexFormat format = a.isDouble ? MTLVertexFormatInvalid : mtlVertexFormat(a.type, a.size, a.normalized, a.integer);
-    return {a.integer && !manual ? matchSignedness(format, input.kind) : format, static_cast<NSUInteger>(a.offset), a.elementBytes()};
+    bool flipSign = false;
+    const MTLVertexFormat matched = a.integer && !manual ? matchSignedness(format, input.kind, allowSignFlip, flipSign) : format;
+    return {matched, static_cast<NSUInteger>(a.offset), a.elementBytes(), flipSign};
+}
+
+bool allowVertexSignFlip(LinkedProgram& program, bool manualFetch) {
+    return !manualFetch && !program.link.geometry.active && !program.link.tess.active && program.canFlipVertexSign();
 }
 
 }  // namespace
@@ -646,6 +663,7 @@ void DrawState::planVertexInputs(LinkedProgram& program, bool gather, VertexInpu
         const VertexAttrib* a;
         VertexFetch fetch;
     };
+    const bool allowSignFlip = allowVertexSignFlip(program, manualFetch_);
     FixedList<Direct, kSlots> direct;
     for (const shader::StageOutput::VertexInput& input : program.stage(Stage::Vertex).vertexInputs) {
         const int location = input.location;
@@ -664,7 +682,7 @@ void DrawState::planVertexInputs(LinkedProgram& program, bool gather, VertexInpu
             continue;
         }
         const uint32_t stride = static_cast<uint32_t>(a.effectiveStride());
-        const VertexFetch fetch = vertexFetch(input, a, manualFetch_);
+        const VertexFetch fetch = vertexFetch(input, a, manualFetch_, allowSignFlip);
         // (Metal's vertex fetch wants offsets and strides in whole words.)
         const bool aligned = manualFetch_ ? stride > 0 : (fetch.offset % 4) == 0 && (stride % 4) == 0 && stride > 0;
         const bool instanceGathered = gather && a.divisor && instanceGather_;
@@ -802,6 +820,7 @@ bool DrawState::bindVertexInputs(id<MTLRenderCommandEncoder> encoder, PipelineKe
         VertexFetch fetch;
     };
     FixedList<ClientCopy, VertexArray::kAttribSlots> clientCopies;
+    const bool allowSignFlip = allowVertexSignFlip(program, manualFetch_);
     for (const shader::StageOutput::VertexInput& input : program.stage(Stage::Vertex).vertexInputs) {
         const int location = input.location;
         if (location < 0 || location >= VertexArray::kAttribSlots) continue;
@@ -834,10 +853,11 @@ bool DrawState::bindVertexInputs(id<MTLRenderCommandEncoder> encoder, PipelineKe
             break;
         case Plan::Direct: {
             const size_t g = static_cast<size_t>(plan.group[static_cast<size_t>(location)]);
-            const VertexFetch fetch = vertexFetch(input, a, manualFetch_);
+            const VertexFetch fetch = vertexFetch(input, a, manualFetch_, allowSignFlip);
             out.format = static_cast<uint8_t>(fetch.format);
             out.layout = static_cast<uint8_t>(g);
             out.offset = static_cast<uint16_t>(fetch.offset - plan.groups[g].base);
+            if (fetch.flipIntegerSign) key.vertexSignFlip |= 1u << location;
             break;
         }
         case Plan::Converted:
@@ -847,7 +867,7 @@ bool DrawState::bindVertexInputs(id<MTLRenderCommandEncoder> encoder, PipelineKe
             }
             if (!a.buffer && input.kind != 'd' && !partner && !gather && !gpuGather_) {
                 // Client memory Metal can fetch as it is: copied, not converted.
-                const VertexFetch fetch = vertexFetch(input, a);
+                const VertexFetch fetch = vertexFetch(input, a, false, allowSignFlip);
                 const NSUInteger stride = static_cast<NSUInteger>(a.effectiveStride());
                 // Each copy may take a layout of its own: only with room for
                 // all of them next to the direct groups, conversion and constants.
@@ -866,7 +886,7 @@ bool DrawState::bindVertexInputs(id<MTLRenderCommandEncoder> encoder, PipelineKe
                 // Why: client memory, a format Metal cannot fetch (the last such GL type), or alignment.
                 if (!a.buffer) {
                     stats::count(&stats::Frame::convertedClient);
-                } else if (vertexFetch(input, a).format == MTLVertexFormatInvalid) {
+                } else if (vertexFetch(input, a, false, allowSignFlip).format == MTLVertexFormatInvalid) {
                     stats::count(&stats::Frame::convertedFormat);
                     stats::frame().convertedFormatType = a.type | (a.normalized ? 0x10000u : 0u);
                 } else {
@@ -943,6 +963,7 @@ bool DrawState::bindVertexInputs(id<MTLRenderCommandEncoder> encoder, PipelineKe
                 out.format = static_cast<uint8_t>(clientCopies[m].fetch.format);
                 out.layout = static_cast<uint8_t>(layout);
                 out.offset = static_cast<uint16_t>(clientCopies[m].fetch.offset - low);
+                if (clientCopies[m].fetch.flipIntegerSign) key.vertexSignFlip |= 1u << clientCopies[m].location;
             }
         }
     }
