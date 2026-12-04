@@ -18,14 +18,15 @@ SRC=$ROOT/deps/src/llvm23/llvm-project-$VER.src
 B=$ROOT/deps/build/llvm23$SUFFIX
 OUT=$ROOT/deps/llvm23$SUFFIX
 
-if [[ ! -d $SRC/llvm ]]; then
+# LLVM 23's CMake also needs libc (its common utilities), which a source tree from an earlier script lacks
+if [[ ! -d $SRC/llvm || ! -d $SRC/libc ]]; then
   T=$ROOT/downloads/llvm-project-$VER.src.tar.xz
   mkdir -p $ROOT/downloads $ROOT/deps/src/llvm23
   [[ -f $T ]] || { curl -fL --progress-bar -o $T.part \
     https://github.com/llvm/llvm-project/releases/download/llvmorg-$VER/llvm-project-$VER.src.tar.xz; mv $T.part $T; }
   echo "$SHA256  $T" | shasum -a 256 -c - >/dev/null || { echo "error: $T is not LLVM $VER's source" >&2; exit 1; }
   tar -xf $T -C $ROOT/deps/src/llvm23 llvm-project-$VER.src/llvm llvm-project-$VER.src/cmake \
-    llvm-project-$VER.src/third-party
+    llvm-project-$VER.src/third-party llvm-project-$VER.src/libc
 fi
 
 LIBS=(LLVMPasses LLVMIRPrinter LLVMHipStdPar LLVMCoroutines LLVMipo LLVMInstrumentation LLVMVectorize LLVMSandboxIR
