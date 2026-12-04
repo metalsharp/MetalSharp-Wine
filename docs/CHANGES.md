@@ -2,18 +2,25 @@
 
 The [release notes](https://github.com/metalsharp/MetalSharp-Wine/releases) have the full list for each release.
 
-## Unreleased
+## 12.0
 
 arm64 build:
 
 - **Easy Anti-Cheat games that ship NVIDIA Streamline start on the Linux engine.** Wine's exports are hidden from a game that comes with Streamline (The Witcher 3 starts Streamline only without `wine_get_version`), and EAC's bootstrapper tells Wine apart by that same export. Fortnite's bootstrapper (EAC 2.0.0) then took the Mac for Windows, fetched EAC's `win64` module instead of `linux64`, and stopped on "StartService failed with 1275" when its kernel driver could not load. A game with an `EasyAntiCheat` folder or `start_protected_game.exe` beside its program or at its top now keeps Wine's exports, with or without Streamline (patch 0278).
 - **A launcher's Easy Anti-Cheat game runs on the Linux engine, signed in through the launcher.** When MetalSharp's `launch.env` beside a game sets `METALSHARP_LINUXHOST_HANDOFF=1`, the game the Epic Games Launcher starts on this Wine is handed to `wine-linuxhost` with the launcher's arguments, its sign-in among them, and its install folder becomes the engine's `/opt/game`. The Wine process stays as a stand-in, so the launcher sees the game running, and the engine's session ends with it (`LINUXHOST_STANDIN_PID`). Only the program's name is logged. Rocket League, installed on an external drive, plays online with EAC on (patch 0279).
+- **Phantom Blade Zero no longer stalls on its loading screen** (#189). An asynchronous request could complete into an I/O status block that straddles a 16-byte boundary; the store took an alignment fault, which Wine dispatched on the kernel stack, and the ARM64EC fault handling freed memory under the wait, so the game's HTTP thread looped forever. Wine now writes such a status in two halves and handles a misaligned fault in a system call as one (patch 0281).
+- **SteamVR games on MetalVR's SteamVR driver**, which the app now carries (`lib/metalvr/steamvr/metalvr`, #191): `metalvr steamvr` registers it with the Steam prefix's SteamVR, which then sees the headset `metalvrd` drives. MetalVR `10ef34b6`: games set up for OpenComposite get their own `openvr_api.dll` back while the driver is on (they failed at `xrBeginSession` with SteamVR holding the headset), and a VR game's desktop window never comes to the front, which slowed the headset to about ten frames a second.
 
 Both builds:
 
 - **A full-screen game fills the display below the notch** (MetalSharp#820). On a Mac with a notch, macOS puts a window that fills the built-in display below the camera housing, about 33 points shorter than the display Wine reports, so a full-screen game was cut off at the top and bottom and its cutscenes and interface didn't line up. Wine's loader, the x86_64 and FEX apps, and the Linux engine's game apps now set `NSPrefersDisplaySafeAreaCompatibilityMode`: while the game is in front, macOS gives it a display mode that ends below the housing (Wine patches 0280 (arm64) and 0109 (x86_64)).
 - **WineMetalGL 4.5.0** (from 4.2.0): Minecraft 26.2 starts in Prism Launcher with the Arm64 Fixes, Sodium 0.9 on Minecraft 26.2 draws its terrain, `GL_ARB_derivative_control` works in shaders below GLSL 4.00 (Distant Horizons' SSAO), and `glMultiDraw*` binds once and draws many instead of rewriting triangle indices on the CPU. Textures in S3TC, RGTC and BPTC are converted on upload for GPUs without BC compression.
 - **GTA Vice City on DXVK gets past its black screen** (MetalSharp#866). MoltenVK's SPIRV-Cross didn't pass a sampler's emulated reduction mode to the helper functions that sample through it, so a shader failed to compile with `undeclared identifier 's_samplersReduction'` (metalsharp/MetalVulkan#30).
+- **Mullion `17cb1b0d`** (from `a5469d53`):
+  - **Its shader converter is on LLVM 23** (from 15), and Mullion is up to date with upstream (dttdrv/mullion `0c637785`): D3D12 sparse formats, geometry-shader packing on M1, and Direct3D's rasterization rules.
+  - **Fewer hitches in Direct3D 12 games**, on by default: a memory-pressure governor with a 0.7 memory budget, QoS for Mullion's threads, more pipelines compiled at once, pipelines recorded and rebuilt ahead at the next start (like Fossilize), and pixel shaders specialized on the root constants a game keeps, built on a background queue so they never hold back the game's own pipelines. In Phantom Blade Zero a frame over 33 ms came every 1.4 s instead of every 0.6 s, and the p99 frame time fell from 82 ms to 36 ms. Each is turned off with its switch `=0` (`MULLION_PRESSURE_GOVERNOR`, `MULLION_THREAD_QOS`, `MULLION_D3D12_CONCURRENT_COMPILE`, `MULLION_PIPELINE_REPLAY`, `MULLION_SPECIALIZE`); `MULLION_BUDGET_FACTOR` sets another budget.
+- **WineMetalGL's narrow integer vertex attributes** whose sign doesn't match the shader's are fetched on the GPU (metalsharp/WineMetalGL#120).
+- **The version reads "MetalSharp Wine 12.0"** (#194, #195).
 
 ## 11.12
 
