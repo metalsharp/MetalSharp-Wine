@@ -22,7 +22,7 @@
  * real functions): those loaded already, and the ones it loads later as they
  * load (a loader notification); GetProcAddress returns the replacements.
  * With them in place winemetalgl.dll stays loaded until the process ends.
- * Steam's own processes are left alone.
+ * Steam's own processes and WebView2's are left alone.
  * A module that reads the display before this DLL loads (a program loading
  * opengl32.dll late) sees the real one.
  *
@@ -1176,14 +1176,17 @@ static void CALLBACK dll_loaded( ULONG reason, const void *data, void *context )
                    loaded->full_name->Buffer );
 }
 
-/* Steam's own processes load WineMetalGL too (their web views use OpenGL):
- * they are left alone. */
-static BOOL is_steam_process(void)
+/* Steam's own processes load WineMetalGL too (their web views use OpenGL),
+ * and so do the processes of Microsoft's WebView2, the web view a game shows
+ * a sign-in page in: they are left alone. With the hooks in them the page
+ * loads and nothing is drawn (issue #124: Forza Horizon 5's Xbox sign-in). */
+static BOOL is_web_view_process(void)
 {
     static const WCHAR *const names[] =
     {
         L"steam.exe", L"steamwebhelper.exe", L"steamwebhelper_real.exe", L"gameoverlayui.exe",
         L"gameoverlayui64.exe", L"steamerrorreporter.exe", L"steamerrorreporter64.exe", L"steamservice.exe",
+        L"msedgewebview2.exe",
     };
     WCHAR path[MAX_PATH];
     const WCHAR *name;
@@ -1220,9 +1223,9 @@ void upscalegl_init( HMODULE module, const char *setting )
         ratio = 1.0;
         native = TRUE;
     }
-    if (is_steam_process())
+    if (is_web_view_process())
     {
-        WMGL_INFO( "UpscaleGL: off in Steam's own processes\n" );
+        WMGL_INFO( "UpscaleGL: off in Steam's and WebView2's own processes\n" );
         return;
     }
     memset( &mode, 0, sizeof(mode) );

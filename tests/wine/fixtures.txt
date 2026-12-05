@@ -80,3 +80,4 @@ opengl_batched_calls - gate WINEMETALGL_BATCHED_CALLS_OK
 opengl_call_overhead - bench WINEMETALGL_CALL_OVERHEAD_OK
 opengl_frame_bench - bench WINEMETALGL_FRAME_BENCH_OK
 opengl_upscale - bench WINEMETALGL_UPSCALE_OK
+opengl_upscale_webview2 - gate WINEMETALGL_UPSCALE_WEBVIEW2_OK
