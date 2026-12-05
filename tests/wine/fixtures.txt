@@ -4,6 +4,7 @@
 # optionally; built with -DWINEMETALGL_GL4 they require them.
 # opengl_load_probe and opengl_runtime write their marker to the file named by their argument.
 opengl_load_probe - gate 
+opengl_unload - gate WINEMETALGL_UNLOAD_OK WINEMETALGL_UNLOAD_HOOKED_OK
 opengl_runtime - gate OPENGL_RUNTIME_ALL_OK
 opengl_contexts - gate WINEMETALGL_WGL_MULTI_CONTEXT_OK WINEMETALGL_WGL_SWAP_INTERVAL_OK WINEMETALGL_WGL_CONTEXT_STATE_OK WINEMETALGL_WGL_CONTEXT_THREADS_OK
 opengl_wgl_modern - gate WINEMETALGL_WGL_MODERN_CONTEXT_OK
