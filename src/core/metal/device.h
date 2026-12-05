@@ -53,7 +53,12 @@ struct DeviceCaps {
 
 class Device {
 public:
+    // Made by the first call, not when the core initializes: Metal takes a
+    // shader cache path only before a process's first device, so a process
+    // that never draws must not make one (issue #121).
     static Device& get();
+    // Whether get() has been called.
+    static bool made();
 
     id<MTLDevice> mtl() const { return device_; }
     const DeviceCaps& caps() const { return caps_; }

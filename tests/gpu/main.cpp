@@ -154,6 +154,34 @@ bool near(const uint8_t* got, const uint8_t want[4], int tolerance) {
 
 }  // namespace gpu
 
+// Loading the core makes no Metal device: Metal takes a shader cache path only
+// before a process's first device, so a process that initializes the core
+// (a program importing opengl32) and never draws must leave Metal alone for
+// its other Metal users (issue #121). Before every other test, which make
+// contexts: initializing, the pixel formats, the versions and the entry
+// points make none; the first context does.
+static void startupMakesNoMetalDevice() {
+    const int before = wmgl_test::failures;
+    unsigned long long devices = 99;
+    CHECK(wmgl_initialize(WMGL_DRIVER_ABI_VERSION) == 0);
+    std::vector<wmgl_pixel_format> formats(256);
+    unsigned onscreen = 0;
+    CHECK(wmgl_get_pixel_formats(formats.data(), static_cast<unsigned>(formats.size()), &onscreen) > 0);
+    int major = 0, minor = 0;
+    wmgl_max_versions(&major, &minor, nullptr, nullptr);
+    CHECK(major >= 3);
+    CHECK(wmgl_get_proc_address("glClear") != nullptr);
+    CHECK(wmgl_stats_counter("metalDevices", &devices));
+    CHECK_EQ(devices, 0ull);
+    {
+        gpu::Fixture fixture(16, 16);
+        CHECK(fixture.ok);
+        CHECK(wmgl_stats_counter("metalDevices", &devices));
+        CHECK_EQ(devices, 1ull);
+    }
+    std::printf("%s %s\n", wmgl_test::failures == before ? "PASS" : "FAIL", "startup_makes_no_metal_device");
+}
+
 int main(int argc, char** argv) {
     // WMGL_GPU_NOT_REQUIRED: comma-separated tests that run and report, but
     // whose failures do not fail the run (CI on a device that lacks what
@@ -166,6 +194,7 @@ int main(int argc, char** argv) {
     };
     if (const char* quiet = std::getenv("WMGL_GPU_QUIET_CRASH"); quiet && quiet[0] == '1')
         for (int sig : {SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE}) std::signal(sig, gpu::quietCrash);
+    startupMakesNoMetalDevice();
     const char* fromEnv = std::getenv("WMGL_GPU_FROM");
     const int from = fromEnv ? std::atoi(fromEnv) : 0;
     int run = 0, ignored = 0, index = -1;

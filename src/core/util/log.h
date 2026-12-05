@@ -87,9 +87,12 @@ void logSetHost(const char* program, const char* hostVersion);
 // The program's file name as the log file is named after it (the Windows
 // executable under Wine), with characters unsafe in a file name replaced.
 std::string logProgramName();
-// Writes the banner (version, system, GPU, environment), once: kept for the
-// log file's head and the crash report. The core calls it when it initializes.
-void logBanner(const char* version, const char* commit, const char* gpu);
+// Writes the banner (version, system, environment), once: kept for the log
+// file's head and the crash report. The core calls it when it initializes.
+void logBanner(const char* version, const char* commit);
+// The banner's GPU line, when the Metal device is made (the first context or
+// surface, not initialization: core/metal/device.h). nullptr: there is none.
+void logBannerGpu(const char* gpu);
 
 // The log file's path, chosen once (empty: no file).
 const char* logFilePath();
