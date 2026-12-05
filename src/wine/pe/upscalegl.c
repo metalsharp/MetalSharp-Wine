@@ -21,6 +21,7 @@
  * modules (not Wine's builtin DLLs, nor this one, whose own calls reach the
  * real functions): those loaded already, and the ones it loads later as they
  * load (a loader notification); GetProcAddress returns the replacements.
+ * With them in place winemetalgl.dll stays loaded until the process ends.
  * Steam's own processes are left alone.
  * A module that reads the display before this DLL loads (a program loading
  * opengl32.dll late) sees the real one.
@@ -1205,6 +1206,7 @@ void upscalegl_init( HMODULE module, const char *setting )
     MONITORINFOEXW monitor;
     DEVMODEW mode;
     POINT origin = {0, 0};
+    HMODULE pinned;
     unsigned int i;
 
     if (setting && *setting && _stricmp( setting, "off" ) && _stricmp( setting, "0" ) && ratio <= 0)
@@ -1258,6 +1260,17 @@ void upscalegl_init( HMODULE module, const char *setting )
     {
         HMODULE dll = GetModuleHandleA( hooks[i].dll );
         hooks[i].real = dll ? (void *)GetProcAddress( dll, hooks[i].name ) : NULL;
+    }
+    /* From here on other modules call into this one (their import tables, the
+     * pointers GetProcAddress gave them, their windows' procedures), and
+     * nothing can take all of that back: the module stays until the process
+     * ends, whatever the program does with opengl32.dll (issue #123: Chromium
+     * loads it to look at it and frees it). */
+    if (!GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, (const WCHAR *)module,
+                             &pinned ))
+    {
+        WMGL_WARN( "UpscaleGL: winemetalgl.dll cannot be kept loaded (error %lu); off\n", GetLastError() );
+        return;
     }
     enabled = TRUE;
     patch_modules();
