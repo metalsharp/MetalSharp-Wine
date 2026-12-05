@@ -47,6 +47,7 @@ struct wmgl_pixel_format
 #define WMGL_ERROR_INVALID_PROFILE  2  /* ERROR_INVALID_PROFILE_ARB */
 #define WMGL_ERROR_INVALID_ATTRIB   3
 #define WMGL_ERROR_BAD_SHARE        4
+#define WMGL_ERROR_NO_DEVICE        5  /* no Metal device */
 
 /* Flags for wmgl_surface_flush (mirror win32u's GL_FLUSH_* bits). */
 #define WMGL_FLUSH_FINISHED  0x01
@@ -57,7 +58,10 @@ struct wmgl_pixel_format
 typedef struct wmgl_context wmgl_context;
 typedef struct wmgl_surface wmgl_surface;
 
-/* Returns 0 on success. */
+/* Returns 0 on success. Makes no Metal device: the first context or surface
+ * does, so a process that never draws leaves Metal untouched (Metal takes a
+ * shader cache path only before the process's first device). On a machine
+ * without a Metal device wmgl_context_create fails with WMGL_ERROR_NO_DEVICE. */
 int wmgl_initialize(unsigned int abi_version);
 
 /* Fills up to max formats; returns the total count. *onscreen receives the

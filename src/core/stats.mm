@@ -173,6 +173,9 @@ bool counter(const char* name, uint64_t& value) {
     if (n == "pipelinesArchived") return value = g_pipelinesArchived.load(), true;
     // Not a frame counter: the bytes the Metal device has allocated (all of
     // the process's buffers, textures and heaps), for leak checks.
+    // Whether the Metal device has been made (1) or not yet (0): the first
+    // context or surface makes it, not wmgl_initialize.
+    if (n == "metalDevices") return value = Device::made() ? 1 : 0, true;
     if (n == "deviceAllocatedBytes") return value = Device::get().mtl().currentAllocatedSize, true;
     for (const auto& [field, member] : fields)
         if (n == field) return value = f.*member, true;
