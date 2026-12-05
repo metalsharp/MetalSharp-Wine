@@ -195,6 +195,17 @@ static BOOL init_unix_calls( HINSTANCE instance )
     return TRUE;
 }
 
+/* log_exception, for as long as this module is loaded: a handler left in the
+ * list after FreeLibrary is called, in freed memory, by the process's next
+ * exception, which faults again and so on until the stack is gone (issue #123). */
+static void *exception_handler;
+
+static void remove_exception_handler(void)
+{
+    if (exception_handler) RemoveVectoredExceptionHandler( exception_handler );
+    exception_handler = NULL;
+}
+
 #ifdef __x86_64__  /* x64 CONTEXT: x86_64 and ARM64EC; not the native ARM64 half of ARM64X */
 /* The application's exceptions that end programs are logged with a backtrace
  * as they are raised, before its own handlers, which often catch them and
@@ -361,7 +372,7 @@ static BOOL init_pixel_formats(void)
     if (init.game_settings) WMGL_INFO( "settings from winemetalgl.conf beside the program\n" );
 #ifdef __x86_64__
     log_all_exceptions = getenv( "WINEMETALGL_EXCEPTIONS" ) && !strcmp( getenv( "WINEMETALGL_EXCEPTIONS" ), "1" );
-    AddVectoredExceptionHandler( 1, log_exception );
+    exception_handler = AddVectoredExceptionHandler( 1, log_exception );
 #endif
     if (!init.ok || !init.format_count)
     {
@@ -398,6 +409,7 @@ BOOL WINAPI DllMain( HINSTANCE instance, DWORD reason, LPVOID reserved )
         if (!init_pixel_formats())
         {
             WMGL_ERR( "the WineMetalGL core did not start (libwinemetalgl.dylib)\n" );
+            remove_exception_handler();
             return FALSE;
         }
         upscalegl_init( instance, upscale_setting );
@@ -416,6 +428,7 @@ BOOL WINAPI DllMain( HINSTANCE instance, DWORD reason, LPVOID reserved )
     }
     case DLL_PROCESS_DETACH:
         if (reserved) break;
+        remove_exception_handler();
         if (thread_state( FALSE ))
         {
             flush_batch( thread_state( FALSE ), FALSE );
