@@ -1387,6 +1387,7 @@ DEF_OP(Select) {
       cmp(CompareEmitSize, Src1, Src2);
     }
   } else if (IsFPR(Op->Cmp1)) {
+    EnsureAFPActive();
     const auto Src1 = GetVReg(Op->Cmp1);
     const auto Src2 = GetVReg(Op->Cmp2);
     fcmp(Op->CompareSize == IR::OpSize::i64Bit ? ARMEmitter::ScalarRegSize::i64Bit : ARMEmitter::ScalarRegSize::i32Bit, Src1, Src2);
@@ -1519,6 +1520,7 @@ DEF_OP(VExtractToGPR) {
 }
 
 DEF_OP(Float_ToGPR_ZS) {
+  EnsureAFPActive();
   auto Op = IROp->C<IR::IROp_Float_ToGPR_ZS>();
 
   ARMEmitter::Register Dst = GetReg(Node);
@@ -1532,6 +1534,7 @@ DEF_OP(Float_ToGPR_ZS) {
 }
 
 DEF_OP(Float_ToGPR_S) {
+  EnsureAFPActive();
   auto Op = IROp->C<IR::IROp_Float_ToGPR_S>();
 
   ARMEmitter::Register Dst = GetReg(Node);
@@ -1547,6 +1550,7 @@ DEF_OP(Float_ToGPR_S) {
 }
 
 DEF_OP(FCmp) {
+  EnsureAFPActive();
   auto Op = IROp->C<IR::IROp_FCmp>();
   const auto EmitSubSize = Op->ElementSize == IR::OpSize::i64Bit ? ARMEmitter::ScalarRegSize::i64Bit : ARMEmitter::ScalarRegSize::i32Bit;
 

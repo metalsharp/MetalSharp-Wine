@@ -104,9 +104,11 @@ struct HostFeatures {
   // NZCV bits 26 and 27, and FEX keeps PF/AF there instead of in REG_PF/REG_AF. Independent of SupportsAFP: a
   // core with FEAT_AFP uses both.
   uint32_t SupportsAPFLG : 1 {};
+  // ARM64EC lazy FEAT_AFP codegen (blocks guard FPCR.NEP|AH on demand).
+  uint32_t LazyAFP : 1 {};
   // Flag if this is InstCountCI
   uint32_t IsInstCountCI : 1 {};
-  uint32_t pad           : 24 {};
+  uint32_t pad           : 23 {};
 
   // This affects codegen, but it isn't machine state
   HostTypeEnum HostType {};

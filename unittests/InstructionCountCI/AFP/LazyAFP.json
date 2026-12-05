@@ -1,0 +1,123 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "AFP",
+      "RPRES",
+      "LazyAFP"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256"
+    ],
+    "BinaryCacheVersion": 49
+  },
+  "Comment": [
+    "ARM64EC lazy FEAT_AFP codegen: integer and bitwise ops stay FPCR-free, guarded FP ops emit one 2-instruction guard per basic block"
+  ],
+  "Instructions": {
+    "add rax, rbx (unguarded integer)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "add rax, rbx"
+      ],
+      "ExpectedArm64ASM": [
+        "eor x27, x4, x6",
+        "adds x26, x4, x6",
+        "cfinv",
+        "mov x4, x26"
+      ]
+    },
+    "pxor xmm0, xmm1 (unguarded bitwise vector)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "pxor xmm0, xmm1"
+      ],
+      "ExpectedArm64ASM": [
+        "eor v16.16b, v16.16b, v17.16b"
+      ]
+    },
+    "addss xmm0, xmm1 (guarded scalar FP)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "addss xmm0, xmm1"
+      ],
+      "ExpectedArm64ASM": [
+        "ldrb w0, [x28, #3616]",
+        "cbz w0, #+0x10",
+        "fadd s16, s16, s17"
+      ]
+    },
+    "minss xmm0, xmm1 (guarded FPCR.AH fmin)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "minss xmm0, xmm1"
+      ],
+      "ExpectedArm64ASM": [
+        "ldrb w0, [x28, #3616]",
+        "cbz w0, #+0x10",
+        "fmin s16, s16, s17"
+      ]
+    },
+    "rcpss xmm0, xmm1 (guarded RPRES frecpe)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "rcpss xmm0, xmm1"
+      ],
+      "ExpectedArm64ASM": [
+        "ldrb w0, [x28, #3616]",
+        "cbz w0, #+0x10",
+        "frecpe s16, s17"
+      ]
+    },
+    "ucomiss xmm0, xmm1 (guarded FP compare)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "ucomiss xmm0, xmm1"
+      ],
+      "ExpectedArm64ASM": [
+        "ldrb w0, [x28, #3616]",
+        "cbz w0, #+0x1c",
+        "fcmp s16, s17",
+        "cset x26, vc",
+        "mov w27, #0x0",
+        "axflag"
+      ]
+    },
+    "vfmadd231ss xmm0, xmm1, xmm2 (guarded scalar FMA NEP fast path)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "vfmadd231ss xmm0, xmm1, xmm2"
+      ],
+      "ExpectedArm64ASM": [
+        "ldrb w0, [x28, #3616]",
+        "cbz w0, #+0x14",
+        "fmadd s16, s17, s18, s16",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "addss + mulss + minss (amortized single guard per block)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "addss xmm0, xmm1",
+        "mulss xmm0, xmm2",
+        "minss xmm0, xmm3"
+      ],
+      "ExpectedArm64ASM": [
+        "ldrb w0, [x28, #3616]",
+        "cbz w0, #+0x18",
+        "fadd s16, s16, s17",
+        "fmul s16, s16, s18",
+        "fmin s16, s16, s19"
+      ]
+    }
+  }
+}

@@ -152,6 +152,10 @@ DEF_OP(PushRoundingMode) {
   auto Op = IROp->C<IR::IROp_PushRoundingMode>();
   auto Dest = GetReg(Node);
 
+  // Activate lazy AFP before saving FPCR so SavedFPCR carries NEP|AH == 1 and PopRoundingMode does
+  // not turn AFP off mid-block before subsequent FP ops.
+  EnsureAFPActive();
+
   // Save the old rounding mode
   mrs(Dest, ARMEmitter::SystemRegister::FPCR);
 
@@ -178,7 +182,19 @@ DEF_OP(PushRoundingMode) {
 
 DEF_OP(PopRoundingMode) {
   auto Op = IROp->C<IR::IROp_PopRoundingMode>();
-  msr(ARMEmitter::SystemRegister::FPCR, GetReg(Op->FPCR));
+  auto SavedFPCR = GetReg(Op->FPCR);
+  if (HostLazyAFP) {
+    // Set AFPActive non-zero before msr so hardware NEP|AH == 1 is never observed with AFPActive == 0,
+    // then synchronize AFPActive with the restored FPCR's NEP|AH bits (bits [2:1]) without clobbering NZCV.
+    movz(ARMEmitter::Size::i32Bit, TMP1, 1);
+    strb(TMP1.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
+  }
+  msr(ARMEmitter::SystemRegister::FPCR, SavedFPCR);
+  if (HostLazyAFP) {
+    and_(ARMEmitter::Size::i64Bit, TMP1, SavedFPCR, (1U << 2) | (1U << 1));
+    strb(TMP1.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
+    InvalidateBlockAFPEnsured();
+  }
 }
 
 DEF_OP(Print) {
@@ -207,6 +223,7 @@ DEF_OP(Print) {
   }
 
   FillStaticRegs();
+  InvalidateBlockAFPEnsured();
   PopDynamicRegs();
 }
 
@@ -226,6 +243,7 @@ DEF_OP(PrintMsg) {
   }
 
   FillStaticRegs();
+  InvalidateBlockAFPEnsured();
   PopDynamicRegs();
 }
 
@@ -314,6 +332,7 @@ DEF_OP(ProcessorID) {
     .GPRFillMask = SpillMask,
     .FPRs = false,
   });
+  InvalidateBlockAFPEnsured();
 
   // Now the registers we've spilled are back in their original host registers
   // We can safely claim we are no longer in a syscall
@@ -356,6 +375,7 @@ DEF_OP(RDRAND) {
   }
 
   FillStaticRegs();
+  InvalidateBlockAFPEnsured();
   PopDynamicRegs();
 
   // Results are in x0, x1
@@ -405,6 +425,7 @@ DEF_OP(MonoBackpatcherWrite) {
 #endif
 
   FillStaticRegs();
+  InvalidateBlockAFPEnsured();
   PopDynamicRegs();
 }
 

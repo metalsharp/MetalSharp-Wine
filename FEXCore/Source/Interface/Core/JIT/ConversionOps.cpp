@@ -134,6 +134,7 @@ DEF_OP(VDupFromGPR) {
 }
 
 DEF_OP(Float_FromGPR_S) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_Float_FromGPR_S>();
 
   const uint16_t ElementSize = IR::OpSizeToSize(Op->Header.ElementSize);
@@ -174,6 +175,7 @@ DEF_OP(Float_FromGPR_S) {
 }
 
 DEF_OP(Float_FToF) {
+  EnsureAFPActive();
   auto Op = IROp->C<IR::IROp_Float_FToF>();
   const uint16_t Conv = (IR::OpSizeToSize(Op->Header.ElementSize) << 8) | IR::OpSizeToSize(Op->SrcElementSize);
 
@@ -210,6 +212,7 @@ DEF_OP(Float_FToF) {
 }
 
 DEF_OP(Vector_SToF) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_Vector_SToF>();
   const auto OpSize = IROp->Size;
 
@@ -243,6 +246,7 @@ DEF_OP(Vector_SToF) {
 }
 
 DEF_OP(Vector_FToZS) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_Vector_FToZS>();
   const auto OpSize = IROp->Size;
 
@@ -276,6 +280,7 @@ DEF_OP(Vector_FToZS) {
 }
 
 DEF_OP(Vector_FToS) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_Vector_FToS>();
   const auto OpSize = IROp->Size;
 
@@ -303,6 +308,7 @@ DEF_OP(Vector_FToS) {
 }
 
 DEF_OP(Vector_FToF) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_Vector_FToF>();
   const auto OpSize = IROp->Size;
 
@@ -373,6 +379,7 @@ DEF_OP(Vector_FToF) {
 }
 
 DEF_OP(VFCVTL2) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_VFCVTL2>();
 
   const auto SubEmitSize = ConvertSubRegSize248(IROp);
@@ -384,6 +391,7 @@ DEF_OP(VFCVTL2) {
 }
 
 DEF_OP(VFCVTN2) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_VFCVTN2>();
 
   const auto SubEmitSize = ConvertSubRegSize248(IROp);
@@ -406,6 +414,7 @@ DEF_OP(VFCVTN2) {
 }
 
 DEF_OP(Vector_FToI) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_Vector_FToI>();
   const auto OpSize = IROp->Size;
 
@@ -468,6 +477,7 @@ DEF_OP(Vector_FToI) {
 }
 
 DEF_OP(Vector_FToISized) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_Vector_FToISized>();
 
   const auto ElementSize = Op->Header.ElementSize;
@@ -522,6 +532,7 @@ DEF_OP(Vector_FToISized) {
 }
 
 DEF_OP(Vector_F64ToI32) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_Vector_F64ToI32>();
   const auto OpSize = IROp->Size;
   const auto Round = Op->Round;

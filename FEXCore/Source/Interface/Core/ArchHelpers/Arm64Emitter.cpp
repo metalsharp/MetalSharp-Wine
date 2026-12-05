@@ -661,40 +661,60 @@ void Arm64Emitter::FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Regi
   if (EmitterCTX->HostFeatures.SupportsAFP && EmitAFPState) {
     LOGMAN_THROW_A_FMT(TmpReg != TmpReg2, "FillSpecialRegs requires distinct temporary registers");
 
-    // Enable AFP features when filling JIT state.
-    // NEP(2): Changes ASIMD scalar instructions to insert in to the lower bits of the destination.
-    // AH(1):  Changes NaN behaviour in some instructions. Specifically fmin, fmax.
-    //
-    // Additional interesting AFP bits:
-    // FIZ(0): Flush Inputs to Zero
-    //
-    // Writing FPCR is expensive even when unchanged, so skip the msr if the target bits already match.
-    // NZCV may be live here, so avoid flag-setting instructions.
-    ARMEmitter::ForwardLabel SkipFPCR;
-    mrs(TmpReg, ARMEmitter::SystemRegister::FPCR);
-
-    if (Options.SetFIZ) {
-      // Insert MXCSR.DAZ in to FIZ while enabling NEP and AH.
-      // Diff = (OldFPCR ^ DesiredLow3Bits) & 7; OldFPCR ^ Diff updates only bits [2:0].
-      ldr(TmpReg2.W(), STATE.R(), offsetof(FEXCore::Core::CPUState, mxcsr));
-      ubfx(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2, 6, 1);
-      orr(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2,
-          (1U << 2) |   // NEP
-            (1U << 1)); // AH
-      eor(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2, TmpReg);
-      and_(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2, 7);
-      (void)cbz(ARMEmitter::Size::i64Bit, TmpReg2, &SkipFPCR);
-      eor(ARMEmitter::Size::i64Bit, TmpReg, TmpReg, TmpReg2);
-      msr(ARMEmitter::SystemRegister::FPCR, TmpReg);
+    if (EmitterCTX->HostFeatures.LazyAFP) {
+      // ARM64EC uses lazy FEAT_AFP: JIT blocks enable FPCR.NEP|AH on demand and track it in
+      // CpuStateFrame::AFPActive. Do not eagerly set NEP|AH here; on FillStaticRegs (SetFIZ == true),
+      // sync FPCR.FIZ (bit 0) with guest MXCSR.DAZ (bit 6) and ensure NEP|AH are clear (matching AFPActive == 0).
+      // On DispatcherLoopTopEnterEC (SetFIZ == false), native code preserves FPCR.FIZ so skip FPCR completely.
+      if (Options.SetFIZ) {
+        ARMEmitter::ForwardLabel SkipFPCR;
+        mrs(TmpReg, ARMEmitter::SystemRegister::FPCR);
+        ldr(TmpReg2.W(), STATE.R(), offsetof(FEXCore::Core::CPUState, mxcsr));
+        ubfx(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2, 6, 1);
+        eor(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2, TmpReg);
+        and_(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2, 7);
+        (void)cbz(ARMEmitter::Size::i64Bit, TmpReg2, &SkipFPCR);
+        eor(ARMEmitter::Size::i64Bit, TmpReg, TmpReg, TmpReg2);
+        msr(ARMEmitter::SystemRegister::FPCR, TmpReg);
+        (void)Bind(&SkipFPCR);
+        strb(ARMEmitter::WReg::zr, STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
+      }
     } else {
-      orr(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg,
-          (1U << 2) |   // NEP
-            (1U << 1)); // AH
-      eor(ARMEmitter::Size::i64Bit, TmpReg, TmpReg, TmpReg2);
-      (void)cbz(ARMEmitter::Size::i64Bit, TmpReg, &SkipFPCR);
-      msr(ARMEmitter::SystemRegister::FPCR, TmpReg2);
+      // Enable AFP features when filling JIT state.
+      // NEP(2): Changes ASIMD scalar instructions to insert in to the lower bits of the destination.
+      // AH(1):  Changes NaN behaviour in some instructions. Specifically fmin, fmax.
+      //
+      // Additional interesting AFP bits:
+      // FIZ(0): Flush Inputs to Zero
+      //
+      // Writing FPCR is expensive even when unchanged, so skip the msr if the target bits already match.
+      // NZCV may be live here, so avoid flag-setting instructions.
+      ARMEmitter::ForwardLabel SkipFPCR;
+      mrs(TmpReg, ARMEmitter::SystemRegister::FPCR);
+
+      if (Options.SetFIZ) {
+        // Insert MXCSR.DAZ in to FIZ while enabling NEP and AH.
+        // Diff = (OldFPCR ^ DesiredLow3Bits) & 7; OldFPCR ^ Diff updates only bits [2:0].
+        ldr(TmpReg2.W(), STATE.R(), offsetof(FEXCore::Core::CPUState, mxcsr));
+        ubfx(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2, 6, 1);
+        orr(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2,
+            (1U << 2) |   // NEP
+              (1U << 1)); // AH
+        eor(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2, TmpReg);
+        and_(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2, 7);
+        (void)cbz(ARMEmitter::Size::i64Bit, TmpReg2, &SkipFPCR);
+        eor(ARMEmitter::Size::i64Bit, TmpReg, TmpReg, TmpReg2);
+        msr(ARMEmitter::SystemRegister::FPCR, TmpReg);
+      } else {
+        orr(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg,
+            (1U << 2) |   // NEP
+              (1U << 1)); // AH
+        eor(ARMEmitter::Size::i64Bit, TmpReg, TmpReg, TmpReg2);
+        (void)cbz(ARMEmitter::Size::i64Bit, TmpReg, &SkipFPCR);
+        msr(ARMEmitter::SystemRegister::FPCR, TmpReg2);
+      }
+      (void)Bind(&SkipFPCR);
     }
-    (void)Bind(&SkipFPCR);
   }
 #endif
 
@@ -743,6 +763,9 @@ void Arm64Emitter::SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOp
           (1U << 0)); // FIZ
     msr(ARMEmitter::SystemRegister::FPCR, TmpReg);
     (void)Bind(&SkipFPCR);
+    if (EmitterCTX->HostFeatures.LazyAFP) {
+      strb(ARMEmitter::WReg::zr, STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
+    }
   }
 #endif
 

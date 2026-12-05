@@ -372,6 +372,7 @@ DEF_OP(Thunk) {
   FillStaticRegs({
     .NZCV = false,
   });
+  InvalidateBlockAFPEnsured();
   if (CTX->Config.NeedsPendingInterruptFaultCheck) {
     ldr(TMP1, STATE, offsetof(FEXCore::Core::CPUState, DeferredSignalRefCount));
     sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1);
@@ -519,6 +520,7 @@ DEF_OP(XGetBV) {
   }
 
   FillStaticRegs();
+  InvalidateBlockAFPEnsured();
 
   PopDynamicRegs();
 

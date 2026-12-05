@@ -63,6 +63,7 @@ class HostFeatures(Flag) :
     FEATURE_I8MM   = (1 << 18)
     FEATURE_DOTPROD = (1 << 19)
     FEATURE_APFLG   = (1 << 22)
+    FEATURE_LAZYAFP = (1 << 23)
 
 HostFeaturesLookup = {
     "SVE128"  : HostFeatures.FEATURE_SVE128,
@@ -86,6 +87,7 @@ HostFeaturesLookup = {
     "I8MM"    : HostFeatures.FEATURE_I8MM,
     "DOTPROD" : HostFeatures.FEATURE_DOTPROD,
     "APFLG" : HostFeatures.FEATURE_APFLG,
+    "LAZYAFP" : HostFeatures.FEATURE_LAZYAFP,
 }
 
 def GetHostFeatures(data):

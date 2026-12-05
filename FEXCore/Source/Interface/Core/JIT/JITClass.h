@@ -69,6 +69,14 @@ private:
   const bool HostSupportsAVX256 {};
   const bool HostSupportsRPRES {};
   const bool HostSupportsAFP {};
+  const bool HostLazyAFP {};
+  // ARM64EC lazy FEAT_AFP: emit a 2-instruction (3 under far jumps) fast-path guard (ldrb + cbz to cold stub)
+  // before the first AFP-dependent op in a basic block so FPCR.NEP|AH are only enabled on demand.
+  void EnsureAFPActive();
+  void InvalidateBlockAFPEnsured() {
+    BlockAFPEnsured = false;
+  }
+
   // Apple APFLG: guest PF/AF live in NZCV bits 26/27, so 8/16-bit flag
   // operations must leave the x86 values of the narrow result there.
   const bool HostSupportsAPFLG {};
@@ -119,6 +127,17 @@ private:
     uint8_t PatchSiteSize = 0;
   };
   fextl::vector<PendingJumpThunk> PendingJumpThunks;
+
+  // Lazy FEAT_AFP state within the current IR CodeBlock (used when HostLazyAFP is true).
+  // True once EnsureAFPActive() has been emitted in the current basic block and no mid-block
+  // SpillStaticRegs/FillStaticRegs or PopRoundingMode has intervened.
+  bool BlockAFPEnsured {};
+
+  struct PendingAFPColdStub {
+    ARMEmitter::ForwardLabel ColdLabel;
+    ARMEmitter::BackwardLabel ResumeLabel;
+  };
+  fextl::vector<PendingAFPColdStub> PendingAFPColdStubs;
 
   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
 

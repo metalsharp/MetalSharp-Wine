@@ -557,6 +557,7 @@ int main(int argc, char** argv, char** const envp) {
     FEATURE_I8MM = (1U << 18),
     FEATURE_DOTPROD = (1U << 19),
     FEATURE_APFLG = (1U << 22),
+    FEATURE_LAZYAFP = (1U << 23),
   };
 
   uint64_t SVEWidth = 0;
@@ -704,6 +705,9 @@ int main(int argc, char** argv, char** const envp) {
   {
     auto HostFeatures = FEX::FetchHostFeatures();
     HostFeatures.IsInstCountCI = true;
+    if (TestHeaderData->EnabledHostFeatures & FEATURE_LAZYAFP) {
+      HostFeatures.LazyAFP = HostFeatures.SupportsAFP;
+    }
     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
   }
 

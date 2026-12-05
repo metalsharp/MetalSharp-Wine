@@ -33,6 +33,7 @@ $end_info$
 #include <FEXCore/Utils/SignalScopeGuards.h>
 
 #include "Windows/Common/Allocator.h"
+#include "Windows/Common/Arm64ECFPCRState.h"
 #include "Windows/Common/EnvironmentVariablesHandling.h"
 #include "Windows/Common/FEXUnixLib.h"
 #include "Common/CallRetStack.h"
@@ -82,6 +83,7 @@ extern uint64_t SyscallTable[];
 extern uint64_t SyscallTableEnd[];
 
 static_assert(offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell) == 0x530, "Module.S ExitFunctionEC SuspendDoorbell offset mismatch");
+static_assert(offsetof(FEXCore::Core::CpuStateFrame, AFPActive) == 0x534, "Module.S ExitFunctionEC AFPActive offset mismatch");
 
 void* X64ReturnInstr; // See Module.S
 uintptr_t NtDllBase;
@@ -569,7 +571,8 @@ static ARM64_NT_CONTEXT StoreStateToPackedECContext(FEXCore::Core::InternalThrea
 
   // Clear FEX's internal AFP bits (NEP/AH) so native ARM64EC handlers and exception
   // dispatchers never observe FEX's modified scalar/NaN semantics.
-  ECContext.Fpcr = FPCR & ~6U;
+  ECContext.Fpcr = FEX::Windows::ARM64EC::ClearAFPBits(FPCR);
+  Thread->CurrentFrame->AFPActive = 0;
   ECContext.Fpsr = FPSR;
 
   return ECContext;
@@ -676,6 +679,7 @@ public:
 extern "C" void SyncThreadContext(CONTEXT* Context) {
   ProcessPendingCrossProcessEmulatorWork();
   auto* Thread = GetCPUArea().ThreadState();
+  Thread->CurrentFrame->AFPActive = 0;
   // All other EFlags bits are lost when converting to/from an ARM64EC context, so merge them in from the current JIT state.
   // This is advisable over dropping their values as thread suspend/resume uses this function, and that can happen at any point in guest code.
   static constexpr uint32_t ECValidEFlagsMask {(1U << FEXCore::X86State::RFLAG_OF_RAW_LOC) | (1U << FEXCore::X86State::RFLAG_CF_RAW_LOC) |
@@ -863,6 +867,7 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
           CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
         // If we are not patching ourself (single inst block case) and potentially patching the current block, this is inline SMC. Reconstruct the current context (before the SMC write) then single step the write to reduce it to regular SMC.
         Exception::ReconstructThreadState(Thread, *NativeContext);
+        FEX::Windows::ARM64EC::ClearLazyAFPStateOnJITExit(NativeContext->Fpcr, Thread->CurrentFrame->AFPActive);
         LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", NativeContext->Pc,
                           Thread->CurrentFrame->State.rip, FaultAddress);
         NativeContext->Pc = CPUArea.DispatcherLoopTopEnterECFillSRA();
@@ -883,7 +888,7 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
     return true;
   }
 
-  if (!IsJIT && !IsDispatcherAddress(NativeContext->Pc)) {
+  if (!FEX::Windows::ARM64EC::ShouldClearLazyAFPOnExceptionExit(IsJIT, IsDispatcherAddress(NativeContext->Pc))) {
     LogMan::Msg::DFmt("Passing through exception");
     return false;
   }
@@ -904,6 +909,8 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
     LogMan::Msg::DFmt("Rethrowing onto guest stack: {:X}", NativeContext->Sp);
     return true;
   } else {
+    // Exiting JIT/dispatcher simulation on unexpected exception: clear FEX's AFP bits and tracking flag.
+    FEX::Windows::ARM64EC::ClearLazyAFPStateOnJITExit(NativeContext->Fpcr, Thread->CurrentFrame->AFPActive);
     LogMan::Msg::EFmt("Unexpected exception in JIT code on guest stack");
     return false;
   }

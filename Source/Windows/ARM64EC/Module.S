@@ -55,12 +55,15 @@ BeginSimulation:
   // Expects the target code address in x9
 .global ExitFunctionEC
 ExitFunctionEC:
-  // Clear any the AFP NEP and AH bits in FPCR as native code won't expect their behaviour. Only translated code
-  // that computes with FPRs sets them, so skip the FPCR write (several nanoseconds) when they are clear.
+  // Lazy FEAT_AFP: only clear FPCR.NEP|AH when JIT actually enabled them.
+  // Avoids both mrs fpcr and msr fpcr on the fast path (and whenever AFP is disabled).
+  // Shares the same cache line as SuspendDoorbell (0x530).
+  ldrb w17, [x28, #0x534] // CpuStateFrame::AFPActive (verified by static_assert in Module.cpp)
+  cbz w17, 1f
   mrs x17, fpcr
-  tbz x17, #2, 1f // NEP is set with AH; tbz leaves NZCV alone
-  and x17, x17, #~6
+  and x17, x17, #~6 // NEP + AH (preserve FIZ = MXCSR.DAZ)
   msr fpcr, x17
+  strb wzr, [x28, #0x534] // CpuStateFrame::AFPActive = 0
 1:
   ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
   strb wzr, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation

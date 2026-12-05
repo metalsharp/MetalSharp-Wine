@@ -12,8 +12,11 @@ $end_info$
 
 namespace FEXCore::CPU {
 
-#define DEF_UNOP(FEXOp, ARMOp, ScalarCase)                                                                                          \
+#define DEF_UNOP(FEXOp, ARMOp, ScalarCase, NeedsAFP)                                                                                \
   DEF_OP(FEXOp) {                                                                                                                   \
+    if constexpr (NeedsAFP) {                                                                                                       \
+      EnsureAFPActive();                                                                                                            \
+    }                                                                                                                               \
     const auto Op = IROp->C<IR::IROp_##FEXOp>();                                                                                    \
     const auto OpSize = IROp->Size;                                                                                                 \
                                                                                                                                     \
@@ -101,8 +104,11 @@ namespace FEXCore::CPU {
     }                                                                                                                               \
   }
 
-#define DEF_FUNOP(FEXOp, ARMOp)                                                                                                     \
+#define DEF_FUNOP(FEXOp, ARMOp, NeedsAFP)                                                                                           \
   DEF_OP(FEXOp) {                                                                                                                   \
+    if constexpr (NeedsAFP) {                                                                                                       \
+      EnsureAFPActive();                                                                                                            \
+    }                                                                                                                               \
     const auto Op = IROp->C<IR::IROp_##FEXOp>();                                                                                    \
     const auto OpSize = IROp->Size;                                                                                                 \
                                                                                                                                     \
@@ -141,6 +147,7 @@ namespace FEXCore::CPU {
 
 #define DEF_FBINOP(FEXOp, ARMOp)                                                                                                    \
   DEF_OP(FEXOp) {                                                                                                                   \
+    EnsureAFPActive();                                                                                                              \
     const auto Op = IROp->C<IR::IROp_##FEXOp>();                                                                                    \
     const auto OpSize = IROp->Size;                                                                                                 \
                                                                                                                                     \
@@ -221,10 +228,10 @@ namespace FEXCore::CPU {
     VFScalarFMAOperation(IROp->Size, ElementSize, ScalarEmit, Dst, Upper, Vector1, Vector2, Addend);                         \
   }
 
-DEF_UNOP(VAbs, abs, true)
-DEF_UNOP(VPopcount, cnt, true)
-DEF_UNOP(VNeg, neg, false)
-DEF_UNOP(VFNeg, fneg, false)
+DEF_UNOP(VAbs, abs, true, false)
+DEF_UNOP(VPopcount, cnt, true, false)
+DEF_UNOP(VNeg, neg, false, false)
+DEF_UNOP(VFNeg, fneg, false, true)
 
 DEF_BITOP(VAnd, and_)
 DEF_BITOP(VAndn, bic)
@@ -245,8 +252,8 @@ DEF_ZIPOP(VUnZip2, uzp2)
 DEF_ZIPOP(VTrn, trn1)
 DEF_ZIPOP(VTrn2, trn2)
 
-DEF_FUNOP(VFSqrt, fsqrt)
-DEF_FUNOP(VFAbs, fabs)
+DEF_FUNOP(VFSqrt, fsqrt, true)
+DEF_FUNOP(VFAbs, fabs, true)
 
 DEF_FBINOP(VFAdd, fadd)
 DEF_FBINOP(VFSub, fsub)
@@ -269,6 +276,7 @@ void Arm64JITCore::VFScalarFMAOperation(IR::OpSize OpSize, IR::OpSize ElementSiz
 
   LOGMAN_THROW_A_FMT(ElementSize == IR::OpSize::i16Bit || ElementSize == IR::OpSize::i32Bit || ElementSize == IR::OpSize::i64Bit, "Invalid "
                                                                                                                                   "size");
+  EnsureAFPActive();
   if (HostSupportsAFP && Upper == Addend) {
     // Under FEAT_AFP (FPCR.NEP == 1), 3-input scalar FMA copies upper bits [127:esize] directly from Va (Addend).
     ScalarEmit(Dst, Vector1, Vector2, Addend);
@@ -302,6 +310,7 @@ void Arm64JITCore::VFScalarOperation(IR::OpSize OpSize, IR::OpSize ElementSize, 
   // The upper bits of the destination comes from Vector1.
   LOGMAN_THROW_A_FMT(ElementSize == IR::OpSize::i16Bit || ElementSize == IR::OpSize::i32Bit || ElementSize == IR::OpSize::i64Bit, "Invalid "
                                                                                                                                   "size");
+  EnsureAFPActive();
   if (HostSupportsAFP && HardwareMergesUpper && (!Is256Bit || ZeroUpperBits)) {
     // Under FEAT_AFP (FPCR.NEP == 1), supported 2-input scalar FP ops copy upper bits [127:esize]
     // directly from Vector1 into Dst (and zero [VL-1:128] on SVE), regardless of register aliasing.
@@ -381,6 +390,7 @@ void Arm64JITCore::VFScalarUnaryOperation(IR::OpSize OpSize, IR::OpSize ElementS
 
   LOGMAN_THROW_A_FMT(ElementSize == IR::OpSize::i16Bit || ElementSize == IR::OpSize::i32Bit || ElementSize == IR::OpSize::i64Bit, "Invalid "
                                                                                                                                   "size");
+  EnsureAFPActive();
   const auto SubRegSize = ARMEmitter::ToVectorSizePair(ElementSize == IR::OpSize::i16Bit ? ARMEmitter::SubRegSize::i16Bit :
                                                        ElementSize == IR::OpSize::i32Bit ? ARMEmitter::SubRegSize::i32Bit :
                                                                                            ARMEmitter::SubRegSize::i64Bit);
@@ -676,6 +686,7 @@ DEF_OP(VSToFVectorInsert) {
   }
 
   // Dealing with the odd case of this being actually a vector operation rather than scalar.
+  EnsureAFPActive();
   const auto Is256Bit = IROp->Size == IR::OpSize::i256Bit;
   LOGMAN_THROW_A_FMT(!Is256Bit || HostSupportsSVE256, "Need SVE256 support in order to use {} with 256-bit operation", __func__);
   constexpr auto Predicate = ARMEmitter::PReg::p0;
@@ -1169,6 +1180,7 @@ DEF_OP(VOrn) {
 }
 
 DEF_OP(VFAddV) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_VFAddV>();
   const auto OpSize = IROp->Size;
   const auto Is256Bit = OpSize == IR::OpSize::i256Bit;
@@ -1306,6 +1318,7 @@ DEF_OP(VURAvg) {
 }
 
 DEF_OP(VFAddP) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_VFAddP>();
   const auto OpSize = IROp->Size;
 
@@ -1348,6 +1361,7 @@ DEF_OP(VFAddP) {
 }
 
 DEF_OP(VFDiv) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_VFDiv>();
   const auto OpSize = IROp->Size;
 
@@ -1404,6 +1418,7 @@ DEF_OP(VFDiv) {
 }
 
 DEF_OP(VFMin) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_VFMin>();
   const auto OpSize = IROp->Size;
 
@@ -1477,6 +1492,7 @@ DEF_OP(VFMin) {
 }
 
 DEF_OP(VFMax) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_VFMax>();
   const auto OpSize = IROp->Size;
 
@@ -1536,6 +1552,7 @@ DEF_OP(VFMax) {
 }
 
 DEF_OP(VFRecp) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_VFRecp>();
   const auto OpSize = IROp->Size;
 
@@ -1610,6 +1627,7 @@ DEF_OP(VFRecp) {
 }
 
 DEF_OP(VFRecpPrecision) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_VFRecpPrecision>();
   const auto OpSize = IROp->Size;
   const auto ElementSize = Op->Header.ElementSize;
@@ -1650,6 +1668,7 @@ DEF_OP(VFRecpPrecision) {
 }
 
 DEF_OP(VFRSqrt) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_VFRSqrt>();
   const auto OpSize = IROp->Size;
 
@@ -1719,6 +1738,7 @@ DEF_OP(VFRSqrt) {
 }
 
 DEF_OP(VFRSqrtPrecision) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_VFRSqrtPrecision>();
   const auto OpSize = IROp->Size;
   const auto ElementSize = Op->Header.ElementSize;
@@ -2298,6 +2318,7 @@ DEF_OP(VCMPLTZ) {
 }
 
 DEF_OP(VFCMPEQ) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_VFCMPEQ>();
   const auto OpSize = IROp->Size;
 
@@ -2337,6 +2358,7 @@ DEF_OP(VFCMPEQ) {
 }
 
 DEF_OP(VFCMPNEQ) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_VFCMPNEQ>();
   const auto OpSize = IROp->Size;
 
@@ -2378,6 +2400,7 @@ DEF_OP(VFCMPNEQ) {
 }
 
 DEF_OP(VFCMPLT) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_VFCMPLT>();
   const auto OpSize = IROp->Size;
 
@@ -2417,6 +2440,7 @@ DEF_OP(VFCMPLT) {
 }
 
 DEF_OP(VFCMPGT) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_VFCMPGT>();
   const auto OpSize = IROp->Size;
 
@@ -2456,6 +2480,7 @@ DEF_OP(VFCMPGT) {
 }
 
 DEF_OP(VFCMPLE) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_VFCMPLE>();
   const auto OpSize = IROp->Size;
 
@@ -2495,6 +2520,7 @@ DEF_OP(VFCMPLE) {
 }
 
 DEF_OP(VFCMPORD) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_VFCMPORD>();
   const auto OpSize = IROp->Size;
 
@@ -2546,6 +2572,7 @@ DEF_OP(VFCMPORD) {
 }
 
 DEF_OP(VFCMPUNO) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_VFCMPUNO>();
   const auto OpSize = IROp->Size;
 
@@ -4490,6 +4517,7 @@ DEF_OP(VRev64) {
 }
 
 DEF_OP(VFCADD) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_VFCADD>();
   const auto OpSize = IROp->Size;
 
@@ -4537,6 +4565,7 @@ DEF_OP(VFMLA) {
   // - SVE    - FMLA
   // - ASIMD  - FMLA
   // - Scalar - FMADD
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_VFMLA>();
   const auto OpSize = IROp->Size;
 
@@ -4603,6 +4632,7 @@ DEF_OP(VFMLS) {
   // - SVE    - FNMLS
   // - ASIMD  - FMLA (With negated addend)
   // - Scalar - FNMSUB
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_VFMLS>();
   const auto OpSize = IROp->Size;
 
@@ -4690,6 +4720,7 @@ DEF_OP(VFNMLA) {
   // - SVE    - FMLS
   // - ASIMD  - FMLS
   // - Scalar - FMSUB
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_VFNMLA>();
   const auto OpSize = IROp->Size;
 
@@ -4758,6 +4789,7 @@ DEF_OP(VFNMLS) {
   // - ASIMD  - FMLS (With Negated addend)
   // - Scalar - FNMADD
 
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_VFNMLS>();
   const auto OpSize = IROp->Size;
 
@@ -4964,6 +4996,7 @@ DEF_OP(VFCopySign) {
 }
 
 DEF_OP(F64FPREM) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_F64FPREM>();
   const auto Dst = GetVReg(Node);
   const auto Src1 = GetVReg(Op->Src1);
@@ -4976,9 +5009,12 @@ DEF_OP(F64FPREM) {
   blr(TMP1);
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
   fmov(Dst.D(), VTMP1.D());
+  // The handler's out-of-range fallback calls ABIHandler (SpillStaticRegs/FillStaticRegs), clearing AFPActive.
+  InvalidateBlockAFPEnsured();
 }
 
 DEF_OP(F64FPREM1) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_F64FPREM1>();
   const auto Dst = GetVReg(Node);
   const auto Src1 = GetVReg(Op->Src1);
@@ -4991,9 +5027,11 @@ DEF_OP(F64FPREM1) {
   blr(TMP1);
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
   fmov(Dst.D(), VTMP1.D());
+  InvalidateBlockAFPEnsured();
 }
 
 DEF_OP(F64SIN) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_F64SIN>();
   const auto Src = GetVReg(Op->Src);
   const auto Dst = GetVReg(Node);
@@ -5004,9 +5042,11 @@ DEF_OP(F64SIN) {
   blr(TMP1);
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
   fmov(Dst.D(), VTMP1.D());
+  InvalidateBlockAFPEnsured();
 }
 
 DEF_OP(F64COS) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_F64COS>();
   const auto Src = GetVReg(Op->Src);
   const auto Dst = GetVReg(Node);
@@ -5017,9 +5057,11 @@ DEF_OP(F64COS) {
   blr(TMP1);
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
   fmov(Dst.D(), VTMP1.D());
+  InvalidateBlockAFPEnsured();
 }
 
 DEF_OP(F64TAN) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_F64TAN>();
   const auto Src = GetVReg(Op->Src);
   const auto Dst = GetVReg(Node);
@@ -5030,10 +5072,12 @@ DEF_OP(F64TAN) {
   blr(TMP1);
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
   fmov(Dst.D(), VTMP1.D());
+  InvalidateBlockAFPEnsured();
 }
 
 // Src1=y(ST1), Src2=x(ST0). Marshal into VTMP1/VTMP2 and dispatch the shared handler.
 DEF_OP(F64ATAN) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_F64ATAN>();
   const auto Src1 = GetVReg(Op->Src1);
   const auto Src2 = GetVReg(Op->Src2);
@@ -5046,10 +5090,12 @@ DEF_OP(F64ATAN) {
   blr(TMP1);
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
   fmov(Dst.D(), VTMP1.D());
+  InvalidateBlockAFPEnsured();
 }
 
 // Src=x(ST0), Src2=y(ST1). Marshal into VTMP1/VTMP2 and dispatch the shared handler.
 DEF_OP(F64FYL2X) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_F64FYL2X>();
   const auto Src = GetVReg(Op->Src);
   const auto Src2 = GetVReg(Op->Src2);
@@ -5062,10 +5108,12 @@ DEF_OP(F64FYL2X) {
   blr(TMP1);
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
   fmov(Dst.D(), VTMP1.D());
+  InvalidateBlockAFPEnsured();
 }
 
 // Src=x(ST0), Src2=y(ST1). Marshal into VTMP1/VTMP2 and dispatch the shared handler.
 DEF_OP(F64FYL2XP1) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_F64FYL2XP1>();
   const auto Src = GetVReg(Op->Src);
   const auto Src2 = GetVReg(Op->Src2);
@@ -5078,9 +5126,11 @@ DEF_OP(F64FYL2XP1) {
   blr(TMP1);
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
   fmov(Dst.D(), VTMP1.D());
+  InvalidateBlockAFPEnsured();
 }
 
 DEF_OP(F64SCALE) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_F64SCALE>();
   const auto Src1 = GetVReg(Op->Src1);
   const auto Src2 = GetVReg(Op->Src2);
@@ -5093,9 +5143,11 @@ DEF_OP(F64SCALE) {
   blr(TMP1);
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
   fmov(Dst.D(), VTMP1.D());
+  InvalidateBlockAFPEnsured();
 }
 
 DEF_OP(F64F2XM1) {
+  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_F64F2XM1>();
   const auto Src = GetVReg(Op->Src);
   const auto Dst = GetVReg(Node);
@@ -5106,6 +5158,7 @@ DEF_OP(F64F2XM1) {
   blr(TMP1);
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
   fmov(Dst.D(), VTMP1.D());
+  InvalidateBlockAFPEnsured();
 }
 
 

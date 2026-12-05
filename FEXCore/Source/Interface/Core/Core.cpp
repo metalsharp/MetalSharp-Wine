@@ -117,6 +117,14 @@ ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features)
   HostRNGAvailable = true;
 #endif
 
+#ifdef ARCHITECTURE_arm64ec
+  HostFeatures.LazyAFP = HostFeatures.SupportsAFP;
+#else
+  if (!HostFeatures.SupportsAFP) {
+    HostFeatures.LazyAFP = false;
+  }
+#endif
+
   DiskCache.Init(this);
 }
 

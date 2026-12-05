@@ -172,6 +172,7 @@ CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostFeatures::HostTypeEnum 
   }
 
   HostFeatures.HostType = HostType;
+  HostFeatures.LazyAFP = HostType == FEXCore::HostFeatures::HostTypeEnum::Arm64ec && HostFeatures.SupportsAFP;
   FEX_CONFIG_OPT(HostFeaturesOpt, HOSTFEATURES);
   const bool DisableAPFLG = (HostFeaturesOpt() & FEXCore::Config::HostFeatures::DISABLEAPFLG) != 0;
   HostFeatures.SupportsAPFLG = false;

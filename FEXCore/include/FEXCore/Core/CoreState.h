@@ -455,11 +455,21 @@ struct CpuStateFrame {
 #ifdef _WIN32
   // Set by the kernel on ARM64EC whenever the JIT should cooperatively suspend running guest code.
   uint32_t SuspendDoorbell {};
+  // Non-zero when ARM64EC lazy FEAT_AFP has enabled FPCR.NEP|AH in hardware.
+  // Always 0 when FPCR.NEP|AH are clear (including when AFP is unsupported/disabled).
+  uint8_t AFPActive {};
 #endif
 
   // Pointers that the JIT needs to load to remove relocations
   JITPointers Pointers;
+
+#ifndef _WIN32
+  // Placed after Pointers on non-Win32 builds so Linux CpuStateFrame::Pointers offsets stay unchanged
+  // while allowing host unit tests and InstructionCountCI to exercise lazy FEAT_AFP codegen.
+  uint8_t AFPActive {};
+#endif
 };
+static_assert(offsetof(CpuStateFrame, AFPActive) <= 4095, "AFPActive must fit 12-bit unsigned byte offset");
 static_assert(offsetof(CpuStateFrame, State) == 0, "CPUState must be first member in CpuStateFrame");
 static_assert(offsetof(CpuStateFrame, Pointers) % 8 == 0, "JITPointers need to be aligned to 8 bytes");
 static_assert(offsetof(CpuStateFrame, Pointers) + sizeof(CpuStateFrame::Pointers) <= 32760, "JITPointers maximum pointer needs to be less "
