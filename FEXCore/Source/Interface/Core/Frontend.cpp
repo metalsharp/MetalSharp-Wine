@@ -1787,8 +1787,8 @@ bool Decoder::CheckIfCacheable(FEXCore::Core::InternalThreadState& Thread, const
 void Decoder::DetectDataMasks(uint64_t OpAddress, DecodedBlocks& Block) {
   FEXCore::X86Tables::DecodedOperand* LiteralToPatch = nullptr;
 
-  // cmp *, imm8 - seen varying in mono jitted code
-  {
+  // cmp *, imm8 - seen varying in mono jitted code (anonymous mappings with MonoHacks active only)
+  if (!IsFileBacked && CTX->AreMonoHacksActive()) {
     FEXCore::X86Tables::ModRMDecoded ModRM;
     ModRM.Hex = DecodeInst->ModRM;
     if ((DecodeInst->OPRaw == 0x80 || DecodeInst->OPRaw == 0x83) && ModRM.reg == 7 && LastFieldReadSize == 1) {
@@ -1814,8 +1814,16 @@ void Decoder::DetectDataMasks(uint64_t OpAddress, DecodedBlocks& Block) {
 
   DataMaskType Type = DataMaskType::NONE;
 
-  // imm32 or imm64 at the end type instructions
-  if (DecodeInst->TableInfo->Flags & X86Tables::InstFlags::FLAGS_LITERAL_PATCHABLE) {
+  // In 64-bit code (both file-backed images and anonymous JIT/unpacked mappings),
+  // 32-bit immediates and GPR-indirect/SIB disp32 offsets cannot carry 64-bit runtime
+  // pointers or DIR64 ASLR relocations. Leaving 64-bit imm32 and GPR/SIB disp32 unmasked
+  // avoids 2-insn padded _PatchableGuestData slots (trailing nop), preserves Constant()
+  // pooling, AddrCache folding, and RA rematerialization. 64-bit imm64, RIP-relative
+  // disp32, and branch offsets remain masked for DiskCache reuse.
+  const bool Exempt64Bit32 = BlockInfo.Is64BitMode;
+
+  // imm32 or imm64 at the end type instructions.
+  if ((!Exempt64Bit32 || LastFieldReadSize >= 8) && (DecodeInst->TableInfo->Flags & X86Tables::InstFlags::FLAGS_LITERAL_PATCHABLE)) {
     for (auto& Src : DecodeInst->Src) {
       if (Src.IsLiteral()) {
         LiteralToPatch = &Src;
@@ -1868,14 +1876,14 @@ void Decoder::DetectDataMasks(uint64_t OpAddress, DecodedBlocks& Block) {
           Type = DataMaskType::DISP;
           OpToPatch->Data.RIPLiteral.PatchableDisp = true;
           OpToPatch->Data.RIPLiteral.DispOffset = LastFieldReadOffset;
-        } else if (OpToPatch->IsGPRIndirect()) {
-          // filter out disp8
+        } else if (!Exempt64Bit32 && OpToPatch->IsGPRIndirect()) {
+          // filter out disp8 and small signed disp32 struct/stack offsets
           if (!(ModRM.mod == 1)) {
             Type = DataMaskType::DISP;
             OpToPatch->Data.GPRIndirect.PatchableDisp = true;
             OpToPatch->Data.GPRIndirect.DispOffset = LastFieldReadOffset;
           }
-        } else if (OpToPatch->IsSIB()) {
+        } else if (!Exempt64Bit32 && OpToPatch->IsSIB()) {
           FEXCore::X86Tables::SIBDecoded SIB;
           SIB.Hex = DecodeInst->SIB;
           // two disp32 cases here
@@ -1933,7 +1941,9 @@ void Decoder::PruneInlinedBranchDataMasks() {
 
 void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
   // counter-intuitively, the masks are also needed for lookup on anon prefix decodes, not just stores
-  bool WantsDataMasks = CTX->DiskCache.IsReadingDiskCache() || CTX->DiskCache.IsWritingDiskCache();
+  const bool DiskCacheActive = CTX->DiskCache.IsReadingDiskCache() || CTX->DiskCache.IsWritingDiskCache();
+  const bool WantsDataMasks = DiskCacheActive && (IsFileBacked || CTX->DiskCache.IsAnonCachingEnabled());
+  const bool CanDedupBlock = !WantsDataMasks && (IsFileBacked ? !CTX->RequiresRelocatableConstants() : !CTX->CodeCache.IsGeneratingCache);
 
   while (!FinalInstruction && (Paused || !BlocksToDecode.empty())) {
     bool Pausing = false;
@@ -1944,6 +1954,13 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
       BlocksToDecode.erase(BlockDecodeIt);
       VisitedBlocks.emplace(RIPToDecode);
 
+      // Leave code that is already translated as an exit, which block linking turns into a branch to that translation. Decoding it
+      // again would translate it twice: a branch back into a large multiblock would translate everything after it once more.
+      // The code caches need multiblocks that do not depend on what else ran before, so they keep decoding.
+      if (!EntryBlock && CanDedupBlock && Thread->LookupCache->FindBlock(Thread, RIPToDecode)) {
+        Paused = false;
+        continue;
+      }
       auto BlockSuccIt = std::lower_bound(BlockInfo.Blocks.begin(), BlockInfo.Blocks.end(), RIPToDecode,
                                           [](const auto& a, uint64_t Address) { return a.Entry < Address; });
 
@@ -2043,7 +2060,8 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
       }
 
       // if we weren't provided relocations (guest JIT), try to detect what we can
-      if (WantsDataMasks && BlockIt->BlockStatus == DecodedBlockStatus::SUCCESS && BlockInfo.Is64BitMode && !Relocations) {
+      if (WantsDataMasks && BlockIt->BlockStatus == DecodedBlockStatus::SUCCESS && BlockInfo.Is64BitMode && !Relocations &&
+          !BlockIt->ForceFullSMCDetection) {
         DetectDataMasks(OpAddress, *BlockIt);
       }
 

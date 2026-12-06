@@ -576,7 +576,8 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
 
   bool HasCustomIR {};
 
-  bool WantsDiskCachePatching = DiskCache.IsReadingDiskCache() || DiskCache.IsWritingDiskCache();
+  const bool WantsDiskCachePatching = (DiskCache.IsReadingDiskCache() || DiskCache.IsWritingDiskCache()) &&
+                                      (Thread->FrontendDecoder->IsCurrentBlockFileBacked() || DiskCache.IsAnonCachingEnabled());
 
   if (HasCustomIRHandlers.load(std::memory_order_relaxed)) {
     std::shared_lock lk(CustomIRMutex);
