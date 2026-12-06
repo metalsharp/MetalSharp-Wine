@@ -114,7 +114,7 @@ Its FEX (`source/fex-darwin`) is [Zagrios/FEX](https://github.com/Zagrios/FEX) a
 | [MoltenVK](https://github.com/KhronosGroup/MoltenVK), SPIRV-Cross | The Khronos Group, Brenwill Workshop and contributors | Apache 2.0 | metalsharp/VKD3D-Proton-MacOS (`sources/MoltenVK`) |
 | [DXVK](https://github.com/doitsujin/dxvk) | Philip Rebohle and contributors | zlib | Unmodified release |
 | WineMetalGL | MetalSharp | LGPL 3.0 | `source/winemetalgl` branch |
-| GStreamer, FreeType, GnuTLS, SDL2, FFmpeg and the other libraries in `deps/` | Their authors | Their own licenses | Unmodified upstream releases |
+| GStreamer, FreeType, GnuTLS, SDL2, FFmpeg and the other libraries in `deps/` | Their authors | Their own licenses | Unmodified upstream releases, but gst-plugins-bad's applemedia plugin, which `patches/gst-plugins-bad` cuts down to the VideoToolbox decoder |
 | DXC, d3dcompiler_47 | Microsoft | Microsoft redistribution terms | Unmodified redistributables |
 | Edge WebView2 Evergreen bootstrapper (`share/wine/webview2`) | Microsoft | Microsoft Edge WebView2 distribution terms | Unmodified; it downloads the WebView2 Runtime from Microsoft when a program needs it |
 | Metal Shader Converter library (`libmetalirconverter.dylib`, 4.0 beta 3) | Apple Inc. | Apple's Software License Agreement for Metal Shader Converter (proprietary) | Unmodified and Apple-signed, from metalsharp/VKD3D-Proton-MacOS's `deps-metal-shaderconverter-4.0b3` release |

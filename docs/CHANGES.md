@@ -2,6 +2,12 @@
 
 The [release notes](https://github.com/metalsharp/MetalSharp-Wine/releases) have the full list for each release.
 
+## Unreleased
+
+Both builds:
+
+- **Video is decoded in hardware.** GStreamer's VideoToolbox decoder (`libgstapplemedia.dylib`: `vtdec_hw`, `vtdec`) is built and packaged, and Media Foundation and DirectShow use it for H.264, HEVC, MPEG-2, JPEG and ProRes in place of FFmpeg's software decoders: about a quarter of the CPU time for 1080p H.264 and 4K HEVC, with identical frames. Upstream's plugin needs GstGL, which this GStreamer is built without, so `patches/gst-plugins-bad` builds the decoder alone with system-memory output. VP9 and AV1 stay on FFmpeg (GStreamer 1.26's decoder doesn't take them). `GST_PLUGIN_FEATURE_RANK=vtdec_hw:NONE,vtdec:NONE` turns it off.
+
 ## 13.0
 
 arm64 build:

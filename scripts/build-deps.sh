@@ -94,9 +94,12 @@ build() {
                  -Disomp4=enabled -Dmatroska=enabled -Davi=enabled -Daudioparsers=enabled -Dwavparse=enabled \
                  -Dflv=enabled -Did3demux=enabled -Dicydemux=enabled -Dapetag=enabled -Dautodetect=enabled \
                  -Dosxaudio=enabled -Ddeinterlace=enabled -Dvideofilter=enabled -Daudiofx=enabled -Drtp=enabled ;;
-    gstbad)   ms -Dtests=disabled -Dexamples=disabled -Ddoc=disabled -Dorc=disabled -Dauto_features=disabled \
+    gstbad)   # applemedia is the VideoToolbox decoder alone (patches/gst-plugins-bad): hardware video decoding
+              for p in $ROOT/patches/gst-plugins-bad/*.patch; do patch -p1 -d $S -i $p; done
+              ms -Dtests=disabled -Dexamples=disabled -Ddoc=disabled -Dorc=disabled -Dauto_features=disabled \
                  -Dvideoparsers=enabled -Daudiobuffersplit=enabled -Dmpegtsdemux=enabled \
-                 -Dmpegdemux=enabled -Did3tag=enabled -Dasfmux=enabled -Dvideoframe_audiolevel=enabled ;;
+                 -Dmpegdemux=enabled -Did3tag=enabled -Dasfmux=enabled -Dvideoframe_audiolevel=enabled \
+                 -Dapplemedia=enabled ;;
     gstlibav) ms -Ddoc=disabled -Dtests=disabled ;;
     sdl2)     cm -DSDL_STATIC=OFF -DSDL_TEST=OFF -DSDL_X11=OFF ;;
     vkheaders) cm ;;
