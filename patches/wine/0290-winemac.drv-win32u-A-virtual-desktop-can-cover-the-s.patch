@@ -1,0 +1,178 @@
+From 233f7a8175cf46807e59388d714cf3a3cb1f084d Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Sun, 6 Dec 2026 15:15:57 -0700
+Subject: [PATCH 290/290] winemac.drv, win32u: A virtual desktop can cover the screen,
+ letterboxed. (#216)
+
+WINEMAC_DESKTOP_FRAME=fullscreen makes a virtual desktop's frame a black
+window that covers the main screen, with the menu bar and the Dock hidden
+while the program is active, and puts the desktop in its middle. A desktop
+of another shape than the screen is then letterboxed: a game held to 16:9
+on a 16:10 screen. On a screen with a camera housing the desktop goes below
+the housing when it would reach under it.
+
+WINE_DESKTOP_SIZE=<width>x<height> is the size of the virtual desktop a
+program is started in. A virtual desktop offers its initial size, the
+screen's and a list of standard ones, so explorer could not set another
+(ChangeDisplaySettings returned DISP_CHANGE_BADMODE) and the desktop stayed
+the screen's size; a letterboxed desktop's size comes from the screen's own.
+
+For metalsharp/MetalSharp#820.
+---
+ dlls/win32u/sysparams.c      | 16 +++++++++
+ dlls/winemac.drv/cocoa_app.m | 70 +++++++++++++++++++++++++++++++++---
+ 2 files changed, 82 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index 89e92684bda..4608c3b098e 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -2990,6 +2990,22 @@ static BOOL get_default_desktop_size( DWORD *width, DWORD *height )
+     KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
+     DWORD size;
+     HKEY hkey;
++    const char *env = getenv( "WINE_DESKTOP_SIZE" );
++
++    /* MetalSharp: WINE_DESKTOP_SIZE=<width>x<height> is the size of the virtual desktop the program is started in
++     * (explorer /desktop=name,<width>x<height>), when it is not one of the sizes a virtual desktop always offers:
++     * the size of a desktop held to an aspect ratio comes from the screen's own (metalsharp/MetalSharp#820). */
++    if (env)
++    {
++        char *end;
++        unsigned long w = strtoul( env, &end, 10 ), h = *end == 'x' ? strtoul( end + 1, &end, 10 ) : 0;
++        if (w && h && !*end)
++        {
++            *width = w;
++            *height = h;
++            return TRUE;
++        }
++    }
+ 
+     /* @@ Wine registry key: HKCU\Software\Wine\Explorer\Desktops */
+     if (!(hkey = reg_open_hkcu_key( "Software\\Wine\\Explorer\\Desktops" ))) return FALSE;
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index 6139d5a6528..67851ad2a47 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -128,12 +128,19 @@ - (void) applicationDidBecomeActive:(NSNotification *)notification;
+  * the *_screen conversions add. When the frame moves, the offset moves with it first and the process's top-level Wine
+  * windows follow (their owned windows are AppKit child windows of theirs and come along), so their Win32 positions
+  * stay as they were.
++ *
++ * WINEMAC_DESKTOP_FRAME=fullscreen (metalsharp/MetalSharp#820, a game held to an aspect ratio) makes the frame a
++ * black window that covers the main screen, with the menu bar and the Dock hidden while the program is active, and
++ * puts the desktop in its middle: a desktop of another shape than the screen is letterboxed. Where the screen has a
++ * camera housing and the desktop would reach under it, the desktop goes below it.
+  */
+ CGPoint macdrv_desktop_offset;
+ 
+ @interface WineDesktopFrame : NSWindow <NSWindowDelegate>
+ {
+     NSRect lastFrame;
++    BOOL coversScreen;
++    NSSize desktopSize;
+ }
+ @end
+ 
+@@ -142,12 +149,48 @@ @implementation WineDesktopFrame
+     - (BOOL) canBecomeKeyWindow { return NO; }
+     - (BOOL) canBecomeMainWindow { return NO; }
+ 
++    - (void) coverScreenWithDesktopOfSize:(NSSize)size
++    {
++        coversScreen = TRUE;
++        desktopSize = size;
++    }
++
++    /* where the desktop is on the Mac: the frame's content, or the middle of the screen the frame covers */
++    - (NSRect) desktopRect
++    {
++        NSScreen* screen;
++        NSRect area, rect;
++        CGFloat top = 0;
++
++        if (!coversScreen) return [self contentRectForFrameRect:[self frame]];
++        screen = [self screen] ? [self screen] : [NSScreen mainScreen];
++        area = [screen frame];
++        if (@available(macOS 12.0, *)) top = [screen safeAreaInsets].top;
++        rect.size = desktopSize;
++        rect.origin.x = NSMinX(area) + MAX(0, floor((NSWidth(area) - desktopSize.width) / 2));
++        rect.origin.y = NSMinY(area) + MAX(0, floor((NSHeight(area) - desktopSize.height) / 2));
++        if (top > 0 && NSMaxY(rect) > NSMaxY(area) - top)
++            rect.origin.y = MAX(NSMinY(area), NSMaxY(area) - top - desktopSize.height);
++        return rect;
++    }
++
+     - (void) updateDesktopOffset
+     {
+-        NSRect content = [self contentRectForFrameRect:[self frame]];
++        NSRect content = [self desktopRect];
++        lastFrame = coversScreen ? content : [self frame];
+         [[WineApplicationController sharedController] flipRect:&content];
+         macdrv_desktop_offset = CGPointMake(NSMinX(content), NSMinY(content));
+-        lastFrame = [self frame];
++    }
++
++    /* the screen's size or arrangement changed: the frame covers it again, and the desktop's windows go with the
++       desktop's new place */
++    - (void) screenParametersChanged:(NSNotification *)notification
++    {
++        NSScreen* screen = [self screen] ? [self screen] : [NSScreen mainScreen];
++
++        if (!coversScreen) return;
++        [self setFrame:[screen frame] display:YES];
++        [self windowDidMove:notification];
+     }
+ 
+     /* the desktop's windows stay in front of it, and the one in front keeps the keyboard */
+@@ -174,7 +217,7 @@ - (void) sendEvent:(NSEvent*)event
+ 
+     - (void) windowDidMove:(NSNotification *)notification
+     {
+-        NSRect frame = [self frame];
++        NSRect frame = coversScreen ? [self desktopRect] : [self frame];
+         CGFloat dx = NSMinX(frame) - NSMinX(lastFrame), dy = NSMinY(frame) - NSMinY(lastFrame);
+         NSWindow* window;
+ 
+@@ -196,7 +239,8 @@ - (void) windowDidMove:(NSNotification *)notification
+  *              macdrv_show_desktop_frame
+  *
+  * Shows the frame of a virtual desktop of `size` Win32 pixels, centered on the main screen, once per process.
+- * WINEMAC_DESKTOP_FRAME=0 leaves the desktop at the screen's top-left, as before.
++ * WINEMAC_DESKTOP_FRAME=0 leaves the desktop at the screen's top-left, as before; WINEMAC_DESKTOP_FRAME=fullscreen
++ * covers the main screen in black and centers the desktop on it.
+  */
+ void macdrv_show_desktop_frame(CGSize size)
+ {
+@@ -209,6 +253,23 @@ void macdrv_show_desktop_frame(CGSize size)
+         WineDesktopFrame* frame;
+ 
+         if (desktop_frame) return;
++        if (setting && !strcmp(setting, "fullscreen"))
++        {
++            frame = [[WineDesktopFrame alloc] initWithContentRect:[[NSScreen mainScreen] frame]
++                                                        styleMask:NSWindowStyleMaskBorderless
++                                                          backing:NSBackingStoreBuffered
++                                                            defer:NO];
++            [frame coverScreenWithDesktopOfSize:content];
++            [frame setMovable:NO];
++            [[NSNotificationCenter defaultCenter] addObserver:frame
++                                                     selector:@selector(screenParametersChanged:)
++                                                         name:NSApplicationDidChangeScreenParametersNotification
++                                                       object:nil];
++            /* they apply while this program is the active one */
++            [NSApp setPresentationOptions:NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar];
++        }
++        else
++        {
+         rect = [WineDesktopFrame frameRectForContentRect:NSMakeRect(0, 0, content.width, content.height)
+                                                styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskMiniaturizable];
+         rect.origin.x = NSMinX(visible) + MAX(0, floor((NSWidth(visible) - NSWidth(rect)) / 2));
+@@ -219,6 +280,7 @@ void macdrv_show_desktop_frame(CGSize size)
+                                                     styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskMiniaturizable
+                                                       backing:NSBackingStoreBuffered
+                                                         defer:NO];
++        }
+         [frame setReleasedWhenClosed:NO];
+         [frame setTitle:[[NSProcessInfo processInfo] processName]];
+         [frame setBackgroundColor:[NSColor blackColor]];
