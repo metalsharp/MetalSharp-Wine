@@ -46,6 +46,7 @@ else
   [[ ${1:-} = x86_64 ]] && clone wine-x86_64 $REPO source/wine-x86_64
 fi
 git -C $ROOT/src/metalvulkan submodule update --init --recursive
+git -C $ROOT/src/mullion submodule update --init --recursive   # nvapi and the DirectX headers: its meson.build stops without them
 git -C $ROOT/src/FEX submodule update --init --recursive
 git -C $ROOT/src/lkd submodule update --init --recursive
 echo "sources ready in $ROOT/src"
