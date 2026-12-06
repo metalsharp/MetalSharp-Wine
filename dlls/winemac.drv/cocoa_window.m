@@ -189,6 +189,24 @@ uint64_t macdrv_get_modifier_flags(void)
     return adjusted_modifiers_for_settings(CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState));
 }
 
+static void update_key_repeat(void)
+{
+    static NSTimeInterval last_delay = -1, last_interval = -1;
+    NSTimeInterval delay = [NSEvent keyRepeatDelay];
+    NSTimeInterval interval = [NSEvent keyRepeatInterval];
+    int spi_delay, spi_speed;
+
+    if (delay == last_delay && interval == last_interval) return;
+    last_delay = delay;
+    last_interval = interval;
+    spi_delay = MIN(3, MAX(0, delay * 4 - 0.5));
+    spi_speed = MIN(31, MAX(0, 0.4 / interval - 0.5));
+
+    NtUserSystemParametersInfo(SPI_SETKEYBOARDDELAY, spi_delay, NULL, 0);
+    NtUserSystemParametersInfo(SPI_SETKEYBOARDSPEED, spi_speed, NULL, 0);
+    NtUserCallOneParam(delay > 0, NtUserCallOneParam_SetKeyboardAutoRepeat);
+}
+
 static inline BOOL stage_manager_enabled(void)
 {
     /* There is no documented way to determine if Stage Manager is enabled,
@@ -1364,9 +1382,7 @@ static inline BOOL stage_manager_enabled(void)
                     {
                         [self setStyleMask:([self styleMask] | NSWindowStyleMaskMiniaturizable)];
                         [super miniaturize:nil];
-                        discard |= event_mask_for_type(WINDOW_BROUGHT_FORWARD) |
-                                   event_mask_for_type(WINDOW_GOT_FOCUS) |
-                                   event_mask_for_type(WINDOW_LOST_FOCUS);
+                        discard |= event_mask_for_type(WINDOW_BROUGHT_FORWARD);
                     }
                 }
                 else
@@ -1376,7 +1392,6 @@ static inline BOOL stage_manager_enabled(void)
             {
                 ignore_windowDeminiaturize = TRUE;
                 [self deminiaturize:nil];
-                discard |= event_mask_for_type(WINDOW_LOST_FOCUS);
             }
 
             if (discard)
@@ -1884,8 +1899,6 @@ static inline BOOL stage_manager_enabled(void)
         {
             pendingOrderOut = TRUE;
             [queue discardEventsMatchingMask:event_mask_for_type(WINDOW_BROUGHT_FORWARD) |
-                                             event_mask_for_type(WINDOW_GOT_FOCUS) |
-                                             event_mask_for_type(WINDOW_LOST_FOCUS) |
                                              event_mask_for_type(WINDOW_RESTORE_REQUESTED)
                                    forWindow:self];
             return;
@@ -1902,6 +1915,7 @@ static inline BOOL stage_manager_enabled(void)
             [parent grabDockIconSnapshotFromWindow:self force:NO];
 
         [self becameIneligibleParentOrChild];
+        causing_becomeKeyWindow = self;
         if ([self isMiniaturized] || [self styleMask] & NSWindowStyleMaskFullScreen)
         {
             fakingClose = TRUE;
@@ -1910,6 +1924,7 @@ static inline BOOL stage_manager_enabled(void)
         }
         else
             [self orderOut:nil];
+        causing_becomeKeyWindow = nil;
         [self setBackgroundColor:[NSColor clearColor]];
         [self setOpaque:NO];
         drawnSinceShown = NO;
@@ -1920,8 +1935,6 @@ static inline BOOL stage_manager_enabled(void)
         [NSApp removeWindowsItem:self];
 
         [queue discardEventsMatchingMask:event_mask_for_type(WINDOW_BROUGHT_FORWARD) |
-                                         event_mask_for_type(WINDOW_GOT_FOCUS) |
-                                         event_mask_for_type(WINDOW_LOST_FOCUS) |
                                          event_mask_for_type(WINDOW_RESTORE_REQUESTED)
                                forWindow:self];
     }
@@ -2135,10 +2148,6 @@ static inline BOOL stage_manager_enabled(void)
         causing_becomeKeyWindow = self;
         [self makeKeyWindow];
         causing_becomeKeyWindow = nil;
-
-        /* CrossOver Hack #18896: don't discard WINDOW_GOT_FOCUS events */
-        [queue discardEventsMatchingMask:event_mask_for_type(WINDOW_LOST_FOCUS)
-                               forWindow:self];
     }
 
     - (void) postKey:(uint16_t)keyCode
@@ -2149,6 +2158,8 @@ static inline BOOL stage_manager_enabled(void)
         macdrv_event* event;
         CGEventRef cgevent;
         WineApplicationController* controller = [WineApplicationController sharedController];
+
+        if (pressed) update_key_repeat();
 
         event = macdrv_create_event(pressed ? KEY_PRESS : KEY_RELEASE, self);
         event->key.keycode   = keyCode;
@@ -2724,15 +2735,8 @@ static inline BOOL stage_manager_enabled(void)
      */
     - (void) keyDown:(NSEvent *)theEvent
     {
-        if ([theEvent isARepeat])
-        {
-            if (!allowKeyRepeats)
-                return;
-        }
-        else
-            allowKeyRepeats = YES;
-
-        [self postKeyEvent:theEvent];
+        if (![theEvent isARepeat])
+            [self postKeyEvent:theEvent];
     }
 
     - (void) flagsChanged:(NSEvent *)theEvent
@@ -2769,9 +2773,6 @@ static inline BOOL stage_manager_enabled(void)
             if (changed & modifiers[i].mask)
             {
                 BOOL pressed = (modifierFlags & modifiers[i].mask) != 0;
-
-                if (pressed)
-                    allowKeyRepeats = NO;
 
                 if (i == last_changed)
                     lastModifierFlags = modifierFlags;
@@ -2958,13 +2959,9 @@ static inline BOOL stage_manager_enabled(void)
 
     - (void)windowDidResignKey:(NSNotification *)notification
     {
-        macdrv_event* event;
-
         if (causing_becomeKeyWindow) return;
 
-        event = macdrv_create_event(WINDOW_LOST_FOCUS, self);
-        [queue postEvent:event];
-        macdrv_release_event(event);
+        macdrv_window_lost_focus(hwnd);
     }
 
     - (void)windowDidResize:(NSNotification *)notification skipSizeMove:(BOOL)skipSizeMove
