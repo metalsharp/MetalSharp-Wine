@@ -417,6 +417,7 @@ struct d2d1_test_context
     IDXGISurface *surface;
     ID2D1RenderTarget *rt;
     ID2D1DeviceContext *context;
+    ID2D1DeviceContext5 *context5;
     ID2D1Factory *factory;
     ID2D1Factory1 *factory1;
     ID2D1Factory2 *factory2;
@@ -1457,6 +1458,8 @@ static void release_test_context_(unsigned int line, struct d2d1_test_context *c
         ID2D1Factory2_Release(ctx->factory2);
     if (ctx->factory1)
         ID2D1Factory1_Release(ctx->factory1);
+    if (ctx->context5)
+        ID2D1DeviceContext5_Release(ctx->context5);
     ID2D1DeviceContext_Release(ctx->context);
     ID2D1RenderTarget_Release(ctx->rt);
     ref = ID2D1Factory_Release(ctx->factory);
@@ -1507,6 +1510,7 @@ static BOOL init_test_context_(unsigned int line, struct d2d1_test_context *ctx,
 
     hr = ID2D1RenderTarget_QueryInterface(ctx->rt, &IID_ID2D1DeviceContext, (void **)&ctx->context);
     ok_(__FILE__, line)(hr == S_OK, "Failed to get device context, hr %#lx.\n", hr);
+    ID2D1DeviceContext_QueryInterface(ctx->context, &IID_ID2D1DeviceContext5, (void **)&ctx->context5);
 
     ID2D1RenderTarget_GetFactory(ctx->rt, &ctx->factory);
     ID2D1Factory_QueryInterface(ctx->factory, &IID_ID2D1Factory1, (void **)&ctx->factory1);
@@ -14577,6 +14581,121 @@ static void test_effect_3d_transform(BOOL d3d11)
     release_test_context(&ctx);
 }
 
+static void test_effect_atlas(BOOL d3d11)
+{
+    static const struct effect_property properties[] =
+    {
+        { L"InputRect", D2D1_ATLAS_PROP_INPUT_RECT, D2D1_PROPERTY_TYPE_VECTOR4 },
+        { L"InputPaddingRect", D2D1_ATLAS_PROP_INPUT_PADDING_RECT, D2D1_PROPERTY_TYPE_VECTOR4 },
+    };
+    struct d2d1_test_context ctx;
+    unsigned int count, i;
+    ID2D1Effect *effect;
+    D2D_VECTOR_4F vec4;
+    WCHAR name[64];
+    HRESULT hr;
+
+    if (!init_test_context(&ctx, d3d11))
+        return;
+
+    hr = ID2D1DeviceContext_CreateEffect(ctx.context, &CLSID_D2D1Atlas, &effect);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    check_system_properties(effect);
+
+    count = ID2D1Effect_GetPropertyCount(effect);
+    ok(count == ARRAY_SIZE(properties), "Got unexpected property count %u.\n", count);
+    count = ID2D1Effect_GetInputCount(effect);
+    ok(count == 1, "Unexpected input count %u.\n", count);
+
+    for (i = 0; i < ARRAY_SIZE(properties); ++i)
+    {
+        hr = ID2D1Effect_GetPropertyName(effect, properties[i].index, name, ARRAY_SIZE(name));
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ok(!wcscmp(name, properties[i].name), "Unexpected name %s.\n", wine_dbgstr_w(name));
+        ok(ID2D1Effect_GetType(effect, properties[i].index) == properties[i].type,
+                "Unexpected property type.\n");
+    }
+
+    vec4 = effect_get_vec4_prop(effect, D2D1_ATLAS_PROP_INPUT_RECT);
+    ok(vec4.x == 0.0f && vec4.y == 0.0f && vec4.z == INFINITY && vec4.w == INFINITY,
+            "Unexpected value {%.8e,%.8e,%.8e,%.8e}.\n", vec4.x, vec4.y, vec4.z, vec4.w);
+
+    set_vec4(&vec4, 1.0f, 2.0f, 3.0f, 4.0f);
+    hr = ID2D1Effect_SetValue(effect, D2D1_ATLAS_PROP_INPUT_RECT, D2D1_PROPERTY_TYPE_VECTOR4,
+            (const BYTE *)&vec4, sizeof(vec4));
+    ok(hr == S_OK, "Got unexpected hr %#lx, iteration %u.\n", hr, i);
+    vec4 = effect_get_vec4_prop(effect, D2D1_ATLAS_PROP_INPUT_RECT);
+    ok(vec4.x == 1.0f && vec4.y == 2.0f && vec4.z == 3.0f && vec4.w == 4.0f,
+            "Unexpected value {%.8e,%.8e,%.8e,%.8e}.\n", vec4.x, vec4.y, vec4.z, vec4.w);
+
+    vec4 = effect_get_vec4_prop(effect, D2D1_ATLAS_PROP_INPUT_PADDING_RECT);
+    ok(vec4.x == 0.0f && vec4.y == 0.0f && vec4.z == INFINITY && vec4.w == INFINITY,
+            "Unexpected value {%.8e,%.8e,%.8e,%.8e}.\n", vec4.x, vec4.y, vec4.z, vec4.w);
+
+    set_vec4(&vec4, 1.0f, 2.0f, 3.0f, 4.0f);
+    hr = ID2D1Effect_SetValue(effect, D2D1_ATLAS_PROP_INPUT_PADDING_RECT,
+            D2D1_PROPERTY_TYPE_VECTOR4, (const BYTE *)&vec4, sizeof(vec4));
+    ok(hr == S_OK, "Got unexpected hr %#lx, iteration %u.\n", hr, i);
+    vec4 = effect_get_vec4_prop(effect, D2D1_ATLAS_PROP_INPUT_PADDING_RECT);
+    ok(vec4.x == 1.0f && vec4.y == 2.0f && vec4.z == 3.0f && vec4.w == 4.0f,
+            "Unexpected value {%.8e,%.8e,%.8e,%.8e}.\n", vec4.x, vec4.y, vec4.z, vec4.w);
+
+    ID2D1Effect_Release(effect);
+    release_test_context(&ctx);
+}
+
+static void test_effect_tile(BOOL d3d11)
+{
+    static const struct effect_property properties[] =
+    {
+        { L"Rect", D2D1_TILE_PROP_RECT, D2D1_PROPERTY_TYPE_VECTOR4 },
+    };
+    struct d2d1_test_context ctx;
+    unsigned int count, i;
+    ID2D1Effect *effect;
+    D2D_VECTOR_4F vec4;
+    WCHAR name[64];
+    HRESULT hr;
+
+    if (!init_test_context(&ctx, d3d11))
+        return;
+
+    hr = ID2D1DeviceContext_CreateEffect(ctx.context, &CLSID_D2D1Tile, &effect);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    check_system_properties(effect);
+
+    count = ID2D1Effect_GetPropertyCount(effect);
+    ok(count == ARRAYSIZE(properties), "Got unexpected property count %u.\n", count);
+    count = ID2D1Effect_GetInputCount(effect);
+    ok(count == 1, "Unexpected input count %u.\n", count);
+
+    for (i = 0; i < ARRAYSIZE(properties); ++i)
+    {
+        hr = ID2D1Effect_GetPropertyName(effect, properties[i].index, name, ARRAYSIZE(name));
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ok(!wcscmp(name, properties[i].name), "Unexpected name %s.\n", wine_dbgstr_w(name));
+        ok(ID2D1Effect_GetType(effect, properties[i].index) == properties[i].type,
+                "Unexpected property type.\n");
+    }
+
+    vec4 = effect_get_vec4_prop(effect, D2D1_TILE_PROP_RECT);
+    ok(vec4.x == 0.0f && vec4.y == 0.0f && vec4.z == 100.0f && vec4.w == 100.0f,
+            "Unexpected value {%.8e,%.8e,%.8e,%.8e}.\n", vec4.x, vec4.y, vec4.z, vec4.w);
+
+    set_vec4(&vec4, 1.0f, 2.0f, 3.0f, 4.0f);
+    hr = ID2D1Effect_SetValue(effect, D2D1_TILE_PROP_RECT, D2D1_PROPERTY_TYPE_VECTOR4,
+            (const BYTE *)&vec4, sizeof(vec4));
+    ok(hr == S_OK, "Got unexpected hr %#lx, iteration %u.\n", hr, i);
+    vec4 = effect_get_vec4_prop(effect, D2D1_TILE_PROP_RECT);
+    ok(vec4.x == 1.0f && vec4.y == 2.0f && vec4.z == 3.0f && vec4.w == 4.0f,
+            "Unexpected value {%.8e,%.8e,%.8e,%.8e}.\n", vec4.x, vec4.y, vec4.z, vec4.w);
+
+    ID2D1Effect_Release(effect);
+    release_test_context(&ctx);
+}
+
 static void test_effect_color_management(BOOL d3d11)
 {
     static const struct effect_property properties[] =
@@ -15969,6 +16088,146 @@ static void test_bitmap_create(BOOL d3d11)
 
         winetest_pop_context();
     }
+
+    release_test_context(&ctx);
+}
+
+static void test_bitmap_brush_dpi_units(BOOL d3d11)
+{
+    struct d2d1_test_context ctx;
+    ID2D1DeviceContext *context;
+    D2D1_SIZE_U pixel_size;
+    D2D1_BITMAP_PROPERTIES1 bitmap_desc;
+    HRESULT hr;
+
+    D2D1_BITMAP_BRUSH_PROPERTIES1 bitmap_brush_desc;
+    ID2D1Bitmap1 *bitmap;
+    D2D1_BRUSH_PROPERTIES brush_desc;
+    ID2D1BitmapBrush1 *bitmap_brush;
+
+    D2D1_UNIT_MODE unit_mode;
+    D2D1_RECT_F rect;
+
+    struct resource_readback rb;
+    unsigned int x, y;
+    D2D1_SIZE_F size;
+    DWORD color;
+    BOOL is_equal;
+
+    static const DWORD bitmap_testdata[] =
+    {
+        0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff,
+        0xff000000, 0xff0000ff, 0xff00ff00, 0xffff0000,
+        0xff000000, 0xff0000ff, 0xff00ff00, 0xffff0000,
+        0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff,
+    };
+
+    static const DWORD expected_output[4][4] =
+    {
+        { 0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff },
+        { 0xff000000, 0xff0000ff, 0xff00ff00, 0xffff0000 },
+        { 0xff000000, 0xff0000ff, 0xff00ff00, 0xffff0000 },
+        { 0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff },
+    };
+
+    if (!init_test_context(&ctx, d3d11))
+        return;
+
+    context = ctx.context;
+    pixel_size.width = 4;
+    pixel_size.height = 4;
+
+    bitmap_desc.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    bitmap_desc.pixelFormat.alphaMode = D2D1_ALPHA_MODE_IGNORE;
+    /* non-default DPI (anything but 96 to test unit mode) */
+    bitmap_desc.dpiX = 150.0f;
+    bitmap_desc.dpiY = 150.0f;
+    bitmap_desc.bitmapOptions = D2D1_BITMAP_OPTIONS_NONE;
+    bitmap_desc.colorContext = NULL;
+    hr = ID2D1DeviceContext_CreateBitmap(context, pixel_size, bitmap_testdata, 4 * sizeof(*bitmap_testdata),
+            &bitmap_desc, &bitmap);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    bitmap_brush_desc.extendModeX = D2D1_EXTEND_MODE_CLAMP;
+    bitmap_brush_desc.extendModeY = D2D1_EXTEND_MODE_CLAMP;
+    bitmap_brush_desc.interpolationMode = D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
+    set_matrix_identity(&brush_desc.transform);
+    brush_desc.opacity = 1.0f;
+    hr = ID2D1DeviceContext_CreateBitmapBrush(context, (ID2D1Bitmap *)bitmap, &bitmap_brush_desc, &brush_desc, &bitmap_brush);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    ID2D1DeviceContext_SetAntialiasMode(context, D2D1_ANTIALIAS_MODE_ALIASED);
+
+    unit_mode = ID2D1DeviceContext_GetUnitMode(context);
+    /* (The default unit mode is DIP according to docs for DrawingStateDescription1) */
+    ok(unit_mode == D2D1_UNIT_MODE_DIPS, "Got unexpected unit mode %#x.\n", unit_mode);
+
+    ID2D1DeviceContext_SetUnitMode(context, D2D1_UNIT_MODE_PIXELS);
+    ID2D1DeviceContext_BeginDraw(context);
+    ID2D1DeviceContext_Clear(context, 0);
+    set_rect(&rect, 0.0f, 0.0f, 4.0f, 4.0f);
+    ID2D1DeviceContext_FillRectangle(context, &rect, (ID2D1Brush *)bitmap_brush);
+    hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    is_equal = TRUE;
+    get_surface_readback(&ctx, &rb);
+    for (y = 0; y < 4; ++y)
+    {
+        for (x = 0; x < 4; ++x)
+        {
+            color = get_readback_colour(&rb, x, y);
+            if (!compare_colour(color, expected_output[y][x], 1))
+            {
+                is_equal = FALSE;
+            }
+        }
+    }
+    release_resource_readback(&rb);
+    ok(is_equal, "Brush pixels do not match expected output.\n");
+
+    ID2D1DeviceContext_BeginDraw(context);
+    ID2D1DeviceContext_Clear(context, 0);
+    set_rect(&rect, 0.0f, 0.0f, 4.0f, 4.0f);
+    ID2D1DeviceContext_DrawBitmap(context, (ID2D1Bitmap *)bitmap, &rect, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, NULL, NULL);
+    hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    is_equal = TRUE;
+    get_surface_readback(&ctx, &rb);
+    for (y = 0; y < 4; ++y)
+    {
+        for (x = 0; x < 4; ++x)
+        {
+            color = get_readback_colour(&rb, x, y);
+            if (!compare_colour(color, expected_output[y][x], 1))
+            {
+                is_equal = FALSE;
+            }
+        }
+    }
+    release_resource_readback(&rb);
+    ok(is_equal, "Bitmap pixels do not match expected output.\n");
+
+    ID2D1DeviceContext_SetUnitMode(context, D2D1_UNIT_MODE_DIPS);
+    size = ID2D1Bitmap_GetSize((ID2D1Bitmap *)bitmap);
+    ID2D1DeviceContext_BeginDraw(context);
+    ID2D1DeviceContext_Clear(context, 0);
+    set_rect(&rect, 0.0f, 0.0f, size.width, size.height);
+    ID2D1DeviceContext_FillRectangle(context, &rect, (ID2D1Brush *)bitmap_brush);
+    hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    /* Check first pixel color (only this pixel because other pixels might yield different data for different DPI) */
+    get_surface_readback(&ctx, &rb);
+    color = get_readback_colour(&rb, 0, 0);
+    ok(compare_colour(color, expected_output[0][0], 1), "In DIP mode, brush pixel 0,0 got unexpected color %#08lx, expected %#08lx.\n",
+            color, expected_output[0][0]);
+    release_resource_readback(&rb);
+
+    ID2D1DeviceContext_SetUnitMode(context, unit_mode);
+    ID2D1BitmapBrush1_Release(bitmap_brush);
+    ID2D1Bitmap1_Release(bitmap);
 
     release_test_context(&ctx);
 }
@@ -18306,6 +18565,68 @@ static void test_sprite_batch(BOOL d3d11)
     release_test_context(&ctx);
 }
 
+static void test_svg_document(BOOL d3d11)
+{
+    struct d2d1_test_context ctx;
+    ID2D1SvgDocument *document;
+    D2D1_SIZE_F vp_size;
+    HRESULT hr;
+
+    if (!init_test_context(&ctx, d3d11))
+        return;
+
+    if (!ctx.context5)
+    {
+        win_skip("SVG document is not supported.\n");
+        release_test_context(&ctx);
+        return;
+    }
+
+    set_size_f(&vp_size, 800.0f, -600.0f);
+    document = (void *)0xdeadbeef;
+    hr = ID2D1DeviceContext5_CreateSvgDocument(ctx.context5, NULL, vp_size, &document);
+    ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
+    ok(!document, "Got unexpected document %p.\n", document);
+    set_size_f(&vp_size, 800.0f, 0.0f);
+    document = (void *)0xdeadbeef;
+    hr = ID2D1DeviceContext5_CreateSvgDocument(ctx.context5, NULL, vp_size, &document);
+    ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
+    ok(!document, "Got unexpected document %p.\n", document);
+    set_size_f(&vp_size, 800.0f, 600.0f);
+    document = NULL;
+    hr = ID2D1DeviceContext5_CreateSvgDocument(ctx.context5, NULL, vp_size, &document);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(!!document, "Got unexpected document %p.\n", document);
+
+    /* Crashes on Windows. */
+    if (0)
+    {
+        ID2D1DeviceContext5_CreateSvgDocument(ctx.context5, NULL, vp_size, NULL);
+    }
+
+    /* Test init/get/set of viewport size. */
+    set_size_f(&vp_size, 0.0f, 0.0f);
+    vp_size = ID2D1SvgDocument_GetViewportSize(document);
+    ok(vp_size.width == 800.0f && vp_size.height == 600.0f,
+            "Got unexpected size {%f, %f}.\n", vp_size.width, vp_size.height);
+    set_size_f(&vp_size, 400.0f, -300.0f);
+    hr = ID2D1SvgDocument_SetViewportSize(document, vp_size);
+    ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
+    set_size_f(&vp_size, 400.0f, 0.0f);
+    hr = ID2D1SvgDocument_SetViewportSize(document, vp_size);
+    ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
+    set_size_f(&vp_size, 400.0f, 300.0f);
+    hr = ID2D1SvgDocument_SetViewportSize(document, vp_size);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    set_size_f(&vp_size, 0.0f, 0.0f);
+    vp_size = ID2D1SvgDocument_GetViewportSize(document);
+    ok(vp_size.width == 400.0f && vp_size.height == 300.0f,
+            "Got unexpected size {%f, %f}.\n", vp_size.width, vp_size.height);
+
+    ID2D1SvgDocument_Release(document);
+    release_test_context(&ctx);
+}
+
 START_TEST(d2d1)
 {
     HMODULE d2d1_dll = GetModuleHandleA("d2d1.dll");
@@ -18410,6 +18731,8 @@ START_TEST(d2d1)
     queue_d3d10_test(test_effect_premultiply);
     queue_d3d10_test(test_effect_3d_transform);
     queue_d3d10_test(test_effect_color_management);
+    queue_d3d10_test(test_effect_atlas);
+    queue_d3d10_test(test_effect_tile);
     queue_test(test_transform_graph);
     queue_test(test_offset_transform);
     queue_test(test_blend_transform);
@@ -18419,6 +18742,7 @@ START_TEST(d2d1)
     queue_test(test_image_bounds);
     queue_test(test_bitmap_map);
     queue_test(test_bitmap_create);
+    queue_test(test_bitmap_brush_dpi_units);
     queue_test(test_effect_custom_pixel_shader);
     queue_d3d10_test(test_get_effect_properties);
     queue_test(test_effect_vertex_buffer);
@@ -18433,6 +18757,7 @@ START_TEST(d2d1)
     queue_d3d10_test(test_transformed_geometry);
     queue_d3d10_test(test_glyph_run_world_bounds);
     queue_test(test_sprite_batch);
+    queue_d3d10_test(test_svg_document);
 
     run_queued_tests();
 }

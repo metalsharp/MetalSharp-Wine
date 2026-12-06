@@ -2602,7 +2602,7 @@ typedef struct VkConditionalRenderingBeginInfoEXT32
     VkConditionalRenderingFlagsEXT flags;
 } VkConditionalRenderingBeginInfoEXT32;
 
-typedef struct VkConvertCooperativeVectorMatrixInfoNV32
+typedef struct VkConvertCooperativeVectorMatrixInfoEXT32
 {
     VkStructureType sType;
     PTR32 pNext;
@@ -2614,11 +2614,12 @@ typedef struct VkConvertCooperativeVectorMatrixInfoNV32
     VkComponentTypeKHR dstComponentType;
     uint32_t numRows;
     uint32_t numColumns;
-    VkCooperativeVectorMatrixLayoutNV srcLayout;
+    VkCooperativeVectorMatrixLayoutEXT srcLayout;
     PTR32 srcStride;
-    VkCooperativeVectorMatrixLayoutNV dstLayout;
+    VkCooperativeVectorMatrixLayoutEXT dstLayout;
     PTR32 dstStride;
-} VkConvertCooperativeVectorMatrixInfoNV32;
+} VkConvertCooperativeVectorMatrixInfoEXT32;
+typedef VkConvertCooperativeVectorMatrixInfoEXT32 VkConvertCooperativeVectorMatrixInfoNV32;
 
 typedef struct VkCooperativeMatrixFlexibleDimensionsPropertiesNV32
 {
@@ -2678,7 +2679,7 @@ typedef struct VkCooperativeMatrixPropertiesNV32
     VkScopeNV scope;
 } VkCooperativeMatrixPropertiesNV32;
 
-typedef struct VkCooperativeVectorPropertiesNV32
+typedef struct VkCooperativeVectorPropertiesEXT32
 {
     VkStructureType sType;
     PTR32 pNext;
@@ -2688,7 +2689,8 @@ typedef struct VkCooperativeVectorPropertiesNV32
     VkComponentTypeKHR biasInterpretation;
     VkComponentTypeKHR resultType;
     VkBool32 transpose;
-} VkCooperativeVectorPropertiesNV32;
+} VkCooperativeVectorPropertiesEXT32;
+typedef VkCooperativeVectorPropertiesEXT32 VkCooperativeVectorPropertiesNV32;
 
 typedef struct VkCopyAccelerationStructureInfoKHR32
 {
@@ -5264,6 +5266,15 @@ typedef struct VkPhysicalDeviceCooperativeMatrixPropertiesNV32
     VkShaderStageFlags cooperativeMatrixSupportedStages;
 } VkPhysicalDeviceCooperativeMatrixPropertiesNV32;
 
+typedef struct VkPhysicalDeviceCooperativeVectorFeaturesEXT32
+{
+    VkStructureType sType;
+    PTR32 pNext;
+    VkBool32 cooperativeVector;
+    VkBool32 cooperativeVectorTraining;
+    VkBool32 cooperativeVectorRobustBufferAccess;
+} VkPhysicalDeviceCooperativeVectorFeaturesEXT32;
+
 typedef struct VkPhysicalDeviceCooperativeVectorFeaturesNV32
 {
     VkStructureType sType;
@@ -5272,7 +5283,7 @@ typedef struct VkPhysicalDeviceCooperativeVectorFeaturesNV32
     VkBool32 cooperativeVectorTraining;
 } VkPhysicalDeviceCooperativeVectorFeaturesNV32;
 
-typedef struct VkPhysicalDeviceCooperativeVectorPropertiesNV32
+typedef struct VkPhysicalDeviceCooperativeVectorPropertiesEXT32
 {
     VkStructureType sType;
     PTR32 pNext;
@@ -5280,7 +5291,8 @@ typedef struct VkPhysicalDeviceCooperativeVectorPropertiesNV32
     VkBool32 cooperativeVectorTrainingFloat16Accumulation;
     VkBool32 cooperativeVectorTrainingFloat32Accumulation;
     uint32_t maxCooperativeVectorComponents;
-} VkPhysicalDeviceCooperativeVectorPropertiesNV32;
+} VkPhysicalDeviceCooperativeVectorPropertiesEXT32;
+typedef VkPhysicalDeviceCooperativeVectorPropertiesEXT32 VkPhysicalDeviceCooperativeVectorPropertiesNV32;
 
 typedef struct VkPhysicalDeviceCopyMemoryIndirectFeaturesKHR32
 {
@@ -7652,6 +7664,13 @@ typedef struct VkPhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesAMD32
     VkBool32 shaderEarlyAndLateFragmentTests;
 } VkPhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesAMD32;
 
+typedef struct VkPhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesEXT32
+{
+    VkStructureType sType;
+    PTR32 pNext;
+    VkBool32 shaderEarlyAndLateFragmentTests;
+} VkPhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesEXT32;
+
 typedef struct VkPhysicalDeviceShaderExpectAssumeFeatures32
 {
     VkStructureType sType;
@@ -8714,6 +8733,13 @@ typedef struct VkPhysicalDeviceYcbcrImageArraysFeaturesEXT32
     PTR32 pNext;
     VkBool32 ycbcrImageArrays;
 } VkPhysicalDeviceYcbcrImageArraysFeaturesEXT32;
+
+typedef struct VkPhysicalDeviceYcbcrImageMipmapsFeaturesNV32
+{
+    VkStructureType sType;
+    PTR32 pNext;
+    VkBool32 ycbcrImageMipmaps;
+} VkPhysicalDeviceYcbcrImageMipmapsFeaturesNV32;
 
 typedef struct VkPhysicalDeviceZeroInitializeDeviceMemoryFeaturesEXT32
 {
@@ -11153,6 +11179,15 @@ typedef struct VkWriteIndirectExecutionSetShaderEXT32
     uint32_t index;
     VkShaderEXT DECLSPEC_ALIGN(8) shader;
 } VkWriteIndirectExecutionSetShaderEXT32;
+
+typedef struct VkYcbcrImageMipmapsImageFormatPropertiesNV32
+{
+    VkStructureType sType;
+    PTR32 pNext;
+    VkBool32 multiLevelViews;
+    VkBool32 multiLevelYcbcrConversion;
+    VkBool32 preciseLevelDimensions;
+} VkYcbcrImageMipmapsImageFormatPropertiesNV32;
 
 static uint64_t wine_vk_unwrap_handle(uint32_t type, uint64_t handle)
 {
@@ -14556,7 +14591,7 @@ static void convert_VkVideoCodingControlInfoKHR_win32_to_host(struct conversion_
     }
 }
 
-static void convert_VkConvertCooperativeVectorMatrixInfoNV_win32_to_host(const VkConvertCooperativeVectorMatrixInfoNV32 *in, VkConvertCooperativeVectorMatrixInfoNV *out)
+static void convert_VkConvertCooperativeVectorMatrixInfoEXT_win32_to_host(const VkConvertCooperativeVectorMatrixInfoEXT32 *in, VkConvertCooperativeVectorMatrixInfoEXT *out)
 {
     if (!in) return;
 
@@ -14578,9 +14613,9 @@ static void convert_VkConvertCooperativeVectorMatrixInfoNV_win32_to_host(const V
         FIXME("Unexpected pNext\n");
 }
 
-static const VkConvertCooperativeVectorMatrixInfoNV *convert_VkConvertCooperativeVectorMatrixInfoNV_array_win32_to_host(struct conversion_context *ctx, const VkConvertCooperativeVectorMatrixInfoNV32 *in, uint32_t count)
+static const VkConvertCooperativeVectorMatrixInfoEXT *convert_VkConvertCooperativeVectorMatrixInfoEXT_array_win32_to_host(struct conversion_context *ctx, const VkConvertCooperativeVectorMatrixInfoEXT32 *in, uint32_t count)
 {
-    VkConvertCooperativeVectorMatrixInfoNV *out;
+    VkConvertCooperativeVectorMatrixInfoEXT *out;
     unsigned int i;
 
     if (!in || !count) return NULL;
@@ -14588,7 +14623,7 @@ static const VkConvertCooperativeVectorMatrixInfoNV *convert_VkConvertCooperativ
     out = conversion_context_alloc(ctx, count * sizeof(*out));
     for (i = 0; i < count; i++)
     {
-        convert_VkConvertCooperativeVectorMatrixInfoNV_win32_to_host(&in[i], &out[i]);
+        convert_VkConvertCooperativeVectorMatrixInfoEXT_win32_to_host(&in[i], &out[i]);
     }
 
     return out;
@@ -19751,6 +19786,19 @@ static void convert_VkDeviceCreateInfo_win64_to_host(struct conversion_context *
             out_header = (void *)out_ext;
             break;
         }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_EXT:
+        {
+            VkPhysicalDeviceCooperativeVectorFeaturesEXT *out_ext = conversion_context_alloc(ctx, sizeof(*out_ext));
+            const VkPhysicalDeviceCooperativeVectorFeaturesEXT *in_ext = (const VkPhysicalDeviceCooperativeVectorFeaturesEXT *)in_header;
+            out_ext->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_EXT;
+            out_ext->pNext = NULL;
+            out_ext->cooperativeVector = in_ext->cooperativeVector;
+            out_ext->cooperativeVectorTraining = in_ext->cooperativeVectorTraining;
+            out_ext->cooperativeVectorRobustBufferAccess = in_ext->cooperativeVectorRobustBufferAccess;
+            out_header->pNext = (void *)out_ext;
+            out_header = (void *)out_ext;
+            break;
+        }
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_NV:
         {
             VkPhysicalDeviceCooperativeVectorFeaturesNV *out_ext = conversion_context_alloc(ctx, sizeof(*out_ext));
@@ -21760,6 +21808,17 @@ static void convert_VkDeviceCreateInfo_win64_to_host(struct conversion_context *
             out_header = (void *)out_ext;
             break;
         }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EARLY_AND_LATE_FRAGMENT_TESTS_FEATURES_EXT:
+        {
+            VkPhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesEXT *out_ext = conversion_context_alloc(ctx, sizeof(*out_ext));
+            const VkPhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesEXT *in_ext = (const VkPhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesEXT *)in_header;
+            out_ext->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EARLY_AND_LATE_FRAGMENT_TESTS_FEATURES_EXT;
+            out_ext->pNext = NULL;
+            out_ext->shaderEarlyAndLateFragmentTests = in_ext->shaderEarlyAndLateFragmentTests;
+            out_header->pNext = (void *)out_ext;
+            out_header = (void *)out_ext;
+            break;
+        }
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES:
         {
             VkPhysicalDeviceShaderExpectAssumeFeatures *out_ext = conversion_context_alloc(ctx, sizeof(*out_ext));
@@ -22653,6 +22712,17 @@ static void convert_VkDeviceCreateInfo_win64_to_host(struct conversion_context *
             out_header = (void *)out_ext;
             break;
         }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_IMAGE_MIPMAPS_FEATURES_NV:
+        {
+            VkPhysicalDeviceYcbcrImageMipmapsFeaturesNV *out_ext = conversion_context_alloc(ctx, sizeof(*out_ext));
+            const VkPhysicalDeviceYcbcrImageMipmapsFeaturesNV *in_ext = (const VkPhysicalDeviceYcbcrImageMipmapsFeaturesNV *)in_header;
+            out_ext->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_IMAGE_MIPMAPS_FEATURES_NV;
+            out_ext->pNext = NULL;
+            out_ext->ycbcrImageMipmaps = in_ext->ycbcrImageMipmaps;
+            out_header->pNext = (void *)out_ext;
+            out_header = (void *)out_ext;
+            break;
+        }
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_DEVICE_MEMORY_FEATURES_EXT:
         {
             VkPhysicalDeviceZeroInitializeDeviceMemoryFeaturesEXT *out_ext = conversion_context_alloc(ctx, sizeof(*out_ext));
@@ -23225,6 +23295,19 @@ static void convert_VkDeviceCreateInfo_win32_to_host(struct conversion_context *
             out_ext->cooperativeMatrixConversions = in_ext->cooperativeMatrixConversions;
             out_ext->cooperativeMatrixPerElementOperations = in_ext->cooperativeMatrixPerElementOperations;
             out_ext->cooperativeMatrixGetCoordinate = in_ext->cooperativeMatrixGetCoordinate;
+            out_header->pNext = (void *)out_ext;
+            out_header = (void *)out_ext;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_EXT:
+        {
+            VkPhysicalDeviceCooperativeVectorFeaturesEXT *out_ext = conversion_context_alloc(ctx, sizeof(*out_ext));
+            const VkPhysicalDeviceCooperativeVectorFeaturesEXT32 *in_ext = (const VkPhysicalDeviceCooperativeVectorFeaturesEXT32 *)in_header;
+            out_ext->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_EXT;
+            out_ext->pNext = NULL;
+            out_ext->cooperativeVector = in_ext->cooperativeVector;
+            out_ext->cooperativeVectorTraining = in_ext->cooperativeVectorTraining;
+            out_ext->cooperativeVectorRobustBufferAccess = in_ext->cooperativeVectorRobustBufferAccess;
             out_header->pNext = (void *)out_ext;
             out_header = (void *)out_ext;
             break;
@@ -25238,6 +25321,17 @@ static void convert_VkDeviceCreateInfo_win32_to_host(struct conversion_context *
             out_header = (void *)out_ext;
             break;
         }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EARLY_AND_LATE_FRAGMENT_TESTS_FEATURES_EXT:
+        {
+            VkPhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesEXT *out_ext = conversion_context_alloc(ctx, sizeof(*out_ext));
+            const VkPhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesEXT32 *in_ext = (const VkPhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesEXT32 *)in_header;
+            out_ext->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EARLY_AND_LATE_FRAGMENT_TESTS_FEATURES_EXT;
+            out_ext->pNext = NULL;
+            out_ext->shaderEarlyAndLateFragmentTests = in_ext->shaderEarlyAndLateFragmentTests;
+            out_header->pNext = (void *)out_ext;
+            out_header = (void *)out_ext;
+            break;
+        }
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES:
         {
             VkPhysicalDeviceShaderExpectAssumeFeatures *out_ext = conversion_context_alloc(ctx, sizeof(*out_ext));
@@ -26127,6 +26221,17 @@ static void convert_VkDeviceCreateInfo_win32_to_host(struct conversion_context *
             out_ext->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_IMAGE_ARRAYS_FEATURES_EXT;
             out_ext->pNext = NULL;
             out_ext->ycbcrImageArrays = in_ext->ycbcrImageArrays;
+            out_header->pNext = (void *)out_ext;
+            out_header = (void *)out_ext;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_IMAGE_MIPMAPS_FEATURES_NV:
+        {
+            VkPhysicalDeviceYcbcrImageMipmapsFeaturesNV *out_ext = conversion_context_alloc(ctx, sizeof(*out_ext));
+            const VkPhysicalDeviceYcbcrImageMipmapsFeaturesNV32 *in_ext = (const VkPhysicalDeviceYcbcrImageMipmapsFeaturesNV32 *)in_header;
+            out_ext->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_IMAGE_MIPMAPS_FEATURES_NV;
+            out_ext->pNext = NULL;
+            out_ext->ycbcrImageMipmaps = in_ext->ycbcrImageMipmaps;
             out_header->pNext = (void *)out_ext;
             out_header = (void *)out_ext;
             break;
@@ -33481,7 +33586,7 @@ static void convert_VkCooperativeMatrixPropertiesNV_array_host_to_win32(const Vk
     }
 }
 
-static void convert_VkCooperativeVectorPropertiesNV_win32_to_host(const VkCooperativeVectorPropertiesNV32 *in, VkCooperativeVectorPropertiesNV *out)
+static void convert_VkCooperativeVectorPropertiesEXT_win32_to_host(const VkCooperativeVectorPropertiesEXT32 *in, VkCooperativeVectorPropertiesEXT *out)
 {
     if (!in) return;
 
@@ -33497,9 +33602,9 @@ static void convert_VkCooperativeVectorPropertiesNV_win32_to_host(const VkCooper
         FIXME("Unexpected pNext\n");
 }
 
-static VkCooperativeVectorPropertiesNV *convert_VkCooperativeVectorPropertiesNV_array_win32_to_host(struct conversion_context *ctx, const VkCooperativeVectorPropertiesNV32 *in, uint32_t count)
+static VkCooperativeVectorPropertiesEXT *convert_VkCooperativeVectorPropertiesEXT_array_win32_to_host(struct conversion_context *ctx, const VkCooperativeVectorPropertiesEXT32 *in, uint32_t count)
 {
-    VkCooperativeVectorPropertiesNV *out;
+    VkCooperativeVectorPropertiesEXT *out;
     unsigned int i;
 
     if (!in || !count) return NULL;
@@ -33507,13 +33612,13 @@ static VkCooperativeVectorPropertiesNV *convert_VkCooperativeVectorPropertiesNV_
     out = conversion_context_alloc(ctx, count * sizeof(*out));
     for (i = 0; i < count; i++)
     {
-        convert_VkCooperativeVectorPropertiesNV_win32_to_host(&in[i], &out[i]);
+        convert_VkCooperativeVectorPropertiesEXT_win32_to_host(&in[i], &out[i]);
     }
 
     return out;
 }
 
-static void convert_VkCooperativeVectorPropertiesNV_host_to_win32(const VkCooperativeVectorPropertiesNV *in, VkCooperativeVectorPropertiesNV32 *out)
+static void convert_VkCooperativeVectorPropertiesEXT_host_to_win32(const VkCooperativeVectorPropertiesEXT *in, VkCooperativeVectorPropertiesEXT32 *out)
 {
     if (!in) return;
 
@@ -33525,7 +33630,7 @@ static void convert_VkCooperativeVectorPropertiesNV_host_to_win32(const VkCooper
     out->transpose = in->transpose;
 }
 
-static void convert_VkCooperativeVectorPropertiesNV_array_host_to_win32(const VkCooperativeVectorPropertiesNV *in, VkCooperativeVectorPropertiesNV32 *out, uint32_t count)
+static void convert_VkCooperativeVectorPropertiesEXT_array_host_to_win32(const VkCooperativeVectorPropertiesEXT *in, VkCooperativeVectorPropertiesEXT32 *out, uint32_t count)
 {
     unsigned int i;
 
@@ -33533,7 +33638,7 @@ static void convert_VkCooperativeVectorPropertiesNV_array_host_to_win32(const Vk
 
     for (i = 0; i < count; i++)
     {
-        convert_VkCooperativeVectorPropertiesNV_host_to_win32(&in[i], &out[i]);
+        convert_VkCooperativeVectorPropertiesEXT_host_to_win32(&in[i], &out[i]);
     }
 }
 
@@ -34098,6 +34203,19 @@ static void convert_VkPhysicalDeviceFeatures2_win32_to_host(struct conversion_co
             out_ext->cooperativeMatrixConversions = in_ext->cooperativeMatrixConversions;
             out_ext->cooperativeMatrixPerElementOperations = in_ext->cooperativeMatrixPerElementOperations;
             out_ext->cooperativeMatrixGetCoordinate = in_ext->cooperativeMatrixGetCoordinate;
+            out_header->pNext = (void *)out_ext;
+            out_header = (void *)out_ext;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_EXT:
+        {
+            VkPhysicalDeviceCooperativeVectorFeaturesEXT *out_ext = conversion_context_alloc(ctx, sizeof(*out_ext));
+            const VkPhysicalDeviceCooperativeVectorFeaturesEXT32 *in_ext = (const VkPhysicalDeviceCooperativeVectorFeaturesEXT32 *)in_header;
+            out_ext->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_EXT;
+            out_ext->pNext = NULL;
+            out_ext->cooperativeVector = in_ext->cooperativeVector;
+            out_ext->cooperativeVectorTraining = in_ext->cooperativeVectorTraining;
+            out_ext->cooperativeVectorRobustBufferAccess = in_ext->cooperativeVectorRobustBufferAccess;
             out_header->pNext = (void *)out_ext;
             out_header = (void *)out_ext;
             break;
@@ -36100,6 +36218,17 @@ static void convert_VkPhysicalDeviceFeatures2_win32_to_host(struct conversion_co
             out_header = (void *)out_ext;
             break;
         }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EARLY_AND_LATE_FRAGMENT_TESTS_FEATURES_EXT:
+        {
+            VkPhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesEXT *out_ext = conversion_context_alloc(ctx, sizeof(*out_ext));
+            const VkPhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesEXT32 *in_ext = (const VkPhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesEXT32 *)in_header;
+            out_ext->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EARLY_AND_LATE_FRAGMENT_TESTS_FEATURES_EXT;
+            out_ext->pNext = NULL;
+            out_ext->shaderEarlyAndLateFragmentTests = in_ext->shaderEarlyAndLateFragmentTests;
+            out_header->pNext = (void *)out_ext;
+            out_header = (void *)out_ext;
+            break;
+        }
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES:
         {
             VkPhysicalDeviceShaderExpectAssumeFeatures *out_ext = conversion_context_alloc(ctx, sizeof(*out_ext));
@@ -36993,6 +37122,17 @@ static void convert_VkPhysicalDeviceFeatures2_win32_to_host(struct conversion_co
             out_header = (void *)out_ext;
             break;
         }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_IMAGE_MIPMAPS_FEATURES_NV:
+        {
+            VkPhysicalDeviceYcbcrImageMipmapsFeaturesNV *out_ext = conversion_context_alloc(ctx, sizeof(*out_ext));
+            const VkPhysicalDeviceYcbcrImageMipmapsFeaturesNV32 *in_ext = (const VkPhysicalDeviceYcbcrImageMipmapsFeaturesNV32 *)in_header;
+            out_ext->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_IMAGE_MIPMAPS_FEATURES_NV;
+            out_ext->pNext = NULL;
+            out_ext->ycbcrImageMipmaps = in_ext->ycbcrImageMipmaps;
+            out_header->pNext = (void *)out_ext;
+            out_header = (void *)out_ext;
+            break;
+        }
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_DEVICE_MEMORY_FEATURES_EXT:
         {
             VkPhysicalDeviceZeroInitializeDeviceMemoryFeaturesEXT *out_ext = conversion_context_alloc(ctx, sizeof(*out_ext));
@@ -37323,6 +37463,17 @@ static void convert_VkPhysicalDeviceFeatures2_host_to_win32(const VkPhysicalDevi
             out_ext->cooperativeMatrixConversions = in_ext->cooperativeMatrixConversions;
             out_ext->cooperativeMatrixPerElementOperations = in_ext->cooperativeMatrixPerElementOperations;
             out_ext->cooperativeMatrixGetCoordinate = in_ext->cooperativeMatrixGetCoordinate;
+            out_header = (void *)out_ext;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_EXT:
+        {
+            VkPhysicalDeviceCooperativeVectorFeaturesEXT32 *out_ext = find_next_struct32(out_header, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_EXT);
+            const VkPhysicalDeviceCooperativeVectorFeaturesEXT *in_ext = (const VkPhysicalDeviceCooperativeVectorFeaturesEXT *)in_header;
+            out_ext->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_EXT;
+            out_ext->cooperativeVector = in_ext->cooperativeVector;
+            out_ext->cooperativeVectorTraining = in_ext->cooperativeVectorTraining;
+            out_ext->cooperativeVectorRobustBufferAccess = in_ext->cooperativeVectorRobustBufferAccess;
             out_header = (void *)out_ext;
             break;
         }
@@ -38988,6 +39139,15 @@ static void convert_VkPhysicalDeviceFeatures2_host_to_win32(const VkPhysicalDevi
             out_header = (void *)out_ext;
             break;
         }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EARLY_AND_LATE_FRAGMENT_TESTS_FEATURES_EXT:
+        {
+            VkPhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesEXT32 *out_ext = find_next_struct32(out_header, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EARLY_AND_LATE_FRAGMENT_TESTS_FEATURES_EXT);
+            const VkPhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesEXT *in_ext = (const VkPhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesEXT *)in_header;
+            out_ext->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EARLY_AND_LATE_FRAGMENT_TESTS_FEATURES_EXT;
+            out_ext->shaderEarlyAndLateFragmentTests = in_ext->shaderEarlyAndLateFragmentTests;
+            out_header = (void *)out_ext;
+            break;
+        }
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES:
         {
             VkPhysicalDeviceShaderExpectAssumeFeatures32 *out_ext = find_next_struct32(out_header, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES);
@@ -39743,6 +39903,15 @@ static void convert_VkPhysicalDeviceFeatures2_host_to_win32(const VkPhysicalDevi
             out_header = (void *)out_ext;
             break;
         }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_IMAGE_MIPMAPS_FEATURES_NV:
+        {
+            VkPhysicalDeviceYcbcrImageMipmapsFeaturesNV32 *out_ext = find_next_struct32(out_header, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_IMAGE_MIPMAPS_FEATURES_NV);
+            const VkPhysicalDeviceYcbcrImageMipmapsFeaturesNV *in_ext = (const VkPhysicalDeviceYcbcrImageMipmapsFeaturesNV *)in_header;
+            out_ext->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_IMAGE_MIPMAPS_FEATURES_NV;
+            out_ext->ycbcrImageMipmaps = in_ext->ycbcrImageMipmaps;
+            out_header = (void *)out_ext;
+            break;
+        }
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_DEVICE_MEMORY_FEATURES_EXT:
         {
             VkPhysicalDeviceZeroInitializeDeviceMemoryFeaturesEXT32 *out_ext = find_next_struct32(out_header, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_DEVICE_MEMORY_FEATURES_EXT);
@@ -40346,6 +40515,15 @@ static void convert_VkImageFormatProperties2_win32_to_host(struct conversion_con
             out_header = (void *)out_ext;
             break;
         }
+        case VK_STRUCTURE_TYPE_YCBCR_IMAGE_MIPMAPS_IMAGE_FORMAT_PROPERTIES_NV:
+        {
+            VkYcbcrImageMipmapsImageFormatPropertiesNV *out_ext = conversion_context_alloc(ctx, sizeof(*out_ext));
+            out_ext->sType = VK_STRUCTURE_TYPE_YCBCR_IMAGE_MIPMAPS_IMAGE_FORMAT_PROPERTIES_NV;
+            out_ext->pNext = NULL;
+            out_header->pNext = (void *)out_ext;
+            out_header = (void *)out_ext;
+            break;
+        }
         default:
             FIXME("Unhandled sType %u.\n", in_header->sType);
             break;
@@ -40429,6 +40607,17 @@ static void convert_VkImageFormatProperties2_host_to_win32(const VkImageFormatPr
             const VkTextureLODGatherFormatPropertiesAMD *in_ext = (const VkTextureLODGatherFormatPropertiesAMD *)in_header;
             out_ext->sType = VK_STRUCTURE_TYPE_TEXTURE_LOD_GATHER_FORMAT_PROPERTIES_AMD;
             out_ext->supportsTextureGatherLODBiasAMD = in_ext->supportsTextureGatherLODBiasAMD;
+            out_header = (void *)out_ext;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_YCBCR_IMAGE_MIPMAPS_IMAGE_FORMAT_PROPERTIES_NV:
+        {
+            VkYcbcrImageMipmapsImageFormatPropertiesNV32 *out_ext = find_next_struct32(out_header, VK_STRUCTURE_TYPE_YCBCR_IMAGE_MIPMAPS_IMAGE_FORMAT_PROPERTIES_NV);
+            const VkYcbcrImageMipmapsImageFormatPropertiesNV *in_ext = (const VkYcbcrImageMipmapsImageFormatPropertiesNV *)in_header;
+            out_ext->sType = VK_STRUCTURE_TYPE_YCBCR_IMAGE_MIPMAPS_IMAGE_FORMAT_PROPERTIES_NV;
+            out_ext->multiLevelViews = in_ext->multiLevelViews;
+            out_ext->multiLevelYcbcrConversion = in_ext->multiLevelYcbcrConversion;
+            out_ext->preciseLevelDimensions = in_ext->preciseLevelDimensions;
             out_header = (void *)out_ext;
             break;
         }
@@ -40886,10 +41075,10 @@ static void convert_VkPhysicalDeviceProperties2_win64_to_host(struct conversion_
             out_header = (void *)out_ext;
             break;
         }
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_PROPERTIES_NV:
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_PROPERTIES_EXT:
         {
-            VkPhysicalDeviceCooperativeVectorPropertiesNV *out_ext = conversion_context_alloc(ctx, sizeof(*out_ext));
-            out_ext->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_PROPERTIES_NV;
+            VkPhysicalDeviceCooperativeVectorPropertiesEXT *out_ext = conversion_context_alloc(ctx, sizeof(*out_ext));
+            out_ext->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_PROPERTIES_EXT;
             out_ext->pNext = NULL;
             out_header->pNext = (void *)out_ext;
             out_header = (void *)out_ext;
@@ -42085,11 +42274,11 @@ static void convert_VkPhysicalDeviceProperties2_host_to_win64(const VkPhysicalDe
             out_header = (void *)out_ext;
             break;
         }
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_PROPERTIES_NV:
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_PROPERTIES_EXT:
         {
-            VkPhysicalDeviceCooperativeVectorPropertiesNV *out_ext = find_next_struct(out_header, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_PROPERTIES_NV);
-            const VkPhysicalDeviceCooperativeVectorPropertiesNV *in_ext = (const VkPhysicalDeviceCooperativeVectorPropertiesNV *)in_header;
-            out_ext->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_PROPERTIES_NV;
+            VkPhysicalDeviceCooperativeVectorPropertiesEXT *out_ext = find_next_struct(out_header, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_PROPERTIES_EXT);
+            const VkPhysicalDeviceCooperativeVectorPropertiesEXT *in_ext = (const VkPhysicalDeviceCooperativeVectorPropertiesEXT *)in_header;
+            out_ext->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_PROPERTIES_EXT;
             out_ext->cooperativeVectorSupportedStages = in_ext->cooperativeVectorSupportedStages;
             out_ext->cooperativeVectorTrainingFloat16Accumulation = in_ext->cooperativeVectorTrainingFloat16Accumulation;
             out_ext->cooperativeVectorTrainingFloat32Accumulation = in_ext->cooperativeVectorTrainingFloat32Accumulation;
@@ -43731,10 +43920,10 @@ static void convert_VkPhysicalDeviceProperties2_win32_to_host(struct conversion_
             out_header = (void *)out_ext;
             break;
         }
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_PROPERTIES_NV:
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_PROPERTIES_EXT:
         {
-            VkPhysicalDeviceCooperativeVectorPropertiesNV *out_ext = conversion_context_alloc(ctx, sizeof(*out_ext));
-            out_ext->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_PROPERTIES_NV;
+            VkPhysicalDeviceCooperativeVectorPropertiesEXT *out_ext = conversion_context_alloc(ctx, sizeof(*out_ext));
+            out_ext->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_PROPERTIES_EXT;
             out_ext->pNext = NULL;
             out_header->pNext = (void *)out_ext;
             out_header = (void *)out_ext;
@@ -44924,11 +45113,11 @@ static void convert_VkPhysicalDeviceProperties2_host_to_win32(const VkPhysicalDe
             out_header = (void *)out_ext;
             break;
         }
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_PROPERTIES_NV:
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_PROPERTIES_EXT:
         {
-            VkPhysicalDeviceCooperativeVectorPropertiesNV32 *out_ext = find_next_struct32(out_header, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_PROPERTIES_NV);
-            const VkPhysicalDeviceCooperativeVectorPropertiesNV *in_ext = (const VkPhysicalDeviceCooperativeVectorPropertiesNV *)in_header;
-            out_ext->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_PROPERTIES_NV;
+            VkPhysicalDeviceCooperativeVectorPropertiesEXT32 *out_ext = find_next_struct32(out_header, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_PROPERTIES_EXT);
+            const VkPhysicalDeviceCooperativeVectorPropertiesEXT *in_ext = (const VkPhysicalDeviceCooperativeVectorPropertiesEXT *)in_header;
+            out_ext->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_PROPERTIES_EXT;
             out_ext->cooperativeVectorSupportedStages = in_ext->cooperativeVectorSupportedStages;
             out_ext->cooperativeVectorTrainingFloat16Accumulation = in_ext->cooperativeVectorTrainingFloat16Accumulation;
             out_ext->cooperativeVectorTrainingFloat32Accumulation = in_ext->cooperativeVectorTrainingFloat32Accumulation;
@@ -53438,6 +53627,33 @@ static void thunk32_vkCmdControlVideoCodingKHR(void *args)
 }
 
 #ifdef _WIN64
+static void thunk64_vkCmdConvertCooperativeVectorMatrixEXT(void *args)
+{
+    struct vkCmdConvertCooperativeVectorMatrixEXT_params *params = args;
+
+    vulkan_command_buffer_from_handle(params->commandBuffer)->device->p_vkCmdConvertCooperativeVectorMatrixEXT(vulkan_command_buffer_from_handle(params->commandBuffer)->host.command_buffer, params->infoCount, params->pInfos);
+}
+#endif /* _WIN64 */
+
+static void thunk32_vkCmdConvertCooperativeVectorMatrixEXT(void *args)
+{
+    struct
+    {
+        PTR32 commandBuffer;
+        uint32_t infoCount;
+        PTR32 pInfos;
+    } *params = args;
+    const VkConvertCooperativeVectorMatrixInfoEXT *pInfos_host;
+    struct conversion_context local_ctx;
+    struct conversion_context *ctx = &local_ctx;
+
+    init_conversion_context(ctx);
+    pInfos_host = convert_VkConvertCooperativeVectorMatrixInfoEXT_array_win32_to_host(ctx, (const VkConvertCooperativeVectorMatrixInfoEXT32 *)UlongToPtr(params->pInfos), params->infoCount);
+    vulkan_command_buffer_from_handle((VkCommandBuffer)UlongToPtr(params->commandBuffer))->device->p_vkCmdConvertCooperativeVectorMatrixEXT(vulkan_command_buffer_from_handle((VkCommandBuffer)UlongToPtr(params->commandBuffer))->host.command_buffer, params->infoCount, pInfos_host);
+    free_conversion_context(ctx);
+}
+
+#ifdef _WIN64
 static void thunk64_vkCmdConvertCooperativeVectorMatrixNV(void *args)
 {
     struct vkCmdConvertCooperativeVectorMatrixNV_params *params = args;
@@ -53454,12 +53670,12 @@ static void thunk32_vkCmdConvertCooperativeVectorMatrixNV(void *args)
         uint32_t infoCount;
         PTR32 pInfos;
     } *params = args;
-    const VkConvertCooperativeVectorMatrixInfoNV *pInfos_host;
+    const VkConvertCooperativeVectorMatrixInfoEXT *pInfos_host;
     struct conversion_context local_ctx;
     struct conversion_context *ctx = &local_ctx;
 
     init_conversion_context(ctx);
-    pInfos_host = convert_VkConvertCooperativeVectorMatrixInfoNV_array_win32_to_host(ctx, (const VkConvertCooperativeVectorMatrixInfoNV32 *)UlongToPtr(params->pInfos), params->infoCount);
+    pInfos_host = convert_VkConvertCooperativeVectorMatrixInfoEXT_array_win32_to_host(ctx, (const VkConvertCooperativeVectorMatrixInfoEXT32 *)UlongToPtr(params->pInfos), params->infoCount);
     vulkan_command_buffer_from_handle((VkCommandBuffer)UlongToPtr(params->commandBuffer))->device->p_vkCmdConvertCooperativeVectorMatrixNV(vulkan_command_buffer_from_handle((VkCommandBuffer)UlongToPtr(params->commandBuffer))->host.command_buffer, params->infoCount, pInfos_host);
     free_conversion_context(ctx);
 }
@@ -59414,6 +59630,35 @@ static NTSTATUS thunk32_vkCompileDeferredNV(void *args)
 }
 
 #ifdef _WIN64
+static NTSTATUS thunk64_vkConvertCooperativeVectorMatrixEXT(void *args)
+{
+    struct vkConvertCooperativeVectorMatrixEXT_params *params = args;
+
+    TRACE("%p, %p\n", params->device, params->pInfo);
+
+    params->result = vulkan_device_from_handle(params->device)->p_vkConvertCooperativeVectorMatrixEXT(vulkan_device_from_handle(params->device)->host.device, params->pInfo);
+    return STATUS_SUCCESS;
+}
+#endif /* _WIN64 */
+
+static NTSTATUS thunk32_vkConvertCooperativeVectorMatrixEXT(void *args)
+{
+    struct
+    {
+        PTR32 device;
+        PTR32 pInfo;
+        VkResult result;
+    } *params = args;
+    VkConvertCooperativeVectorMatrixInfoEXT pInfo_host;
+
+    TRACE("%#x, %#x\n", params->device, params->pInfo);
+
+    convert_VkConvertCooperativeVectorMatrixInfoEXT_win32_to_host((const VkConvertCooperativeVectorMatrixInfoEXT32 *)UlongToPtr(params->pInfo), &pInfo_host);
+    params->result = vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->p_vkConvertCooperativeVectorMatrixEXT(vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->host.device, &pInfo_host);
+    return STATUS_SUCCESS;
+}
+
+#ifdef _WIN64
 static NTSTATUS thunk64_vkConvertCooperativeVectorMatrixNV(void *args)
 {
     struct vkConvertCooperativeVectorMatrixNV_params *params = args;
@@ -59433,11 +59678,11 @@ static NTSTATUS thunk32_vkConvertCooperativeVectorMatrixNV(void *args)
         PTR32 pInfo;
         VkResult result;
     } *params = args;
-    VkConvertCooperativeVectorMatrixInfoNV pInfo_host;
+    VkConvertCooperativeVectorMatrixInfoEXT pInfo_host;
 
     TRACE("%#x, %#x\n", params->device, params->pInfo);
 
-    convert_VkConvertCooperativeVectorMatrixInfoNV_win32_to_host((const VkConvertCooperativeVectorMatrixInfoNV32 *)UlongToPtr(params->pInfo), &pInfo_host);
+    convert_VkConvertCooperativeVectorMatrixInfoEXT_win32_to_host((const VkConvertCooperativeVectorMatrixInfoEXT32 *)UlongToPtr(params->pInfo), &pInfo_host);
     params->result = vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->p_vkConvertCooperativeVectorMatrixNV(vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->host.device, &pInfo_host);
     return STATUS_SUCCESS;
 }
@@ -67066,6 +67311,41 @@ static NTSTATUS thunk32_vkGetPhysicalDeviceCooperativeMatrixPropertiesNV(void *a
 }
 
 #ifdef _WIN64
+static NTSTATUS thunk64_vkGetPhysicalDeviceCooperativeVectorPropertiesEXT(void *args)
+{
+    struct vkGetPhysicalDeviceCooperativeVectorPropertiesEXT_params *params = args;
+
+    TRACE("%p, %p, %p\n", params->physicalDevice, params->pPropertyCount, params->pProperties);
+
+    params->result = vulkan_physical_device_from_handle(params->physicalDevice)->instance->p_vkGetPhysicalDeviceCooperativeVectorPropertiesEXT(vulkan_physical_device_from_handle(params->physicalDevice)->host.physical_device, params->pPropertyCount, params->pProperties);
+    return STATUS_SUCCESS;
+}
+#endif /* _WIN64 */
+
+static NTSTATUS thunk32_vkGetPhysicalDeviceCooperativeVectorPropertiesEXT(void *args)
+{
+    struct
+    {
+        PTR32 physicalDevice;
+        PTR32 pPropertyCount;
+        PTR32 pProperties;
+        VkResult result;
+    } *params = args;
+    VkCooperativeVectorPropertiesEXT *pProperties_host;
+    struct conversion_context local_ctx;
+    struct conversion_context *ctx = &local_ctx;
+
+    TRACE("%#x, %#x, %#x\n", params->physicalDevice, params->pPropertyCount, params->pProperties);
+
+    init_conversion_context(ctx);
+    pProperties_host = convert_VkCooperativeVectorPropertiesEXT_array_win32_to_host(ctx, (VkCooperativeVectorPropertiesEXT32 *)UlongToPtr(params->pProperties), *(uint32_t *)UlongToPtr(params->pPropertyCount));
+    params->result = vulkan_physical_device_from_handle((VkPhysicalDevice)UlongToPtr(params->physicalDevice))->instance->p_vkGetPhysicalDeviceCooperativeVectorPropertiesEXT(vulkan_physical_device_from_handle((VkPhysicalDevice)UlongToPtr(params->physicalDevice))->host.physical_device, (uint32_t *)UlongToPtr(params->pPropertyCount), pProperties_host);
+    convert_VkCooperativeVectorPropertiesEXT_array_host_to_win32(pProperties_host, (VkCooperativeVectorPropertiesEXT32 *)UlongToPtr(params->pProperties), *(uint32_t *)UlongToPtr(params->pPropertyCount));
+    free_conversion_context(ctx);
+    return STATUS_SUCCESS;
+}
+
+#ifdef _WIN64
 static NTSTATUS thunk64_vkGetPhysicalDeviceCooperativeVectorPropertiesNV(void *args)
 {
     struct vkGetPhysicalDeviceCooperativeVectorPropertiesNV_params *params = args;
@@ -67086,16 +67366,16 @@ static NTSTATUS thunk32_vkGetPhysicalDeviceCooperativeVectorPropertiesNV(void *a
         PTR32 pProperties;
         VkResult result;
     } *params = args;
-    VkCooperativeVectorPropertiesNV *pProperties_host;
+    VkCooperativeVectorPropertiesEXT *pProperties_host;
     struct conversion_context local_ctx;
     struct conversion_context *ctx = &local_ctx;
 
     TRACE("%#x, %#x, %#x\n", params->physicalDevice, params->pPropertyCount, params->pProperties);
 
     init_conversion_context(ctx);
-    pProperties_host = convert_VkCooperativeVectorPropertiesNV_array_win32_to_host(ctx, (VkCooperativeVectorPropertiesNV32 *)UlongToPtr(params->pProperties), *(uint32_t *)UlongToPtr(params->pPropertyCount));
+    pProperties_host = convert_VkCooperativeVectorPropertiesEXT_array_win32_to_host(ctx, (VkCooperativeVectorPropertiesEXT32 *)UlongToPtr(params->pProperties), *(uint32_t *)UlongToPtr(params->pPropertyCount));
     params->result = vulkan_physical_device_from_handle((VkPhysicalDevice)UlongToPtr(params->physicalDevice))->instance->p_vkGetPhysicalDeviceCooperativeVectorPropertiesNV(vulkan_physical_device_from_handle((VkPhysicalDevice)UlongToPtr(params->physicalDevice))->host.physical_device, (uint32_t *)UlongToPtr(params->pPropertyCount), pProperties_host);
-    convert_VkCooperativeVectorPropertiesNV_array_host_to_win32(pProperties_host, (VkCooperativeVectorPropertiesNV32 *)UlongToPtr(params->pProperties), *(uint32_t *)UlongToPtr(params->pPropertyCount));
+    convert_VkCooperativeVectorPropertiesEXT_array_host_to_win32(pProperties_host, (VkCooperativeVectorPropertiesEXT32 *)UlongToPtr(params->pProperties), *(uint32_t *)UlongToPtr(params->pPropertyCount));
     free_conversion_context(ctx);
     return STATUS_SUCCESS;
 }
@@ -72661,6 +72941,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     (void *)thunk64_vkCmdClearColorImage,
     (void *)thunk64_vkCmdClearDepthStencilImage,
     (void *)thunk64_vkCmdControlVideoCodingKHR,
+    (void *)thunk64_vkCmdConvertCooperativeVectorMatrixEXT,
     (void *)thunk64_vkCmdConvertCooperativeVectorMatrixNV,
     (void *)thunk64_vkCmdCopyAccelerationStructureKHR,
     (void *)thunk64_vkCmdCopyAccelerationStructureNV,
@@ -72918,6 +73199,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     (void *)thunk64_vkCmdWriteTimestamp2,
     (void *)thunk64_vkCmdWriteTimestamp2KHR,
     thunk64_vkCompileDeferredNV,
+    thunk64_vkConvertCooperativeVectorMatrixEXT,
     thunk64_vkConvertCooperativeVectorMatrixNV,
     thunk64_vkCopyAccelerationStructureKHR,
     thunk64_vkCopyAccelerationStructureToMemoryKHR,
@@ -73155,6 +73437,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     thunk64_vkGetPhysicalDeviceCooperativeMatrixProperties2EXT,
     thunk64_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR,
     thunk64_vkGetPhysicalDeviceCooperativeMatrixPropertiesNV,
+    thunk64_vkGetPhysicalDeviceCooperativeVectorPropertiesEXT,
     thunk64_vkGetPhysicalDeviceCooperativeVectorPropertiesNV,
     thunk64_vkGetPhysicalDeviceDescriptorSizeEXT,
     thunk64_vkGetPhysicalDeviceExternalBufferProperties,
@@ -73418,6 +73701,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     (void *)thunk32_vkCmdClearColorImage,
     (void *)thunk32_vkCmdClearDepthStencilImage,
     (void *)thunk32_vkCmdControlVideoCodingKHR,
+    (void *)thunk32_vkCmdConvertCooperativeVectorMatrixEXT,
     (void *)thunk32_vkCmdConvertCooperativeVectorMatrixNV,
     (void *)thunk32_vkCmdCopyAccelerationStructureKHR,
     (void *)thunk32_vkCmdCopyAccelerationStructureNV,
@@ -73675,6 +73959,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     (void *)thunk32_vkCmdWriteTimestamp2,
     (void *)thunk32_vkCmdWriteTimestamp2KHR,
     thunk32_vkCompileDeferredNV,
+    thunk32_vkConvertCooperativeVectorMatrixEXT,
     thunk32_vkConvertCooperativeVectorMatrixNV,
     thunk32_vkCopyAccelerationStructureKHR,
     thunk32_vkCopyAccelerationStructureToMemoryKHR,
@@ -73912,6 +74197,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     thunk32_vkGetPhysicalDeviceCooperativeMatrixProperties2EXT,
     thunk32_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR,
     thunk32_vkGetPhysicalDeviceCooperativeMatrixPropertiesNV,
+    thunk32_vkGetPhysicalDeviceCooperativeVectorPropertiesEXT,
     thunk32_vkGetPhysicalDeviceCooperativeVectorPropertiesNV,
     thunk32_vkGetPhysicalDeviceDescriptorSizeEXT,
     thunk32_vkGetPhysicalDeviceExternalBufferProperties,

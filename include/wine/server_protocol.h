@@ -1996,6 +1996,20 @@ enum server_fd_type
 
 
 
+struct get_handle_mach_port_request
+{
+    struct request_header __header;
+    obj_handle_t handle;
+};
+struct get_handle_mach_port_reply
+{
+    struct reply_header __header;
+    unsigned int access;
+    char __pad_12[4];
+};
+
+
+
 struct get_directory_cache_entry_request
 {
     struct request_header __header;
@@ -2191,28 +2205,6 @@ struct socket_get_icmp_id_reply
     struct reply_header __header;
     unsigned short icmp_id;
     char __pad_10[6];
-};
-
-
-
-struct get_next_console_request_request
-{
-    struct request_header __header;
-    obj_handle_t handle;
-    int          signal;
-    int          read;
-    unsigned int status;
-    /* VARARG(out_data,bytes); */
-    char __pad_28[4];
-};
-struct get_next_console_request_reply
-{
-    struct reply_header __header;
-    unsigned int code;
-    unsigned int output;
-    data_size_t  out_size;
-    /* VARARG(in_data,bytes); */
-    char __pad_20[4];
 };
 
 
@@ -5339,22 +5331,6 @@ struct allocate_locally_unique_id_reply
 
 
 
-struct create_device_manager_request
-{
-    struct request_header __header;
-    unsigned int access;
-    unsigned int attributes;
-    char __pad_20[4];
-};
-struct create_device_manager_reply
-{
-    struct reply_header __header;
-    obj_handle_t handle;
-    char __pad_12[4];
-};
-
-
-
 struct create_device_request
 {
     struct request_header __header;
@@ -6148,11 +6124,19 @@ struct fd_desc
             int offset;
             int stride;
         } dma_buf;
+        struct
+        {
+            unsigned int plane;
+            unsigned int width;
+            unsigned int height;
+            unsigned int levels;
+        } mach_port;
     };
 };
 #define FD_NONE       0
 #define FD_OPAQUE     1
 #define FD_DMA_BUF    2
+#define FD_MACH_PORT  3
 
 
 
@@ -6399,6 +6383,7 @@ enum request
     REQ_alloc_file_handle,
     REQ_get_handle_unix_name,
     REQ_get_handle_fd,
+    REQ_get_handle_mach_port,
     REQ_get_directory_cache_entry,
     REQ_flush,
     REQ_get_file_info,
@@ -6411,7 +6396,6 @@ enum request
     REQ_socket_get_events,
     REQ_socket_send_icmp_id,
     REQ_socket_get_icmp_id,
-    REQ_get_next_console_request,
     REQ_read_directory_changes,
     REQ_read_change,
     REQ_unmount_device,
@@ -6601,7 +6585,6 @@ enum request
     REQ_get_object_type,
     REQ_get_object_types,
     REQ_allocate_locally_unique_id,
-    REQ_create_device_manager,
     REQ_create_device,
     REQ_delete_device,
     REQ_get_next_device_request,
@@ -6719,6 +6702,7 @@ union generic_request
     struct alloc_file_handle_request alloc_file_handle_request;
     struct get_handle_unix_name_request get_handle_unix_name_request;
     struct get_handle_fd_request get_handle_fd_request;
+    struct get_handle_mach_port_request get_handle_mach_port_request;
     struct get_directory_cache_entry_request get_directory_cache_entry_request;
     struct flush_request flush_request;
     struct get_file_info_request get_file_info_request;
@@ -6731,7 +6715,6 @@ union generic_request
     struct socket_get_events_request socket_get_events_request;
     struct socket_send_icmp_id_request socket_send_icmp_id_request;
     struct socket_get_icmp_id_request socket_get_icmp_id_request;
-    struct get_next_console_request_request get_next_console_request_request;
     struct read_directory_changes_request read_directory_changes_request;
     struct read_change_request read_change_request;
     struct unmount_device_request unmount_device_request;
@@ -6921,7 +6904,6 @@ union generic_request
     struct get_object_type_request get_object_type_request;
     struct get_object_types_request get_object_types_request;
     struct allocate_locally_unique_id_request allocate_locally_unique_id_request;
-    struct create_device_manager_request create_device_manager_request;
     struct create_device_request create_device_request;
     struct delete_device_request delete_device_request;
     struct get_next_device_request_request get_next_device_request_request;
@@ -7037,6 +7019,7 @@ union generic_reply
     struct alloc_file_handle_reply alloc_file_handle_reply;
     struct get_handle_unix_name_reply get_handle_unix_name_reply;
     struct get_handle_fd_reply get_handle_fd_reply;
+    struct get_handle_mach_port_reply get_handle_mach_port_reply;
     struct get_directory_cache_entry_reply get_directory_cache_entry_reply;
     struct flush_reply flush_reply;
     struct get_file_info_reply get_file_info_reply;
@@ -7049,7 +7032,6 @@ union generic_reply
     struct socket_get_events_reply socket_get_events_reply;
     struct socket_send_icmp_id_reply socket_send_icmp_id_reply;
     struct socket_get_icmp_id_reply socket_get_icmp_id_reply;
-    struct get_next_console_request_reply get_next_console_request_reply;
     struct read_directory_changes_reply read_directory_changes_reply;
     struct read_change_reply read_change_reply;
     struct unmount_device_reply unmount_device_reply;
@@ -7239,7 +7221,6 @@ union generic_reply
     struct get_object_type_reply get_object_type_reply;
     struct get_object_types_reply get_object_types_reply;
     struct allocate_locally_unique_id_reply allocate_locally_unique_id_reply;
-    struct create_device_manager_reply create_device_manager_reply;
     struct create_device_reply create_device_reply;
     struct delete_device_reply delete_device_reply;
     struct get_next_device_request_reply get_next_device_request_reply;
@@ -7303,6 +7284,6 @@ union generic_reply
     struct alpc_create_port_reply alpc_create_port_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 991
+#define SERVER_PROTOCOL_VERSION 997
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

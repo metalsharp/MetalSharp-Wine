@@ -893,6 +893,29 @@ static void win32u_vkGetDeviceQueue2( VkDevice client_device, const VkDeviceQueu
     *client_queue = device_find_queue( client_device, &info );
 }
 
+/* use NtGdiDdDDIEscape as a reference for third-party libraries and to avoid dead code */
+static struct fd_desc get_d3dkmt_fd_desc( D3DKMT_HANDLE local )
+{
+    D3DKMT_ESCAPE escape = { .Type = D3DKMT_ESCAPE_GET_FD_DESC_WINE, .hContext = local };
+    D3DKMT_FD_DESC_WINE desc;
+
+    escape.PrivateDriverDataSize = sizeof(desc);
+    escape.pPrivateDriverData = (void *)&desc;
+    NtGdiDdDDIEscape( &escape );
+    return wine_server_fd_desc_from_d3dkmt( desc );
+}
+
+/* use NtGdiDdDDIEscape as a reference for third-party libraries and to avoid dead code */
+static int get_d3dkmt_unix_fd( D3DKMT_HANDLE local )
+{
+    D3DKMT_ESCAPE escape = { .Type = D3DKMT_ESCAPE_GET_UNIX_FD_WINE, .hContext = local };
+    int fd;
+
+    escape.PrivateDriverDataSize = sizeof(fd);
+    escape.pPrivateDriverData = (void *)&fd;
+    return NtGdiDdDDIEscape( &escape ) ? -1 : fd;
+}
+
 static VkResult import_semaphore_from_d3dkmt_sync( struct vulkan_device *device, D3DKMT_HANDLE sync, VkSemaphore host_semaphore, struct fd_desc desc )
 {
     switch (desc.type)
@@ -905,7 +928,7 @@ static VkResult import_semaphore_from_d3dkmt_sync( struct vulkan_device *device,
             .semaphore = host_semaphore,
             .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT,
         };
-        if ((fd_info.fd = d3dkmt_object_get_fd( sync )) < 0) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        if ((fd_info.fd = get_d3dkmt_unix_fd( sync )) < 0) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
         return device->p_vkImportSemaphoreFdKHR( device->host.device, &fd_info );
     }
 
@@ -1010,7 +1033,7 @@ static VkResult win32u_vkAllocateMemory( VkDevice client_device, const VkMemoryA
         {
             VkSemaphoreTypeCreateInfo semaphore_type = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
             VkSemaphoreCreateInfo semaphore_create = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &semaphore_type};
-            struct fd_desc sync_desc = d3dkmt_object_get_fd_desc( memory->sync );
+            struct fd_desc sync_desc = get_d3dkmt_fd_desc( memory->sync );
 
             semaphore_type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
             if ((res = device->p_vkCreateSemaphore( device->host.device, &semaphore_create, NULL, &memory->semaphore ))) goto failed;
@@ -1020,7 +1043,7 @@ static VkResult win32u_vkAllocateMemory( VkDevice client_device, const VkMemoryA
         switch (desc.type)
         {
         case FD_OPAQUE:
-            if ((fd_info.fd = d3dkmt_object_get_fd( memory->local )) < 0)
+            if ((fd_info.fd = get_d3dkmt_unix_fd( memory->local )) < 0)
             {
                 res = VK_ERROR_INVALID_EXTERNAL_HANDLE;
                 goto failed;
@@ -2933,7 +2956,7 @@ static VkResult import_fence_from_d3dkmt_sync( struct vulkan_device *device, D3D
             .fence = host_fence,
             .handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT,
         };
-        if ((fd_info.fd = d3dkmt_object_get_fd( sync )) < 0) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        if ((fd_info.fd = get_d3dkmt_unix_fd( sync )) < 0) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
         return device->p_vkImportFenceFdKHR( device->host.device, &fd_info );
     }
 
