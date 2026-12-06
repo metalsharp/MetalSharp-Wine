@@ -2990,6 +2990,22 @@ static BOOL get_default_desktop_size( DWORD *width, DWORD *height )
     KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
     DWORD size;
     HKEY hkey;
+    const char *env = getenv( "WINE_DESKTOP_SIZE" );
+
+    /* MetalSharp: WINE_DESKTOP_SIZE=<width>x<height> is the size of the virtual desktop the program is started in
+     * (explorer /desktop=name,<width>x<height>), when it is not one of the sizes a virtual desktop always offers:
+     * the size of a desktop held to an aspect ratio comes from the screen's own (metalsharp/MetalSharp#820). */
+    if (env)
+    {
+        char *end;
+        unsigned long w = strtoul( env, &end, 10 ), h = *end == 'x' ? strtoul( end + 1, &end, 10 ) : 0;
+        if (w && h && !*end)
+        {
+            *width = w;
+            *height = h;
+            return TRUE;
+        }
+    }
 
     /* @@ Wine registry key: HKCU\Software\Wine\Explorer\Desktops */
     if (!(hkey = reg_open_hkcu_key( "Software\\Wine\\Explorer\\Desktops" ))) return FALSE;
