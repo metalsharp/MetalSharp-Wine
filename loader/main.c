@@ -48,21 +48,29 @@
  * before main() runs).
  *
  * On aarch64 the loader is position independent and sits right above the 4GB PAGEZERO, so the
- * section can't have a fixed address. 4GB right after the loader still covers 0x140000000, the
+ * section can't have a fixed address. 1.5GB right after the loader covers 0x140000000, the
  * usual base of 64-bit executables: without it, malloc's first regions could land there before
  * ntdll reserves anything, and an executable without relocations then can't be mapped
  * (STATUS_CONFLICTING_ADDRESSES).
+ *
+ * It must end below 0x180000000, where the kernel keeps the region every process shares the
+ * system libraries in (the dyld shared cache). A section that reaches into it takes the region's
+ * place at exec: dyld then maps a private copy of the cache where the macOS has that fallback,
+ * and elsewhere fails before main() with "dyld cache '(null)' not loaded: syscall to map cache
+ * into shared region failed" and "Library not loaded: /usr/lib/libSystem.B.dylib". The loader's
+ * base is 0x100000000 plus a slide (up to 80MB seen), so the section ends near 0x165000000, and
+ * stays below the region for any slide under 512MB.
  */
 __asm__(".zerofill WINE_RESERVE,WINE_RESERVE");
 #ifdef __aarch64__
-static char __wine_reserve[0x100000000] __attribute__((section("WINE_RESERVE, WINE_RESERVE")));
+static char __wine_reserve[0x60000000] __attribute__((section("WINE_RESERVE, WINE_RESERVE")));
 #else
 static char __wine_reserve[0x1fffff000] __attribute__((section("WINE_RESERVE, WINE_RESERVE")));
 #endif
 
 static const struct wine_preload_info preload_info[] =
 {
-    { __wine_reserve,  sizeof(__wine_reserve)  }, /* x86_64: 0x1000 - 0x200000000: low 8GB; aarch64: 4GB above the loader */
+    { __wine_reserve,  sizeof(__wine_reserve)  }, /* x86_64: 0x1000 - 0x200000000: low 8GB; aarch64: 1.5GB above the loader */
     { 0, 0 }                                      /* end of list */
 };
 
