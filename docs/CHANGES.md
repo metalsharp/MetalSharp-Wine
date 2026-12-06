@@ -22,6 +22,7 @@ Both builds:
   - **Metal's record of archive use is removed before it fills** (aaf2tbz/mullion#26), so Metal stops logging `MDB_MAP_FULL` at every write.
 - **MetalVulkan 8.0, `068b5c83`** (from `1d1f2c3a`): the memory budget follows macOS's memory pressure, DXVK builds earlier launches' pipelines ahead of their draws, MoltenVK compiles fragment shaders alongside vertex shaders, D3D12 DXIL compute shaders go to Metal Shader Converter without a SPIR-V compile first, and damaged caches are recovered from (metalsharp/MetalVulkan#34).
 - **The version reads "MetalSharp Wine 13.0"** (#206, #207; patches 0286 and 0113).
+- **The build scripts find rustup's `cargo` for Mullion**, whose DXBC decoding and scheduling are in Rust: `build-mullion.sh`, `build-mullion-x86_64.sh` and `build-mullion-native.sh` add `~/.cargo/bin` to the build's `PATH`, as `build-metalvr.sh` does.
 
 Earlier pin moves, both builds:
 
