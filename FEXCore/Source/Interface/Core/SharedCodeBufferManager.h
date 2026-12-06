@@ -165,10 +165,10 @@ struct CodeBuffer {
 
   // Returns the total number of bytes available for storing code
   size_t UsableSize() const {
-    return AllocatedSize - FEXCore::Utils::FEX_PAGE_SIZE;
+    return UsableBytes;
   }
 
-  // Returns the full size of the buffer, including the guard page.
+  // Returns the full size of the buffer, including the trailing guard page(s).
   size_t TotalAllocationSize() const {
     return AllocatedSize;
   }
@@ -210,7 +210,8 @@ struct CodeBuffer {
 private:
   uint8_t* Ptr;
   uint8_t* CodeBufferEnd;
-  size_t AllocatedSize; // including guard page; see UsableSize()
+  size_t UsableBytes;
+  size_t AllocatedSize; // UsableBytes + trailing guard region; see UsableSize()
 
   // Code buffer allocation information.
   std::atomic<uint8_t*> CodeBufferOffset {};

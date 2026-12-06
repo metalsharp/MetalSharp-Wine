@@ -34,6 +34,22 @@ std::pmr::memory_resource* get_default_resource() {
 } // namespace fextl::pmr
 
 namespace FEXCore::Allocator {
+static size_t HostPageSizeBytes {};
+
+size_t GetHostPageSize() {
+  if (HostPageSizeBytes != 0) {
+    return HostPageSizeBytes;
+  }
+#ifndef _WIN32
+  const long PageSize = ::sysconf(_SC_PAGESIZE);
+  if (PageSize > 0) {
+    HostPageSizeBytes = static_cast<size_t>(PageSize);
+    return HostPageSizeBytes;
+  }
+#endif
+  return FEXCore::Utils::FEX_PAGE_SIZE;
+}
+
 #ifndef _WIN32
 MMAP_Hook mmap {::mmap};
 MUNMAP_Hook munmap {::munmap};
@@ -89,6 +105,7 @@ static void AssignHookOverrides(size_t PageSize) {
 }
 
 void SetupHooks(size_t PageSize) {
+  HostPageSizeBytes = PageSize > 0 ? PageSize : FEXCore::Utils::FEX_PAGE_SIZE;
   Alloc64 = Alloc::OSAllocator::Create64BitAllocator();
   AssignHookOverrides(PageSize);
 }
@@ -333,6 +350,7 @@ void JITWriteEnd() {
 }
 
 void SetupHooks(size_t PageSize, HookPtrs Ptrs) {
+  HostPageSizeBytes = PageSize > 0 ? PageSize : FEXCore::Utils::FEX_PAGE_SIZE;
   VirtualName = Ptrs.VirtualName;
   VirtualTHPControl = Ptrs.VirtualTHPControl;
   SetupAllocatorHooks(VirtualName);

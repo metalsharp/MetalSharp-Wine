@@ -765,11 +765,16 @@ CodeCache::LoadCache(std::span<std::byte> CacheFile, const ExecutableFileInfo& F
 #elif defined(_M_ARM64EC)
   // TODO: Implement lazy mapping on Windows
   // NOTE: The executed code must have MEM_EXTENDED_PARAMETER_EC_CODE set, so we can't operate on the mapped cache file directly
-  void* CodeBufferAllocation = Allocator::VirtualAlloc(header.CodeBufferSize, true);
+  constexpr size_t PMDSize16K = 32ULL * 1024 * 1024;
+  constexpr size_t PMDSize4K = 2ULL * 1024 * 1024;
+  const size_t Align =
+    header.CodeBufferSize >= PMDSize16K ? PMDSize16K : (header.CodeBufferSize >= PMDSize4K ? PMDSize4K : Utils::FEX_PAGE_SIZE);
+  void* CodeBufferAllocation = Allocator::VirtualAllocAligned(header.CodeBufferSize, Align, true);
   if (!CodeBufferAllocation) {
     LogMan::Msg::EFmt("Failed to allocate code cache memory");
     return nullptr;
   }
+  Allocator::VirtualTHPControl(CodeBufferAllocation, header.CodeBufferSize, Allocator::THPControl::Enable);
   auto CodeBuffer = std::span {reinterpret_cast<std::byte*>(CodeBufferAllocation), header.CodeBufferSize};
 #else // WoW64
   // TODO: Implement lazy mapping on Windows

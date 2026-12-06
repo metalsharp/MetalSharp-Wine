@@ -15,7 +15,6 @@
 #endif
 
 namespace FEXCore::CPU {
-static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 16;
 // MaxCodeBufferSize, 1 GiB by default. Code in a buffer of more than 128 MiB can be out of direct branch range of
 // other code there: block links then go through the link record's host code pointer (see Arm64JITCore's
 // ExitFunctionLink), and the dispatcher and other shared routines are always reached through pointers. With multiblock,
@@ -70,24 +69,66 @@ void CodeBuffer::BlockStartBitmap::Reset(size_t UsedBytes) {
   }
 }
 
-CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
-  : AllocatedSize(Size) {
-  Ptr = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAlloc(Size, true));
+static constexpr size_t PMD_SIZE_4K = 1024ULL * 1024 * 2;
+static constexpr size_t PMD_SIZE_16K = 1024ULL * 1024 * 32;
+#ifndef _WIN32
+static constexpr size_t INITIAL_CODE_SIZE_4K = 1024ULL * 1024 * 16;
+#endif
+static constexpr size_t INITIAL_CODE_SIZE_16K = 1024ULL * 1024 * 32;
+
+static size_t GetCodeBufferPMDSize() {
+#ifdef _WIN32
+  // Windows/Wine GetSystemInfo() always reports 4 KB pages even on 16 KB ARM64 Linux hosts.
+  // Aligning to 32 MB satisfies both 16 KB ARM64 HPAGE_PMD_SIZE (32 MB) and 4 KB PMD (2 MB).
+  return PMD_SIZE_16K;
+#else
+  return FEXCore::Allocator::GetHostPageSize() >= 16384 ? PMD_SIZE_16K : PMD_SIZE_4K;
+#endif
+}
+
+static size_t GetInitialCodeBufferSize() {
+#ifdef _WIN32
+  return INITIAL_CODE_SIZE_16K;
+#else
+  return FEXCore::Allocator::GetHostPageSize() >= 16384 ? INITIAL_CODE_SIZE_16K : INITIAL_CODE_SIZE_4K;
+#endif
+}
+
+static size_t GetCodeBufferGuardSize() {
+#ifdef _WIN32
+  // 64 KB matches Windows allocation granularity and is a multiple of 4 KB, 16 KB, and 64 KB host pages,
+  // ensuring the trailing PROT_NONE guard never splits the preceding PMD-aligned RWX VMA.
+  return 64ULL * 1024;
+#else
+  return std::max<size_t>(FEXCore::Allocator::GetHostPageSize(), FEXCore::Utils::FEX_PAGE_SIZE);
+#endif
+}
+
+
+CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed) {
+  const size_t GuardSize = GetCodeBufferGuardSize();
+  const size_t PMDSize = GetCodeBufferPMDSize();
+
+  UsableBytes = FEXCore::AlignUp(Size, GuardSize);
+  AllocatedSize = UsableBytes + GuardSize;
+
+  const size_t Alignment = UsableBytes >= PMDSize ? PMDSize : (UsableBytes >= PMD_SIZE_4K ? PMD_SIZE_4K : FEXCore::Utils::FEX_PAGE_SIZE);
+  Ptr = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAllocAligned(AllocatedSize, Alignment, true));
   LOGMAN_THROW_A_FMT(!!Ptr, "Couldn't allocate code buffer");
 
-  // Protect the last page of the allocated buffer to trigger SIGSEGV on write access
-  uintptr_t LastPageAddr = AlignDown(reinterpret_cast<uintptr_t>(Ptr) + Size - 1, FEXCore::Utils::FEX_PAGE_SIZE);
-  if (!FEXCore::Allocator::VirtualProtect(reinterpret_cast<void*>(LastPageAddr), FEXCore::Utils::FEX_PAGE_SIZE,
-                                          FEXCore::Allocator::ProtectOptions::None)) {
-    LogMan::Msg::EFmt("Failed to mprotect last page of code buffer.");
+  // Protect the trailing guard region after the PMD-aligned RWX body to trigger SIGSEGV on overflow
+  // without shrinking or splitting the executable huge-page VMA.
+  void* GuardAddr = Ptr + UsableBytes;
+  if (!FEXCore::Allocator::VirtualProtect(GuardAddr, GuardSize, FEXCore::Allocator::ProtectOptions::None)) {
+    LogMan::Msg::EFmt("Failed to mprotect guard page of code buffer.");
   }
 
   if (ShouldBeNamed) {
-    FEXCore::Allocator::VirtualName("FEXMemJIT", Ptr, Size);
+    FEXCore::Allocator::VirtualName("FEXMemJIT", Ptr, UsableBytes);
   }
 
   // Huge-pages reduce the amount of iTLB misses dramatically when it works.
-  FEXCore::Allocator::VirtualTHPControl(Ptr, Size, FEXCore::Allocator::THPControl::Enable);
+  FEXCore::Allocator::VirtualTHPControl(Ptr, UsableBytes, FEXCore::Allocator::THPControl::Enable);
 
   LookupCache = fextl::make_unique<GuestToHostMap>();
 
@@ -155,7 +196,7 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNewLocked(size_t 
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest() {
   std::unique_lock lk {LatestMutex};
   if (!Latest) {
-    return AllocateNewLocked(INITIAL_CODE_SIZE, lk);
+    return AllocateNewLocked(GetInitialCodeBufferSize(), lk);
   }
   return Latest;
 }
@@ -163,13 +204,13 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest() {
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer(const fextl::shared_ptr<CodeBuffer>& ExpectedCurrent) {
   std::unique_lock lk {LatestMutex};
   if (!Latest) {
-    return AllocateNewLocked(INITIAL_CODE_SIZE, lk);
+    return AllocateNewLocked(GetInitialCodeBufferSize(), lk);
   }
   if (Latest != ExpectedCurrent) {
     return Latest;
   }
 
-  auto NewCodeBufferSize = Latest->TotalAllocationSize();
+  auto NewCodeBufferSize = Latest->UsableSize();
   NewCodeBufferSize = std::min<size_t>(NewCodeBufferSize * 2, MaxCodeSize());
   return AllocateNewLocked(NewCodeBufferSize, lk);
 }

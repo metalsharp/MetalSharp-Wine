@@ -2,6 +2,7 @@ set(TESTS
   Allocator
   ArgumentParser
   Arm64ECFastLeaves
+||||||| parent of cbfcb8dc3 (CodeBuffer: align JIT buffers to PMD huge-page boundaries with trailing guard)
   ExtendedVolatileMetadata
   fextl_function
   FileMappingBaseAddress
@@ -25,7 +26,6 @@ foreach(API_TEST ${TESTS})
     TEST_SUFFIX ".${API_TEST}.APITest")
 endforeach()
 
-target_include_directories(Arm64ECFastLeaves PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(Arm64ECFastLeaves PRIVATE vixl::vixl)
 endif()

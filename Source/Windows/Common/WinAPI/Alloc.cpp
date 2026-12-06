@@ -83,12 +83,30 @@ DLLEXPORT_FUNC(void*, VirtualAlloc2,
     }
 
     MEM_ADDRESS_REQUIREMENTS AddrReq = MakeWOW64AddressReqs();
-
-    NewExtParams[ParameterCount].Type = MemExtendedParameterAddressRequirements;
-    NewExtParams[ParameterCount].Pointer = &AddrReq;
+    ULONG NewParamCount = ParameterCount;
+    bool Merged = false;
+    for (ULONG i = 0; i < ParameterCount; ++i) {
+      if (NewExtParams[i].Type == MemExtendedParameterAddressRequirements && NewExtParams[i].Pointer) {
+        const auto* CallerReq = reinterpret_cast<const MEM_ADDRESS_REQUIREMENTS*>(NewExtParams[i].Pointer);
+        if (CallerReq->LowestStartingAddress &&
+            reinterpret_cast<uintptr_t>(CallerReq->LowestStartingAddress) > reinterpret_cast<uintptr_t>(AddrReq.LowestStartingAddress)) {
+          AddrReq.LowestStartingAddress = CallerReq->LowestStartingAddress;
+        }
+        AddrReq.HighestEndingAddress = CallerReq->HighestEndingAddress;
+        AddrReq.Alignment = CallerReq->Alignment;
+        NewExtParams[i].Pointer = &AddrReq;
+        Merged = true;
+        break;
+      }
+    }
+    if (!Merged) {
+      NewExtParams[NewParamCount].Type = MemExtendedParameterAddressRequirements;
+      NewExtParams[NewParamCount].Pointer = &AddrReq;
+      ++NewParamCount;
+    }
 
     Status = NtAllocateVirtualMemoryEx(Process ? Process : NtCurrentProcess(), &BaseAddress, &Size, AllocationType, PageProtection,
-                                       NewExtParams, ParameterCount + 1);
+                                       NewExtParams, NewParamCount);
   } else {
 #endif
     Status = NtAllocateVirtualMemoryEx(Process ? Process : NtCurrentProcess(), &BaseAddress, &Size, AllocationType, PageProtection,
