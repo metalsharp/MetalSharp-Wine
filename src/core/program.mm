@@ -526,10 +526,7 @@ id<MTLComputePipelineState> computePipelineFor(const shader::StageOutput& output
     MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
     desc.computeFunction = function;
     if (threads) desc.maxTotalThreadsPerThreadgroup = threads;
-    id<MTLComputePipelineState> state = [Device::get().mtl() newComputePipelineStateWithDescriptor:desc
-                                                                                            options:MTLPipelineOptionNone
-                                                                                         reflection:nil
-                                                                                              error:&error];
+    id<MTLComputePipelineState> state = createComputePipeline(desc, &error);
     if (!state) WMGL_ERR(Pipeline, "compute pipeline creation failed: %s", error.localizedDescription.UTF8String);
     else if (threads && state.maxTotalThreadsPerThreadgroup < threads)
         WMGL_ERR(Pipeline, "compute pipeline fits %lu threads per group, the program needs %lu",
