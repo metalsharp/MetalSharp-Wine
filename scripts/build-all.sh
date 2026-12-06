@@ -22,7 +22,7 @@
 set -e
 S=${0:A:h}
 source $S/env.sh
-NAME=${NAME:-metalsharp-wine-12.0-arm64}
+NAME=${NAME:-metalsharp-wine-13.0-arm64}
 LOG=$ROOT/logs/build-all
 
 # The Linux engine's steps are bash scripts that set up their own compilers (Linux and Windows cross builds among
@@ -88,7 +88,8 @@ skipped() { [[ " $SKIP " == *" $1 "* ]] || { [[ " $SKIP " == *" linuxhost "* ]] 
 missing=()
 tools=(cmake ninja meson pkgconf nasm gperf zstd rsync xz)
 skipped mullion || tools+=(osslsigncode gh)
-skipped metalvr || [[ -x $HOME/.cargo/bin/cargo ]] || tools+=(cargo)   # build-metalvr.sh adds rustup's to PATH
+{ skipped mullion && skipped metalvr && skipped mullion-native } || [[ -x $HOME/.cargo/bin/cargo ]] ||
+  tools+=(cargo)   # build-mullion.sh, build-mullion-native.sh and build-metalvr.sh add rustup's to PATH
 skipped lkd || tools+=(zig)
 for t in $tools; do command -v $t >/dev/null || missing+=($t); done
 kegs=(bison flex gettext)

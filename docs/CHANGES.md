@@ -2,7 +2,7 @@
 
 The [release notes](https://github.com/metalsharp/MetalSharp-Wine/releases) have the full list for each release.
 
-## Unreleased
+## 13.0
 
 arm64 build:
 
@@ -15,12 +15,14 @@ x86_64 build:
 
 Both builds:
 
-- **Wine 12.0-rc1**, from Wine 11.22 (#203 for arm64, patch 0285; #204 for x86_64, patch 0112). The `wine-12.0-rc1` tag is merged into both trees, with the fixes the merge needed to build: user shared data pages are mapped with the new page allocator, win32u's cursor clip takes a DPI, vkd3d's `tpf.c` no longer names two opcodes that became one, and a duplicate `RtlGetEnabledExtendedFeatures` is gone. The version still reads "MetalSharp Wine 12.0".
+- **Wine 12.0-rc1**, from Wine 11.22 (#203 for arm64, patch 0285; #204 for x86_64, patch 0112). The `wine-12.0-rc1` tag is merged into both trees, with the fixes the merge needed to build: user shared data pages are mapped with the new page allocator, win32u's cursor clip takes a DPI, vkd3d's `tpf.c` no longer names two opcodes that became one, and a duplicate `RtlGetEnabledExtendedFeatures` is gone.
 - **Mullion `fc6c4d65`** (from `e2da7d29`):
   - **A game no longer stops while DLSS starts** (aaf2tbz/mullion#26). MetalFX loads what a temporal scaler needs at the scaler's first frame, which held the game for a fraction of a second to minutes. The scaler is now made ready on a thread of its own, and frames are upscaled by MetalFX's spatial scaler until it is. `MULLION_METALFX_WARM=0` turns this off.
   - **Phantom Blade Zero no longer runs out of memory** (aaf2tbz/mullion#27). D3D12 format list casting (`RelaxedFormatCastingSupported`), turned on by the upstream merge in `e2da7d29`, is reported only with `MULLION_D3D12_FORMAT_CASTING=1`: a game that sees it makes its textures with format lists, which cost memory here.
   - **Metal's record of archive use is removed before it fills** (aaf2tbz/mullion#26), so Metal stops logging `MDB_MAP_FULL` at every write.
 - **MetalVulkan 8.0, `068b5c83`** (from `1d1f2c3a`): the memory budget follows macOS's memory pressure, DXVK builds earlier launches' pipelines ahead of their draws, MoltenVK compiles fragment shaders alongside vertex shaders, D3D12 DXIL compute shaders go to Metal Shader Converter without a SPIR-V compile first, and damaged caches are recovered from (metalsharp/MetalVulkan#34).
+- **The version reads "MetalSharp Wine 13.0"** (#206, #207; patches 0286 and 0113).
+- **The build scripts find rustup's `cargo` for Mullion**, whose DXBC decoding and scheduling are in Rust: `build-mullion.sh`, `build-mullion-x86_64.sh` and `build-mullion-native.sh` add `~/.cargo/bin` to the build's `PATH`, as `build-metalvr.sh` does.
 
 Earlier pin moves, both builds:
 

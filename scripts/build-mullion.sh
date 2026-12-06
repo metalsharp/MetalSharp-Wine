@@ -38,6 +38,10 @@ fi
 unset CFLAGS CXXFLAGS OBJCFLAGS LDFLAGS CPPFLAGS CC CXX OBJC  # macOS flags would reach the PE cross compilers
 M=$ROOT/src/mullion
 I=$ROOT/install
+# Mullion's Rust (src/mullion/rust, docs/RUST.md): rustup installs cargo outside the build's PATH, and
+# `rustup toolchain install` in src/mullion/rust installs the release and targets its rust-toolchain.toml names
+[[ -x $HOME/.cargo/bin/cargo ]] && export PATH=$PATH:$HOME/.cargo/bin
+command -v cargo >/dev/null || { echo "error: Mullion needs cargo (https://rustup.rs)" >&2; exit 1; }
 [[ -f $ROOT/deps/llvm23/bin/llvm-config ]] || zsh $ROOT/scripts/build-llvm23.sh arm64
 mkdir -p $M/toolchains && ln -sfn $ROOT/deps/llvm23 $M/toolchains/llvm
 

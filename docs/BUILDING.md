@@ -34,7 +34,7 @@ The same changes are in `patches/` as git patches against the upstream tags. `pa
 You need:
 - Xcode 26 and its Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`).
 - A macOS 15 SDK (`MacOSX15.x.sdk`, from Xcode 16), as `MACOS15_SDK`. Packaging uses it to hold the payloads that were linked on a newer macOS to macOS 15, after checking they need nothing newer (`scripts/macos-floor.py`).
-- These Homebrew tools: cmake, ninja, meson, pkgconf, bison, flex, nasm, gettext, gperf, zstd, xz, osslsigncode and gh (signed in), plus llvm, spirv-llvm-translator and libclc for KosmicKrisp and Zink, and a Rust toolchain (`cargo`) for MetalVR.
+- These Homebrew tools: cmake, ninja, meson, pkgconf, bison, flex, nasm, gettext, gperf, zstd, xz, osslsigncode and gh (signed in), plus llvm, spirv-llvm-translator and libclc for KosmicKrisp and Zink, and a Rust toolchain (`cargo`, from rustup) for Mullion and MetalVR: `rustup toolchain install` in `src/mullion/rust` installs the release and targets Mullion pins.
 - For an app that runs, a Developer ID certificate (`SIGN_IDENTITY`) and a provisioning profile with the cross-architecture entitlement (`PROFILE`, or the first one in `signing/`).
 
 ```bash
