@@ -179,6 +179,8 @@ NTSTATUS WINAPI RtlWow64GetCpuAreaInfo( WOW64_CPURESERVED *cpu, ULONG reserved, 
         ENTRY( IMAGE_FILE_MACHINE_ARM64, ARM64_NT_CONTEXT, CONTEXT_ARM64 )
 #undef ENTRY
     };
+    /* the length depends only on the machine; this runs on every wow64 system call */
+    static ULONG ext_sizes[ARRAY_SIZE(data)];
     unsigned int i;
     ULONG ext_size;
 
@@ -187,7 +189,11 @@ NTSTATUS WINAPI RtlWow64GetCpuAreaInfo( WOW64_CPURESERVED *cpu, ULONG reserved, 
 #define ALIGN(ptr,align) ((void *)(((ULONG_PTR)(ptr) + (align) - 1) & ~((ULONG_PTR)(align) - 1)))
         if (data[i].machine != cpu->Machine) continue;
         info->Context = ALIGN( cpu + 1, data[i].align );
-        if (RtlGetExtendedContextLength( data[i].flag, &ext_size )) ext_size = data[i].size;
+        if (!(ext_size = ext_sizes[i]))
+        {
+            if (RtlGetExtendedContextLength( data[i].flag, &ext_size )) ext_size = data[i].size;
+            ext_sizes[i] = ext_size;
+        }
         info->ContextEx = ALIGN( (char *)info->Context + ext_size, sizeof(void *) );
         info->ContextFlagsLocation = (char *)info->Context + data[i].offset;
         info->ContextFlag = data[i].flag;
