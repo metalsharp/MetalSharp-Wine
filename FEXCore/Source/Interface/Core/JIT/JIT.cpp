@@ -1073,12 +1073,16 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
 #ifdef ARCHITECTURE_arm64ec
   PendingQPCFallbackStubs.clear();
 #endif
+  PendingRetMissStubs.clear();
+  PendingL1ColdStubs.clear();
   BlockAFPEnsured = false;
   BlockHasArm64ECFastLeaf = false;
   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
 
   CodeData.EntryPoints.clear();
+  DebugData->GuestOpcodes.clear();
+  DebugData->Subblocks.clear();
 
   // Fairly excessive buffer range to make sure we don't overflow
   // One page baseline, plus SSANodeMultipler bytes, plus another page for guard page.
@@ -1304,6 +1308,53 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
     }
   }
 #endif
+  for (auto& Stub : PendingRetMissStubs) {
+    BindOrRestart(&Stub.ColdLabel);
+    ARMEmitter::ForwardLabel l_Dispatch;
+    ARMEmitter::ForwardLabel l_Hit;
+    const auto RipReg = Stub.RipReg;
+
+    // Preserve popped CallRetStack host pointer across L1 probe: non-zero means
+    // a real bl/blr pushed HW RAS (exit via ret to stay balanced); zero is the
+    // sentinel from an invalid/truncated call (exit via br).
+    mov(TMP4, TMP2);
+
+    // L1 Cache
+    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+    eor(ARMEmitter::Size::i64Bit, TMP3, RipReg, RipReg, ARMEmitter::ShiftType::LSR, LookupCache::L1_HASH_SHIFT);
+    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP3, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+    add(TMP1, TMP1, TMP2);
+
+    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
+    sub(TMP1, TMP1, RipReg.X());
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &l_Dispatch);
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &l_Hit);
+    (void)Bind(&l_Dispatch);
+
+    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
+    str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
+
+    (void)Bind(&l_Hit);
+    ARMEmitter::ForwardLabel l_UseBr;
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP4, &l_UseBr);
+    ret(TMP2);
+    (void)Bind(&l_UseBr);
+    br(TMP2);
+  }
+
+  for (auto& Stub : PendingL1ColdStubs) {
+    BindOrRestart(&Stub.ColdLabel);
+    const auto RipReg = Stub.RipReg;
+
+    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
+    str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
+    if (Stub.IsCall) {
+      b_OrRestart(&Stub.ResumeLabel);
+    } else {
+      br(TMP2);
+    }
+  }
+
   ARMEmitter::ForwardLabel l_ExitLink;
   for (auto& PendingJumpThunk : PendingJumpThunks) {
     // Align as 64-bit atomics are used on the HostCode field.
