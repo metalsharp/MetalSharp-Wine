@@ -1,0 +1,39 @@
+From e443b809b24d444ad9f04141931f1f953c52c8ce Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Sun, 6 Dec 2026 11:21:52 -0700
+Subject: [PATCH 289/289] ntdll: A 32-bit thread's CPU area says it has xstate only
+ where there is some (arm64).
+
+init_syscall_frame set CONTEXT_I386_XSTATE in the CPU area's context of
+every 32-bit thread. The area has room for xstate only when x86 xstate is
+enabled (get_machine_context_size), and under FEX none is: the context
+ends where the thread's 64-bit stack does. Wine 12.0-rc1 reads the xstate
+the flag promises: context_to_server went on past the stack and faulted
+inside the system call, and the thread ended on a nested exception on the
+signal stack. wow64's exception dispatch took the flag from there too
+(#212 handles the length it then could not get).
+
+The Battle.net setup's network threads ended this way: it stopped at 25%,
+after 'Initializing cdn config', with its connections open.
+
+The flag is set as on x86-64, where xstate is enabled.
+---
+ dlls/ntdll/unix/signal_arm64.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
+index 7d698feeded..aadb6d3182a 100644
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -2154,7 +2154,10 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
+     if ((i386_context = get_cpu_area( data, IMAGE_FILE_MACHINE_I386 )))
+     {
+         XMM_SAVE_AREA32 *fpu = (XMM_SAVE_AREA32 *)i386_context->ExtendedRegisters;
+-        i386_context->ContextFlags = CONTEXT_I386_ALL | CONTEXT_I386_XSTATE;
++        /* the CPU area has room for xstate only where there is some (get_machine_context_size): with the flag set
++         * and none, what reads the context goes on past the area, which ends the thread's stack */
++        i386_context->ContextFlags = CONTEXT_I386_ALL;
++        if (user_shared_data->XState.EnabledFeatures) i386_context->ContextFlags |= CONTEXT_I386_XSTATE;
+         i386_context->Eax = (ULONG_PTR)entry;
+         i386_context->Ebx = (arg == peb ? (ULONG_PTR)wow_peb : (ULONG_PTR)arg);
+         i386_context->Esp = get_wow_teb( teb )->Tib.StackBase - 16;

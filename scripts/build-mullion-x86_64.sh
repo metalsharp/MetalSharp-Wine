@@ -14,10 +14,6 @@ unset CFLAGS CXXFLAGS OBJCFLAGS LDFLAGS CPPFLAGS CC CXX OBJC  # macOS flags woul
 M=$ROOT/src/mullion
 W=${X86_WINE_BUILD:?set X86_WINE_BUILD to the x86_64 Wine build tree (see build-wine-x86_64.sh)}
 LLVM=$ROOT/deps/llvm23-x86_64
-# Mullion's Rust (src/mullion/rust, docs/RUST.md): rustup installs cargo outside the build's PATH, and
-# `rustup toolchain install` in src/mullion/rust installs the release and targets its rust-toolchain.toml names
-[[ -x $HOME/.cargo/bin/cargo ]] && export PATH=$PATH:$HOME/.cargo/bin
-command -v cargo >/dev/null || { echo "error: Mullion needs cargo (https://rustup.rs)" >&2; exit 1; }
 OUT=$ROOT/install-x86_64/lib/dxmt
 # The Metal shader compiler (Mullion's own .metal kernels) comes with Xcode, not the command line tools.
 xcrun -sdk macosx -f metal >/dev/null 2>&1 || export DEVELOPER_DIR=${DEVELOPER_DIR:-$HOME/Downloads/Xcode-beta.app/Contents/Developer}

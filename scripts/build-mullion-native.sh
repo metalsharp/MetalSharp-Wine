@@ -14,9 +14,6 @@ fail() { echo "!! $*" >&2; exit 1; }
 [[ -f "$SOURCES/src/mullion-native/meson.build" ]] || fail "$SOURCES has no native build (src/mullion-native)"
 [[ -f "$LLVM/lib/libLLVMCore.a" && -f /opt/homebrew/opt/zstd/lib/libzstd.a ]] || fail "LLVM 23 is missing: brew install llvm@23 zstd"
 [[ -f "$SOURCES/include/native/directx/d3d11.h" ]] || git -C "$SOURCES" submodule update --init include/native/directx
-# Mullion's Rust (src/mullion/rust): rustup installs cargo outside the build's PATH
-[[ -x "$HOME/.cargo/bin/cargo" ]] && export PATH="$PATH:$HOME/.cargo/bin"
-command -v cargo >/dev/null || fail "Mullion needs cargo (https://rustup.rs)"
 export MACOSX_DEPLOYMENT_TARGET=15.0
 echo "==> Mullion native $(git -C "$SOURCES" rev-parse --short=10 HEAD)"
 [[ -f "$OBJECTS/build.ninja" ]] || meson setup "$OBJECTS" "$SOURCES" --buildtype=release -Dnative_llvm_path="$LLVM" \
