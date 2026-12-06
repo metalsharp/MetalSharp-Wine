@@ -404,6 +404,7 @@ constexpr size_t MAX_ARM64EC_FAST_LEAVES = 32;
 std::array<FastLeafEntry, MAX_ARM64EC_FAST_LEAVES> FastLeafEntries {};
 std::atomic<size_t> FastLeafCount {0};
 std::atomic<uint64_t> WineQpcArm64InfoPtr {0};
+std::atomic<uint64_t> FastQPCNativeECAddr {0};
 std::atomic<uint8_t> RevokedFastLeafMask {0};
 
 bool IsPageExecuteRead(uintptr_t Addr, size_t* AvailRegionBytes = nullptr) {
@@ -507,6 +508,9 @@ bool RegisterNtDllFastLeaf(HMODULE NtDll, const char* Name, FEXCore::HLE::Arm64E
   FastLeafEntries[Idx].Kind = Kind;
   FastLeafEntries[Idx].Active.store(true, std::memory_order_release);
   FastLeafCount.store(Idx + 1, std::memory_order_release);
+  if (Kind == FEXCore::HLE::Arm64ECFastLeafKind::FastQPC) {
+    FastQPCNativeECAddr.store(NativeEC, std::memory_order_release);
+  }
   return true;
 }
 
@@ -581,7 +585,8 @@ void ApplyFastLeafPointersToFrame(FEXCore::Core::CpuStateFrame* Frame) {
     return (Revoked & static_cast<uint8_t>(1U << FEXCore::ToUnderlying(Kind))) != 0;
   };
 
-  Frame->Pointers.WineQpcArm64Info = WineQpcArm64InfoPtr.load(std::memory_order_acquire);
+  Frame->Pointers.WineQpcArm64Info =
+    IsRevoked(FEXCore::HLE::Arm64ECFastLeafKind::FastQPC) ? 0 : WineQpcArm64InfoPtr.load(std::memory_order_acquire);
   if (Addrs.LeafFallbackEC) {
     Frame->Pointers.DirectCallECLeaf0Arg =
       IsRevoked(FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg) ? Addrs.LeafFallbackEC : Addrs.DirectCallECLeaf0Arg;
@@ -1109,6 +1114,13 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
                                                NativeContext->X0, NativeContext->X9, NativeContext->X17, NativeContext->X13, NativeContext->X14,
                                                Thread->CurrentFrame->State.callret_sp, CPUArea.Area->InSimulation != 0,
                                                IsPcInRegisteredDirectLeaf)) {
+      return true;
+    }
+
+    if (const uint64_t QpcNativeAddr = FastQPCNativeECAddr.load(std::memory_order_acquire);
+        QpcNativeAddr != 0 && CPUArea.Area->InSimulation != 0 && CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc) &&
+        FEXCore::TryReplayArm64ECInlineQPCFault(SignalDelegator->GetConfig().Arm64ECFastLeaves, NativeContext->Pc, NativeContext->X9,
+                                                CTX->RestoreRIPFromHostPC(Thread, NativeContext->Pc), QpcNativeAddr, true, true)) {
       return true;
     }
 

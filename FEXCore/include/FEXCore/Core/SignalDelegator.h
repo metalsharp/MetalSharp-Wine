@@ -338,6 +338,26 @@ inline bool TryReplayArm64ECFastLeafFault(const Arm64ECFastLeafAddresses& Addrs,
   return false;
 }
 
+// Replay a fault on the single `str x11, [x0]` instruction of an inlined JIT FastLeaf_QPC site.
+// Inline QPC emits a GuestOpcodes marker mapping that exact 4-byte store instruction to
+// FastQPCNativeECAddr (which is native ARM64EC code, never a JIT-translated x86 RIP). At that
+// instruction x0, x23 (guest RSP with NextRIP at [x23]), x17 (CallRetSP), x8 (RAX), and sp
+// (EmulatorStackBase) are all untouched, so redirecting to LeafFallbackEC with x9 = FastQPCNativeECAddr
+// replays cleanly into real #RtlQueryPerformanceCounter with exact Windows SEH/VEH semantics.
+inline bool TryReplayArm64ECInlineQPCFault(const Arm64ECFastLeafAddresses& Addrs, uint64_t& Pc, uint64_t& X9,
+                                           uint64_t RestoredGuestRIP, uint64_t FastQPCNativeECAddr, bool InSimulation,
+                                           bool IsInCodeBuffer) {
+  if (!InSimulation || !IsInCodeBuffer || !Addrs.LeafFallbackEC || !FastQPCNativeECAddr) {
+    return false;
+  }
+  if (RestoredGuestRIP != FastQPCNativeECAddr) {
+    return false;
+  }
+  X9 = FastQPCNativeECAddr;
+  Pc = Addrs.LeafFallbackEC;
+  return true;
+}
+
 struct SignalDelegatorConfig {
   using SRAIndexMapping = std::array<uint8_t, 16>;
 

@@ -1045,6 +1045,9 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
   CallReturnTargets.clear();
   PendingJumpThunks.clear();
   PendingAFPColdStubs.clear();
+#ifdef ARCHITECTURE_arm64ec
+  PendingQPCFallbackStubs.clear();
+#endif
   BlockAFPEnsured = false;
   BlockHasArm64ECFastLeaf = false;
   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
@@ -1246,6 +1249,36 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
     }
   }
 
+#ifdef ARCHITECTURE_arm64ec
+  for (auto& Stub : PendingQPCFallbackStubs) {
+    BindOrRestart(&Stub.ColdLabel);
+    if (Stub.PushCallRet) {
+      // Direct CALL site elided CallRetStack on the hot path; push it here before delegating
+      // to Frame->Pointers.FastLeafQPC (FastLeaf_QPC for shift32/no_ecv, or LeafFallbackEC
+      // when revoked/unready/suspended). GuestReturnRIP is already on the guest stack at [RSP].
+      ARMEmitter::ForwardLabel l_StubReturn;
+      ldr(TMP1, StaticRegisters[X86State::REG_RSP].X(), 0);
+      (void)adr(TMP2, &l_StubReturn);
+      stp<ARMEmitter::IndexType::PRE>(TMP1, TMP2, REG_CALLRET_SP, -0x10);
+      InsertGuestRIPMove(EC_CALL_CHECKER_PC_REG, Stub.NewRIP);
+      ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.FastLeafQPC));
+      blr(TMP2);
+      (void)Bind(&l_StubReturn);
+      b_OrRestart(&Stub.CallReturnLabel);
+    } else {
+      // Tail JMP site: caller already pushed HW RAS and CallRetStack.
+      InsertGuestRIPMove(EC_CALL_CHECKER_PC_REG, Stub.NewRIP);
+      ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.FastLeafQPC));
+      br(TMP2);
+
+      // CallRetStack mismatch on inline QPC tail-JMP return: x9 holds popped GuestReturnRIP.
+      BindOrRestart(&Stub.RetMissLabel);
+      str(EC_CALL_CHECKER_PC_REG, STATE_PTR(CpuStateFrame, State.rip));
+      ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.DispatcherLoopTop));
+      br(TMP2);
+    }
+  }
+#endif
   ARMEmitter::ForwardLabel l_ExitLink;
   for (auto& PendingJumpThunk : PendingJumpThunks) {
     // Align as 64-bit atomics are used on the HostCode field.

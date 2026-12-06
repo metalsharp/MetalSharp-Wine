@@ -4,11 +4,43 @@
 #include <CodeEmitter/Emitter.h>
 #include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Core/SignalDelegator.h>
+#include <FEXCore/HLE/SyscallHandler.h>
+#include "Interface/IR/IR.h"
 
 #include <cstddef>
 #include <cstdint>
 
 namespace FEXCore::CPU {
+
+enum class Arm64ECFastLeafDispatch : uint8_t {
+  ExitFunctionEC,
+  InlineQPC,
+  FastLeafStub,
+};
+
+struct Arm64ECFastLeafSitePlan {
+  Arm64ECFastLeafDispatch Dispatch {Arm64ECFastLeafDispatch::ExitFunctionEC};
+  bool PushCallRet {false};
+};
+
+// Decide how an ARM64EC ExitFunction targeting a native EC address should be lowered.
+// Fast-leaf paths (both inline QPC and Dispatcher stubs) pop CallRetStack on return when
+// PushCallRet is false (tail-JMP FFS). Never enter them for a truncated CALL
+// (Hint == Call && !HasCallReturnBlock), which did not push CallRetStack and would
+// otherwise pop and desync an unrelated outer caller's CallRetStack entry.
+inline constexpr Arm64ECFastLeafSitePlan PlanArm64ECFastLeafSite(FEXCore::HLE::Arm64ECFastLeafKind LeafKind,
+                                                                 FEXCore::IR::BranchHint Hint, bool HasCallReturnBlock,
+                                                                 bool RequiresFarARM64Jumps, bool HasPatchSite) {
+  const bool PushCallRet = Hint == FEXCore::IR::BranchHint::Call && HasCallReturnBlock;
+  const bool AllowFastLeaf = PushCallRet || Hint == FEXCore::IR::BranchHint::None;
+  if (!AllowFastLeaf || LeafKind == FEXCore::HLE::Arm64ECFastLeafKind::None) {
+    return {Arm64ECFastLeafDispatch::ExitFunctionEC, PushCallRet};
+  }
+  if (LeafKind == FEXCore::HLE::Arm64ECFastLeafKind::FastQPC && !RequiresFarARM64Jumps && !HasPatchSite) {
+    return {Arm64ECFastLeafDispatch::InlineQPC, PushCallRet};
+  }
+  return {Arm64ECFastLeafDispatch::FastLeafStub, PushCallRet};
+}
 
 struct Arm64ECFastLeafOffsets {
   size_t SuspendDoorbell {};
@@ -241,6 +273,85 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   (void)Emit.b(&l_LeafFallbackEC);
 
   return Addrs;
+}
+
+// Emit the hot inline FastLeaf_QPC sequence directly at an ARM64EC JIT call or tail-jmp site.
+// Expects exact ARM64EC ExitFunction state (sp == EmulatorStackBase, x28 == STATE, x0 == counter,
+// x23 == guest RSP with GuestReturnRIP at [x23], x17 == REG_CALLRET_SP).
+// Clobbers TMP1..TMP4 (x10..x13) and NZCV; on PushCallRet==false also writes x9 in the epilogue.
+// Branches to ColdFallback on any cold/slow condition (SuspendDoorbell, page-straddle,
+// null/revoked WineQpcArm64Info, state != READY, !use_ecv, cnt < base_cnt, !shift64).
+// Returns the host PC of the single faulting `str x11, [x0]` instruction and invokes
+// OnBeforeStore/OnAfterStore around it so the JIT can record exact GuestOpcodes markers.
+template<typename BeforeStoreFn, typename AfterStoreFn>
+inline uint64_t EmitArm64ECInlineQPCFastPath(ARMEmitter::Emitter& Emit, const Arm64ECFastLeafOffsets& Offsets,
+                                             ARMEmitter::ForwardLabel* ColdFallback, bool PushCallRet,
+                                             ARMEmitter::ForwardLabel* RetMissColdStub, BeforeStoreFn&& OnBeforeStore,
+                                             AfterStoreFn&& OnAfterStore) {
+  using namespace ARMEmitter;
+
+  constexpr auto StateReg = XReg::x28;
+  constexpr auto GuestRSP = XReg::x23;
+  constexpr auto CallRetSP = XReg::x17;
+
+  // 1. SuspendDoorbell check (keeps tight QPC spin loops suspendable).
+  Emit.ldr(WReg::w10, StateReg, Offsets.SuspendDoorbell);
+  (void)Emit.cbnz(Size::i32Bit, Reg::r10, ColdFallback);
+
+  // 2. Page-straddle guard: (x0 & 0xfff) > 0xff8 -> cold fallback.
+  Emit.and_(Size::i64Bit, Reg::r10, Reg::r0, 0xfff);
+  Emit.cmp(Size::i64Bit, Reg::r10, 0xff8);
+  (void)Emit.b(Condition::CC_HI, ColdFallback);
+
+  // 3. Load WineQpcArm64Info (zeroed on stock ntdll OR when FastQPC is revoked).
+  Emit.ldr(XReg::x10, StateReg, Offsets.WineQpcArm64Info);
+  (void)Emit.cbz(Size::i64Bit, Reg::r10, ColdFallback);
+
+  // 4. Acquire-load info->state and require QPC_ARM64_READY (2).
+  Emit.add(Size::i64Bit, Reg::r11, Reg::r10, offsetof(Core::WineQpcArm64Info, state));
+  Emit.ldar(WReg::w11, Reg::r11);
+  Emit.cmp(Size::i32Bit, Reg::r11, Core::WineQpcArm64Info::STATE_READY);
+  (void)Emit.b(Condition::CC_NE, ColdFallback);
+
+  // 5. Hot path assumes FEAT_ECV (use_ecv != 0); non-ECV routes to cold stub.
+  Emit.ldr(WReg::w11, XReg::x10, offsetof(Core::WineQpcArm64Info, use_ecv));
+  (void)Emit.cbz(Size::i32Bit, Reg::r11, ColdFallback);
+  Emit.mrs(Reg::r11, SystemRegister::CNTVCTSS_EL0);
+
+  // 6. delta = cnt - base_cnt; backwards/wrap routes to cold stub.
+  Emit.ldp<IndexType::OFFSET>(XReg::x12, XReg::x13, XReg::x10, offsetof(Core::WineQpcArm64Info, base_cnt));
+  Emit.subs(Size::i64Bit, Reg::r11, Reg::r11, Reg::r12);
+  (void)Emit.b(Condition::CC_LO, ColdFallback);
+
+  // 7. Hot path assumes shift64 != 0; shift32 routes to cold stub.
+  Emit.ldr(WReg::w12, XReg::x10, offsetof(Core::WineQpcArm64Info, shift64));
+  Emit.ldr(XReg::x10, XReg::x10, offsetof(Core::WineQpcArm64Info, base_qpc));
+  (void)Emit.cbz(Size::i32Bit, Reg::r12, ColdFallback);
+  Emit.umulh(XReg::x11, XReg::x13, XReg::x11);
+  Emit.add(Size::i64Bit, Reg::r11, Reg::r10, Reg::r11);
+
+  // 8. Single faulting instruction: write *counter before mutating RAX or RSP.
+  OnBeforeStore();
+  const uint64_t StorePC = Emit.GetCursorAddress<uint64_t>();
+  Emit.str(XReg::x11, XReg::x0, 0);
+  OnAfterStore();
+
+  // 9. Return TRUE in x64 RAX (w8 -> zero-extended x8) and complete call/ret.
+  Emit.movz(WReg::w8, 1);
+  if (PushCallRet) {
+    // Direct CALL with known CallReturnBlock: pop guest return address and fall through.
+    // Eliminates CallRetStack push/pop/verify, guest stack load, and blr/ret completely.
+    Emit.add(Size::i64Bit, GuestRSP.R(), GuestRSP.R(), 8);
+  } else {
+    // Tail JMP (e.g. ntdll .hexpthk FFS): pop guest return RIP and verify CallRetStack.
+    Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
+    Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
+    Emit.sub(Size::i64Bit, Reg::r10, Reg::r9, Reg::r10);
+    (void)Emit.cbnz(Size::i64Bit, Reg::r10, RetMissColdStub);
+    Emit.ret(XReg::x11);
+  }
+
+  return StorePC;
 }
 
 } // namespace FEXCore::CPU

@@ -267,6 +267,85 @@ TEST_CASE("Arm64ECFastLeaves - WineQpcArm64Info layout matches ntdll/time.c") {
   CHECK(offsetof(Info, probes) == 0x28);
 }
 
+TEST_CASE("Arm64ECFastLeaves - Hint==Call without CallReturnBlock never pops outer CallRetStack") {
+  using Kind = FEXCore::HLE::Arm64ECFastLeafKind;
+  using Hint = FEXCore::IR::BranchHint;
+  using Dispatch = FEXCore::CPU::Arm64ECFastLeafDispatch;
+
+  SECTION("PlanArm64ECFastLeafSite routes truncated CALL (no CallReturnBlock) to ExitFunctionEC") {
+    for (Kind LeafKind : {Kind::FastQPC, Kind::Direct0Arg, Kind::Direct1Arg, Kind::FastEnterCS, Kind::FastLeaveCS, Kind::None}) {
+      const auto Plan = FEXCore::CPU::PlanArm64ECFastLeafSite(LeafKind, Hint::Call, /*HasCallReturnBlock=*/false,
+                                                              /*RequiresFarARM64Jumps=*/false, /*HasPatchSite=*/false);
+      CHECK(Plan.Dispatch == Dispatch::ExitFunctionEC);
+      CHECK_FALSE(Plan.PushCallRet);
+    }
+
+    // Direct CALL with a valid CallReturnBlock uses InlineQPC for FastQPC and FastLeafStub for other leaves.
+    {
+      const auto Plan = FEXCore::CPU::PlanArm64ECFastLeafSite(Kind::FastQPC, Hint::Call, /*HasCallReturnBlock=*/true,
+                                                              /*RequiresFarARM64Jumps=*/false, /*HasPatchSite=*/false);
+      CHECK(Plan.Dispatch == Dispatch::InlineQPC);
+      CHECK(Plan.PushCallRet);
+    }
+    {
+      const auto Plan = FEXCore::CPU::PlanArm64ECFastLeafSite(Kind::FastQPC, Hint::Call, /*HasCallReturnBlock=*/true,
+                                                              /*RequiresFarARM64Jumps=*/true, /*HasPatchSite=*/false);
+      CHECK(Plan.Dispatch == Dispatch::FastLeafStub);
+      CHECK(Plan.PushCallRet);
+    }
+    {
+      const auto Plan = FEXCore::CPU::PlanArm64ECFastLeafSite(Kind::FastEnterCS, Hint::Call, /*HasCallReturnBlock=*/true,
+                                                              /*RequiresFarARM64Jumps=*/false, /*HasPatchSite=*/false);
+      CHECK(Plan.Dispatch == Dispatch::FastLeafStub);
+      CHECK(Plan.PushCallRet);
+    }
+
+    // Tail JMP (Hint == None) uses InlineQPC / FastLeafStub with PushCallRet == false.
+    {
+      const auto Plan = FEXCore::CPU::PlanArm64ECFastLeafSite(Kind::FastQPC, Hint::None, /*HasCallReturnBlock=*/false,
+                                                              /*RequiresFarARM64Jumps=*/false, /*HasPatchSite=*/false);
+      CHECK(Plan.Dispatch == Dispatch::InlineQPC);
+      CHECK_FALSE(Plan.PushCallRet);
+    }
+    {
+      const auto Plan = FEXCore::CPU::PlanArm64ECFastLeafSite(Kind::FastEnterCS, Hint::None, /*HasCallReturnBlock=*/false,
+                                                              /*RequiresFarARM64Jumps=*/false, /*HasPatchSite=*/false);
+      CHECK(Plan.Dispatch == Dispatch::FastLeafStub);
+      CHECK_FALSE(Plan.PushCallRet);
+    }
+
+    // Return / CheckTF hints never enter fast-leaf paths.
+    for (Hint OtherHint : {Hint::Return, Hint::CheckTF}) {
+      const auto Plan = FEXCore::CPU::PlanArm64ECFastLeafSite(Kind::FastQPC, OtherHint, /*HasCallReturnBlock=*/false,
+                                                              /*RequiresFarARM64Jumps=*/false, /*HasPatchSite=*/false);
+      CHECK(Plan.Dispatch == Dispatch::ExitFunctionEC);
+      CHECK_FALSE(Plan.PushCallRet);
+    }
+  }
+
+#ifdef VIXL_SIMULATOR
+  SECTION("Truncated CALL fallback preserves unrelated outer CallRetStack entry") {
+    FastLeafSimHarness Env;
+
+    const auto Plan = FEXCore::CPU::PlanArm64ECFastLeafSite(Kind::FastQPC, Hint::Call, /*HasCallReturnBlock=*/false,
+                                                            /*RequiresFarARM64Jumps=*/false, /*HasPatchSite=*/false);
+    REQUIRE(Plan.Dispatch == Dispatch::ExitFunctionEC);
+    REQUIRE_FALSE(Plan.PushCallRet);
+
+    // Executing the selected ExitFunctionEC fallback path (LeafFallbackEC) must leave the
+    // outer caller's CallRetStack entry completely intact (x17 and CallRetSP unpopped).
+    const auto Res = Env.Run(Env.Addrs.LeafFallbackEC, /*Arg0=*/0, Env.TargetECAddr, /*CallRetMatch=*/true);
+    CHECK(Res.Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+    CHECK(Res.X9 == Env.TargetECAddr);
+    CHECK(Res.X17 == Res.InitialX17);
+    CHECK(Env.Frame.CallRetSP == Res.InitialX17);
+    CHECK(Env.CallRetStack[16] == FastLeafSimHarness::GuestReturnRIP);
+    CHECK(Env.CallRetStack[17] == Env.HostReturnSentinelPC);
+    CHECK(Res.SP == Res.InitialX23);
+  }
+#endif
+}
+
 #ifdef VIXL_SIMULATOR
 TEST_CASE("Arm64ECFastLeaves - FastLeaf_QPC math, fallbacks, and NULL fault replay") {
   FastLeafSimHarness Env;
@@ -693,5 +772,359 @@ TEST_CASE("Arm64ECFastLeaves - FastLeaf_EnterCS and FastLeaf_LeaveCS uncontended
     CHECK(NoLSE.Addrs.FastLeafEnterCS == NoLSE.Addrs.LeafFallbackEC);
     CHECK(NoLSE.Addrs.FastLeafLeaveCS == NoLSE.Addrs.LeafFallbackEC);
   }
+}
+
+TEST_CASE("Arm64ECFastLeaves - Inline FastLeaf_QPC fast path, cold fallbacks, RetMiss, and fault replay") {
+  static constexpr size_t InlineBufSize = 16384;
+  static constexpr uint64_t GuestReturnRIP = 0x0000'7FF6'1234'5678ULL;
+  static constexpr uint64_t TargetECAddr = 0x0000'7FF8'000D'EB30ULL;
+
+  struct InlineMockFrame {
+    uint32_t SuspendDoorbell {};
+    uint32_t Pad0 {};
+    uint64_t CallRetSP {};
+    uint64_t StateRIP {};
+    uint64_t ExitFunctionEC {};
+    uint64_t DispatcherLoopTop {};
+    uint64_t WineQpcArm64Info {};
+    uint64_t FastLeafQPC {};
+  };
+
+  uint8_t* CodeBuf = static_cast<uint8_t*>(mmap(nullptr, InlineBufSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  REQUIRE(CodeBuf != MAP_FAILED);
+
+  ARMEmitter::Emitter Emit(CodeBuf, InlineBufSize);
+  const FEXCore::CPU::Arm64ECFastLeafOffsets Offsets {
+    .SuspendDoorbell = offsetof(InlineMockFrame, SuspendDoorbell),
+    .CallRetSP = offsetof(InlineMockFrame, CallRetSP),
+    .StateRIP = offsetof(InlineMockFrame, StateRIP),
+    .ExitFunctionEC = offsetof(InlineMockFrame, ExitFunctionEC),
+    .DispatcherLoopTop = offsetof(InlineMockFrame, DispatcherLoopTop),
+    .WineQpcArm64Info = offsetof(InlineMockFrame, WineQpcArm64Info),
+  };
+  const auto Addrs = FEXCore::CPU::EmitArm64ECFastLeaves(Emit, Offsets, /*SupportsAtomics=*/true);
+
+  const auto AlignCode16 = [&]() {
+    while ((Emit.GetCursorAddress<uintptr_t>() & 0xFU) != 0) {
+      Emit.nop();
+    }
+  };
+
+  enum class Outcome : uint64_t {
+    None = 0,
+    CallReturnBlock = 1,
+    HostReturn = 2,
+    ExitFunctionEC = 3,
+    RetMissStub = 4,
+    DispatcherLoopTop = 5,
+  };
+
+  AlignCode16();
+  const uint64_t HostReturnSentinelPC = Emit.GetCursorAddress<uint64_t>();
+  Emit.movz(ARMEmitter::XReg::x20, static_cast<uint32_t>(Outcome::HostReturn));
+  Emit.br(ARMEmitter::XReg::x21);
+
+  AlignCode16();
+  const uint64_t ExitFunctionECSentinelPC = Emit.GetCursorAddress<uint64_t>();
+  Emit.movz(ARMEmitter::XReg::x20, static_cast<uint32_t>(Outcome::ExitFunctionEC));
+  Emit.br(ARMEmitter::XReg::x21);
+
+  AlignCode16();
+  const uint64_t DispatcherLoopTopSentinelPC = Emit.GetCursorAddress<uint64_t>();
+  Emit.movz(ARMEmitter::XReg::x20, static_cast<uint32_t>(Outcome::DispatcherLoopTop));
+  Emit.br(ARMEmitter::XReg::x21);
+
+  // Emit inline QPC site #1: Direct CALL (PushCallRet == true) with cold fallback stub matching JIT.cpp.
+  ARMEmitter::ForwardLabel DirectColdFallback;
+  ARMEmitter::BackwardLabel DirectCallReturnLabel;
+  bool DirectBeforeCalled = false;
+  bool DirectAfterCalled = false;
+  AlignCode16();
+  const uint64_t DirectEntryPC = Emit.GetCursorAddress<uint64_t>();
+  const uint64_t DirectStorePC = FEXCore::CPU::EmitArm64ECInlineQPCFastPath(
+    Emit, Offsets, &DirectColdFallback, /*PushCallRet=*/true, nullptr,
+    [&]() { DirectBeforeCalled = true; },
+    [&]() { DirectAfterCalled = true; });
+  (void)Emit.Bind(&DirectCallReturnLabel);
+  Emit.movz(ARMEmitter::XReg::x20, static_cast<uint32_t>(Outcome::CallReturnBlock));
+  Emit.br(ARMEmitter::XReg::x21);
+
+  // Direct CALL cold fallback stub (mirrors PendingQPCFallbackStub with PushCallRet == true).
+  AlignCode16();
+  (void)Emit.Bind(&DirectColdFallback);
+  {
+    ARMEmitter::ForwardLabel l_StubReturn;
+    Emit.ldr(ARMEmitter::XReg::x10, ARMEmitter::XReg::x23, 0);
+    (void)Emit.adr(ARMEmitter::XReg::x11, &l_StubReturn);
+    Emit.stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::x10, ARMEmitter::XReg::x11, ARMEmitter::XReg::x17, -0x10);
+    Emit.movz(ARMEmitter::XReg::x9, static_cast<uint16_t>(TargetECAddr & 0xFFFFU), 0);
+    Emit.movk(ARMEmitter::XReg::x9, static_cast<uint16_t>((TargetECAddr >> 16) & 0xFFFFU), 16);
+    Emit.movk(ARMEmitter::XReg::x9, static_cast<uint16_t>((TargetECAddr >> 32) & 0xFFFFU), 32);
+    Emit.ldr(ARMEmitter::XReg::x11, ARMEmitter::XReg::x28, offsetof(InlineMockFrame, FastLeafQPC));
+    Emit.blr(ARMEmitter::XReg::x11);
+    (void)Emit.Bind(&l_StubReturn);
+    (void)Emit.b(&DirectCallReturnLabel);
+  }
+
+  // Emit inline QPC site #2: Tail JMP FFS (PushCallRet == false) with RetMiss + cold fallback stub.
+  ARMEmitter::ForwardLabel TailColdFallback;
+  ARMEmitter::ForwardLabel TailRetMissStub;
+  bool TailBeforeCalled = false;
+  bool TailAfterCalled = false;
+  AlignCode16();
+  const uint64_t TailEntryPC = Emit.GetCursorAddress<uint64_t>();
+  const uint64_t TailStorePC = FEXCore::CPU::EmitArm64ECInlineQPCFastPath(
+    Emit, Offsets, &TailColdFallback, /*PushCallRet=*/false, &TailRetMissStub,
+    [&]() { TailBeforeCalled = true; },
+    [&]() { TailAfterCalled = true; });
+
+  AlignCode16();
+  (void)Emit.Bind(&TailRetMissStub);
+  Emit.movz(ARMEmitter::XReg::x20, static_cast<uint32_t>(Outcome::RetMissStub));
+  Emit.br(ARMEmitter::XReg::x21);
+
+  AlignCode16();
+  (void)Emit.Bind(&TailColdFallback);
+  Emit.movz(ARMEmitter::XReg::x9, static_cast<uint16_t>(TargetECAddr & 0xFFFFU), 0);
+  Emit.movk(ARMEmitter::XReg::x9, static_cast<uint16_t>((TargetECAddr >> 16) & 0xFFFFU), 16);
+  Emit.movk(ARMEmitter::XReg::x9, static_cast<uint16_t>((TargetECAddr >> 32) & 0xFFFFU), 32);
+  Emit.ldr(ARMEmitter::XReg::x11, ARMEmitter::XReg::x28, offsetof(InlineMockFrame, FastLeafQPC));
+  Emit.br(ARMEmitter::XReg::x11);
+
+  REQUIRE(DirectBeforeCalled);
+  REQUIRE(DirectAfterCalled);
+  REQUIRE(TailBeforeCalled);
+  REQUIRE(TailAfterCalled);
+
+  InlineMockFrame Frame {};
+  std::array<uint64_t, 32> GuestStack {};
+  std::array<uint64_t, 32> CallRetStack {};
+
+  struct InlineRunResult {
+    Outcome Kind {Outcome::None};
+    uint64_t X0 {};
+    uint64_t X8 {};
+    uint64_t X9 {};
+    uint64_t X17 {};
+    uint64_t X23 {};
+    uint64_t SP {};
+    uint64_t InitialX17 {};
+    uint64_t InitialX23 {};
+    bool UsedCNTVCTSS {};
+    bool UsedCNTVCT {};
+  };
+
+  const auto RunSite = [&](uint64_t EntryPC, uint64_t Arg0, uint64_t SimCNTVCT, bool CallRetMatch = true,
+                           std::function<bool(FastLeafSimulator&, uint64_t, uint32_t)> Hook = {}) -> InlineRunResult {
+    Frame.ExitFunctionEC = ExitFunctionECSentinelPC;
+    Frame.DispatcherLoopTop = DispatcherLoopTopSentinelPC;
+    Frame.StateRIP = 0;
+
+    GuestStack.fill(0);
+    CallRetStack.fill(0);
+    const uint64_t InitialX23 = reinterpret_cast<uint64_t>(&GuestStack[16]);
+    GuestStack[16] = GuestReturnRIP;
+
+    const uint64_t InitialX17 = reinterpret_cast<uint64_t>(&CallRetStack[16]);
+    CallRetStack[16] = CallRetMatch ? GuestReturnRIP : (GuestReturnRIP + 0x100);
+    CallRetStack[17] = HostReturnSentinelPC;
+    Frame.CallRetSP = InitialX17;
+
+    vixl::aarch64::Decoder Decoder;
+    FastLeafSimulator Sim(&Decoder);
+    Sim.SimulatedCNTVCT = SimCNTVCT;
+    Sim.OnBeforeInsn = std::move(Hook);
+
+    Sim.WriteXRegister(0, Arg0);
+    Sim.WriteXRegister(8, 0xCAFEBABEULL);
+    Sim.WriteXRegister(9, 0x11223344ULL);
+    Sim.WriteXRegister(17, InitialX17);
+    Sim.WriteXRegister(20, 0);
+    Sim.WriteXRegister(21, reinterpret_cast<uint64_t>(vixl::aarch64::Simulator::kEndOfSimAddress));
+    Sim.WriteXRegister(23, InitialX23);
+    Sim.WriteXRegister(28, reinterpret_cast<uint64_t>(&Frame));
+
+    Sim.RunFrom(reinterpret_cast<const vixl::aarch64::Instruction*>(EntryPC));
+
+    return {
+      .Kind = static_cast<Outcome>(Sim.ReadXRegister(20)),
+      .X0 = static_cast<uint64_t>(Sim.ReadXRegister(0)),
+      .X8 = static_cast<uint64_t>(Sim.ReadXRegister(8)),
+      .X9 = static_cast<uint64_t>(Sim.ReadXRegister(9)),
+      .X17 = static_cast<uint64_t>(Sim.ReadXRegister(17)),
+      .X23 = static_cast<uint64_t>(Sim.ReadXRegister(23)),
+      .SP = static_cast<uint64_t>(Sim.ReadXRegister(31, vixl::aarch64::Reg31IsStackPointer)),
+      .InitialX17 = InitialX17,
+      .InitialX23 = InitialX23,
+      .UsedCNTVCTSS = Sim.UsedCNTVCTSS,
+      .UsedCNTVCT = Sim.UsedCNTVCT,
+    };
+  };
+
+  alignas(64) FEXCore::Core::WineQpcArm64Info Info {};
+  Info.version = FEXCore::Core::WineQpcArm64Info::EXPECTED_VERSION;
+  Info.state = FEXCore::Core::WineQpcArm64Info::STATE_READY;
+  Info.base_cnt = 1000;
+  Info.mult = static_cast<uint64_t>((static_cast<unsigned __int128>(10'000'000ULL) << 64) / 24'000'000ULL);
+  Info.base_qpc = 50'000;
+  Info.use_ecv = 1;
+  Info.shift64 = 1;
+  Frame.WineQpcArm64Info = reinterpret_cast<uint64_t>(&Info);
+  Frame.FastLeafQPC = Addrs.FastLeafQPC;
+  Frame.SuspendDoorbell = 0;
+
+  SECTION("Direct CALL inline hit uses CNTVCTSS with zero CallRetStack traffic") {
+    uint64_t Counter = 0;
+    const uint64_t Cnt = Info.base_cnt + 24'000'000ULL;
+    const uint64_t Expected = Info.base_qpc + static_cast<uint64_t>((static_cast<unsigned __int128>(Cnt - Info.base_cnt) * Info.mult) >> 64);
+
+    const auto Res = RunSite(DirectEntryPC, reinterpret_cast<uint64_t>(&Counter), Cnt);
+    CHECK(Res.Kind == Outcome::CallReturnBlock);
+    CHECK(Res.UsedCNTVCTSS);
+    CHECK(!Res.UsedCNTVCT);
+    CHECK(Res.X8 == 1);
+    CHECK(Res.X23 == Res.InitialX23 + 8);
+    CHECK(Res.X17 == Res.InitialX17); // Zero CallRetStack traffic!
+    CHECK(Counter == Expected);
+  }
+
+  SECTION("Direct CALL cold fallbacks handle non-ECV and shift32 cleanly via FastLeafQPC") {
+    uint64_t Counter = 0;
+    Info.use_ecv = 0;
+    const uint64_t Cnt = Info.base_cnt + 24'000'000ULL;
+    const uint64_t Expected = Info.base_qpc + static_cast<uint64_t>((static_cast<unsigned __int128>(Cnt - Info.base_cnt) * Info.mult) >> 64);
+
+    auto Res = RunSite(DirectEntryPC, reinterpret_cast<uint64_t>(&Counter), Cnt);
+    CHECK(Res.Kind == Outcome::CallReturnBlock);
+    CHECK(!Res.UsedCNTVCTSS);
+    CHECK(Res.UsedCNTVCT);
+    CHECK(Res.X8 == 1);
+    CHECK(Res.X23 == Res.InitialX23 + 8);
+    CHECK(Res.X17 == Res.InitialX17); // Balanced CallRetStack push/pop
+    CHECK(Counter == Expected);
+
+    // shift32 case (e.g. 1 MHz timer -> mult > 2^32)
+    Info.use_ecv = 1;
+    Info.shift64 = 0;
+    Info.mult = static_cast<uint64_t>((static_cast<unsigned __int128>(10'000'000ULL) << 32) / 1'000'000ULL);
+    Counter = 0;
+    const uint64_t Cnt32 = Info.base_cnt + 500'000ULL;
+    const uint64_t Expected32 = Info.base_qpc + static_cast<uint64_t>((static_cast<unsigned __int128>(Cnt32 - Info.base_cnt) * Info.mult) >> 32);
+
+    Res = RunSite(DirectEntryPC, reinterpret_cast<uint64_t>(&Counter), Cnt32);
+    CHECK(Res.Kind == Outcome::CallReturnBlock);
+    CHECK(Res.X8 == 1);
+    CHECK(Res.X23 == Res.InitialX23 + 8);
+    CHECK(Res.X17 == Res.InitialX17);
+    CHECK(Counter == Expected32);
+  }
+
+  SECTION("Direct CALL falls back to LeafFallbackEC on revoke, unready, wrap, page-straddle, and SuspendDoorbell") {
+    uint64_t Counter = 0xDEADBEEFULL;
+
+    // Revoked: WineQpcArm64Info = 0, FastLeafQPC = LeafFallbackEC
+    Frame.WineQpcArm64Info = 0;
+    Frame.FastLeafQPC = Addrs.LeafFallbackEC;
+    auto Res = RunSite(DirectEntryPC, reinterpret_cast<uint64_t>(&Counter), Info.base_cnt + 100);
+    CHECK(Res.Kind == Outcome::ExitFunctionEC);
+    CHECK(Res.X9 == TargetECAddr);
+    CHECK(Res.SP == Res.InitialX23);
+    CHECK(Frame.CallRetSP == Res.InitialX17 - 16);
+    CHECK(Counter == 0xDEADBEEFULL);
+
+    // Restore active state, test SuspendDoorbell != 0
+    Frame.WineQpcArm64Info = reinterpret_cast<uint64_t>(&Info);
+    Frame.FastLeafQPC = Addrs.FastLeafQPC;
+    Frame.SuspendDoorbell = 1;
+    Res = RunSite(DirectEntryPC, reinterpret_cast<uint64_t>(&Counter), Info.base_cnt + 100);
+    CHECK(Res.Kind == Outcome::ExitFunctionEC);
+    CHECK(Res.X9 == TargetECAddr);
+    CHECK(Counter == 0xDEADBEEFULL);
+    Frame.SuspendDoorbell = 0;
+
+    // Page-straddle ((x0 & 0xfff) > 0xff8)
+    alignas(4096) uint8_t TwoPages[8192] {};
+    const uint64_t StraddlePtr = reinterpret_cast<uint64_t>(TwoPages) + 0xFFC;
+    Res = RunSite(DirectEntryPC, StraddlePtr, Info.base_cnt + 100);
+    CHECK(Res.Kind == Outcome::ExitFunctionEC);
+    CHECK(Res.X9 == TargetECAddr);
+
+    // cnt < base_cnt
+    Res = RunSite(DirectEntryPC, reinterpret_cast<uint64_t>(&Counter), Info.base_cnt - 1);
+    CHECK(Res.Kind == Outcome::ExitFunctionEC);
+    CHECK(Counter == 0xDEADBEEFULL);
+
+    // state != READY
+    Info.state = 1;
+    Res = RunSite(DirectEntryPC, reinterpret_cast<uint64_t>(&Counter), Info.base_cnt + 100);
+    CHECK(Res.Kind == Outcome::ExitFunctionEC);
+    CHECK(Counter == 0xDEADBEEFULL);
+  }
+
+  SECTION("Tail JMP inline hit, CallRetStack miss, and fault replay") {
+    uint64_t Counter = 0;
+    const uint64_t Cnt = Info.base_cnt + 24'000'000ULL;
+    const uint64_t Expected = Info.base_qpc + static_cast<uint64_t>((static_cast<unsigned __int128>(Cnt - Info.base_cnt) * Info.mult) >> 64);
+
+    // CallRetStack hit
+    auto Res = RunSite(TailEntryPC, reinterpret_cast<uint64_t>(&Counter), Cnt, /*CallRetMatch=*/true);
+    CHECK(Res.Kind == Outcome::HostReturn);
+    CHECK(Res.UsedCNTVCTSS);
+    CHECK(Res.X8 == 1);
+    CHECK(Res.X23 == Res.InitialX23 + 8);
+    CHECK(Res.X17 == Res.InitialX17 + 16);
+    CHECK(Counter == Expected);
+
+    // CallRetStack miss routes to RetMissStub with X9 == GuestReturnRIP
+    Counter = 0;
+    Res = RunSite(TailEntryPC, reinterpret_cast<uint64_t>(&Counter), Cnt, /*CallRetMatch=*/false);
+    CHECK(Res.Kind == Outcome::RetMissStub);
+    CHECK(Res.X8 == 1);
+    CHECK(Res.X9 == GuestReturnRIP);
+    CHECK(Res.X23 == Res.InitialX23 + 8);
+    CHECK(Res.X17 == Res.InitialX17 + 16);
+    CHECK(Counter == Expected);
+  }
+
+  SECTION("Inline QPC [x0] store fault replays cleanly into LeafFallbackEC on both Direct CALL and Tail JMP") {
+    for (const auto [EntryPC, StorePC] : std::array<std::pair<uint64_t, uint64_t>, 2> {
+           std::pair {DirectEntryPC, DirectStorePC},
+           std::pair {TailEntryPC, TailStorePC},
+         }) {
+      bool TriggeredReplay = false;
+      const auto Res = RunSite(EntryPC, 0x0ULL /* NULL counter */, Info.base_cnt + 1000, /*CallRetMatch=*/true,
+                               [&](FastLeafSimulator& Sim, uint64_t Pc, uint32_t) -> bool {
+                                 if (Pc == StorePC) {
+                                   uint64_t CurPc = Pc;
+                                   uint64_t CurX9 = static_cast<uint64_t>(Sim.ReadXRegister(9));
+                                   const bool Replayed = FEXCore::TryReplayArm64ECInlineQPCFault(
+                                     Addrs, CurPc, CurX9, TargetECAddr /* RestoredGuestRIP */, TargetECAddr,
+                                     /*InSimulation=*/true, /*IsInCodeBuffer=*/true);
+                                   REQUIRE(Replayed);
+                                   TriggeredReplay = true;
+                                   Sim.WriteXRegister(9, CurX9);
+                                   Sim.WritePc(reinterpret_cast<const vixl::aarch64::Instruction*>(CurPc));
+                                   return true;
+                                 }
+                                 return false;
+                               });
+      CHECK(TriggeredReplay);
+      CHECK(Res.Kind == Outcome::ExitFunctionEC);
+      CHECK(Res.X0 == 0x0ULL);
+      CHECK(Res.X8 == 0xCAFEBABEULL); // Untouched before store
+      CHECK(Res.X9 == TargetECAddr);
+      CHECK(Res.X17 == Res.InitialX17);
+      CHECK(Res.SP == Res.InitialX23);
+    }
+
+    // Reject non-matching RIP, !InSimulation, or !IsInCodeBuffer
+    uint64_t DummyPc = DirectStorePC;
+    uint64_t DummyX9 = 0;
+    CHECK(!FEXCore::TryReplayArm64ECInlineQPCFault(Addrs, DummyPc, DummyX9, TargetECAddr + 4, TargetECAddr, true, true));
+    CHECK(!FEXCore::TryReplayArm64ECInlineQPCFault(Addrs, DummyPc, DummyX9, TargetECAddr, TargetECAddr, false, true));
+    CHECK(!FEXCore::TryReplayArm64ECInlineQPCFault(Addrs, DummyPc, DummyX9, TargetECAddr, TargetECAddr, true, false));
+  }
+
+  munmap(CodeBuf, InlineBufSize);
 }
 #endif
