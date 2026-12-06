@@ -14,6 +14,8 @@
 # - 26.2 and older: libglfw.dylib (the GLFW context glue, for
 #   -Dorg.lwjgl.glfw.libname) over libglfw-real.dylib, LWJGL's own GLFW.
 #   Needs GLFW's headers (brew install glfw).
+# And wmgl-shader-os.jar, the shader agent (build-agent.sh, for -javaagent),
+# when there is a JDK to build it with.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
@@ -73,7 +75,18 @@ if test -n "$glfw_jar" && test -e "$glfw_include/GLFW/glfw3.h"; then
 elif test -n "$glfw_jar"; then
     printf '%s\n' "skipping the GLFW glue: no GLFW headers (brew install glfw)" >&2
 fi
+# The shader agent: Iris tells shader packs MC_OS_WINDOWS, not MC_OS_MAC.
+agent=""
+status=0
+"$here/build-agent.sh" "$out/wmgl-shader-os.jar" || status=$?
+case $status in
+0)  agent="
+for shader packs (Iris), with either: -javaagent:$out/wmgl-shader-os.jar" ;;
+3)  rm -f "$out/wmgl-shader-os.jar"
+    printf '%s\n' "skipping the shader agent" >&2 ;;
+*)  exit "$status" ;;
+esac
 cp "$core" "$out/libwinemetalgl.dylib"
 for f in "$out"/*.dylib; do codesign --force --sign - "$f" 2>&1 | grep -v "replacing existing signature" || true; done
 printf 'installed into %s\n' "$out"
-printf 'JVM arguments:%s\n' "$args"
+printf 'JVM arguments:%s%s\n' "$args" "$agent"

@@ -266,6 +266,7 @@ jobs:
           test -f "$app/Contents/Resources/Installer/evidence/games/results.json" || { echo "the app lacks the x86_64 release"; exit 1; }
           test -f "$app/Contents/Resources/arm64-core/lib/libwinemetalgl.dylib" || { echo "the app lacks the arm64 core"; exit 1; }
           test -f "$app/Contents/Resources/arm64-core/glue/minecraft/libSDL3.dylib" || { echo "the app lacks the native games glue"; exit 1; }
+          test -f "$app/Contents/Resources/arm64-core/glue/minecraft/wmgl-shader-os.jar" || { echo "the app lacks Minecraft's shader agent"; exit 1; }
           test -s "$app/Contents/Resources/Assets.car" || { echo "no Liquid Glass icon (actool)"; exit 1; }
           # The game fixes' Mach-O files and DLLs first, then the app; the
           # carried release keeps its signatures (scripts/stage-release.sh).

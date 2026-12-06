@@ -11,6 +11,8 @@
 //     and later), the GLFW glue where it has GLFW (26.2 and earlier), and
 //     both for a Prism instance whose LWJGL has both (3.4.1: Prism lists
 //     LWJGL's libraries apart from the game, which loads one of the two).
+//     With them goes the shader agent (wmgl-shader-os.jar, -javaagent), which
+//     has Iris tell shader packs MC_OS_WINDOWS instead of MC_OS_MAC.
 //     Their earlier arguments are kept, and recorded
 //     (NativeFixes.json) so that turning the fix off restores them. A
 //     launcher that is running would write its settings over the change: the
@@ -113,7 +115,14 @@ struct NativePatcher: Sendable {
     func arguments(_ glues: [Glue]) -> [String] {
         glues.map { "-D\($0.property)=\(minecraftLibraries.path)/\($0.library)" }
             + ["-Dorg.lwjgl.opengl.libname=\(minecraftLibraries.path)/libwmglhost.dylib"]
+            + (FileManager.default.fileExists(atPath: shaderAgent.path) ? ["-javaagent:\(shaderAgent.path)"] : [])
     }
+
+    /// The shader agent, once installed: Iris tells shader packs
+    /// MC_OS_WINDOWS, not MC_OS_MAC (Game Specific Patched Files/Minecraft
+    /// (Java Edition)/ShaderOsAgent.java). A glue built without a JDK has none.
+    static let shaderAgentName = "wmgl-shader-os.jar"
+    var shaderAgent: URL { minecraftLibraries.appendingPathComponent(Self.shaderAgentName) }
 
     static func title(_ glues: [Glue]) -> String {
         glues.map { $0 == .sdl3 ? "SDL3" : "GLFW" }.joined(separator: " and ")
@@ -121,7 +130,8 @@ struct NativePatcher: Sendable {
 
     /// Whether a JVM argument is one of the fix's (any glue, any version of it).
     func isOurs(_ argument: Substring) -> Bool {
-        argument.hasPrefix("-Dorg.lwjgl.") && argument.contains(".libname=") && argument.contains(minecraftLibraries.path)
+        (argument.hasPrefix("-Dorg.lwjgl.") && argument.contains(".libname=") && argument.contains(minecraftLibraries.path))
+            || argument == "-javaagent:\(shaderAgent.path)"
     }
 
     private func minecraftFix(_ on: Bool) -> [GameFix] {
@@ -205,6 +215,10 @@ struct NativePatcher: Sendable {
             for name in ["libwmglhost.dylib", "libSDL3.dylib", "libglfw.dylib"] {
                 try copyIfChanged(carried.appendingPathComponent("glue/minecraft").appendingPathComponent(name),
                                   to: minecraftLibraries.appendingPathComponent(name))
+            }
+            let agent = carried.appendingPathComponent("glue/minecraft").appendingPathComponent(Self.shaderAgentName)
+            if FileManager.default.fileExists(atPath: agent.path) {
+                try copyIfChanged(agent, to: shaderAgent)
             }
             for glue in [Glue.sdl3, .glfw] {
                 guard let jar = nativesJar(glue) else { continue }

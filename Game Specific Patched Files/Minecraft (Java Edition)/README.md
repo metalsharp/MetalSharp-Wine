@@ -11,7 +11,9 @@ Iris's [shader packs](#shader-packs).
 |---|---|
 | `glue.m` | `SDL_GL_*` (SDL3, Minecraft 26.3 and later) on WineMetalGL: a `CAMetalLayer` on SDL's window, a WineMetalGL surface and contexts, swaps |
 | `glue_glfw.m` | GLFW's context functions (Minecraft 26.2 and earlier) on WineMetalGL: windows created without a context (`GLFW_NO_API`), each given a `CAMetalLayer`, surface and context from the OpenGL hints |
-| `install.sh` | Builds the glue and the GL stubs, and installs them with the core into one folder |
+| `ShaderOsAgent.java` | A Java agent: Iris tells shader packs `MC_OS_WINDOWS` instead of `MC_OS_MAC` ([Shader packs and macOS](#shader-packs-and-macos)) |
+| `build-agent.sh` | Builds the agent's jar, `wmgl-shader-os.jar` |
+| `install.sh` | Builds the glue, the GL stubs and the agent, and installs them with the core into one folder |
 
 The GL stubs come from the OpenMW folder's `gen_stubs.py`. LWJGL is pointed
 at the libraries with two JVM arguments, so the game, the launcher and the
@@ -30,6 +32,9 @@ The window library's argument must be the one the game loads: with the other,
 or none, no glue makes a context, and the first `gl*` call says so on stderr
 and aborts. Both arguments may be given together.
 
+A third argument, `-javaagent:…/wmgl-shader-os.jar`, is for shader packs:
+see [Shader packs and macOS](#shader-packs-and-macos).
+
 ## Installing
 
 WineMetalGL Settings installs it (Game Fixes → Arm64 Fixes → Minecraft): the
@@ -47,7 +52,8 @@ scripts/stage-arm64-core.sh /tmp/wmgl-arm64        # builds build/arm64-release
 Prism Launcher's or Modrinth App's libraries (each glue is built when its library and headers
 are there), installs into `~/.local/share/winemetalgl/minecraft` (or the
 folder given as its first argument), and prints the JVM arguments for each
-Minecraft generation. The default path has no spaces, so the arguments need no quoting.
+Minecraft generation. With a JDK (`JAVA_HOME`, or the one
+`/usr/libexec/java_home` finds) it builds the shader agent too. The default path has no spaces, so the arguments need no quoting.
 Run it again after rebuilding the core.
 
 The Java runtime must load ad-hoc-signed libraries. Mojang's runtimes have
@@ -144,6 +150,33 @@ does, and says so in the shader's log and its own
 
 The frames were judged by eye, pack by pack, not against another driver:
 Apple's OpenGL 4.1 cannot load most of these packs.
+
+## Shader packs and macOS
+
+Iris gives every shader pack one of `MC_OS_MAC`, `MC_OS_LINUX` and
+`MC_OS_WINDOWS`, from the system Java reports. Packs take `MC_OS_MAC` to mean
+Apple's OpenGL 4.1 and turn features off: Complementary's colored lighting
+(Advanced Color Tracing) draws "Colored Lighting is not supported on Apple
+devices" over the game instead. None of that holds on WineMetalGL's OpenGL
+4.6.
+
+`ShaderOsAgent.java` is a Java agent that rewrites that one constant in
+Iris's `StandardMacros` as the class loads, so packs are told
+`MC_OS_WINDOWS`. Nothing else changes: Java, LWJGL, Minecraft and its mods
+still see macOS, and without Iris the agent does nothing. It needs no mod
+and no mod loader's help. It is loaded with a third JVM argument, which
+WineMetalGL Settings adds with the other two and `install.sh` prints:
+
+```
+-javaagent:…/wmgl-shader-os.jar
+```
+
+When it has changed Iris, Minecraft's log says so: `[WineMetalGL] Shader
+packs are told MC_OS_WINDOWS, not MC_OS_MAC`. Leave the argument out to have
+packs see macOS again. The jar is built by `build-agent.sh` (a JDK 9 or
+later), and runs on Java 8 and later.
+
+The [results above](#shader-packs) were recorded without the agent.
 
 ## Diagnostics
 
