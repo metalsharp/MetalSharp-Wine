@@ -11,6 +11,7 @@ $end_info$
 #include "Interface/Core/CPUBackend.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
 #include "Interface/Core/JIT/Relocations.h"
+#include "Interface/Core/JIT/SuspendAnalysis.h"
 #include "Interface/IR/IR.h"
 #include "Interface/IR/IntrusiveIRList.h"
 #include "Interface/IR/RegisterAllocationData.h"
@@ -172,7 +173,7 @@ private:
     ARMEmitter::BiDirectionalLabel* InternalTarget;
   };
   fextl::vector<PendingExternalEntryStub> PendingExternalEntryStubs;
-  fextl::vector<uint8_t> IsCallReturnBlock;
+  MultiblockSuspendAnalysis SuspendAnalysis;
 #endif
 
   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;

@@ -1050,32 +1050,18 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
   RequiresFarARM64Jumps = false;
   SSANodeMultiplier = 24;
 
-#ifdef _WIN32
-  IsCallReturnBlock.assign(IR->GetHeader()->BlockCount, 0);
-  if (!CheckTF && !Context::BLOCK_DEBUGGING) {
-    for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
-      auto BlockIROp = BlockHeader->CW<FEXCore::IR::IROp_CodeBlock>();
-      if (BlockIROp->Last == BlockIROp->Begin) {
-        continue;
-      }
-      auto CodeLast = IR->at(BlockIROp->Last);
-      auto [LastNode, LastOp] = CodeLast();
-      if (LastOp->Op == IR::OP_ENDBLOCK) {
-        --CodeLast;
-      }
-      auto [ExitNode, ExitOp] = CodeLast();
-      if (ExitOp->Op == IR::OP_EXITFUNCTION) {
-        auto ExitFnOp = ExitOp->C<IR::IROp_ExitFunction>();
-        if (ExitFnOp->Hint == IR::BranchHint::Call && !ExitFnOp->CallReturnBlock.IsInvalid()) {
-          auto ReturnBlock = IR->GetOp<FEXCore::IR::IROp_CodeBlock>(ExitFnOp->CallReturnBlock);
-          if (ReturnBlock->EntryPoint && ReturnBlock->GuestEntryOffset != 0) {
-            IsCallReturnBlock[ReturnBlock->ID] = 1;
-          }
-        }
-      }
-    }
-  }
+  fextl::vector<uint32_t> BlockOrder;
+  AnalyzeMultiblockSuspend(
+    IR, Entry, SingleInst, CheckTF, Context::BLOCK_DEBUGGING,
+    [](uint64_t InlineRIP) -> bool {
+#ifdef ARCHITECTURE_arm64ec
+      return InlineRIP < EC_CODE_BITMAP_MAX_ADDRESS && RtlIsEcCode(InlineRIP);
+#else
+      (void)InlineRIP;
+      return false;
 #endif
+    },
+    BlockOrder, SuspendAnalysis);
 
   // Prepare restart via long jump in case branch encoding fails.
   // This uses UncheckedLongJump since we don't implement std::longjmp in WoA setups
@@ -1224,7 +1210,19 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
         DebugData->GuestOpcodes.push_back({BlockIROp->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
 
 #ifdef _WIN32
-        if (!CheckTF && IsCallReturnBlock[BlockIROp->ID]) {
+        if (!CheckTF && SuspendAnalysis.IsCallLoopBackEdgeTarget[BlockIROp->ID]) {
+          // Defer SuspendDoorbell check to BindOrRestart(Target) directly below so both
+          // initial entry and back-edges of loops calling pure leaf-RET DAGs execute a
+          // single suspend check without duplicating it.
+          CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
+          EmitEntryPoint(JITCodeHeaderLabel, false, /*CheckSuspend=*/false);
+        } else if (!CheckTF && SuspendAnalysis.IsPureLeafRetDAG) {
+          // Pure leaf-RET DAG multiblock: bounded straight-line/forward-only execution
+          // ending in RET (or native EC exit / syscall / break). Skip SuspendDoorbell at
+          // entry; forged push+ret loops are guarded in PendingRetMissStubs.
+          CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
+          EmitEntryPoint(JITCodeHeaderLabel, false, /*CheckSuspend=*/false);
+        } else if (!CheckTF && SuspendAnalysis.IsCallReturnBlock[BlockIROp->ID]) {
           // Internal CallRetStack fast return path: update InlineJITBlockHeader (+ SpillSlots)
           // and skip EmitSuspendInterruptCheck (callee already checked). External entries into
           // this RIP route through a cold stub at the end of the multiblock that updates
@@ -1253,6 +1251,15 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
       PendingTargetLabel = nullptr;
 
       BindOrRestart(Target);
+#ifdef _WIN32
+      if (!CheckTF && SuspendAnalysis.IsCallLoopBackEdgeTarget[BlockIROp->ID]) {
+        if (!BlockIROp->EntryPoint) {
+          DebugData->GuestOpcodes.push_back({BlockIROp->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
+        }
+        EmitSuspendInterruptCheck();
+      }
+#endif
+
     }
 
     bool AFPEnabled = !EmitAFPState;
@@ -1366,6 +1373,21 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
     // a real bl/blr pushed HW RAS (exit via ret to stay balanced); zero is the
     // sentinel from an invalid/truncated call (exit via br).
     mov(TMP4, TMP2);
+
+#ifdef _WIN32
+    // Soundness guard against forged `push addr; ret` infinite loops through pure leaf-RET
+    // DAGs: check SuspendDoorbell on CallRetStack miss. If nonzero, store RipReg into
+    // State.rip and branch to the Dispatcher's 1-instruction `brk #0xCAFE` stub (where
+    // IsDispatcherAddress(Pc) is true, so RestoreRIPFromHostPC returns Frame->State.rip =
+    // RipReg without re-executing RET or corrupting guest RSP).
+    ARMEmitter::ForwardLabel l_NoSuspend;
+    ldr(TMP1.W(), STATE, (offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage.InternalData.SuspendDoorbell) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState)));
+    (void)cbz(ARMEmitter::Size::i32Bit, TMP1, &l_NoSuspend);
+    str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
+    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.SuspendTrapHandler));
+    br(TMP2);
+    (void)Bind(&l_NoSuspend);
+#endif
 
     // L1 Cache
     ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
@@ -1576,6 +1598,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
 
   return std::move(CodeData);
 }
+
 
 
 CPUBackend::CompiledCode Arm64JITCore::LoadCachedCode(std::span<const uint8_t> HostBytes) {

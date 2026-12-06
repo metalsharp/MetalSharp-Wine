@@ -93,6 +93,9 @@ private:
 #ifdef ARCHITECTURE_arm64ec
   Arm64ECFastLeafAddresses Arm64ECFastLeaves {};
 #endif
+#ifdef _WIN32
+  uint64_t SuspendTrapHandlerAddress {};
+#endif
 
   uint64_t PauseReturnInstruction {};
   std::array<uint64_t, FallbackABI::FABI_UNKNOWN> ABIPointers {};

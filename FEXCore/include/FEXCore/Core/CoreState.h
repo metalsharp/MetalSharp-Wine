@@ -452,6 +452,13 @@ struct JITPointers {
   uint64_t FastLeafLeaveCS {};
   uint64_t WineQpcArm64Info {};
 #endif
+
+#ifdef _WIN32
+  // Dedicated 1-instruction `brk #0xCAFE` stub inside the Dispatcher for out-of-line
+  // RET CallRetStack-miss suspend traps (keeps IsDispatcherAddress(Pc) true so
+  // RestoreRIPFromHostPC returns Frame->State.rip = RipReg with post-RET RSP intact).
+  uint64_t SuspendTrapHandler {};
+#endif
 };
 
 // Each guest JIT frame has one of these
