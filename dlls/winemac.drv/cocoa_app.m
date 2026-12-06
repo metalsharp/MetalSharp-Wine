@@ -33,6 +33,7 @@
 
 #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
 
+WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
 
 static NSString* const WineAppWaitQueryResponseMode = @"WineAppWaitQueryResponseMode";
 
@@ -562,67 +563,42 @@ static void fkeys_apply(void)
         return (eventTime + eventTimeAdjustment) * 1000;
     }
 
-    /* Invalidate old focus offers across all queues. */
-    - (void) invalidateGotFocusEvents
-    {
-        WineEventQueue* queue;
-
-        windowFocusSerial++;
-
-        [eventQueuesLock lock];
-        for (queue in eventQueues)
-        {
-            [queue discardEventsMatchingMask:event_mask_for_type(WINDOW_GOT_FOCUS)
-                                   forWindow:nil];
-        }
-        [eventQueuesLock unlock];
-    }
-
     - (void) windowGotFocus:(WineWindow*)window
     {
-        macdrv_event* event;
+        HWND hwnd = macdrv_get_window_hwnd(window);
 
-        [self invalidateGotFocusEvents];
-
-        event = macdrv_create_event(WINDOW_GOT_FOCUS, window);
-        event->window_got_focus.serial = windowFocusSerial;
-        if (triedWindows)
-            event->window_got_focus.tried_windows = [triedWindows retain];
-        else
-            event->window_got_focus.tried_windows = [[NSMutableSet alloc] init];
-        [window.queue postEvent:event];
-        macdrv_release_event(event);
+        if (hwnd && !macdrv_window_got_focus(hwnd))
+            [self windowRejectedFocus:window];
     }
 
-    - (void) windowRejectedFocusEvent:(const macdrv_event*)event
+    - (void) windowRejectedFocus:(WineWindow*)window
     {
-        if (event->window_got_focus.serial == windowFocusSerial)
+        NSMutableArray* windows = [keyWindows mutableCopy];
+        /* makeKeyWindow can recursively reject focus, so each level needs its own reference. */
+        NSMutableSet* tried = triedWindows ? [triedWindows retain] : [[NSMutableSet alloc] init];
+        NSNumber* windowNumber;
+
+        for (windowNumber in [NSWindow windowNumbersWithOptions:NSWindowNumberListAllSpaces])
         {
-            NSMutableArray* windows = [keyWindows mutableCopy];
-            NSNumber* windowNumber;
-            WineWindow* window;
-
-            for (windowNumber in [NSWindow windowNumbersWithOptions:NSWindowNumberListAllSpaces])
-            {
-                window = (WineWindow*)[NSApp windowWithWindowNumber:[windowNumber integerValue]];
-                if ([window isKindOfClass:[WineWindow class]] && [window screen] &&
-                    ![windows containsObject:window])
-                    [windows addObject:window];
-            }
-
-            triedWindows = (NSMutableSet*)event->window_got_focus.tried_windows;
-            [triedWindows addObject:event->window];
-            for (window in windows)
-            {
-                if (![triedWindows containsObject:window] && [window canBecomeKeyWindow])
-                {
-                    [window makeKeyWindow];
-                    break;
-                }
-            }
-            triedWindows = nil;
-            [windows release];
+            WineWindow* candidate = (WineWindow*)[NSApp windowWithWindowNumber:[windowNumber integerValue]];
+            if ([candidate isKindOfClass:[WineWindow class]] && [candidate screen] &&
+                ![windows containsObject:candidate])
+                [windows addObject:candidate];
         }
+
+        triedWindows = tried;
+        [tried addObject:window];
+        for (window in windows)
+        {
+            if (![tried containsObject:window] && [window canBecomeKeyWindow])
+            {
+                [window makeKeyWindow];
+                break;
+            }
+        }
+        triedWindows = nil;
+        [tried release];
+        [windows release];
     }
 
     static BOOL EqualInputSource(TISInputSourceRef source1, TISInputSourceRef source2)
@@ -695,6 +671,7 @@ static void fkeys_apply(void)
 
     - (void) keyboardSelectionDidChange
     {
+        TRACE("\n");
         [self keyboardSelectionDidChange:NO];
     }
 
@@ -709,6 +686,7 @@ static void fkeys_apply(void)
 
     - (void) enabledKeyboardInputSourcesChanged
     {
+        TRACE("\n");
         macdrv_layout_list_needs_update = TRUE;
     }
 
@@ -937,6 +915,7 @@ static void fkeys_apply(void)
 
     - (void) activeSpaceDidChange
     {
+        TRACE("\n");
         [self updateFullscreenWindows];
         [self adjustWindowLevels];
     }
@@ -1299,6 +1278,8 @@ static void fkeys_apply(void)
 
     - (void) handleCommandTab
     {
+        TRACE("\n");
+
         if ([NSApp isActive])
         {
             NSRunningApplication* thisApp = [NSRunningApplication currentApplication];
@@ -1516,6 +1497,8 @@ static void fkeys_apply(void)
     {
         macdrv_event* event;
         int eventType;
+
+        TRACE("win %p/%p %s\n", macdrv_get_window_hwnd(window), window, begin ? "begin" : "end");
 
         if (begin)
         {
@@ -2096,6 +2079,7 @@ static void fkeys_apply(void)
                          queue:nil
                     usingBlock:^(NSNotification *note){
             NSWindow* window = [note object];
+            TRACE("NSWindowDidBecomeKeyNotification win %p\n", window);
             [keyWindows removeObjectIdenticalTo:window];
             [keyWindows insertObject:window atIndex:0];
         }];
@@ -2105,6 +2089,7 @@ static void fkeys_apply(void)
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(NSNotification *note){
             NSWindow* window = [note object];
+            TRACE("NSWindowWillCloseNotification win %p\n", window);
             if ([window isKindOfClass:[WineWindow class]] && [(WineWindow*)window isFakingClose])
                 return;
             [keyWindows removeObjectIdenticalTo:window];
@@ -2186,6 +2171,8 @@ static void fkeys_apply(void)
         pid_t otherPID;
         NSString *ourConfigDir, *otherConfigDir, *ourPrefix, *otherPrefix;
         NSRunningApplication *otherApp;
+
+        TRACE("\n");
 
         /* No point in yielding if we're not the foreground app. */
         if (![NSApp isActive]) return;
@@ -2335,6 +2322,8 @@ static void fkeys_apply(void)
 
     - (void) releaseMouseCapture
     {
+        TRACE("\n");
+
         // This might be invoked on a background thread by the distributed
         // notification center.  Shunt it to the main thread.
         if (![NSThread isMainThread])
@@ -2396,6 +2385,8 @@ static void fkeys_apply(void)
     {
         NSDictionary *userInfo;
 
+        TRACE("display %u flags %x\n", display, flags);
+
         primaryScreenHeightValid = FALSE;
         [self sendDisplaysChanged:FALSE];
         [self adjustWindowLevels];
@@ -2431,6 +2422,7 @@ static void fkeys_apply(void)
 
     - (void)applicationDidFinishLaunching:(NSNotification *)notification
     {
+        TRACE("\n");
         CGDisplayRegisterReconfigurationCallback(DisplayReconfigCallback, NULL);
     }
 
@@ -2440,6 +2432,8 @@ static void fkeys_apply(void)
 
         NSNumber* displayID;
         NSDictionary* modesToRealize = [latentDisplayModes autorelease];
+
+        TRACE("\n");
 
         latentDisplayModes = [[NSMutableDictionary alloc] init];
         for (displayID in modesToRealize)
@@ -2475,27 +2469,32 @@ static void fkeys_apply(void)
 
     - (void)applicationDidResignActive:(NSNotification *)notification
     {
-        macdrv_event* event;
-        WineEventQueue* queue;
+        HWND foreground = NtUserGetForegroundWindow();
+        WineWindow* window;
+
+        TRACE("\n");
 
         fkeys_restore();
 
-        [self invalidateGotFocusEvents];
+        NtUserClipCursor(NULL);
 
-        event = macdrv_create_event(APP_DEACTIVATED, nil);
-
-        [eventQueuesLock lock];
-        for (queue in eventQueues)
-            [queue postEvent:event];
-        [eventQueuesLock unlock];
-
-        macdrv_release_event(event);
+        for (window in [NSApp windows])
+        {
+            if ([window isKindOfClass:[WineWindow class]] &&
+                macdrv_get_window_hwnd(window) == foreground)
+            {
+                TRACE("setting fg to desktop\n");
+                NtUserSetForegroundWindowInternal(NtUserGetDesktopWindow());
+                break;
+            }
+        }
 
         [self releaseMouseCapture];
     }
 
     - (void) applicationDidUnhide:(NSNotification*)aNotification
     {
+        TRACE("\n");
         [self adjustWindowLevels];
     }
 
@@ -2503,6 +2502,7 @@ static void fkeys_apply(void)
     {
         // Note that "flag" is often wrong.  WineWindows are NSPanels and NSPanels
         // don't count as "visible windows" for this purpose.
+        TRACE("\n");
         [self unminimizeWindowIfNoneVisible];
         return YES;
     }
@@ -2514,6 +2514,8 @@ static void fkeys_apply(void)
         NSAppleEventDescriptor* desc = [m currentAppleEvent];
         macdrv_event* event;
         WineEventQueue* queue;
+
+        TRACE("\n");
 
         event = macdrv_create_event(APP_QUIT_REQUESTED, nil);
         event->deliver = 1;
@@ -2552,11 +2554,13 @@ static void fkeys_apply(void)
 
     - (void)applicationWillBecomeActive:(NSNotification *)notification
     {
+        TRACE("\n");
         macdrv_update_clipboard_async();
     }
 
     - (void)applicationWillResignActive:(NSNotification *)notification
     {
+        TRACE("\n");
         [self adjustWindowLevels:NO];
     }
 
@@ -2617,19 +2621,6 @@ void OnMainThreadAsync(dispatch_block_t block)
 }
 
 @end
-
-/***********************************************************************
- *              macdrv_window_rejected_focus
- *
- * Pass focus to the next window that hasn't already rejected this same
- * WINDOW_GOT_FOCUS event.
- */
-void macdrv_window_rejected_focus(const macdrv_event *event)
-{
-    OnMainThread(^{
-        [[WineApplicationController sharedController] windowRejectedFocusEvent:event];
-    });
-}
 
 /***********************************************************************
  *              macdrv_get_input_source_info

@@ -92,6 +92,9 @@ struct OH_NativeBuffer;
     ((((uint32_t)(variant)) << 29U) | (((uint32_t)(major)) << 22U) | (((uint32_t)(minor)) << 12U) | ((uint32_t)(patch)))
 #define VK_MAKE_VIDEO_STD_VERSION(major, minor, patch) \
     ((((uint32_t)(major)) << 22) | (((uint32_t)(minor)) << 12) | ((uint32_t)(patch)))
+#ifndef VKAPI_NODISCARD
+    #define VKAPI_NODISCARD
+#endif
 #define VKSC_API_VARIANT 1
 #define VKSC_API_VERSION_1_0 VK_MAKE_API_VERSION(VKSC_API_VARIANT, 1, 0, 0)
 
@@ -120,7 +123,7 @@ struct OH_NativeBuffer;
     #endif
 #endif
 #define VK_FALSE 0
-#define VK_HEADER_VERSION 363
+#define VK_HEADER_VERSION 370
 #define VK_HEADER_VERSION_COMPLETE VK_MAKE_API_VERSION(0, 1, 4, VK_HEADER_VERSION)
 #define VK_LOD_CLAMP_NONE 1000.0F
 #define VK_LUID_SIZE 8
@@ -182,6 +185,7 @@ struct OH_NativeBuffer;
 #define VK_WHOLE_SIZE (~0ULL)
 typedef uint32_t VkFlags;
 typedef uint64_t VkFlags64;
+typedef struct VkInternalObjectNV* VkInternalHandleNV;
 typedef void* VkRemoteAddressNV;
 #define STD_VIDEO_AV1_GLOBAL_MOTION_PARAMS 6
 #define STD_VIDEO_AV1_LOOP_FILTER_ADJUSTMENTS 2
@@ -291,6 +295,8 @@ typedef void* VkRemoteAddressNV;
 #define VK_AMD_SHADER_TRINARY_MINMAX_SPEC_VERSION 1
 #define VK_AMD_TEXTURE_GATHER_BIAS_LOD_EXTENSION_NAME "VK_AMD_texture_gather_bias_lod"
 #define VK_AMD_TEXTURE_GATHER_BIAS_LOD_SPEC_VERSION 1
+#define VK_ARM_COOPERATIVE_MATRIX_LAYOUTS_EXTENSION_NAME "VK_ARM_cooperative_matrix_layouts"
+#define VK_ARM_COOPERATIVE_MATRIX_LAYOUTS_SPEC_VERSION 1
 #define VK_ARM_DATA_GRAPH_EXTENSION_NAME "VK_ARM_data_graph"
 #define VK_ARM_DATA_GRAPH_INSTRUCTION_SET_TOSA_EXTENSION_NAME "VK_ARM_data_graph_instruction_set_tosa"
 #define VK_ARM_DATA_GRAPH_INSTRUCTION_SET_TOSA_SPEC_VERSION 1
@@ -345,6 +351,8 @@ typedef void* VkRemoteAddressNV;
 #define VK_EXT_CONSERVATIVE_RASTERIZATION_SPEC_VERSION 1
 #define VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME "VK_EXT_cooperative_matrix_maintenance1"
 #define VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_SPEC_VERSION 1
+#define VK_EXT_COOPERATIVE_VECTOR_EXTENSION_NAME "VK_EXT_cooperative_vector"
+#define VK_EXT_COOPERATIVE_VECTOR_SPEC_VERSION 1
 #define VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME "VK_EXT_custom_border_color"
 #define VK_EXT_CUSTOM_BORDER_COLOR_SPEC_VERSION 12
 #define VK_EXT_CUSTOM_RESOLVE_EXTENSION_NAME "VK_EXT_custom_resolve"
@@ -539,6 +547,8 @@ typedef void* VkRemoteAddressNV;
 #define VK_EXT_SHADER_ATOMIC_FLOAT_SPEC_VERSION 1
 #define VK_EXT_SHADER_DEMOTE_TO_HELPER_INVOCATION_EXTENSION_NAME "VK_EXT_shader_demote_to_helper_invocation"
 #define VK_EXT_SHADER_DEMOTE_TO_HELPER_INVOCATION_SPEC_VERSION 1
+#define VK_EXT_SHADER_EARLY_AND_LATE_FRAGMENT_TESTS_EXTENSION_NAME "VK_EXT_shader_early_and_late_fragment_tests"
+#define VK_EXT_SHADER_EARLY_AND_LATE_FRAGMENT_TESTS_SPEC_VERSION 1
 #define VK_EXT_SHADER_FLOAT8_EXTENSION_NAME "VK_EXT_shader_float8"
 #define VK_EXT_SHADER_FLOAT8_SPEC_VERSION 1
 #define VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME "VK_EXT_shader_image_atomic_int64"
@@ -595,6 +605,8 @@ typedef void* VkRemoteAddressNV;
 #define VK_EXT_VALIDATION_FEATURES_SPEC_VERSION 6
 #define VK_EXT_VALIDATION_FLAGS_EXTENSION_NAME "VK_EXT_validation_flags"
 #define VK_EXT_VALIDATION_FLAGS_SPEC_VERSION 3
+#define VK_EXT_VERTEX_ADDRESS_BINDING_UNRESTRICTED_EXTENSION_NAME "VK_EXT_vertex_address_binding_unrestricted"
+#define VK_EXT_VERTEX_ADDRESS_BINDING_UNRESTRICTED_SPEC_VERSION 1
 #define VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME "VK_EXT_vertex_attribute_divisor"
 #define VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_SPEC_VERSION 3
 #define VK_EXT_VERTEX_ATTRIBUTE_ROBUSTNESS_EXTENSION_NAME "VK_EXT_vertex_attribute_robustness"
@@ -609,6 +621,8 @@ typedef void* VkRemoteAddressNV;
 #define VK_EXT_ZERO_INITIALIZE_DEVICE_MEMORY_SPEC_VERSION 1
 #define VK_GOOGLE_DECORATE_STRING_EXTENSION_NAME "VK_GOOGLE_decorate_string"
 #define VK_GOOGLE_DECORATE_STRING_SPEC_VERSION 1
+#define VK_GOOGLE_HDR_SMPTE_ST_209450_METADATA_EXTENSION_NAME "VK_GOOGLE_hdr_smpte_st_209450_metadata"
+#define VK_GOOGLE_HDR_SMPTE_ST_209450_METADATA_SPEC_VERSION 1
 #define VK_GOOGLE_HLSL_FUNCTIONALITY1_EXTENSION_NAME VK_GOOGLE_HLSL_FUNCTIONALITY_1_EXTENSION_NAME
 #define VK_GOOGLE_HLSL_FUNCTIONALITY1_SPEC_VERSION VK_GOOGLE_HLSL_FUNCTIONALITY_1_SPEC_VERSION
 #define VK_GOOGLE_HLSL_FUNCTIONALITY_1_EXTENSION_NAME "VK_GOOGLE_hlsl_functionality1"
@@ -749,6 +763,8 @@ typedef void* VkRemoteAddressNV;
 #define VK_KHR_MAINTENANCE_10_SPEC_VERSION 1
 #define VK_KHR_MAINTENANCE_11_EXTENSION_NAME "VK_KHR_maintenance11"
 #define VK_KHR_MAINTENANCE_11_SPEC_VERSION 1
+#define VK_KHR_MAINTENANCE_12_EXTENSION_NAME "VK_KHR_maintenance12"
+#define VK_KHR_MAINTENANCE_12_SPEC_VERSION 1
 #define VK_KHR_MAINTENANCE_1_EXTENSION_NAME "VK_KHR_maintenance1"
 #define VK_KHR_MAINTENANCE_1_SPEC_VERSION 2
 #define VK_KHR_MAINTENANCE_2_EXTENSION_NAME "VK_KHR_maintenance2"
@@ -1049,6 +1065,8 @@ typedef void* VkRemoteAddressNV;
 #define VK_NV_VIEWPORT_ARRAY_2_SPEC_VERSION 1
 #define VK_NV_VIEWPORT_SWIZZLE_EXTENSION_NAME "VK_NV_viewport_swizzle"
 #define VK_NV_VIEWPORT_SWIZZLE_SPEC_VERSION 1
+#define VK_NV_YCBCR_IMAGE_MIPMAPS_EXTENSION_NAME "VK_NV_ycbcr_image_mipmaps"
+#define VK_NV_YCBCR_IMAGE_MIPMAPS_SPEC_VERSION 1
 #define VK_QCOM_COOPERATIVE_MATRIX_CONVERSION_EXTENSION_NAME "VK_QCOM_cooperative_matrix_conversion"
 #define VK_QCOM_COOPERATIVE_MATRIX_CONVERSION_SPEC_VERSION 1
 #define VK_QCOM_DATA_GRAPH_MODEL_EXTENSION_NAME "VK_QCOM_data_graph_model"
@@ -2570,8 +2588,8 @@ typedef enum VkComponentTypeKHR
     VK_COMPONENT_TYPE_UINT32_KHR = 9,
     VK_COMPONENT_TYPE_UINT64_KHR = 10,
     VK_COMPONENT_TYPE_BFLOAT16_KHR = 1000141000,
-    VK_COMPONENT_TYPE_SINT8_PACKED_NV = 1000491000,
-    VK_COMPONENT_TYPE_UINT8_PACKED_NV = 1000491001,
+    VK_COMPONENT_TYPE_SINT8_PACKED_EXT = 1000491000,
+    VK_COMPONENT_TYPE_UINT8_PACKED_EXT = 1000491001,
     VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT = 1000491002,
     VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT = 1000491003,
     VK_COMPONENT_TYPE_FLOAT6_E2M3_EXT = 1000672000,
@@ -2591,6 +2609,8 @@ typedef enum VkComponentTypeKHR
     VK_COMPONENT_TYPE_UINT16_NV = VK_COMPONENT_TYPE_UINT16_KHR,
     VK_COMPONENT_TYPE_UINT32_NV = VK_COMPONENT_TYPE_UINT32_KHR,
     VK_COMPONENT_TYPE_UINT64_NV = VK_COMPONENT_TYPE_UINT64_KHR,
+    VK_COMPONENT_TYPE_SINT8_PACKED_NV = VK_COMPONENT_TYPE_SINT8_PACKED_EXT,
+    VK_COMPONENT_TYPE_UINT8_PACKED_NV = VK_COMPONENT_TYPE_UINT8_PACKED_EXT,
     VK_COMPONENT_TYPE_FLOAT_E4M3_NV = VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT,
     VK_COMPONENT_TYPE_FLOAT_E5M2_NV = VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT,
 } VkComponentTypeKHR;
@@ -2625,14 +2645,19 @@ typedef enum VkCooperativeMatrixFlagBitsEXT
     VK_COOPERATIVE_MATRIX_FLAG_BITS_EXT_MAX_ENUM = 0x7fffffff,
 } VkCooperativeMatrixFlagBitsEXT;
 
-typedef enum VkCooperativeVectorMatrixLayoutNV
+typedef enum VkCooperativeVectorMatrixLayoutEXT
 {
-    VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_ROW_MAJOR_NV = 0,
-    VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_COLUMN_MAJOR_NV = 1,
-    VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_INFERENCING_OPTIMAL_NV = 2,
-    VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_TRAINING_OPTIMAL_NV = 3,
-    VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_NV_MAX_ENUM = 0x7fffffff,
-} VkCooperativeVectorMatrixLayoutNV;
+    VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_ROW_MAJOR_EXT = 0,
+    VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_COLUMN_MAJOR_EXT = 1,
+    VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_INFERENCING_OPTIMAL_EXT = 2,
+    VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_TRAINING_OPTIMAL_EXT = 3,
+    VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_EXT_MAX_ENUM = 0x7fffffff,
+    VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_ROW_MAJOR_NV = VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_ROW_MAJOR_EXT,
+    VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_COLUMN_MAJOR_NV = VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_COLUMN_MAJOR_EXT,
+    VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_INFERENCING_OPTIMAL_NV = VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_INFERENCING_OPTIMAL_EXT,
+    VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_TRAINING_OPTIMAL_NV = VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_TRAINING_OPTIMAL_EXT,
+} VkCooperativeVectorMatrixLayoutEXT;
+typedef VkCooperativeVectorMatrixLayoutEXT VkCooperativeVectorMatrixLayoutNV;
 
 typedef enum VkCopyAccelerationStructureModeKHR
 {
@@ -3125,6 +3150,10 @@ typedef enum VkDriverId
     VK_DRIVER_ID_MESA_GFXSTREAM = 29,
     VK_DRIVER_ID_APE_SOFT = 30,
     VK_DRIVER_ID_RESERVED_31 = 31,
+    VK_DRIVER_ID_APEX = 32,
+    VK_DRIVER_ID_NIKKI = 33,
+    VK_DRIVER_ID_MOMOTEN = 34,
+    VK_DRIVER_ID_AURORA_BOREALIS = 35,
     VK_DRIVER_ID_MAX_ENUM = 0x7fffffff,
     VK_DRIVER_ID_AMD_PROPRIETARY_KHR = VK_DRIVER_ID_AMD_PROPRIETARY,
     VK_DRIVER_ID_AMD_OPEN_SOURCE_KHR = VK_DRIVER_ID_AMD_OPEN_SOURCE,
@@ -4058,6 +4087,13 @@ typedef enum VkGraphicsPipelineLibraryFlagBitsEXT
     VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT = 0x00000008,
     VK_GRAPHICS_PIPELINE_LIBRARY_FLAG_BITS_EXT_MAX_ENUM = 0x7fffffff,
 } VkGraphicsPipelineLibraryFlagBitsEXT;
+
+typedef enum VkHdrSmpteSt209450PowerPreferenceGOOGLE
+{
+    VK_HDR_SMPTE_ST_209450_POWER_PREFERENCE_COLOR_ACCURACY_GOOGLE = 0,
+    VK_HDR_SMPTE_ST_209450_POWER_PREFERENCE_LOW_POWER_GOOGLE = 1,
+    VK_HDR_SMPTE_ST_20_94_50_POWER_PREFERENCE_GOOGLE_MAX_ENUM = 0x7fffffff,
+} VkHdrSmpteSt209450PowerPreferenceGOOGLE;
 
 typedef enum VkHostImageCopyFlagBits
 {
@@ -5247,6 +5283,7 @@ static const VkPipelineStageFlagBits2 VK_PIPELINE_STAGE_2_INVOCATION_MASK_BIT_HU
 static const VkPipelineStageFlagBits2 VK_PIPELINE_STAGE_2_CLUSTER_CULLING_SHADER_BIT_HUAWEI = 0x20000000000ull;
 static const VkPipelineStageFlagBits2 VK_PIPELINE_STAGE_2_DATA_GRAPH_BIT_ARM = 0x40000000000ull;
 static const VkPipelineStageFlagBits2 VK_PIPELINE_STAGE_2_CONVERT_COOPERATIVE_VECTOR_MATRIX_BIT_NV = 0x100000000000ull;
+static const VkPipelineStageFlagBits2 VK_PIPELINE_STAGE_2_CONVERT_COOPERATIVE_VECTOR_MATRIX_BIT_EXT = 0x100000000000ull;
 static const VkPipelineStageFlagBits2 VK_PIPELINE_STAGE_2_MEMORY_DECOMPRESSION_BIT_EXT = 0x200000000000ull;
 static const VkPipelineStageFlagBits2 VK_PIPELINE_STAGE_2_COPY_INDIRECT_BIT_KHR = 0x400000000000ull;
 typedef VkPipelineStageFlagBits2 VkPipelineStageFlagBits2KHR;
@@ -6755,9 +6792,9 @@ typedef enum VkStructureType
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV = 1000490000,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_PROPERTIES_NV = 1000490001,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_NV = 1000491000,
-    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_PROPERTIES_NV = 1000491001,
-    VK_STRUCTURE_TYPE_COOPERATIVE_VECTOR_PROPERTIES_NV = 1000491002,
-    VK_STRUCTURE_TYPE_CONVERT_COOPERATIVE_VECTOR_MATRIX_INFO_NV = 1000491004,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_PROPERTIES_EXT = 1000491001,
+    VK_STRUCTURE_TYPE_COOPERATIVE_VECTOR_PROPERTIES_EXT = 1000491002,
+    VK_STRUCTURE_TYPE_CONVERT_COOPERATIVE_VECTOR_MATRIX_INFO_EXT = 1000491004,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_SPARSE_ADDRESS_SPACE_FEATURES_NV = 1000492000,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_SPARSE_ADDRESS_SPACE_PROPERTIES_NV = 1000492001,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LEGACY_VERTEX_ATTRIBUTES_FEATURES_EXT = 1000495000,
@@ -7013,6 +7050,7 @@ typedef enum VkStructureType
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_FLAGS_FEATURES_KHR = 1000668004,
     VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_2_CREATE_INFO_KHR = 1000668005,
     VK_STRUCTURE_TYPE_SHARED_PRESENT_SURFACE_CAPABILITIES_2_KHR = 1000668006,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_LAYOUTS_FEATURES_ARM = 1000670000,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OCP_MICROSCALING_TYPES_FEATURES_EXT = 1000672000,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MIXED_FLOAT_DOT_PRODUCT_FEATURES_VALVE = 1000673000,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_THROTTLE_HINT_FEATURES_SEC = 1000674000,
@@ -7021,13 +7059,23 @@ typedef enum VkStructureType
     VK_STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_SESSION_NEURAL_STATISTICS_CREATE_INFO_ARM = 1000676001,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DATA_GRAPH_NEURAL_ACCELERATOR_STATISTICS_FEATURES_ARM = 1000676002,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_RESTART_INDEX_FEATURES_EXT = 1000678000,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ADDRESS_BINDING_UNRESTRICTED_FEATURES_EXT = 1000679000,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_12_FEATURES_KHR = 1000680000,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_12_PROPERTIES_KHR = 1000680001,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_TILING_CONTROL_FEATURES_EXT = 1000687000,
     VK_STRUCTURE_TYPE_IMAGE_TILING_CONTROL_CREATE_INFO_EXT = 1000687001,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_DECODE_VECTOR_FEATURES_NV = 1000689000,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_EXT = 1000699000,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EARLY_AND_LATE_FRAGMENT_TESTS_FEATURES_EXT = 1000705000,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INFO_PROPERTIES_INTEL = 1000708000,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_ALLOCATION_ALIGNMENT_FEATURES_VALVE = 1000709000,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_ALLOCATION_ALIGNMENT_PROPERTIES_VALVE = 1000709001,
     VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_ALIGNMENT_ALLOCATE_INFO_VALVE = 1000709002,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_IMAGE_MIPMAPS_FEATURES_NV = 1000714000,
+    VK_STRUCTURE_TYPE_YCBCR_IMAGE_MIPMAPS_IMAGE_FORMAT_PROPERTIES_NV = 1000714001,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HDR_SMPTE_ST_209450_FEATURES_GOOGLE = 1000718000,
+    VK_STRUCTURE_TYPE_HDR_SMPTE_ST_209450_GOOGLE = 1000718001,
+    VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_HDR_SMPTE_ST_209450_GOOGLE = 1000718002,
     VK_STRUCTURE_TYPE_MAX_ENUM = 0x7fffffff,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTER_FEATURES = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETER_FEATURES = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES,
@@ -7263,6 +7311,9 @@ typedef enum VkStructureType
     VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO,
     VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR = VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO,
     VK_STRUCTURE_TYPE_SHADER_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_PROPERTIES_NV = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_PROPERTIES_EXT,
+    VK_STRUCTURE_TYPE_COOPERATIVE_VECTOR_PROPERTIES_NV = VK_STRUCTURE_TYPE_COOPERATIVE_VECTOR_PROPERTIES_EXT,
+    VK_STRUCTURE_TYPE_CONVERT_COOPERATIVE_VECTOR_MATRIX_INFO_NV = VK_STRUCTURE_TYPE_CONVERT_COOPERATIVE_VECTOR_MATRIX_INFO_EXT,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_LIBRARY_GROUP_HANDLES_FEATURES_EXT = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_LIBRARY_GROUP_HANDLES_FEATURES_KHR,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_KHR = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES,
     VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_KHR = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO,
@@ -7530,6 +7581,7 @@ typedef enum VkVendorId
     VK_VENDOR_ID_POCL = 0x00010006,
     VK_VENDOR_ID_MOBILEYE = 0x00010007,
     VK_VENDOR_ID_APE = 0x00010008,
+    VK_VENDOR_ID_APEX = 0x00010009,
     VK_VENDOR_ID_MAX_ENUM = 0x7fffffff,
 } VkVendorId;
 
@@ -12316,7 +12368,7 @@ typedef struct VkConditionalRenderingBeginInfoEXT
     VkConditionalRenderingFlagsEXT flags;
 } VkConditionalRenderingBeginInfoEXT;
 
-typedef struct VkConvertCooperativeVectorMatrixInfoNV
+typedef struct VkConvertCooperativeVectorMatrixInfoEXT
 {
     VkStructureType sType;
     const void *pNext;
@@ -12328,11 +12380,12 @@ typedef struct VkConvertCooperativeVectorMatrixInfoNV
     VkComponentTypeKHR dstComponentType;
     uint32_t numRows;
     uint32_t numColumns;
-    VkCooperativeVectorMatrixLayoutNV srcLayout;
+    VkCooperativeVectorMatrixLayoutEXT srcLayout;
     size_t srcStride;
-    VkCooperativeVectorMatrixLayoutNV dstLayout;
+    VkCooperativeVectorMatrixLayoutEXT dstLayout;
     size_t dstStride;
-} VkConvertCooperativeVectorMatrixInfoNV;
+} VkConvertCooperativeVectorMatrixInfoEXT;
+typedef VkConvertCooperativeVectorMatrixInfoEXT VkConvertCooperativeVectorMatrixInfoNV;
 
 typedef struct VkCooperativeMatrixFlexibleDimensionsPropertiesNV
 {
@@ -12392,7 +12445,7 @@ typedef struct VkCooperativeMatrixPropertiesNV
     VkScopeNV scope;
 } VkCooperativeMatrixPropertiesNV;
 
-typedef struct VkCooperativeVectorPropertiesNV
+typedef struct VkCooperativeVectorPropertiesEXT
 {
     VkStructureType sType;
     void *pNext;
@@ -12402,7 +12455,8 @@ typedef struct VkCooperativeVectorPropertiesNV
     VkComponentTypeKHR biasInterpretation;
     VkComponentTypeKHR resultType;
     VkBool32 transpose;
-} VkCooperativeVectorPropertiesNV;
+} VkCooperativeVectorPropertiesEXT;
+typedef VkCooperativeVectorPropertiesEXT VkCooperativeVectorPropertiesNV;
 
 typedef struct VkCopyAccelerationStructureInfoKHR
 {
@@ -13926,6 +13980,15 @@ typedef struct VkHdrMetadataEXT
     float maxFrameAverageLightLevel;
 } VkHdrMetadataEXT;
 
+typedef struct VkHdrSmpteSt209450GOOGLE
+{
+    VkStructureType sType;
+    const void *pNext;
+    size_t metadataSize;
+    const void *pMetadata;
+    VkHdrSmpteSt209450PowerPreferenceGOOGLE powerPreference;
+} VkHdrSmpteSt209450GOOGLE;
+
 typedef struct VkHdrVividDynamicMetadataHUAWEI
 {
     VkStructureType sType;
@@ -14598,7 +14661,7 @@ typedef struct VkMetalSurfaceCreateInfoEXT
     VkStructureType sType;
     const void *pNext;
     VkMetalSurfaceCreateFlagsEXT flags;
-    const CAMetalLayer *pLayer;
+    CAMetalLayer *pLayer;
 } VkMetalSurfaceCreateInfoEXT;
 
 typedef struct VkMicromapBuildInfoEXT
@@ -15258,6 +15321,13 @@ typedef struct VkPhysicalDeviceCooperativeMatrixInfo2EXT
     VkCooperativeMatrixFlagsEXT flags;
 } VkPhysicalDeviceCooperativeMatrixInfo2EXT;
 
+typedef struct VkPhysicalDeviceCooperativeMatrixLayoutsFeaturesARM
+{
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 cooperativeMatrixArmLayouts;
+} VkPhysicalDeviceCooperativeMatrixLayoutsFeaturesARM;
+
 typedef struct VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT
 {
     VkStructureType sType;
@@ -15283,6 +15353,15 @@ typedef struct VkPhysicalDeviceCooperativeMatrixPropertiesNV
     VkShaderStageFlags cooperativeMatrixSupportedStages;
 } VkPhysicalDeviceCooperativeMatrixPropertiesNV;
 
+typedef struct VkPhysicalDeviceCooperativeVectorFeaturesEXT
+{
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 cooperativeVector;
+    VkBool32 cooperativeVectorTraining;
+    VkBool32 cooperativeVectorRobustBufferAccess;
+} VkPhysicalDeviceCooperativeVectorFeaturesEXT;
+
 typedef struct VkPhysicalDeviceCooperativeVectorFeaturesNV
 {
     VkStructureType sType;
@@ -15291,7 +15370,7 @@ typedef struct VkPhysicalDeviceCooperativeVectorFeaturesNV
     VkBool32 cooperativeVectorTraining;
 } VkPhysicalDeviceCooperativeVectorFeaturesNV;
 
-typedef struct VkPhysicalDeviceCooperativeVectorPropertiesNV
+typedef struct VkPhysicalDeviceCooperativeVectorPropertiesEXT
 {
     VkStructureType sType;
     void *pNext;
@@ -15299,7 +15378,8 @@ typedef struct VkPhysicalDeviceCooperativeVectorPropertiesNV
     VkBool32 cooperativeVectorTrainingFloat16Accumulation;
     VkBool32 cooperativeVectorTrainingFloat32Accumulation;
     uint32_t maxCooperativeVectorComponents;
-} VkPhysicalDeviceCooperativeVectorPropertiesNV;
+} VkPhysicalDeviceCooperativeVectorPropertiesEXT;
+typedef VkPhysicalDeviceCooperativeVectorPropertiesEXT VkPhysicalDeviceCooperativeVectorPropertiesNV;
 
 typedef struct VkPhysicalDeviceCopyMemoryIndirectFeaturesKHR
 {
@@ -16196,6 +16276,13 @@ typedef struct VkPhysicalDeviceGroupProperties
 } VkPhysicalDeviceGroupProperties;
 typedef VkPhysicalDeviceGroupProperties VkPhysicalDeviceGroupPropertiesKHR;
 
+typedef struct VkPhysicalDeviceHdrSmpteSt209450FeaturesGOOGLE
+{
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 hdrSmpteSt209450;
+} VkPhysicalDeviceHdrSmpteSt209450FeaturesGOOGLE;
+
 typedef struct VkPhysicalDeviceHdrVividFeaturesHUAWEI
 {
     VkStructureType sType;
@@ -16540,6 +16627,20 @@ typedef struct VkPhysicalDeviceMaintenance11FeaturesKHR
     void *pNext;
     VkBool32 maintenance11;
 } VkPhysicalDeviceMaintenance11FeaturesKHR;
+
+typedef struct VkPhysicalDeviceMaintenance12FeaturesKHR
+{
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 maintenance12;
+} VkPhysicalDeviceMaintenance12FeaturesKHR;
+
+typedef struct VkPhysicalDeviceMaintenance12PropertiesKHR
+{
+    VkStructureType sType;
+    void *pNext;
+    uint32_t maxInputAttachmentIndex;
+} VkPhysicalDeviceMaintenance12PropertiesKHR;
 
 typedef struct VkPhysicalDeviceMaintenance3Properties
 {
@@ -17688,6 +17789,13 @@ typedef struct VkPhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesAMD
     VkBool32 shaderEarlyAndLateFragmentTests;
 } VkPhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesAMD;
 
+typedef struct VkPhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesEXT
+{
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 shaderEarlyAndLateFragmentTests;
+} VkPhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesEXT;
+
 typedef struct VkPhysicalDeviceShaderExpectAssumeFeatures
 {
     VkStructureType sType;
@@ -18320,6 +18428,13 @@ typedef struct VkPhysicalDeviceVariablePointersFeatures
 } VkPhysicalDeviceVariablePointersFeatures;
 typedef VkPhysicalDeviceVariablePointersFeatures VkPhysicalDeviceVariablePointersFeaturesKHR, VkPhysicalDeviceVariablePointerFeaturesKHR, VkPhysicalDeviceVariablePointerFeatures;
 
+typedef struct VkPhysicalDeviceVertexAddressBindingUnrestrictedFeaturesEXT
+{
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 vertexAddressBindingUnrestricted;
+} VkPhysicalDeviceVertexAddressBindingUnrestrictedFeaturesEXT;
+
 typedef struct VkPhysicalDeviceVertexAttributeDivisorFeatures
 {
     VkStructureType sType;
@@ -18743,6 +18858,13 @@ typedef struct VkPhysicalDeviceYcbcrImageArraysFeaturesEXT
     void *pNext;
     VkBool32 ycbcrImageArrays;
 } VkPhysicalDeviceYcbcrImageArraysFeaturesEXT;
+
+typedef struct VkPhysicalDeviceYcbcrImageMipmapsFeaturesNV
+{
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 ycbcrImageMipmaps;
+} VkPhysicalDeviceYcbcrImageMipmapsFeaturesNV;
 
 typedef struct VkPhysicalDeviceZeroInitializeDeviceMemoryFeaturesEXT
 {
@@ -20138,6 +20260,13 @@ typedef struct VkSurfaceCapabilities2KHR
     VkSurfaceCapabilitiesKHR surfaceCapabilities;
 } VkSurfaceCapabilities2KHR;
 
+typedef struct VkSurfaceCapabilitiesHdrSmpteSt209450GOOGLE
+{
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 hdrSmpteSt209450Supported;
+} VkSurfaceCapabilitiesHdrSmpteSt209450GOOGLE;
+
 typedef struct VkSurfaceCapabilitiesPresentBarrierNV
 {
     VkStructureType sType;
@@ -21292,6 +21421,15 @@ typedef struct VkXlibSurfaceCreateInfoKHR
     Window window;
 } VkXlibSurfaceCreateInfoKHR;
 
+typedef struct VkYcbcrImageMipmapsImageFormatPropertiesNV
+{
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 multiLevelViews;
+    VkBool32 multiLevelYcbcrConversion;
+    VkBool32 preciseLevelDimensions;
+} VkYcbcrImageMipmapsImageFormatPropertiesNV;
+
 typedef VkResult (VKAPI_PTR *PFN_vkAcquireNextImage2KHR)(VkDevice device, const VkAcquireNextImageInfoKHR *pAcquireInfo, uint32_t *pImageIndex);
 typedef VkResult (VKAPI_PTR *PFN_vkAcquireNextImageKHR)(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout, VkSemaphore semaphore, VkFence fence, uint32_t *pImageIndex);
 typedef VkResult (VKAPI_PTR *PFN_vkAcquirePerformanceConfigurationINTEL)(VkDevice device, const VkPerformanceConfigurationAcquireInfoINTEL *pAcquireInfo, VkPerformanceConfigurationINTEL *pConfiguration);
@@ -21370,7 +21508,8 @@ typedef void (VKAPI_PTR *PFN_vkCmdClearAttachments)(VkCommandBuffer commandBuffe
 typedef void (VKAPI_PTR *PFN_vkCmdClearColorImage)(VkCommandBuffer commandBuffer, VkImage image, VkImageLayout imageLayout, const VkClearColorValue *pColor, uint32_t rangeCount, const VkImageSubresourceRange *pRanges);
 typedef void (VKAPI_PTR *PFN_vkCmdClearDepthStencilImage)(VkCommandBuffer commandBuffer, VkImage image, VkImageLayout imageLayout, const VkClearDepthStencilValue *pDepthStencil, uint32_t rangeCount, const VkImageSubresourceRange *pRanges);
 typedef void (VKAPI_PTR *PFN_vkCmdControlVideoCodingKHR)(VkCommandBuffer commandBuffer, const VkVideoCodingControlInfoKHR *pCodingControlInfo);
-typedef void (VKAPI_PTR *PFN_vkCmdConvertCooperativeVectorMatrixNV)(VkCommandBuffer commandBuffer, uint32_t infoCount, const VkConvertCooperativeVectorMatrixInfoNV *pInfos);
+typedef void (VKAPI_PTR *PFN_vkCmdConvertCooperativeVectorMatrixEXT)(VkCommandBuffer commandBuffer, uint32_t infoCount, const VkConvertCooperativeVectorMatrixInfoEXT *pInfos);
+typedef void (VKAPI_PTR *PFN_vkCmdConvertCooperativeVectorMatrixNV)(VkCommandBuffer commandBuffer, uint32_t infoCount, const VkConvertCooperativeVectorMatrixInfoEXT *pInfos);
 typedef void (VKAPI_PTR *PFN_vkCmdCopyAccelerationStructureKHR)(VkCommandBuffer commandBuffer, const VkCopyAccelerationStructureInfoKHR *pInfo);
 typedef void (VKAPI_PTR *PFN_vkCmdCopyAccelerationStructureNV)(VkCommandBuffer commandBuffer, VkAccelerationStructureNV dst, VkAccelerationStructureNV src, VkCopyAccelerationStructureModeKHR mode);
 typedef void (VKAPI_PTR *PFN_vkCmdCopyAccelerationStructureToMemoryKHR)(VkCommandBuffer commandBuffer, const VkCopyAccelerationStructureToMemoryInfoKHR *pInfo);
@@ -21627,7 +21766,8 @@ typedef void (VKAPI_PTR *PFN_vkCmdWriteTimestamp)(VkCommandBuffer commandBuffer,
 typedef void (VKAPI_PTR *PFN_vkCmdWriteTimestamp2)(VkCommandBuffer commandBuffer, VkPipelineStageFlags2 stage, VkQueryPool queryPool, uint32_t query);
 typedef void (VKAPI_PTR *PFN_vkCmdWriteTimestamp2KHR)(VkCommandBuffer commandBuffer, VkPipelineStageFlags2 stage, VkQueryPool queryPool, uint32_t query);
 typedef VkResult (VKAPI_PTR *PFN_vkCompileDeferredNV)(VkDevice device, VkPipeline pipeline, uint32_t shader);
-typedef VkResult (VKAPI_PTR *PFN_vkConvertCooperativeVectorMatrixNV)(VkDevice device, const VkConvertCooperativeVectorMatrixInfoNV *pInfo);
+typedef VkResult (VKAPI_PTR *PFN_vkConvertCooperativeVectorMatrixEXT)(VkDevice device, const VkConvertCooperativeVectorMatrixInfoEXT *pInfo);
+typedef VkResult (VKAPI_PTR *PFN_vkConvertCooperativeVectorMatrixNV)(VkDevice device, const VkConvertCooperativeVectorMatrixInfoEXT *pInfo);
 typedef VkResult (VKAPI_PTR *PFN_vkCopyAccelerationStructureKHR)(VkDevice device, VkDeferredOperationKHR deferredOperation, const VkCopyAccelerationStructureInfoKHR *pInfo);
 typedef VkResult (VKAPI_PTR *PFN_vkCopyAccelerationStructureToMemoryKHR)(VkDevice device, VkDeferredOperationKHR deferredOperation, const VkCopyAccelerationStructureToMemoryInfoKHR *pInfo);
 typedef VkResult (VKAPI_PTR *PFN_vkCopyImageToImage)(VkDevice device, const VkCopyImageToImageInfo *pCopyImageToImageInfo);
@@ -21878,7 +22018,8 @@ typedef VkResult (VKAPI_PTR *PFN_vkGetPhysicalDeviceCooperativeMatrixFlexibleDim
 typedef VkResult (VKAPI_PTR *PFN_vkGetPhysicalDeviceCooperativeMatrixProperties2EXT)(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceCooperativeMatrixInfo2EXT *pCooperativeMatrixInfo, uint32_t *pPropertyCount, VkCooperativeMatrixProperties2EXT *pProperties);
 typedef VkResult (VKAPI_PTR *PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)(VkPhysicalDevice physicalDevice, uint32_t *pPropertyCount, VkCooperativeMatrixPropertiesKHR *pProperties);
 typedef VkResult (VKAPI_PTR *PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesNV)(VkPhysicalDevice physicalDevice, uint32_t *pPropertyCount, VkCooperativeMatrixPropertiesNV *pProperties);
-typedef VkResult (VKAPI_PTR *PFN_vkGetPhysicalDeviceCooperativeVectorPropertiesNV)(VkPhysicalDevice physicalDevice, uint32_t *pPropertyCount, VkCooperativeVectorPropertiesNV *pProperties);
+typedef VkResult (VKAPI_PTR *PFN_vkGetPhysicalDeviceCooperativeVectorPropertiesEXT)(VkPhysicalDevice physicalDevice, uint32_t *pPropertyCount, VkCooperativeVectorPropertiesEXT *pProperties);
+typedef VkResult (VKAPI_PTR *PFN_vkGetPhysicalDeviceCooperativeVectorPropertiesNV)(VkPhysicalDevice physicalDevice, uint32_t *pPropertyCount, VkCooperativeVectorPropertiesEXT *pProperties);
 typedef VkDeviceSize (VKAPI_PTR *PFN_vkGetPhysicalDeviceDescriptorSizeEXT)(VkPhysicalDevice physicalDevice, VkDescriptorType descriptorType);
 typedef void (VKAPI_PTR *PFN_vkGetPhysicalDeviceExternalBufferProperties)(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalBufferInfo *pExternalBufferInfo, VkExternalBufferProperties *pExternalBufferProperties);
 typedef void (VKAPI_PTR *PFN_vkGetPhysicalDeviceExternalBufferPropertiesKHR)(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalBufferInfo *pExternalBufferInfo, VkExternalBufferProperties *pExternalBufferProperties);
@@ -22134,7 +22275,8 @@ void VKAPI_CALL vkCmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t at
 void VKAPI_CALL vkCmdClearColorImage(VkCommandBuffer commandBuffer, VkImage image, VkImageLayout imageLayout, const VkClearColorValue *pColor, uint32_t rangeCount, const VkImageSubresourceRange *pRanges);
 void VKAPI_CALL vkCmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage image, VkImageLayout imageLayout, const VkClearDepthStencilValue *pDepthStencil, uint32_t rangeCount, const VkImageSubresourceRange *pRanges);
 void VKAPI_CALL vkCmdControlVideoCodingKHR(VkCommandBuffer commandBuffer, const VkVideoCodingControlInfoKHR *pCodingControlInfo);
-void VKAPI_CALL vkCmdConvertCooperativeVectorMatrixNV(VkCommandBuffer commandBuffer, uint32_t infoCount, const VkConvertCooperativeVectorMatrixInfoNV *pInfos);
+void VKAPI_CALL vkCmdConvertCooperativeVectorMatrixEXT(VkCommandBuffer commandBuffer, uint32_t infoCount, const VkConvertCooperativeVectorMatrixInfoEXT *pInfos);
+void VKAPI_CALL vkCmdConvertCooperativeVectorMatrixNV(VkCommandBuffer commandBuffer, uint32_t infoCount, const VkConvertCooperativeVectorMatrixInfoEXT *pInfos);
 void VKAPI_CALL vkCmdCopyAccelerationStructureKHR(VkCommandBuffer commandBuffer, const VkCopyAccelerationStructureInfoKHR *pInfo);
 void VKAPI_CALL vkCmdCopyAccelerationStructureNV(VkCommandBuffer commandBuffer, VkAccelerationStructureNV dst, VkAccelerationStructureNV src, VkCopyAccelerationStructureModeKHR mode);
 void VKAPI_CALL vkCmdCopyAccelerationStructureToMemoryKHR(VkCommandBuffer commandBuffer, const VkCopyAccelerationStructureToMemoryInfoKHR *pInfo);
@@ -22391,7 +22533,8 @@ void VKAPI_CALL vkCmdWriteTimestamp(VkCommandBuffer commandBuffer, VkPipelineSta
 void VKAPI_CALL vkCmdWriteTimestamp2(VkCommandBuffer commandBuffer, VkPipelineStageFlags2 stage, VkQueryPool queryPool, uint32_t query);
 void VKAPI_CALL vkCmdWriteTimestamp2KHR(VkCommandBuffer commandBuffer, VkPipelineStageFlags2 stage, VkQueryPool queryPool, uint32_t query);
 VkResult VKAPI_CALL vkCompileDeferredNV(VkDevice device, VkPipeline pipeline, uint32_t shader);
-VkResult VKAPI_CALL vkConvertCooperativeVectorMatrixNV(VkDevice device, const VkConvertCooperativeVectorMatrixInfoNV *pInfo);
+VkResult VKAPI_CALL vkConvertCooperativeVectorMatrixEXT(VkDevice device, const VkConvertCooperativeVectorMatrixInfoEXT *pInfo);
+VkResult VKAPI_CALL vkConvertCooperativeVectorMatrixNV(VkDevice device, const VkConvertCooperativeVectorMatrixInfoEXT *pInfo);
 VkResult VKAPI_CALL vkCopyAccelerationStructureKHR(VkDevice device, VkDeferredOperationKHR deferredOperation, const VkCopyAccelerationStructureInfoKHR *pInfo);
 VkResult VKAPI_CALL vkCopyAccelerationStructureToMemoryKHR(VkDevice device, VkDeferredOperationKHR deferredOperation, const VkCopyAccelerationStructureToMemoryInfoKHR *pInfo);
 VkResult VKAPI_CALL vkCopyImageToImage(VkDevice device, const VkCopyImageToImageInfo *pCopyImageToImageInfo);
@@ -22642,7 +22785,8 @@ VkResult VKAPI_CALL vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsProper
 VkResult VKAPI_CALL vkGetPhysicalDeviceCooperativeMatrixProperties2EXT(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceCooperativeMatrixInfo2EXT *pCooperativeMatrixInfo, uint32_t *pPropertyCount, VkCooperativeMatrixProperties2EXT *pProperties);
 VkResult VKAPI_CALL vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(VkPhysicalDevice physicalDevice, uint32_t *pPropertyCount, VkCooperativeMatrixPropertiesKHR *pProperties);
 VkResult VKAPI_CALL vkGetPhysicalDeviceCooperativeMatrixPropertiesNV(VkPhysicalDevice physicalDevice, uint32_t *pPropertyCount, VkCooperativeMatrixPropertiesNV *pProperties);
-VkResult VKAPI_CALL vkGetPhysicalDeviceCooperativeVectorPropertiesNV(VkPhysicalDevice physicalDevice, uint32_t *pPropertyCount, VkCooperativeVectorPropertiesNV *pProperties);
+VkResult VKAPI_CALL vkGetPhysicalDeviceCooperativeVectorPropertiesEXT(VkPhysicalDevice physicalDevice, uint32_t *pPropertyCount, VkCooperativeVectorPropertiesEXT *pProperties);
+VkResult VKAPI_CALL vkGetPhysicalDeviceCooperativeVectorPropertiesNV(VkPhysicalDevice physicalDevice, uint32_t *pPropertyCount, VkCooperativeVectorPropertiesEXT *pProperties);
 VkDeviceSize VKAPI_CALL vkGetPhysicalDeviceDescriptorSizeEXT(VkPhysicalDevice physicalDevice, VkDescriptorType descriptorType);
 void VKAPI_CALL vkGetPhysicalDeviceExternalBufferProperties(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalBufferInfo *pExternalBufferInfo, VkExternalBufferProperties *pExternalBufferProperties);
 void VKAPI_CALL vkGetPhysicalDeviceExternalBufferPropertiesKHR(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalBufferInfo *pExternalBufferInfo, VkExternalBufferProperties *pExternalBufferProperties);
@@ -22899,6 +23043,7 @@ VkResult VKAPI_CALL vkWriteSamplerDescriptorsEXT(VkDevice device, uint32_t sampl
     USE_VK_FUNC(vkCmdClearColorImage) \
     USE_VK_FUNC(vkCmdClearDepthStencilImage) \
     USE_VK_FUNC(vkCmdControlVideoCodingKHR) \
+    USE_VK_FUNC(vkCmdConvertCooperativeVectorMatrixEXT) \
     USE_VK_FUNC(vkCmdConvertCooperativeVectorMatrixNV) \
     USE_VK_FUNC(vkCmdCopyAccelerationStructureKHR) \
     USE_VK_FUNC(vkCmdCopyAccelerationStructureNV) \
@@ -23156,6 +23301,7 @@ VkResult VKAPI_CALL vkWriteSamplerDescriptorsEXT(VkDevice device, uint32_t sampl
     USE_VK_FUNC(vkCmdWriteTimestamp2) \
     USE_VK_FUNC(vkCmdWriteTimestamp2KHR) \
     USE_VK_FUNC(vkCompileDeferredNV) \
+    USE_VK_FUNC(vkConvertCooperativeVectorMatrixEXT) \
     USE_VK_FUNC(vkConvertCooperativeVectorMatrixNV) \
     USE_VK_FUNC(vkCopyAccelerationStructureKHR) \
     USE_VK_FUNC(vkCopyAccelerationStructureToMemoryKHR) \
@@ -23519,6 +23665,7 @@ VkResult VKAPI_CALL vkWriteSamplerDescriptorsEXT(VkDevice device, uint32_t sampl
     USE_VK_EXT(VK_AMD_shader_info) \
     USE_VK_EXT(VK_AMD_shader_trinary_minmax) \
     USE_VK_EXT(VK_AMD_texture_gather_bias_lod) \
+    USE_VK_EXT(VK_ARM_cooperative_matrix_layouts) \
     USE_VK_EXT(VK_ARM_data_graph) \
     USE_VK_EXT(VK_ARM_data_graph_instruction_set_tosa) \
     USE_VK_EXT(VK_ARM_data_graph_neural_accelerator_statistics) \
@@ -23546,6 +23693,7 @@ VkResult VKAPI_CALL vkWriteSamplerDescriptorsEXT(VkDevice device, uint32_t sampl
     USE_VK_EXT(VK_EXT_conditional_rendering) \
     USE_VK_EXT(VK_EXT_conservative_rasterization) \
     USE_VK_EXT(VK_EXT_cooperative_matrix_maintenance1) \
+    USE_VK_EXT(VK_EXT_cooperative_vector) \
     USE_VK_EXT(VK_EXT_custom_border_color) \
     USE_VK_EXT(VK_EXT_custom_resolve) \
     USE_VK_EXT(VK_EXT_debug_marker) \
@@ -23633,6 +23781,7 @@ VkResult VKAPI_CALL vkWriteSamplerDescriptorsEXT(VkDevice device, uint32_t sampl
     USE_VK_EXT(VK_EXT_shader_atomic_float) \
     USE_VK_EXT(VK_EXT_shader_atomic_float2) \
     USE_VK_EXT(VK_EXT_shader_demote_to_helper_invocation) \
+    USE_VK_EXT(VK_EXT_shader_early_and_late_fragment_tests) \
     USE_VK_EXT(VK_EXT_shader_float8) \
     USE_VK_EXT(VK_EXT_shader_image_atomic_int64) \
     USE_VK_EXT(VK_EXT_shader_long_vector) \
@@ -23657,6 +23806,7 @@ VkResult VKAPI_CALL vkWriteSamplerDescriptorsEXT(VkDevice device, uint32_t sampl
     USE_VK_EXT(VK_EXT_tooling_info) \
     USE_VK_EXT(VK_EXT_transform_feedback) \
     USE_VK_EXT(VK_EXT_validation_cache) \
+    USE_VK_EXT(VK_EXT_vertex_address_binding_unrestricted) \
     USE_VK_EXT(VK_EXT_vertex_attribute_divisor) \
     USE_VK_EXT(VK_EXT_vertex_attribute_robustness) \
     USE_VK_EXT(VK_EXT_vertex_input_dynamic_state) \
@@ -23664,6 +23814,7 @@ VkResult VKAPI_CALL vkWriteSamplerDescriptorsEXT(VkDevice device, uint32_t sampl
     USE_VK_EXT(VK_EXT_ycbcr_image_arrays) \
     USE_VK_EXT(VK_EXT_zero_initialize_device_memory) \
     USE_VK_EXT(VK_GOOGLE_decorate_string) \
+    USE_VK_EXT(VK_GOOGLE_hdr_smpte_st_209450_metadata) \
     USE_VK_EXT(VK_GOOGLE_hlsl_functionality1) \
     USE_VK_EXT(VK_GOOGLE_user_type) \
     USE_VK_EXT(VK_HUAWEI_cluster_culling_shader) \
@@ -23722,6 +23873,7 @@ VkResult VKAPI_CALL vkWriteSamplerDescriptorsEXT(VkDevice device, uint32_t sampl
     USE_VK_EXT(VK_KHR_maintenance1) \
     USE_VK_EXT(VK_KHR_maintenance10) \
     USE_VK_EXT(VK_KHR_maintenance11) \
+    USE_VK_EXT(VK_KHR_maintenance12) \
     USE_VK_EXT(VK_KHR_maintenance2) \
     USE_VK_EXT(VK_KHR_maintenance3) \
     USE_VK_EXT(VK_KHR_maintenance4) \
@@ -23860,6 +24012,7 @@ VkResult VKAPI_CALL vkWriteSamplerDescriptorsEXT(VkDevice device, uint32_t sampl
     USE_VK_EXT(VK_NV_shading_rate_image) \
     USE_VK_EXT(VK_NV_viewport_array2) \
     USE_VK_EXT(VK_NV_viewport_swizzle) \
+    USE_VK_EXT(VK_NV_ycbcr_image_mipmaps) \
     USE_VK_EXT(VK_QCOM_cooperative_matrix_conversion) \
     USE_VK_EXT(VK_QCOM_data_graph_model) \
     USE_VK_EXT(VK_QCOM_elapsed_timer_query) \
@@ -23929,6 +24082,7 @@ VkResult VKAPI_CALL vkWriteSamplerDescriptorsEXT(VkDevice device, uint32_t sampl
     USE_VK_FUNC(vkGetPhysicalDeviceCooperativeMatrixProperties2EXT) \
     USE_VK_FUNC(vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR) \
     USE_VK_FUNC(vkGetPhysicalDeviceCooperativeMatrixPropertiesNV) \
+    USE_VK_FUNC(vkGetPhysicalDeviceCooperativeVectorPropertiesEXT) \
     USE_VK_FUNC(vkGetPhysicalDeviceCooperativeVectorPropertiesNV) \
     USE_VK_FUNC(vkGetPhysicalDeviceDescriptorSizeEXT) \
     USE_VK_FUNC(vkGetPhysicalDeviceExternalBufferProperties) \

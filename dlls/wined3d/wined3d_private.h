@@ -2332,6 +2332,7 @@ enum wined3d_pci_device
     CARD_NVIDIA_AMPERE_A10          = 0x2236,
     CARD_NVIDIA_AMPERE_A10G         = 0x2237,
     CARD_NVIDIA_L4                  = 0x27b8,
+    CARD_NVIDIA_RTX_PRO_4500SERVER  = 0x2c3a,
     CARD_NVIDIA_GEFORCE_RTX4060     = 0x2882,
     CARD_NVIDIA_GEFORCE_RTX4060M    = 0x28a0,
     CARD_NVIDIA_GEFORCE_RTX4060TI8G = 0x2803,
@@ -4122,6 +4123,7 @@ struct wined3d_swapchain
     unsigned int swap_interval;
     unsigned int max_frame_latency;
     HANDLE frame_latency_semaphore;
+    unsigned int current_buffer_index;
 
     /* Performance tracking */
     LARGE_INTEGER last_present_time;

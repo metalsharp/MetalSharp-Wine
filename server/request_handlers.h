@@ -56,6 +56,7 @@ DECL_HANDLER(open_file_object);
 DECL_HANDLER(alloc_file_handle);
 DECL_HANDLER(get_handle_unix_name);
 DECL_HANDLER(get_handle_fd);
+DECL_HANDLER(get_handle_mach_port);
 DECL_HANDLER(get_directory_cache_entry);
 DECL_HANDLER(flush);
 DECL_HANDLER(get_file_info);
@@ -68,7 +69,6 @@ DECL_HANDLER(send_socket);
 DECL_HANDLER(socket_get_events);
 DECL_HANDLER(socket_send_icmp_id);
 DECL_HANDLER(socket_get_icmp_id);
-DECL_HANDLER(get_next_console_request);
 DECL_HANDLER(read_directory_changes);
 DECL_HANDLER(read_change);
 DECL_HANDLER(unmount_device);
@@ -258,7 +258,6 @@ DECL_HANDLER(get_object_name);
 DECL_HANDLER(get_object_type);
 DECL_HANDLER(get_object_types);
 DECL_HANDLER(allocate_locally_unique_id);
-DECL_HANDLER(create_device_manager);
 DECL_HANDLER(create_device);
 DECL_HANDLER(delete_device);
 DECL_HANDLER(get_next_device_request);
@@ -373,6 +372,7 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_alloc_file_handle,
     (req_handler)req_get_handle_unix_name,
     (req_handler)req_get_handle_fd,
+    (req_handler)req_get_handle_mach_port,
     (req_handler)req_get_directory_cache_entry,
     (req_handler)req_flush,
     (req_handler)req_get_file_info,
@@ -385,7 +385,6 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_socket_get_events,
     (req_handler)req_socket_send_icmp_id,
     (req_handler)req_socket_get_icmp_id,
-    (req_handler)req_get_next_console_request,
     (req_handler)req_read_directory_changes,
     (req_handler)req_read_change,
     (req_handler)req_unmount_device,
@@ -575,7 +574,6 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_get_object_type,
     (req_handler)req_get_object_types,
     (req_handler)req_allocate_locally_unique_id,
-    (req_handler)req_create_device_manager,
     (req_handler)req_create_device,
     (req_handler)req_delete_device,
     (req_handler)req_get_next_device_request,
@@ -661,6 +659,7 @@ C_ASSERT( sizeof(struct async_data) == 40 );
 C_ASSERT( sizeof(struct class_info) == 56 );
 C_ASSERT( sizeof(struct context_data) == 1712 );
 C_ASSERT( sizeof(struct cursor_pos) == 24 );
+C_ASSERT( sizeof(struct fd_desc) == 24 );
 C_ASSERT( sizeof(struct filesystem_event) == 12 );
 C_ASSERT( sizeof(struct generic_map) == 16 );
 C_ASSERT( sizeof(struct handle_info) == 20 );
@@ -672,7 +671,7 @@ C_ASSERT( sizeof(struct object_type_info) == 44 );
 C_ASSERT( sizeof(struct pe_image_info) == 96 );
 C_ASSERT( sizeof(struct process_info) == 40 );
 C_ASSERT( sizeof(struct property_data) == 16 );
-C_ASSERT( sizeof(struct ratio) == 4 );
+C_ASSERT( sizeof(struct ratio) == 8 );
 C_ASSERT( sizeof(struct rawinput_device) == 12 );
 C_ASSERT( sizeof(struct rectangle) == 16 );
 C_ASSERT( sizeof(struct startup_info_data) == 96 );
@@ -1017,6 +1016,10 @@ C_ASSERT( offsetof(struct get_handle_fd_reply, cacheable) == 12 );
 C_ASSERT( offsetof(struct get_handle_fd_reply, access) == 16 );
 C_ASSERT( offsetof(struct get_handle_fd_reply, options) == 20 );
 C_ASSERT( sizeof(struct get_handle_fd_reply) == 24 );
+C_ASSERT( offsetof(struct get_handle_mach_port_request, handle) == 12 );
+C_ASSERT( sizeof(struct get_handle_mach_port_request) == 16 );
+C_ASSERT( offsetof(struct get_handle_mach_port_reply, access) == 8 );
+C_ASSERT( sizeof(struct get_handle_mach_port_reply) == 16 );
 C_ASSERT( offsetof(struct get_directory_cache_entry_request, handle) == 12 );
 C_ASSERT( sizeof(struct get_directory_cache_entry_request) == 16 );
 C_ASSERT( offsetof(struct get_directory_cache_entry_reply, entry) == 8 );
@@ -1061,6 +1064,7 @@ C_ASSERT( sizeof(struct recv_socket_request) == 64 );
 C_ASSERT( offsetof(struct recv_socket_reply, wait) == 8 );
 C_ASSERT( offsetof(struct recv_socket_reply, options) == 12 );
 C_ASSERT( offsetof(struct recv_socket_reply, nonblocking) == 16 );
+C_ASSERT( offsetof(struct recv_socket_reply, ctrlrecv_options) == 20 );
 C_ASSERT( sizeof(struct recv_socket_reply) == 24 );
 C_ASSERT( offsetof(struct send_socket_request, flags) == 12 );
 C_ASSERT( offsetof(struct send_socket_request, async) == 16 );
@@ -1084,15 +1088,6 @@ C_ASSERT( offsetof(struct socket_get_icmp_id_request, icmp_seq) == 16 );
 C_ASSERT( sizeof(struct socket_get_icmp_id_request) == 24 );
 C_ASSERT( offsetof(struct socket_get_icmp_id_reply, icmp_id) == 8 );
 C_ASSERT( sizeof(struct socket_get_icmp_id_reply) == 16 );
-C_ASSERT( offsetof(struct get_next_console_request_request, handle) == 12 );
-C_ASSERT( offsetof(struct get_next_console_request_request, signal) == 16 );
-C_ASSERT( offsetof(struct get_next_console_request_request, read) == 20 );
-C_ASSERT( offsetof(struct get_next_console_request_request, status) == 24 );
-C_ASSERT( sizeof(struct get_next_console_request_request) == 32 );
-C_ASSERT( offsetof(struct get_next_console_request_reply, code) == 8 );
-C_ASSERT( offsetof(struct get_next_console_request_reply, output) == 12 );
-C_ASSERT( offsetof(struct get_next_console_request_reply, out_size) == 16 );
-C_ASSERT( sizeof(struct get_next_console_request_reply) == 24 );
 C_ASSERT( offsetof(struct read_directory_changes_request, filter) == 12 );
 C_ASSERT( offsetof(struct read_directory_changes_request, subtree) == 16 );
 C_ASSERT( offsetof(struct read_directory_changes_request, want_data) == 20 );
@@ -1507,14 +1502,11 @@ C_ASSERT( offsetof(struct create_window_request, parent) == 12 );
 C_ASSERT( offsetof(struct create_window_request, owner) == 16 );
 C_ASSERT( offsetof(struct create_window_request, atom) == 20 );
 C_ASSERT( offsetof(struct create_window_request, class_instance) == 24 );
-C_ASSERT( offsetof(struct create_window_request, instance) == 32 );
-C_ASSERT( offsetof(struct create_window_request, dpi_context) == 40 );
-C_ASSERT( offsetof(struct create_window_request, style) == 44 );
-C_ASSERT( offsetof(struct create_window_request, ex_style) == 48 );
-C_ASSERT( offsetof(struct create_window_request, ansi) == 52 );
-C_ASSERT( offsetof(struct create_window_request, dpi) == 56 );
-C_ASSERT( offsetof(struct create_window_request, raw_dpi) == 60 );
-C_ASSERT( sizeof(struct create_window_request) == 64 );
+C_ASSERT( offsetof(struct create_window_request, dpi_context) == 32 );
+C_ASSERT( offsetof(struct create_window_request, ansi) == 36 );
+C_ASSERT( offsetof(struct create_window_request, dpi) == 40 );
+C_ASSERT( offsetof(struct create_window_request, scale) == 44 );
+C_ASSERT( sizeof(struct create_window_request) == 56 );
 C_ASSERT( offsetof(struct create_window_reply, handle) == 8 );
 C_ASSERT( offsetof(struct create_window_reply, parent) == 12 );
 C_ASSERT( offsetof(struct create_window_reply, owner) == 16 );
@@ -2106,11 +2098,6 @@ C_ASSERT( sizeof(struct get_object_types_reply) == 16 );
 C_ASSERT( sizeof(struct allocate_locally_unique_id_request) == 16 );
 C_ASSERT( offsetof(struct allocate_locally_unique_id_reply, luid) == 8 );
 C_ASSERT( sizeof(struct allocate_locally_unique_id_reply) == 16 );
-C_ASSERT( offsetof(struct create_device_manager_request, access) == 12 );
-C_ASSERT( offsetof(struct create_device_manager_request, attributes) == 16 );
-C_ASSERT( sizeof(struct create_device_manager_request) == 24 );
-C_ASSERT( offsetof(struct create_device_manager_reply, handle) == 8 );
-C_ASSERT( sizeof(struct create_device_manager_reply) == 16 );
 C_ASSERT( offsetof(struct create_device_request, rootdir) == 12 );
 C_ASSERT( offsetof(struct create_device_request, user_ptr) == 16 );
 C_ASSERT( offsetof(struct create_device_request, manager) == 24 );
@@ -2354,8 +2341,9 @@ C_ASSERT( offsetof(struct get_inproc_alert_fd_reply, handle) == 8 );
 C_ASSERT( sizeof(struct get_inproc_alert_fd_reply) == 16 );
 C_ASSERT( offsetof(struct d3dkmt_object_create_request, type) == 12 );
 C_ASSERT( offsetof(struct d3dkmt_object_create_request, fd) == 16 );
-C_ASSERT( offsetof(struct d3dkmt_object_create_request, value) == 24 );
-C_ASSERT( sizeof(struct d3dkmt_object_create_request) == 32 );
+C_ASSERT( offsetof(struct d3dkmt_object_create_request, fd_desc) == 24 );
+C_ASSERT( offsetof(struct d3dkmt_object_create_request, value) == 48 );
+C_ASSERT( sizeof(struct d3dkmt_object_create_request) == 56 );
 C_ASSERT( offsetof(struct d3dkmt_object_create_reply, global) == 8 );
 C_ASSERT( offsetof(struct d3dkmt_object_create_reply, handle) == 12 );
 C_ASSERT( sizeof(struct d3dkmt_object_create_reply) == 16 );
@@ -2374,8 +2362,9 @@ C_ASSERT( offsetof(struct d3dkmt_object_open_request, handle) == 20 );
 C_ASSERT( sizeof(struct d3dkmt_object_open_request) == 24 );
 C_ASSERT( offsetof(struct d3dkmt_object_open_reply, global) == 8 );
 C_ASSERT( offsetof(struct d3dkmt_object_open_reply, handle) == 12 );
-C_ASSERT( offsetof(struct d3dkmt_object_open_reply, runtime_size) == 16 );
-C_ASSERT( sizeof(struct d3dkmt_object_open_reply) == 24 );
+C_ASSERT( offsetof(struct d3dkmt_object_open_reply, fd_desc) == 16 );
+C_ASSERT( offsetof(struct d3dkmt_object_open_reply, runtime_size) == 40 );
+C_ASSERT( sizeof(struct d3dkmt_object_open_reply) == 48 );
 C_ASSERT( offsetof(struct d3dkmt_share_objects_request, resource) == 12 );
 C_ASSERT( offsetof(struct d3dkmt_share_objects_request, mutex) == 16 );
 C_ASSERT( offsetof(struct d3dkmt_share_objects_request, sync) == 20 );
