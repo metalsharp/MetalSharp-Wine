@@ -2655,7 +2655,9 @@ private:
 
   [[nodiscard]]
   bool IsTSOEnabled(RegClass Class) const {
-    if (ForceTSO == ForceTSOMode::ForceEnabled) {
+    if (CTX->IsHardwareTSOSupported()) {
+      return false;
+    } else if (ForceTSO == ForceTSOMode::ForceEnabled) {
       return true;
     } else if (ForceTSO == ForceTSOMode::ForceDisabled) {
       return false;

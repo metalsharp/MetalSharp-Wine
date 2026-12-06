@@ -190,6 +190,8 @@ namespace DiskCache {
   class DiskCache {
   public:
     void Init(FEXCore::Context::ContextImpl* CTX);
+    void Shutdown();
+    void Reinit(FEXCore::Context::ContextImpl* CTX);
 
     std::optional<CodeHitData> Lookup(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP,
                                       std::optional<uint64_t>& GuestCodeKey);
@@ -199,6 +201,12 @@ namespace DiskCache {
                std::span<const uint8_t> GuestCode, const CPU::CPUBackend::CompiledCode& CompiledCode,
                std::span<const FEXCore::CPU::Relocation> Relocations, const Frontend::Decoder::DecodedBlockInformation* DecodedBlockInfo);
 
+    bool IsInitialized() const {
+      return Initialized;
+    }
+    XXH128_hash_t GetBucketHash() const {
+      return BucketHash;
+    }
     bool IsWritingDiskCache() const {
       return WritingDiskCache;
     }
@@ -219,6 +227,7 @@ namespace DiskCache {
     uint64_t MakeLookupKey(Core::InternalThreadState* Thread, const uint64_t ModuleOffset, bool Writable, bool MonoBackpatcher);
     IndexEntry* LookupLocked(const uint64_t LookupKey, const XXH128_hash_t& GuestHash, const uint64_t GuestFootprint);
 
+    bool Initialized {};
     bool ReadingDiskCache {};
     bool WritingDiskCache {};
     FEXCore::Context::ContextImpl* CTX;
@@ -254,7 +263,7 @@ namespace DiskCache {
   // The current version of the diskcache.
   // This must be changed any time codegen changes occur!
   // Be aware of the impact of changing this frequently!
-  static constexpr uint16_t FormatVersion = 41;
+  static constexpr uint16_t FormatVersion = 42;
 
   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
 

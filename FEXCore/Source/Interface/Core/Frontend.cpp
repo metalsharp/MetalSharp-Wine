@@ -1108,7 +1108,7 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
     return DecodedBlockStatus::INVALID_INST;
   }
 
-  if (CTX->AreMonoHacksActive()) {
+  if (CTX->AreMonoHacksActive() && !CTX->IsHardwareTSOSupported()) {
     // Unity uses a standard SPSC ringbuffer with cached read/write pointers and thread waiting flags at the following
     // offsets, which are consistent between 32-bit and 64-bit Unity versions from 2015 onwards.
     auto IsKnownAtomicDisplacement = [](uint64_t Displacement) {

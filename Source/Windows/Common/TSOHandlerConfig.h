@@ -17,7 +17,7 @@ public:
       UnalignedHandlerType = FEXCore::ArchHelpers::Arm64::UnalignedHandlerType::NonAtomic;
     }
 
-    if (TSOEnabled() && FEX::Windows::UnixLib::TryEnableHardwareTSO()) {
+    if (!CTX.IsHardwareTSOSupported() && TSOEnabled() && FEX::Windows::UnixLib::TryEnableHardwareTSO()) {
       CTX.SetHardwareTSOSupport(true);
     }
 

@@ -107,6 +107,7 @@ ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features)
   }
 
   // Track atomic TSO emulation configuration.
+  SupportsHardwareTSO = HostFeatures.SupportsHardwareTSO;
   UpdateAtomicTSOEmulationConfig();
 
 #ifndef _WIN32
@@ -124,8 +125,6 @@ ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features)
     HostFeatures.LazyAFP = false;
   }
 #endif
-
-  DiskCache.Init(this);
 }
 
 ContextImpl::JITBlockInfo ContextImpl::GetBlockInfoFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) const {
@@ -378,6 +377,8 @@ void ContextImpl::SetFlagsFromCompactedEFLAGS(FEXCore::Core::InternalThreadState
 }
 
 bool ContextImpl::InitCore() {
+  DiskCache.Init(this);
+
   if (CodeCache.IsGeneratingCache || FEXCore::Config::Get_ENABLECODECACHINGWIP()) {
     // Start with a larger code buffer to avoid resizes that would discard code
     StartMaximalCodeBuffer();
@@ -657,7 +658,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
 
       bool BlockInForceTSOValidRange = false;
       auto InstForceTSOIt = ForceTSOInstructions.end();
-      if (ForceTSOValidRanges.Contains({Block.Entry, Block.Entry + Block.Size})) {
+      if (!SupportsHardwareTSO && ForceTSOValidRanges.Contains({Block.Entry, Block.Entry + Block.Size})) {
         // The metadata covers this block, so only its listed instructions need TSO. A block with none of them
         // listed is the common case and must not fall back to full TSO.
         BlockInForceTSOValidRange = true;
@@ -828,12 +829,14 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
               Thread->OpDispatcher->ResetDecodeFailure();
 
               IR::ForceTSOMode LeafForceTSO = IR::ForceTSOMode::NoOverride;
+              if (!SupportsHardwareTSO) {
               if (ForceTSOValidRanges.Contains({LeafInst->PC, LeafInst->PC + LeafInst->InstSize})) {
                 LeafForceTSO = ForceTSOInstructions.contains(LeafInst->PC) ? IR::ForceTSOMode::ForceEnabled : IR::ForceTSOMode::ForceDisabled;
               } else if (LeafInst->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) {
                 LeafForceTSO = IR::ForceTSOMode::ForceEnabled;
               }
 
+              }
               Thread->OpDispatcher->SetForceTSO(LeafForceTSO);
               std::invoke(LeafTableInfo->OpcodeDispatcher.OpDispatch, Thread->OpDispatcher, LeafInst);
               if (Thread->OpDispatcher->HadDecodeFailure()) {
@@ -867,7 +870,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
             Thread->OpDispatcher->ResetHandledLock();
             Thread->OpDispatcher->ResetDecodeFailure();
             IR::ForceTSOMode ForceTSO = IR::ForceTSOMode::NoOverride;
-            if (DecodedInfo->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) {
+            if (!SupportsHardwareTSO && (DecodedInfo->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) ) {
               ForceTSO = IR::ForceTSOMode::ForceEnabled;
             } else if (BlockInForceTSOValidRange) {
               if (InstForceTSOIt != ForceTSOInstructions.end() && *InstForceTSOIt == InstAddress) {
@@ -890,9 +893,11 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
               TotalInstructionsLength += DecodedInfo->InstSize;
               ++TotalInstructions;
 
+            if (BlockInForceTSOValidRange) {
               // Walk InstForceTSOIt forward past the handled instruction
               InstForceTSOIt =
                 std::find_if(InstForceTSOIt, ForceTSOInstructions.end(), [&](auto Val) { return Val >= Block.Entry + BlockInstructionsLength; });
+            }
             }
           }
           }

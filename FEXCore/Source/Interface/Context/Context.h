@@ -468,8 +468,17 @@ public:
   }
 
   void SetHardwareTSOSupport(bool HardwareTSOSupported) override {
+    const bool Changed = SupportsHardwareTSO != HardwareTSOSupported;
     SupportsHardwareTSO = HardwareTSOSupported;
+    HostFeatures.SupportsHardwareTSO = HardwareTSOSupported;
     UpdateAtomicTSOEmulationConfig();
+    if (Changed && DiskCache.IsInitialized()) {
+      DiskCache.Reinit(this);
+    }
+  }
+
+  bool IsHardwareTSOSupported() const override {
+    return SupportsHardwareTSO;
   }
 
   void EnableExitOnHLT() override {

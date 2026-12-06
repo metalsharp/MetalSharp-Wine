@@ -166,6 +166,7 @@ public:
    * @param HardwareTSOSupported If the hardware supports the TSO memory model or not.
    */
   FEX_DEFAULT_VISIBILITY virtual void SetHardwareTSOSupport(bool HardwareTSOSupported) = 0;
+  FEX_DEFAULT_VISIBILITY virtual bool IsHardwareTSOSupported() const = 0;
 
   /**
    * @brief Enable exiting the JIT when HLT is hit.

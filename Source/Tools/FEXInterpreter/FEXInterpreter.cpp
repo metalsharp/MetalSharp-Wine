@@ -265,29 +265,37 @@ bool QueryInterpreterInstalled(bool ExecutedWithFD, const FEX::Config::PortableI
 
 namespace FEX::Kernel {
 namespace TSO {
-  void SetupTSOEmulation(FEXCore::Context::Context* CTX) {
+  bool TryEnableHardwareTSO() {
     // Check to see if this is supported.
     auto Result = prctl(PR_GET_MEM_MODEL, 0, 0, 0, 0);
     if (Result == -1) {
       // Unsupported, early exit.
-      return;
+      return false;
     }
 
     FEX_CONFIG_OPT(TSOEnabled, TSOENABLED);
 
     if (!TSOEnabled()) {
       // TSO emulation isn't even enabled, early exit.
-      return;
+      return false;
+    }
+
+    if (Result == PR_SET_MEM_MODEL_TSO) {
+      return true;
     }
 
     if (Result == PR_SET_MEM_MODEL_DEFAULT) {
       // Try to set the TSO mode if we are currently default.
-      Result = prctl(PR_SET_MEM_MODEL, PR_SET_MEM_MODEL_TSO, 0, 0, 0);
-      if (Result == 0) {
-        // TSO mode successfully enabled. Tell the context to disable TSO emulation through atomics.
-        // This flag gets inherited on thread creation, so FEX only needs to set it at the start.
-        CTX->SetHardwareTSOSupport(true);
-      }
+      // This flag gets inherited on thread creation, so FEX only needs to set it at the start.
+      return prctl(PR_SET_MEM_MODEL, PR_SET_MEM_MODEL_TSO, 0, 0, 0) == 0;
+    }
+
+    return false;
+  }
+
+  void SetupTSOEmulation(FEXCore::Context::Context* CTX) {
+    if (!CTX->IsHardwareTSOSupported() && TryEnableHardwareTSO()) {
+      CTX->SetHardwareTSOSupport(true);
     }
   }
 } // namespace TSO
@@ -551,6 +559,10 @@ int main(int argc, char** argv, char** const envp) {
   fextl::unique_ptr<FEXCore::Context::Context> CTX;
   {
     auto HostFeatures = FEX::FetchHostFeatures();
+    auto HostFeatures = FEX::FetchHostFeatures(Loader.Is64BitMode());
+    if (FEX::Kernel::TSO::TryEnableHardwareTSO()) {
+      HostFeatures.SupportsHardwareTSO = true;
+    }
     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
     SupportsAVX = HostFeatures.SupportsAVX;
     SupportsSVE256 = HostFeatures.SupportsSVE256;

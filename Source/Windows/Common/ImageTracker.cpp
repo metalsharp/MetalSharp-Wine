@@ -193,9 +193,11 @@ FEXCore::ExecutableFileSectionInfo ImageTracker::HandleImageMap(std::string_view
     FEX::VolatileMetadata::ApplyFEXExtendedVolatileMetadata(It->second, VolatileInstructions, VolatileValidRanges, Address, EndAddress);
   }
 
-  if (!VolatileInstructions.empty() || !VolatileValidRanges.Empty()) {
-    LogMan::Msg::DFmt("Loaded volatile metadata for {:X}: {} entries", Address, VolatileInstructions.size());
-    CTX.AddForceTSOInformation(VolatileValidRanges, std::move(VolatileInstructions));
+  if (!CTX.IsHardwareTSOSupported()) {
+    if (!VolatileInstructions.empty() || !VolatileValidRanges.Empty()) {
+      LogMan::Msg::DFmt("Loaded volatile metadata for {:X}: {} entries", Address, VolatileInstructions.size());
+      CTX.AddForceTSOInformation(VolatileValidRanges, std::move(VolatileInstructions));
+    }
   }
 
   return ImageInfo->SectionInfo;

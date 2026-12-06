@@ -615,6 +615,10 @@ void BTCpuProcessInit() {
     auto HostFeatures = FEX::Windows::CPUFeatures::FetchHostFeatures(IsWine, FEXCore::HostFeatures::HostTypeEnum::Wow64,
                                                                      FEX::Windows::UnixLib::GetPID(), ProbeWineAPFLGCPSR);
     SupportsAPFLG = HostFeatures.SupportsAPFLG;
+    FEX_CONFIG_OPT(TSOEnabled, TSOENABLED);
+    if (TSOEnabled() && FEX::Windows::UnixLib::TryEnableHardwareTSO()) {
+      HostFeatures.SupportsHardwareTSO = true;
+    }
     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
   }
 

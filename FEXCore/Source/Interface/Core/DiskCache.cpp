@@ -393,8 +393,36 @@ namespace DiskCache {
       &SimpleCapture);
   }
 
+  void DiskCache::Shutdown() {
+    Writer.reset();
+
+    {
+      std::scoped_lock Lock(IndexLock);
+      Index.clear();
+      ROCacheDBs.clear();
+      RWCacheDB.reset();
+    }
+    {
+      std::scoped_lock Lock(MemoryLRULock);
+      MemoryLRU.clear();
+      MemoryLRUCurrentSize.store(0, std::memory_order_relaxed);
+    }
+
+    BucketHash = {};
+    FoundMetadata = false;
+    ReadingDiskCache = false;
+    WritingDiskCache = false;
+    Initialized = false;
+  }
+
+  void DiskCache::Reinit(FEXCore::Context::ContextImpl* CTX) {
+    Shutdown();
+    Init(CTX);
+  }
+
   void DiskCache::Init(FEXCore::Context::ContextImpl* CTX) {
     this->CTX = CTX;
+    Initialized = true;
 
     if (!EnableDiskCache) {
       return;
