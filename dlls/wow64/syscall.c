@@ -245,7 +245,14 @@ static void __attribute__((used)) call_user_exception_dispatcher( EXCEPTION_RECO
             flags = ctx.ContextFlags;
             if (src_ex) flags |= CONTEXT_I386_XSTATE;
 
-            RtlGetExtendedContextLength( flags, &context_length );
+            if (RtlGetExtendedContextLength( flags, &context_length ))
+            {
+                /* no x86 xstate here (an emulator's CPU area can still carry the flag): without this the
+                 * length is not set and the frame lands wherever it points */
+                flags &= ~(CONTEXT_I386_XSTATE & ~CONTEXT_i386);
+                src_ex = NULL;
+                RtlGetExtendedContextLength( flags, &context_length );
+            }
 
             esp = LOWORD(ctx.SegSs) != ss32_sel ? NtCurrentTeb32()->SystemReserved1[0] : ctx.Esp;
             stack = (struct exc_stack_layout32 *)ULongToPtr( (esp - offsetof(struct exc_stack_layout32, context) - context_length) & ~3 );
