@@ -508,7 +508,7 @@ void InvalidationTracker::DetectMonoBackpatcherBlock(FEXCore::Core::InternalThre
     return;
   }
 
-  uint64_t BlockEntry = CTX.GetGuestBlockEntry(Thread);
+  uint64_t BlockEntry = CTX.GetGuestBlockEntry(Thread, HostPc);
   LogMan::Msg::DFmt("Detected mono backpatcher at: {:X}", BlockEntry);
   DisableSMCDetection();
   {

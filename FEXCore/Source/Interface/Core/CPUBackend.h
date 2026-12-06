@@ -139,6 +139,15 @@ namespace CPU {
     // Block links must only be recorded for callsites inside this generation.
     bool IsAddressInCurrentCodeBuffer(uintptr_t Address) const;
 
+    // Lock-free, async-signal-safe lookup of the CodeBuffer containing Address (current or signal-handler retained).
+    [[nodiscard]]
+    const CodeBuffer* FindCodeBuffer(uintptr_t Address) const;
+
+    // Lock-free, async-signal-safe lookup of the nearest preceding JITCodeHeader address for HostPC.
+    // Returns 0 if HostPC is not in any CodeBuffer belonging to this backend or has no preceding block start.
+    [[nodiscard]]
+    uintptr_t FindBlockHeader(uintptr_t HostPC) const;
+
     // Updates the CodeBuffer if needed and returns a reference to the old one.
     // The returned reference should be kept alive carefully to avoid early deletion of resources.
     [[nodiscard]]

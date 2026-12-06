@@ -2046,11 +2046,6 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
     return std::nullopt;
   }
 
-  const auto Frame = Thread->CurrentFrame;
-  const uint64_t BlockBegin = Frame->State.InlineJITBlockHeader;
-  auto InlineHeader = reinterpret_cast<const CPU::CPUBackend::JITCodeHeader*>(BlockBegin);
-  auto InlineTail = reinterpret_cast<CPU::CPUBackend::JITCodeTail*>(Frame->State.InlineJITBlockHeader + InlineHeader->OffsetToBlockTail);
-
   // Check some instructions first that don't do any backpatching.
   if ((Instr & ArchHelpers::Arm64::CASPAL_MASK) == ArchHelpers::Arm64::CASPAL_INST) { // CASPAL
     if (ArchHelpers::Arm64::HandleCASPAL(Instr, GPRs, StrictSplitLockMutex)) {
@@ -2106,6 +2101,11 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
   // Multiple threads can be attempting to handle the SIGBUS or even be executing the code being backpatched.
   // The lock word lives in the block tail, in JIT memory, so the write window opens first and closes last.
   FEXCore::Allocator::ScopedJITWrite JITWrite;
+  auto [_, InlineTail] = static_cast<Context::ContextImpl*>(Thread->CTX)->GetBlockInfoFromHostPC(Thread, ProgramCounter);
+  if (!InlineTail) {
+    LogMan::Msg::EFmt("Unhandled JIT SIGBUS (missing block tail): PC: 0x{:x} Instruction: 0x{:08x}\n", ProgramCounter, PC[0]);
+    return std::nullopt;
+  }
   FEXCore::Utils::SpinWaitLock::UniqueSpinMutex lk(&InlineTail->SpinLockFutex);
 
   if ((Instr & LDAXR_MASK) == LDAR_INST ||  // LDAR*

@@ -128,69 +128,67 @@ ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features)
   DiskCache.Init(this);
 }
 
-struct GetFrameBlockInfoResult {
-  const CPU::CPUBackend::JITCodeHeader* InlineHeader;
-  const CPU::CPUBackend::JITCodeTail* InlineTail;
-};
-static GetFrameBlockInfoResult GetFrameBlockInfo(FEXCore::Core::CpuStateFrame* Frame) {
-  const uint64_t BlockBegin = Frame->State.InlineJITBlockHeader;
-  auto InlineHeader = reinterpret_cast<const CPU::CPUBackend::JITCodeHeader*>(BlockBegin);
-
-  if (InlineHeader) {
-    auto InlineTail = reinterpret_cast<const CPU::CPUBackend::JITCodeTail*>(Frame->State.InlineJITBlockHeader + InlineHeader->OffsetToBlockTail);
-    return {InlineHeader, InlineTail};
+ContextImpl::JITBlockInfo ContextImpl::GetBlockInfoFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) const {
+  uintptr_t BlockBegin = 0;
+  if (Thread && Thread->CPUBackend) {
+    BlockBegin = Thread->CPUBackend->FindBlockHeader(HostPC);
+  }
+  if (!BlockBegin) {
+    BlockBegin = CodeCache.FindBlockHeaderInMappedCodeBuffer(HostPC);
+  }
+  if (!BlockBegin) {
+    return {};
   }
 
-  return {InlineHeader, nullptr};
+  auto* InlineHeader = reinterpret_cast<CPU::CPUBackend::JITCodeHeader*>(BlockBegin);
+  auto* InlineTail = reinterpret_cast<CPU::CPUBackend::JITCodeTail*>(BlockBegin + InlineHeader->OffsetToBlockTail);
+  if (HostPC < BlockBegin || HostPC >= BlockBegin + InlineTail->Size) {
+    return {};
+  }
+
+  return {InlineHeader, InlineTail};
 }
 
-bool ContextImpl::IsAddressInCurrentBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t Size) {
-  auto [_, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
+bool ContextImpl::IsAddressInCurrentBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t Address, uint64_t Size) {
+  auto [_, InlineTail] = GetBlockInfoFromHostPC(Thread, HostPC);
   return InlineTail && (Address + Size > InlineTail->RIP && Address < InlineTail->RIP + InlineTail->GuestSize);
 }
 
-bool ContextImpl::IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* Thread) {
-  auto [_, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
+bool ContextImpl::IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
+  auto [_, InlineTail] = GetBlockInfoFromHostPC(Thread, HostPC);
   return InlineTail && InlineTail->SingleInst;
 }
 
-uint64_t ContextImpl::GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread) {
-  auto [_, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
+uint64_t ContextImpl::GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
+  auto [_, InlineTail] = GetBlockInfoFromHostPC(Thread, HostPC);
   return InlineTail ? InlineTail->RIP : 0;
 }
 
 uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
   const auto Frame = Thread->CurrentFrame;
-  const uint64_t BlockBegin = Frame->State.InlineJITBlockHeader;
-  auto [InlineHeader, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
+  auto [InlineHeader, InlineTail] = GetBlockInfoFromHostPC(Thread, HostPC);
 
-  if (InlineHeader) {
-    // Check if the host PC is currently within a code block.
-    // If it is then RIP can be reconstructed from the beginning of the code block.
-    // This is currently as close as FEX can get RIP reconstructions.
-    if (HostPC >= reinterpret_cast<uint64_t>(BlockBegin) && HostPC < reinterpret_cast<uint64_t>(BlockBegin + InlineTail->Size)) {
+  if (InlineHeader && InlineTail) {
+    const uint64_t BlockBegin = reinterpret_cast<uint64_t>(InlineHeader);
+    // Reconstruct RIP from JIT entries for this block.
+    auto RIPEntry = reinterpret_cast<const uint8_t*>(BlockBegin + InlineHeader->OffsetToBlockTail + InlineTail->OffsetToRIPEntries);
 
-      auto RIPEntry =
-        reinterpret_cast<const uint8_t*>(Frame->State.InlineJITBlockHeader + InlineHeader->OffsetToBlockTail + InlineTail->OffsetToRIPEntries);
+    uint64_t StartingHostPC = BlockBegin;
+    uint64_t StartingGuestRIP = InlineTail->RIP;
 
-      // Reconstruct RIP from JIT entries for this block.
-      uint64_t StartingHostPC = BlockBegin;
-      uint64_t StartingGuestRIP = InlineTail->RIP;
-
-      for (uint32_t i = 0; i < InlineTail->NumberOfRIPEntries; ++i) {
-        auto Offset = FEXCore::Utils::vl64pair::Decode(RIPEntry);
-        RIPEntry += Offset.Size;
-        if (HostPC >= (StartingHostPC + Offset.IntegerARMPC)) {
-          // We are beyond this entry, keep going forward.
-          StartingHostPC += Offset.IntegerARMPC;
-          StartingGuestRIP += Offset.IntegerX86RIP;
-        } else {
-          // Passed where the Host PC is at. Break now.
-          break;
-        }
+    for (uint32_t i = 0; i < InlineTail->NumberOfRIPEntries; ++i) {
+      auto Offset = FEXCore::Utils::vl64pair::Decode(RIPEntry);
+      RIPEntry += Offset.Size;
+      if (HostPC >= (StartingHostPC + Offset.IntegerARMPC)) {
+        // We are beyond this entry, keep going forward.
+        StartingHostPC += Offset.IntegerARMPC;
+        StartingGuestRIP += Offset.IntegerX86RIP;
+      } else {
+        // Passed where the Host PC is at. Break now.
+        break;
       }
-      return StartingGuestRIP;
     }
+    return StartingGuestRIP;
   }
 
   // Fallback to what is stored in the RIP currently.

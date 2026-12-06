@@ -346,19 +346,30 @@ namespace CPU {
   }
 
   bool CPUBackend::IsAddressInCurrentCodeBuffer(uintptr_t Address) const {
-    return CheckCodeBuffer(*CurrentCodeBuffer, Address);
+    return CurrentCodeBuffer && CheckCodeBuffer(*CurrentCodeBuffer, Address);
+  }
+
+  const CodeBuffer* CPUBackend::FindCodeBuffer(uintptr_t Address) const {
+    if (CurrentCodeBuffer && CheckCodeBuffer(*CurrentCodeBuffer, Address)) {
+      return CurrentCodeBuffer.get();
+    }
+    for (const auto& Buffer : SignalHandlerCodeBuffers) {
+      if (Buffer && CheckCodeBuffer(*Buffer, Address)) {
+        return Buffer.get();
+      }
+    }
+    return nullptr;
   }
 
   bool CPUBackend::IsAddressInCodeBuffer(uintptr_t Address) const {
-    if (CheckCodeBuffer(*CurrentCodeBuffer, Address)) {
-      return true;
+    return FindCodeBuffer(Address) != nullptr;
+  }
+
+  uintptr_t CPUBackend::FindBlockHeader(uintptr_t HostPC) const {
+    if (const auto* Buffer = FindCodeBuffer(HostPC)) {
+      return Buffer->FindBlockStart(HostPC);
     }
-    for (const auto& Buffer : SignalHandlerCodeBuffers) {
-      if (CheckCodeBuffer(*Buffer, Address)) {
-        return true;
-      }
-    }
-    return false;
+    return 0;
   }
 
 } // namespace CPU

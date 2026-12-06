@@ -703,7 +703,7 @@ private:
   void EmitSuspendInterruptCheck();
   void EmitPendingInterruptFaultCheck();
 
-  void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF, bool CheckSuspend = true);
+  void EmitEntryPoint(bool CheckTF, bool CheckSuspend = true);
   bool NeedsAFP(const IR::IROp_Header* IROp) const;
   // Set when the op just emitted called a fallback thunk, which returns with the AFP bits clear.
   bool AFPClearedByCall {};

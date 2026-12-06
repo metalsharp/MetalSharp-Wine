@@ -29,6 +29,47 @@ static size_t MaxCodeSize() {
   return Size;
 }
 
+CodeBuffer::BlockStartBitmap::~BlockStartBitmap() {
+  Destroy();
+}
+
+void CodeBuffer::BlockStartBitmap::Init(uintptr_t BaseAddr, size_t UsableSizeBytes) {
+  Destroy();
+  Base = BaseAddr;
+  UsableSize = UsableSizeBytes;
+  const size_t NumSlots = (UsableSize + Granularity - 1) >> GranularityShift;
+  WordCount = (NumSlots + 63) >> 6;
+  if (WordCount == 0) {
+    return;
+  }
+  AllocSize = FEXCore::AlignUp(WordCount * sizeof(uint64_t), FEXCore::Utils::FEX_PAGE_SIZE);
+  Words = static_cast<uint64_t*>(FEXCore::Allocator::VirtualAlloc(AllocSize, false));
+  LOGMAN_THROW_A_FMT(!!Words, "Couldn't allocate BlockStartBitmap");
+}
+
+void CodeBuffer::BlockStartBitmap::Destroy() {
+  if (Words) {
+    FEXCore::Allocator::VirtualFree(Words, AllocSize);
+    Words = nullptr;
+    AllocSize = 0;
+    WordCount = 0;
+    Base = 0;
+    UsableSize = 0;
+  }
+}
+
+void CodeBuffer::BlockStartBitmap::Reset(size_t UsedBytes) {
+  if (!Words || UsedBytes == 0) {
+    return;
+  }
+  const size_t ClampedUsed = std::min(UsedBytes, UsableSize);
+  const size_t MaxSlots = (ClampedUsed + Granularity - 1) >> GranularityShift;
+  const size_t MaxWords = std::min(WordCount, (MaxSlots + 63) >> 6);
+  for (size_t i = 0; i < MaxWords; ++i) {
+    std::atomic_ref<uint64_t>(Words[i]).store(0, std::memory_order_relaxed);
+  }
+}
+
 CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
   : AllocatedSize(Size) {
   Ptr = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAlloc(Size, true));
@@ -52,6 +93,7 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
 
   CodeBufferEnd = Ptr + UsableSize();
   CodeBufferOffset = Ptr;
+  BlockStarts.Init(reinterpret_cast<uintptr_t>(Ptr), UsableSize());
 }
 
 CodeBuffer::~CodeBuffer() {

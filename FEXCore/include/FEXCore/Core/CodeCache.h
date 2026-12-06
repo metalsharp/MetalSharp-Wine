@@ -10,8 +10,10 @@
 #include <FEXCore/fextl/robin_map.h>
 #include <FEXCore/Utils/TypeDefines.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
@@ -218,6 +220,8 @@ struct MappedCodeCacheFile {
   // - these 0x20 bytes of relocation data will patch data at CodeBuffer[0x1000..0x2000]
   fextl::vector<PageRelocationRange> PageRelocationRanges;
   fextl::vector<bool> LoadedPages;
+  // Sorted, immutable offsets (relative to CodeBuffer.data()) of each JITCodeHeader in this cache.
+  fextl::vector<uint32_t> BlockStartOffsets;
 
   uint64_t GuestBase {}; // Guest base address for relocation application
 
@@ -227,10 +231,29 @@ struct MappedCodeCacheFile {
   size_t NumPages() const {
     return CodeBuffer.size_bytes() / FEXCore::Utils::FEX_PAGE_SIZE;
   }
+
+  // Lock-free, async-signal-safe lookup of the nearest preceding JITCodeHeader address for HostPC.
+  [[nodiscard]]
+  uintptr_t FindBlockStart(uintptr_t HostPC) const {
+    const auto Start = reinterpret_cast<uintptr_t>(CodeBuffer.data());
+    if (HostPC < Start || HostPC >= Start + CodeBuffer.size_bytes() || BlockStartOffsets.empty()) {
+      return 0;
+    }
+    const uint64_t RelOffset = HostPC - Start;
+    if (RelOffset > std::numeric_limits<uint32_t>::max()) {
+      return 0;
+    }
+    auto It = std::upper_bound(BlockStartOffsets.begin(), BlockStartOffsets.end(), static_cast<uint32_t>(RelOffset));
+    if (It == BlockStartOffsets.begin()) {
+      return 0;
+    }
+    --It;
+    return Start + *It;
+  }
 };
 
 class AbstractCodeCache {
-  fextl::vector<std::span<std::byte>> MappedCodeBuffers;
+  fextl::vector<const MappedCodeCacheFile*> MappedCodeBuffers;
 
 public:
   virtual ~AbstractCodeCache() = default;
@@ -281,6 +304,8 @@ public:
   void RegisterMappedCodeBuffer(MappedCodeCacheFile&);
   void UnregisterMappedCodeBuffer(MappedCodeCacheFile&);
   bool IsAddressInMappedCodeBuffer(uintptr_t Address) const;
+  [[nodiscard]]
+  uintptr_t FindBlockHeaderInMappedCodeBuffer(uintptr_t Address) const;
 };
 
 } // namespace FEXCore
