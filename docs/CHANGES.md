@@ -2,6 +2,26 @@
 
 The [release notes](https://github.com/metalsharp/MetalSharp-Wine/releases) have the full list for each release.
 
+## Unreleased
+
+arm64 build:
+
+- **Wine starts on macOS versions where every start failed with "dyld cache '(null)' not loaded"** (#201). The arm64 loader's 4 GB reserve after itself, added for Phantom Blade Zero (#135), covered the address macOS keeps the shared system libraries at (0x180000000). macOS 27.3 then gives each Wine process a private copy of them; other versions stop before `main()` with `Library not loaded: /usr/lib/libSystem.B.dylib`, and no prefix can be made. The reserve is now 1.5 GB and ends below that address (patch 0284).
+- **The Epic Games Launcher stays signed in** (#200, by multision). It binds its saved sign-in to a P-256 key in the Microsoft Software Key Storage Provider, which lived only as long as the process that made it, so at its next start Epic refused the refresh and the launcher showed "could not connect to server". The key is now kept in the prefix, where the x86_64 build already keeps it (patch 0283).
+
+x86_64 build:
+
+- **Every process in a prefix sees AVX** (#199, by multision). Rosetta shows a process AVX and AVX2 only when it starts with `ROSETTA_ADVERTISE_AVX`, and a prefix's services could be started by a Wine process without it. The Rockstar Games Launcher then showed "Failed to connect to the Rockstar Games Library Service". A process started without the variable now sets it and starts the loader again, once (patch 0111).
+
+Both builds:
+
+- **Mullion `e2da7d29`** (from `6336fc32`):
+  - **GTA V Enhanced starts and plays** (aaf2tbz/mullion#19, by multision). Mullion's D3D12 core exports `D3D12SDKVersion`, its DXGI factory implements `IDXGIFactory7`, the Social Club overlay can hook `ExecuteCommandLists` and `Signal` on ARM64EC, and recorded pipelines are replayed only on a device that has been built (the Rockstar Games Launcher died with a divide by zero on x86_64).
+  - **Up to date with upstream** (dttdrv/mullion `8af591ce`, from `0c637785`).
+  - **DXBC decoding, the recording arena and compile scheduling are in Rust** (aaf2tbz/mullion#20).
+- **MetalVulkan `1d1f2c3a`** (from `f11586d1`): installers for CrossOver and other Wines, which extract `.tar.zst` packages without a pipe, and fixes for code-scanning alerts (metalsharp/MetalVulkan#31, #32, #33).
+- **MetalVR `4963c57f`** (from `10ef34b6`): a stalled lighthouse feature request is tried again (metalsharp/MetalVR#16).
+
 ## 12.0
 
 arm64 build:
