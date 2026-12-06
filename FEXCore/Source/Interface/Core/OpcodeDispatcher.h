@@ -247,6 +247,24 @@ public:
     return false;
   }
 
+  void EmitInlinedLeafPushReturn(const FEXCore::X86Tables::DecodedOp& Op) {
+    const auto GPRSize = GetGPROpSize();
+    Push(GPRSize, GetRelocatedPC(Op));
+  }
+
+  void EmitInlinedLeafWriteReturn(const FEXCore::X86Tables::DecodedOp& Op) {
+    const auto GPRSize = GetGPROpSize();
+    auto SP = LoadGPRRegister(X86State::REG_RSP);
+    auto Offset = Constant(-static_cast<int64_t>(IR::OpSizeToSize(GPRSize)));
+    _StoreMem(RegClass::GPR, GPRSize, GetRelocatedPC(Op), SP, Offset, GPRSize, MemOffsetType::SXTX, 1);
+  }
+
+  void EmitInlinedLeafPopReturn() {
+    const auto GPRSize = GetGPROpSize();
+    auto SP = LoadGPRRegister(X86State::REG_RSP);
+    StoreGPRRegister(X86State::REG_RSP, Add(GPRSize, SP, Constant(IR::OpSizeToSize(GPRSize))));
+  }
+
   static bool CanHaveSideEffects(const FEXCore::X86Tables::X86InstInfo* TableInfo, FEXCore::X86Tables::DecodedOp Op) {
     if (TableInfo) {
       if (TableInfo->Flags & X86Tables::InstFlags::FLAGS_DEBUG_MEM_ACCESS) {

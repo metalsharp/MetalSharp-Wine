@@ -190,7 +190,7 @@
         "JITDispatchOverride": "NoOp"
       },
 
-      "GuestOpcode u32:$GuestEntryOffset": {
+      "GuestOpcode i64:$GuestEntryOffset": {
         "Desc": ["Marks the beginning of a guest opcode"],
         "HasSideEffects": true
       },
