@@ -35,7 +35,10 @@
 # include <sys/sysctl.h>
 #endif
 #ifdef __APPLE__
+# include <crt_externs.h>
+# include <dlfcn.h>
 # include <mach-o/dyld.h>
+# include <mach-o/getsect.h>
 #endif
 
 #include "main.h"
@@ -68,13 +71,13 @@ static char __wine_reserve[0x60000000] __attribute__((section("WINE_RESERVE, WIN
 static char __wine_reserve[0x1fffff000] __attribute__((section("WINE_RESERVE, WINE_RESERVE")));
 #endif
 
-static const struct wine_preload_info preload_info[] =
+static struct wine_preload_info preload_info[] =
 {
     { __wine_reserve,  sizeof(__wine_reserve)  }, /* x86_64: 0x1000 - 0x200000000: low 8GB; aarch64: 1.5GB above the loader */
     { 0, 0 }                                      /* end of list */
 };
 
-const __attribute((visibility("default"))) struct wine_preload_info *wine_main_preload_info = preload_info;
+__attribute((visibility("default"))) struct wine_preload_info *wine_main_preload_info = preload_info;
 
 static void init_reserved_areas(void)
 {
@@ -178,7 +181,7 @@ static void *try_dlopen( const char *argv0 )
     else
         path = build_path( dir, "ntdll.so" );
 
-    handle = dlopen( path, RTLD_NOW );
+    handle = dlopen( path, RTLD_NOW | RTLD_NODELETE );
     free( p );
     free( dir );
     free( path );

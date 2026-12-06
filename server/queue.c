@@ -198,6 +198,7 @@ static unsigned int cursor_history_latest;
 
 static void queue_hardware_message( struct desktop *desktop, struct message *msg, int always_queue );
 static void free_message( struct message *msg );
+static void stop_key_repeat( struct desktop *desktop );
 
 /* set the caret window in a given thread input, requires write lock on the thread input shared member */
 static void set_caret_window( struct thread_input *input, input_shm_t *shared, user_handle_t win )
@@ -528,6 +529,7 @@ static int update_desktop_cursor_pos( struct desktop *desktop, user_handle_t win
     desktop_shm_t *desktop_shm = desktop->shared;
     int updated;
     unsigned int time = get_tick_count();
+    struct window *window;
 
     x = max( min( x, desktop_shm->cursor.clip.right - 1 ), desktop_shm->cursor.clip.left );
     y = max( min( y, desktop_shm->cursor.clip.bottom - 1 ), desktop_shm->cursor.clip.top );
@@ -541,7 +543,8 @@ static int update_desktop_cursor_pos( struct desktop *desktop, user_handle_t win
     }
     SHARED_WRITE_END;
 
-    if (!win || !is_window_visible( win ) || is_window_transparent( win ))
+    if (!win || !(window = get_user_object( win, NTUSER_OBJ_WINDOW )) ||
+        !is_window_visible( window ) || is_window_transparent( window ))
         win = shallow_window_from_point( desktop, x, y );
     if (update_desktop_cursor_window( desktop, win )) updated = 1;
 
@@ -654,6 +657,7 @@ static void set_foreground_input( struct desktop *desktop, struct process *proce
     old_input_shm = desktop->foreground_input ? desktop->foreground_input->shared : &dummy_obj.shm.input;
 
     set_clip_rectangle( desktop, NULL, SET_CURSOR_NOCLIP, 1 );
+    stop_key_repeat( desktop );
     desktop->foreground_input = input;
     desktop->foreground_pid = process->id;
 
@@ -1468,8 +1472,8 @@ void detach_thread_input( struct msg_queue *queue_from, struct msg_queue *queue_
     }
     if (queue_to)
     {
-        if (!count) return set_error( STATUS_INVALID_PARAMETER );
-        if (count > 1) return;
+        if (!count) set_error( STATUS_INVALID_PARAMETER );
+        if (!count || count > 1) return;
     }
     /* TODO: detaching a thread may create two separate thread input graphs */
 
@@ -1784,7 +1788,8 @@ static user_handle_t find_hardware_message_window( struct desktop *desktop, stru
     case QS_MOUSEBUTTON:
         if (!input || !(win = input_shm->capture))
         {
-            if (is_window_visible( msg->win ) && !is_window_transparent( msg->win )) win = msg->win;
+            struct window *window = get_user_object( msg->win, NTUSER_OBJ_WINDOW );
+            if (is_window_visible( window ) && !is_window_transparent( window )) win = msg->win;
             else win = shallow_window_from_point( desktop, msg->x, msg->y );
             *thread = window_thread_from_point( win, msg->x, msg->y );
         }

@@ -47,8 +47,6 @@ WINE_DECLARE_DEBUG_CHANNEL(relay);
 
 #define user_shared_data ntdll_get_user_shared_data()
 
-static const struct ratio no_dpi;
-
 static LONG atomic_load_long( const volatile LONG *ptr )
 {
 #if defined(__i386__) || defined(__x86_64__)
@@ -2210,7 +2208,7 @@ static LRESULT handle_internal_message( HWND hwnd, UINT msg, WPARAM wparam, LPAR
     {
         HWND prev;
 
-        if (!wparam && NtUserGetForegroundWindow() == hwnd) return 0;
+        if (!wparam && get_window_thread( NtUserGetForegroundWindow(), NULL ) == GetCurrentThreadId()) return 0;
         if (!set_active_window( (HWND)wparam, &prev, FALSE, TRUE, lparam )) return 0;
         return (LRESULT)prev;
     }
@@ -2277,6 +2275,8 @@ static LRESULT handle_internal_message( HWND hwnd, UINT msg, WPARAM wparam, LPAR
         return present_opengl_swapchain( hwnd, wparam, lparam );
     case WM_WINE_SWAPCHAIN_DESTROY:
         return destroy_opengl_swapchain( hwnd, wparam );
+    case WM_WINE_SWAPCHAIN_INVALIDATE:
+        return invalidate_opengl_swapchains( hwnd, (HWND)wparam );
     case WM_WINE_SETPIXELFORMAT:
         set_window_pixel_format( hwnd, wparam, lparam );
         return 0;
@@ -3141,7 +3141,7 @@ static int peek_message( MSG *msg, const struct peek_message_filter *filter )
                 RECT rect = {info.msg.pt.x, info.msg.pt.y, info.msg.pt.x, info.msg.pt.y};
                 MSLLHOOKSTRUCT hook;
 
-                rect = map_rect_raw_to_virt( rect, no_dpi );
+                rect = map_rect_raw_to_virt( rect, 0 );
                 info.msg.pt.x = rect.left;
                 info.msg.pt.y = rect.top;
 
@@ -3566,6 +3566,20 @@ DWORD WINAPI NtUserWaitForInputIdle( HANDLE process, DWORD timeout, BOOL wow )
     elapsed = 0;
 
     TRACE("waiting for %p\n", handles[1] );
+
+    if (wow)  /* special hack for winoldap.mod, likely not the correct meaning for this flag */
+    {
+        NTSTATUS status;
+        LARGE_INTEGER time;
+
+        status = NtWaitForMultipleObjects( 2, handles, WaitAny, FALSE, get_nt_timeout( &time, timeout ) );
+        if (NT_ERROR(status))
+        {
+            SetLastError( RtlNtStatusToDosError( status ));
+            return WAIT_FAILED;
+        }
+        return status;
+    }
 
     for (;;)
     {
@@ -4336,6 +4350,29 @@ static LRESULT call_messageAtoW( winproc_callback_t callback, HWND hwnd, UINT ms
                 str[len] = 0;
                 *result = len;
             }
+            free_buffer( buffer, ptr );
+        }
+        break;
+
+    case LB_GETTEXT:
+    case CB_GETLBTEXT:
+        {
+            BOOL lb = (msg == LB_GETTEXT);
+            LPSTR str = (LPSTR)lparam;
+            WCHAR *ptr, buffer[512];
+            DWORD len;
+
+            if ((lb && !listbox_has_strings( hwnd )) || (!lb && !combobox_has_strings( hwnd )))
+            {
+                ret = callback( hwnd, msg, wparam, lparam, result, arg );
+                break;
+            }
+
+            len = send_message( hwnd, lb ? LB_GETTEXTLEN : CB_GETLBTEXTLEN, wparam, 0 );
+            if (!(ptr = get_buffer( buffer, sizeof(buffer), (len + 1) * sizeof(WCHAR) ))) break;
+            ret = callback( hwnd, msg, wparam, (LPARAM)ptr, result, arg );
+            if (*result) *result = win32u_wctomb( &ansi_cp, str, len + 1, ptr, *result );
+            if (*result <= len) str[len] = 0;
             free_buffer( buffer, ptr );
         }
         break;

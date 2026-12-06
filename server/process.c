@@ -638,11 +638,13 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     process->winstation      = 0;
     process->desktop         = 0;
     process->token           = NULL;
-    process->trace_data      = 0;
+    process->process_port    = 0;
+    process->message_port    = 0;
     process->rawinput_devices = NULL;
     process->rawinput_device_count = 0;
     process->rawinput_mouse  = NULL;
     process->rawinput_kbd    = NULL;
+    process->views_tree.root = NULL;
     memset( &process->image_info, 0, sizeof(process->image_info) );
     list_init( &process->rawinput_entry );
     list_init( &process->kernel_object );

@@ -31,6 +31,8 @@
 #include <IOKit/hidsystem/IOHIDLib.h>
 #include <IOKit/hidsystem/IOHIDParameter.h>
 
+WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
+
 #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
 
 
@@ -670,6 +672,7 @@ static void fkeys_apply(void)
 
     - (void) keyboardSelectionDidChange
     {
+        TRACE("\n");
         [self keyboardSelectionDidChange:NO];
     }
 
@@ -684,6 +687,7 @@ static void fkeys_apply(void)
 
     - (void) enabledKeyboardInputSourcesChanged
     {
+        TRACE("\n");
         macdrv_layout_list_needs_update = TRUE;
     }
 
@@ -912,6 +916,7 @@ static void fkeys_apply(void)
 
     - (void) activeSpaceDidChange
     {
+        TRACE("\n");
         [self updateFullscreenWindows];
         [self adjustWindowLevels];
     }
@@ -1274,6 +1279,8 @@ static void fkeys_apply(void)
 
     - (void) handleCommandTab
     {
+        TRACE("\n");
+
         if ([NSApp isActive])
         {
             NSRunningApplication* thisApp = [NSRunningApplication currentApplication];
@@ -1491,6 +1498,8 @@ static void fkeys_apply(void)
     {
         macdrv_event* event;
         int eventType;
+
+        TRACE("win %p/%p %s\n", macdrv_get_window_hwnd(window), window, begin ? "begin" : "end");
 
         if (begin)
         {
@@ -2071,6 +2080,7 @@ static void fkeys_apply(void)
                          queue:nil
                     usingBlock:^(NSNotification *note){
             NSWindow* window = [note object];
+            TRACE("NSWindowDidBecomeKeyNotification win %p\n", window);
             [keyWindows removeObjectIdenticalTo:window];
             [keyWindows insertObject:window atIndex:0];
         }];
@@ -2080,6 +2090,7 @@ static void fkeys_apply(void)
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(NSNotification *note){
             NSWindow* window = [note object];
+            TRACE("NSWindowWillCloseNotification win %p\n", window);
             if ([window isKindOfClass:[WineWindow class]] && [(WineWindow*)window isFakingClose])
                 return;
             [keyWindows removeObjectIdenticalTo:window];
@@ -2161,6 +2172,8 @@ static void fkeys_apply(void)
         pid_t otherPID;
         NSString *ourConfigDir, *otherConfigDir, *ourPrefix, *otherPrefix;
         NSRunningApplication *otherApp;
+
+        TRACE("\n");
 
         /* No point in yielding if we're not the foreground app. */
         if (![NSApp isActive]) return;
@@ -2310,6 +2323,8 @@ static void fkeys_apply(void)
 
     - (void) releaseMouseCapture
     {
+        TRACE("\n");
+
         // This might be invoked on a background thread by the distributed
         // notification center.  Shunt it to the main thread.
         if (![NSThread isMainThread])
@@ -2371,6 +2386,8 @@ static void fkeys_apply(void)
     {
         NSDictionary *userInfo;
 
+        TRACE("display %u flags %x\n", display, flags);
+
         primaryScreenHeightValid = FALSE;
         [self sendDisplaysChanged:FALSE];
         [self adjustWindowLevels];
@@ -2406,6 +2423,7 @@ static void fkeys_apply(void)
 
     - (void)applicationDidFinishLaunching:(NSNotification *)notification
     {
+        TRACE("\n");
         CGDisplayRegisterReconfigurationCallback(DisplayReconfigCallback, NULL);
     }
 
@@ -2415,6 +2433,8 @@ static void fkeys_apply(void)
 
         NSNumber* displayID;
         NSDictionary* modesToRealize = [latentDisplayModes autorelease];
+
+        TRACE("\n");
 
         latentDisplayModes = [[NSMutableDictionary alloc] init];
         for (displayID in modesToRealize)
@@ -2453,6 +2473,7 @@ static void fkeys_apply(void)
         macdrv_event* event;
         WineEventQueue* queue;
 
+        TRACE("\n");
         fkeys_restore();
 
         [self invalidateGotFocusEvents];
@@ -2471,6 +2492,7 @@ static void fkeys_apply(void)
 
     - (void) applicationDidUnhide:(NSNotification*)aNotification
     {
+        TRACE("\n");
         [self adjustWindowLevels];
     }
 
@@ -2478,6 +2500,7 @@ static void fkeys_apply(void)
     {
         // Note that "flag" is often wrong.  WineWindows are NSPanels and NSPanels
         // don't count as "visible windows" for this purpose.
+        TRACE("\n");
         [self unminimizeWindowIfNoneVisible];
         return YES;
     }
@@ -2489,6 +2512,8 @@ static void fkeys_apply(void)
         NSAppleEventDescriptor* desc = [m currentAppleEvent];
         macdrv_event* event;
         WineEventQueue* queue;
+
+        TRACE("\n");
 
         event = macdrv_create_event(APP_QUIT_REQUESTED, nil);
         event->deliver = 1;
@@ -2527,11 +2552,13 @@ static void fkeys_apply(void)
 
     - (void)applicationWillBecomeActive:(NSNotification *)notification
     {
+        TRACE("\n");
         macdrv_update_clipboard_async();
     }
 
     - (void)applicationWillResignActive:(NSNotification *)notification
     {
+        TRACE("\n");
         [self adjustWindowLevels:NO];
     }
 
