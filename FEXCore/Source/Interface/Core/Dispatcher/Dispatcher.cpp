@@ -4,6 +4,7 @@
 #include "Interface/Context/Context.h"
 #include "Interface/Core/CPUBackend.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
+#include "Interface/Core/Dispatcher/Arm64ECFastLeaves.h"
 #include "Interface/Core/LookupCache.h"
 #include "Utils/MemberFunctionToPointer.h"
 
@@ -727,6 +728,19 @@ void Dispatcher::EmitDispatcher() {
     }
   }
 
+#ifdef ARCHITECTURE_arm64ec
+  {
+    const Arm64ECFastLeafOffsets Offsets {
+      .SuspendDoorbell = offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell),
+      .CallRetSP = offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp),
+      .StateRIP = offsetof(FEXCore::Core::CpuStateFrame, State.rip),
+      .ExitFunctionEC = offsetof(FEXCore::Core::CpuStateFrame, Pointers.ExitFunctionEC),
+      .DispatcherLoopTop = offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop),
+      .WineQpcArm64Info = offsetof(FEXCore::Core::CpuStateFrame, Pointers.WineQpcArm64Info),
+    };
+    Arm64ECFastLeaves = EmitArm64ECFastLeaves(*this, Offsets, CTX->HostFeatures.SupportsAtomics);
+  }
+#endif
   (void)Bind(&l_CTX);
   dc64(reinterpret_cast<uintptr_t>(CTX));
   (void)Bind(&l_Sleep);
@@ -2795,6 +2809,13 @@ void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread) 
     Ptrs.F64FYL2XP1Handler = F64FYL2XP1HandlerAddress;
     Ptrs.F64FPREMHandler = F64FPREMHandlerAddress;
     Ptrs.F64FPREM1Handler = F64FPREM1HandlerAddress;
+#ifdef ARCHITECTURE_arm64ec
+    Ptrs.DirectCallECLeaf0Arg = Arm64ECFastLeaves.DirectCallECLeaf0Arg;
+    Ptrs.DirectCallECLeaf1Arg = Arm64ECFastLeaves.DirectCallECLeaf1Arg;
+    Ptrs.FastLeafQPC = Arm64ECFastLeaves.FastLeafQPC;
+    Ptrs.FastLeafEnterCS = Arm64ECFastLeaves.FastLeafEnterCS;
+    Ptrs.FastLeafLeaveCS = Arm64ECFastLeaves.FastLeafLeaveCS;
+#endif
 
     // Fill in the fallback handlers
     InterpreterOps::FillFallbackIndexPointers(Ptrs.FallbackHandlerPointers, &ABIPointers[0]);
@@ -2845,6 +2866,9 @@ SignalDelegatorConfig Dispatcher::MakeSignalDelegatorConfig() const {
 
     .SRAGPRMapping = GetSRAGPRMapping(),
     .SRAFPRMapping = GetSRAFPRMapping(),
+#ifdef ARCHITECTURE_arm64ec
+    .Arm64ECFastLeaves = Arm64ECFastLeaves,
+#endif
   };
 }
 

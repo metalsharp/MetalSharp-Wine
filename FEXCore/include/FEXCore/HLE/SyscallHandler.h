@@ -17,6 +17,15 @@ struct CpuStateFrame;
 } // namespace FEXCore::Core
 
 namespace FEXCore::HLE {
+enum class Arm64ECFastLeafKind : uint8_t {
+  None = 0,
+  Direct0Arg,  // 0-arg or non-pointer 1-arg zero-SP pure-integer native EC leaf
+  Direct1Arg,  // 1-arg pointer deref (<= 32B span) zero-SP pure-integer native EC leaf
+  FastQPC,     // RtlQueryPerformanceCounter (inline via __wine_qpc_arm64_info)
+  FastEnterCS, // RtlEnterCriticalSection (uncontended inline acquire)
+  FastLeaveCS, // RtlLeaveCriticalSection (uncontended inline release)
+};
+
 struct ExecutableRangeInfo {
   uint64_t Base;
   uint64_t Size;
@@ -60,5 +69,9 @@ public:
   }
 
   virtual void SleepThread(FEXCore::Context::Context* CTX, FEXCore::Core::CpuStateFrame* Frame) {}
+
+  virtual Arm64ECFastLeafKind ClassifyArm64ECFastLeaf(uint64_t NativeECAddress) const {
+    return Arm64ECFastLeafKind::None;
+  }
 };
 } // namespace FEXCore::HLE

@@ -1158,7 +1158,7 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
 
   // Disk Cache
   if (!CodeCache.IsGeneratingCache) {
-    if (DiskCacheGuestCodeKey) {
+    if (DiskCacheGuestCodeKey && !CompiledCode.SkipDiskCache) {
       std::span<const FEXCore::CPU::Relocation> Relocations;
       if (DebugData && DebugData->Relocations) {
         Relocations = *DebugData->Relocations;

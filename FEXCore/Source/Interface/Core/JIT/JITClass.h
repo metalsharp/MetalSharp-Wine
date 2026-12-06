@@ -132,6 +132,8 @@ private:
   // True once EnsureAFPActive() has been emitted in the current basic block and no mid-block
   // SpillStaticRegs/FillStaticRegs or PopRoundingMode has intervened.
   bool BlockAFPEnsured {};
+  // Set if any exit in the current multiblock targets an ARM64EC fast leaf; prevents DiskCache persistence.
+  bool BlockHasArm64ECFastLeaf {};
 
   struct PendingAFPColdStub {
     ARMEmitter::ForwardLabel ColdLabel;

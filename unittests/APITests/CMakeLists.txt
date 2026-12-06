@@ -1,6 +1,7 @@
 set(TESTS
   Allocator
   ArgumentParser
+  Arm64ECFastLeaves
   ExtendedVolatileMetadata
   fextl_function
   FileMappingBaseAddress
@@ -19,6 +20,14 @@ foreach(API_TEST ${TESTS})
   catch_discover_tests(${API_TEST}
     TEST_SUFFIX ".${API_TEST}.APITest")
 endforeach()
+
+target_include_directories(Arm64ECFastLeaves PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
+  target_link_libraries(Arm64ECFastLeaves PRIVATE vixl::vixl)
+endif()
+if (ENABLE_VIXL_SIMULATOR)
+  target_compile_definitions(Arm64ECFastLeaves PRIVATE VIXL_SIMULATOR=1)
+endif()
 
 add_custom_target(api_tests
   WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"

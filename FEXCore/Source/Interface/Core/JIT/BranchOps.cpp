@@ -94,6 +94,9 @@ DEF_OP(ExitFunction) {
   if (IsInlineConstant(Op->NewRIP, &NewRIP) || IsInlineEntrypointOffset(Op->NewRIP, &NewRIP)) {
 #ifdef ARCHITECTURE_arm64ec
     if (NewRIP < EC_CODE_BITMAP_MAX_ADDRESS && RtlIsEcCode(NewRIP)) {
+      const auto LeafKind = (CTX->SyscallHandler && !CTX->CodeCache.IsGeneratingCache) ?
+                              CTX->SyscallHandler->ClassifyArm64ECFastLeaf(NewRIP) :
+                              FEXCore::HLE::Arm64ECFastLeafKind::None;
       ARMEmitter::ForwardLabel l_CallReturn;
       const bool PushCallRet = Op->Hint == IR::BranchHint::Call && !Op->CallReturnBlock.IsInvalid();
       if (PushCallRet) {
@@ -105,18 +108,60 @@ DEF_OP(ExitFunction) {
         (void)adr(TMP1, &l_CallReturn);
         stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
       }
-      str(REG_CALLRET_SP, STATE_PTR(CpuStateFrame, State.callret_sp));
-      add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, StaticRegisters[X86State::REG_RSP], 0);
-      if (Op->PatchSiteAddress) {
-        InsertGuestPatchableMove(RelocationTypes::RELOC_GUEST_PATCHABLE_RIP_MOVE, EC_CALL_CHECKER_PC_REG, NewRIP, Op->PatchSiteAddress,
-                                 Op->PatchSiteSize);
+      if (LeafKind != FEXCore::HLE::Arm64ECFastLeafKind::None) {
+        BlockHasArm64ECFastLeaf = true;
+        // Fast-leaf path stays in InSimulation == 1 (sp = EmulatorStackBase, REG_CALLRET_SP live,
+        // no FPCR msr, no $ientry_thunk, no RetToEntryThunk).
+        if (Op->PatchSiteAddress) {
+          InsertGuestPatchableMove(RelocationTypes::RELOC_GUEST_PATCHABLE_RIP_MOVE, EC_CALL_CHECKER_PC_REG, NewRIP, Op->PatchSiteAddress,
+                                   Op->PatchSiteSize);
+        } else {
+          InsertGuestRIPMove(EC_CALL_CHECKER_PC_REG, NewRIP);
+        }
+        size_t PtrOffset {};
+        switch (LeafKind) {
+        case FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg:
+          PtrOffset = offsetof(FEXCore::Core::CpuStateFrame, Pointers.DirectCallECLeaf0Arg);
+          break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg:
+          PtrOffset = offsetof(FEXCore::Core::CpuStateFrame, Pointers.DirectCallECLeaf1Arg);
+          break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::FastQPC:
+          PtrOffset = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafQPC);
+          break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::FastEnterCS:
+          PtrOffset = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafEnterCS);
+          break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::FastLeaveCS:
+          PtrOffset = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafLeaveCS);
+          break;
+        default:
+          PtrOffset = offsetof(FEXCore::Core::CpuStateFrame, Pointers.ExitFunctionEC);
+          break;
+        }
+        ldr(TMP2, STATE.R(), PtrOffset);
+        if (PushCallRet) {
+          // Direct CALL to EC fast leaf: blr keeps CPU HW RAS matched to stub's `ret x11`.
+          blr(TMP2);
+          (void)Bind(&l_CallReturn);
+        } else {
+          // Tail JMP (e.g. ntdll .hexpthk FFS `jmp #Rtl*`): caller already pushed HW RAS & CallRetStack.
+          br(TMP2);
+        }
       } else {
-        InsertGuestRIPMove(EC_CALL_CHECKER_PC_REG, NewRIP);
-      }
-      ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.ExitFunctionEC));
-      br(TMP2);
-      if (PushCallRet) {
-        (void)Bind(&l_CallReturn);
+        str(REG_CALLRET_SP, STATE_PTR(CpuStateFrame, State.callret_sp));
+        add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, StaticRegisters[X86State::REG_RSP], 0);
+        if (Op->PatchSiteAddress) {
+          InsertGuestPatchableMove(RelocationTypes::RELOC_GUEST_PATCHABLE_RIP_MOVE, EC_CALL_CHECKER_PC_REG, NewRIP, Op->PatchSiteAddress,
+                                   Op->PatchSiteSize);
+        } else {
+          InsertGuestRIPMove(EC_CALL_CHECKER_PC_REG, NewRIP);
+        }
+        ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.ExitFunctionEC));
+        br(TMP2);
+        if (PushCallRet) {
+          (void)Bind(&l_CallReturn);
+        }
       }
     } else {
 #endif

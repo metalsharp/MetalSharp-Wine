@@ -5,6 +5,7 @@
 #include "Interface/Core/Interpreter/InterpreterOps.h"
 
 #include <FEXCore/Config/Config.h>
+#include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/fextl/memory.h>
 
 #include <array>
@@ -89,6 +90,9 @@ private:
   uint64_t GuestSignal_SIGILL {};
   uint64_t GuestSignal_SIGTRAP {};
   uint64_t GuestSignal_SIGSEGV {};
+#ifdef ARCHITECTURE_arm64ec
+  Arm64ECFastLeafAddresses Arm64ECFastLeaves {};
+#endif
 
   uint64_t PauseReturnInstruction {};
   std::array<uint64_t, FallbackABI::FABI_UNKNOWN> ABIPointers {};

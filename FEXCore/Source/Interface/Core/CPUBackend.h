@@ -59,6 +59,8 @@ namespace CPU {
       size_t Size;
       // Offset of BlockBegin from the start of the CodeBuffer it lives in
       uint64_t HostCodeOffset;
+      // Do not persist this block in DiskCache (e.g., process-specific ARM64EC fast-leaf exits).
+      bool SkipDiskCache {false};
     };
 
     // Header that can live at the start of a JIT block.

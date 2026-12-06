@@ -974,7 +974,7 @@ namespace DiskCache {
   bool DiskCache::Store(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP,
                         uint64_t GuestCodeKey, std::span<const uint8_t> GuestCode, const CPU::CPUBackend::CompiledCode& CompiledCode,
                         std::span<const FEXCore::CPU::Relocation> Relocations, const Frontend::Decoder::DecodedBlockInformation* DecodedBlockInfo) {
-    if (!IsWritingDiskCache()) {
+    if (!IsWritingDiskCache() || CompiledCode.SkipDiskCache) {
       return false;
     }
     if (!DecodedBlockInfo) {
