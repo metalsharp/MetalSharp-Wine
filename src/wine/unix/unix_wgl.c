@@ -279,6 +279,9 @@ static void *window_surface( const struct wmgl_window_placement *placement )
     to_placement( placement, &where );
     if (!window->surface)
     {
+        /* The device for the view: made now, not when the module loads
+         * (a process that imports opengl32 and never draws makes none). */
+        if (!metal_device) metal_device = wmgl_window_default_device();
         if (!(window->host = wmgl_window_create( &where, metal_device, &layer )) || !layer)
         {
             WMGL_ERR( "no Cocoa view for window %#llx\n", (unsigned long long)placement->hwnd );
@@ -359,7 +362,6 @@ NTSTATUS wmgl_unix_init_formats( void *args )
         format_count = wmgl.get_pixel_formats( NULL, 0, &onscreen_count );
         if (format_count && (formats = calloc( format_count, sizeof(*formats) )))
             wmgl.get_pixel_formats( formats, format_count, &onscreen_count );
-        metal_device = wmgl_window_default_device();
     }
     params->format_count = formats ? format_count : 0;
     params->onscreen_count = formats ? onscreen_count : 0;

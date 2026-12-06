@@ -1,9 +1,20 @@
 // Program pipelines whose stages come from different separable programs
 // (shader::linkPipeline): every stage keeps its own program's uniforms.
+#include <TargetConditionals.h>
+#include <dirent.h>
+#include <mach-o/dyld.h>
+#include <spawn.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+#include <cstdlib>
+#include <string>
 #include <vector>
 
 #include "gpu.h"
+
+extern char** environ;
 
 namespace {
 
@@ -189,3 +200,229 @@ GPU_TEST_VERSION(gpu_pipeline_prediction, 46) {
     glDeleteProgram(b);
     CHECK_GL();
 }
+
+#if !TARGET_OS_SIMULATOR
+#include <fcntl.h>
+#include <sys/time.h>
+
+namespace {
+
+__attribute__((constructor)) void setArchiveChildHost() {
+    if (std::getenv("WMGL_ARCHIVE_TEST_ROLE")) wmgl_log_set_host("java", "archive-test");
+}
+
+void runComputeArchiveChild(const char* role) {
+    gpu::Fixture fixture(64, 64, true, 43);
+    CHECK(fixture.ok);
+    if (!fixture.ok) return;
+
+    const char* cs = R"(#version 430 core
+layout(local_size_x = 4) in;
+layout(std430, binding = 0) buffer Out { uint values[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    values[i] = i * 7u + 3u;
+})";
+    GLuint p = glCreateProgram();
+    GLuint s = glCreateShader(GL_COMPUTE_SHADER);
+    glShaderSource(s, 1, &cs, nullptr);
+    glCompileShader(s);
+    GLint ok = 0;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    CHECK(ok);
+    glAttachShader(p, s);
+    glDeleteShader(s);
+    glLinkProgram(p);
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    CHECK(ok);
+
+    GLuint ssbo = 0;
+    glGenBuffers(1, &ssbo);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
+    const uint32_t zeros[4] = {};
+    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(zeros), zeros, GL_DYNAMIC_COPY);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, ssbo);
+
+    unsigned long long archivedBefore = 0;
+    CHECK(wmgl_stats_counter("pipelinesArchived", &archivedBefore));
+    {
+        gpu::Counters counters;
+        glUseProgram(p);
+        glDispatchCompute(1, 1, 1);
+        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+        glFinish();
+        if (!std::strcmp(role, "warm")) CHECK_EQ(counters["pipelineArchiveHits"], 1ull);
+    }
+
+    uint32_t got[4] = {};
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(got), got);
+    for (uint32_t i = 0; i < 4; ++i) CHECK_EQ(got[i], i * 7u + 3u);
+
+    if (!std::strcmp(role, "cold")) {
+        unsigned long long archived = 0;
+        for (int i = 0; i < 400 && archived <= archivedBefore; ++i) {
+            wmgl_stats_counter("pipelinesArchived", &archived);
+            if (archived <= archivedBefore) usleep(10000);
+        }
+        CHECK(archived > archivedBefore);
+    }
+
+    glDeleteBuffers(1, &ssbo);
+    glDeleteProgram(p);
+    CHECK_GL();
+}
+
+int spawnArchiveChild(const std::string& exe, const std::string& cacheDir, const char* role,
+                      const std::string& gameDir = {}, const std::string& cwd = {}, int maxMb = 0) {
+    std::vector<std::string> envStrings;
+    for (char** e = environ; e && *e; ++e) {
+        if (!std::strncmp(*e, "WINEMETALGL_PIPELINE_CACHE", 26) || !std::strncmp(*e, "WINEMETALGL_PREWARM=", 20) ||
+            !std::strncmp(*e, "WINEMETALGL_SHADER_CACHE=", 25) || !std::strncmp(*e, "WMGL_ARCHIVE_TEST_", 18) ||
+            !std::strncmp(*e, "WMGL_GPU_FROM=", 14))
+            continue;
+        envStrings.emplace_back(*e);
+    }
+    envStrings.push_back("WINEMETALGL_PIPELINE_CACHE=" + cacheDir);
+    if (maxMb > 0) envStrings.push_back("WINEMETALGL_PIPELINE_CACHE_MAX_MB=" + std::to_string(maxMb));
+    envStrings.push_back("WINEMETALGL_PREWARM=0");
+    envStrings.push_back("WINEMETALGL_SHADER_CACHE=0");
+    envStrings.push_back(std::string("WMGL_ARCHIVE_TEST_ROLE=") + role);
+
+    std::vector<char*> envp;
+    envp.reserve(envStrings.size() + 1);
+    for (std::string& s : envStrings) envp.push_back(s.data());
+    envp.push_back(nullptr);
+
+    char filter[] = "gpu_pipeline_archive_compute_and_naming";
+    char gameDirFlag[] = "--gameDir";
+    std::vector<char*> argv = {const_cast<char*>(exe.c_str()), filter};
+    if (!gameDir.empty()) {
+        argv.push_back(gameDirFlag);
+        argv.push_back(const_cast<char*>(gameDir.c_str()));
+    }
+    argv.push_back(nullptr);
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    if (!cwd.empty()) posix_spawn_file_actions_addchdir_np(&actions, cwd.c_str());
+
+    pid_t pid = 0;
+    const int err = posix_spawn(&pid, exe.c_str(), &actions, nullptr, argv.data(), envp.data());
+    posix_spawn_file_actions_destroy(&actions);
+    if (err != 0) return -1;
+    int status = 0;
+    waitpid(pid, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+std::vector<std::string> listArchives(const std::string& dir) {
+    std::vector<std::string> out;
+    DIR* d = ::opendir(dir.c_str());
+    if (!d) return out;
+    while (dirent* e = ::readdir(d)) {
+        const std::string name = e->d_name;
+        if (name.size() > 9 && name.compare(name.size() - 9, 9, ".metallib") == 0) out.push_back(name);
+    }
+    ::closedir(d);
+    return out;
+}
+
+void writeDummyFile(const std::string& path, size_t bytes, time_t mtime) {
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return;
+    std::vector<char> buf(bytes, 'x');
+    (void)!::write(fd, buf.data(), buf.size());
+    ::close(fd);
+    timeval tv[2] = {{mtime, 0}, {mtime, 0}};
+    ::utimes(path.c_str(), tv);
+}
+
+void removeTree(const std::string& dir) {
+    if (DIR* d = ::opendir(dir.c_str())) {
+        while (dirent* e = ::readdir(d)) {
+            if (!std::strcmp(e->d_name, ".") || !std::strcmp(e->d_name, "..")) continue;
+            ::unlink((dir + "/" + e->d_name).c_str());
+        }
+        ::closedir(d);
+    }
+    ::rmdir(dir.c_str());
+}
+
+}  // namespace
+
+TEST(gpu_pipeline_archive_compute_and_naming) {
+    if (const char* role = std::getenv("WMGL_ARCHIVE_TEST_ROLE")) {
+        runComputeArchiveChild(role);
+        return;
+    }
+
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    std::string exe(size, '\0');
+    CHECK_EQ(_NSGetExecutablePath(exe.data(), &size), 0);
+    exe.resize(std::strlen(exe.c_str()));
+
+    char tmpTemplate[] = "/tmp/wmgl-pipe-archive-XXXXXX";
+    const char* rootPtr = ::mkdtemp(tmpTemplate);
+    CHECK(rootPtr != nullptr);
+    if (!rootPtr) return;
+    const std::string root = rootPtr;
+    const std::string cacheDir = root + "/cache";
+    const std::string dirA = root + "/instanceA";
+    const std::string dirB = root + "/instanceB";
+    ::mkdir(cacheDir.c_str(), 0755);
+    ::mkdir(dirA.c_str(), 0755);
+    ::mkdir(dirB.c_str(), 0755);
+
+    // Cold run archives the compute PSO; warm run with the same --gameDir hits it.
+    CHECK_EQ(spawnArchiveChild(exe, cacheDir, "cold", dirA), 0);
+    std::vector<std::string> first = listArchives(cacheDir);
+    CHECK_EQ(first.size(), size_t(1));
+    if (first.size() == 1) {
+        CHECK(first[0].rfind("java-", 0) == 0);
+        // Extract "java-<12hex>-" prefix, "-<gpu>-<osbuild>.metallib", and "-<osbuild>.metallib".
+        const std::string instancePrefix = first[0].substr(0, 5 + 12 + 1);
+        const size_t buildDash = first[0].rfind('-');
+        const size_t gpuDash = first[0].rfind('-', buildDash - 1);
+        const std::string buildSuffix = first[0].substr(buildDash);
+        const std::string deviceBuildSuffix = first[0].substr(gpuDash);
+        const time_t now = ::time(nullptr);
+        const std::string nonWmgl = cacheDir + "/default.metallib";
+        const std::string otherGpu = cacheDir + "/" + instancePrefix + "ver-Other_GPU" + buildSuffix;
+        const std::string staleOs = cacheDir + "/java-000000000001-old-GPU-OldOSBuild.metallib";
+        const std::string superseded = cacheDir + "/" + instancePrefix + "oldcommit" + deviceBuildSuffix;
+        const std::string lruOld = cacheDir + "/java-000000000002-ver" + deviceBuildSuffix;
+        const std::string lruRecent = cacheDir + "/java-000000000003-ver" + deviceBuildSuffix;
+        writeDummyFile(nonWmgl, 64, now - 7200);
+        writeDummyFile(otherGpu, 64, now - 10);
+        writeDummyFile(staleOs, 64, now - 10);
+        writeDummyFile(superseded, 64, now - 10);
+        writeDummyFile(lruOld, 600 * 1024, now - 3600);
+        writeDummyFile(lruRecent, 600 * 1024, now - 5);
+
+        // Warm run hits the compute PSO, removes stale-OS and same-GPU superseded files,
+        // trims lruOld under a 1 MB cap, and leaves non-WMGL and other-GPU files intact.
+        CHECK_EQ(spawnArchiveChild(exe, cacheDir, "warm", dirA, {}, 1), 0);
+        struct stat st;
+        CHECK(::stat(nonWmgl.c_str(), &st) == 0);
+        CHECK(::stat(otherGpu.c_str(), &st) == 0);
+        CHECK(::stat(staleOs.c_str(), &st) != 0);
+        CHECK(::stat(superseded.c_str(), &st) != 0);
+        CHECK(::stat(lruOld.c_str(), &st) != 0);
+        CHECK(::stat(lruRecent.c_str(), &st) == 0);
+        CHECK(::stat((cacheDir + "/" + first[0]).c_str(), &st) == 0);
+        ::unlink(nonWmgl.c_str());
+        ::unlink(otherGpu.c_str());
+        ::unlink(lruRecent.c_str());
+    }
+
+    // A second instance (by working directory) gets its own distinct java-<hash> archive.
+    CHECK_EQ(spawnArchiveChild(exe, cacheDir, "cold", {}, dirB), 0);
+    CHECK_EQ(listArchives(cacheDir).size(), size_t(2));
+
+    removeTree(cacheDir);
+    removeTree(dirA);
+    removeTree(dirB);
+    ::rmdir(root.c_str());
+}
+#endif

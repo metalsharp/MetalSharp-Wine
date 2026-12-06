@@ -10,6 +10,8 @@
 #                                 libSDL3-real.dylib beside it
 #   minecraft/libglfw.dylib       the GLFW glue (to Minecraft 26.2), re-exporting
 #                                 libglfw-real.dylib beside it
+#   minecraft/wmgl-shader-os.jar  the shader agent, for -javaagent: Iris tells
+#                                 shader packs MC_OS_WINDOWS, not MC_OS_MAC
 #   openmw/libwmglhost.dylib      every gl* name, for OpenMW.app's Frameworks
 #   openmw/libSDL2-2.0.0.dylib    the SDL2 glue, re-exporting libSDL2-real.dylib
 #
@@ -17,7 +19,9 @@
 # installed (LWJGL's natives; OpenMW.app's SDL2): the glue links against
 # stand-ins, Homebrew's SDL2, SDL3 and GLFW (brew install sdl2 sdl3 glfw)
 # under those names. Needs the arm64 build (build/arm64-release, from
-# scripts/stage-arm64-core.sh) for the names of the core's GL functions.
+# scripts/stage-arm64-core.sh) for the names of the core's GL functions. The
+# shader agent is built when there is a JDK (JAVA_HOME, or the one
+# /usr/libexec/java_home finds).
 set -eu
 
 test "$#" -eq 1 || { printf '%s\n' "usage: $0 /absolute/path/to/output" >&2; exit 2; }
@@ -58,6 +62,15 @@ glue -o "$mc/libSDL3.dylib" -I"$sdl3/include" "$fixes/Minecraft (Java Edition)/g
     -Wl,-reexport_library,"$work/libSDL3-real.dylib" -install_name @loader_path/libSDL3.dylib
 glue -o "$mc/libglfw.dylib" -I"$glfw/include" "$fixes/Minecraft (Java Edition)/glue_glfw.m" "$mc/libwmglhost.dylib" \
     -Wl,-reexport_library,"$work/libglfw-real.dylib" -install_name @loader_path/libglfw.dylib
+# The shader agent needs a JDK: without one it is left out, unless the glue
+# is required (WINEMETALGL_REQUIRE_GLUE=1, as in a release).
+status=0
+"$fixes/Minecraft (Java Edition)/build-agent.sh" "$mc/wmgl-shader-os.jar" || status=$?
+if test "$status" -eq 3 && test "${WINEMETALGL_REQUIRE_GLUE:-}" != 1; then
+    printf '%s\n' "skipping Minecraft's shader agent" >&2
+elif test "$status" -ne 0; then
+    exit "$status"
+fi
 
 mw="$out/openmw"
 mkdir -p "$mw"

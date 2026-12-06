@@ -20,9 +20,10 @@ after the Windows program. It is created by its first message, so a program
 that runs cleanly leaves no file. When it is created it starts with:
 
 1. the **banner**: WineMetalGL's version and commit, the program, Wine's
-   version, macOS and the Mac, the GPU, the log settings, and every
+   version, macOS and the Mac, the log settings, and every
    `WINEMETALGL_*`, `DXMT_*`, `MTL_*`, `WINEDLLOVERRIDES` and `WINEDEBUG`
-   setting;
+   setting, then the GPU once the program has made its first context (a
+   program that loads WineMetalGL and never draws opens no Metal device);
 2. the **recent history**: the last 512 messages at info and above, whatever
    the levels: the contexts and surfaces created, shaders that failed, and
    what else led up to the first warning;

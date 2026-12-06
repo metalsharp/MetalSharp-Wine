@@ -53,6 +53,8 @@ fi
 # The native games' glue (scripts/build-arm64-glue.sh), which WineMetalGL
 # Settings installs: built when Homebrew's SDL2, SDL3 and GLFW are there
 # (the release's runner installs them; WINEMETALGL_REQUIRE_GLUE=1 requires it).
+# Minecraft's shader agent is built with it when there is a JDK, which
+# WINEMETALGL_REQUIRE_GLUE=1 requires too.
 if brew --prefix sdl2 >/dev/null 2>&1 && brew --prefix sdl3 >/dev/null 2>&1 && brew --prefix glfw >/dev/null 2>&1; then
     "$project_root/scripts/build-arm64-glue.sh" "$output/glue" >/dev/null
 elif test "${WINEMETALGL_REQUIRE_GLUE:-}" = 1; then

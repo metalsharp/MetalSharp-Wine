@@ -4,12 +4,19 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
 #include <mutex>
 
 #include "core/metal/utility_shaders.h"
 #include "core/util/log.h"
 
 namespace wmgl {
+
+namespace {
+std::atomic<bool> g_deviceMade{false};
+}
+
+bool Device::made() { return g_deviceMade.load(std::memory_order_acquire); }
 
 Device& Device::get() {
     static Device* device = new Device();
@@ -18,11 +25,15 @@ Device& Device::get() {
 
 Device::Device() {
     device_ = MTLCreateSystemDefaultDevice();
+    g_deviceMade.store(true, std::memory_order_release);
     if (!device_) {
+        logBannerGpu(nullptr);
         WMGL_ERR(Gpu, "no Metal device");
         return;
     }
     std::strncpy(name_, device_.name.UTF8String, sizeof(name_) - 1);
+    logBannerGpu(name_);
+    WMGL_INFO(Driver, "WineMetalGL core on %s", name_);
     caps_.bcTextures = device_.supportsBCTextureCompression;
     caps_.astcTextures = [device_ supportsFamily:MTLGPUFamilyApple2];
     if (const char* v = std::getenv("WINEMETALGL_BC_TEXTURES"); v && (v[0] == '0' || !std::strcmp(v, "rgba"))) {

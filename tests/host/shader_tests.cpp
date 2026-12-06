@@ -1129,6 +1129,30 @@ void main() { value = used(1.0); }
     CHECK(repaired.empty());
 }
 
+TEST(shader_tolerates_int_to_float_without_version) {
+    using namespace wmgl::shader;
+    // A cocos2d-x game's fragment shader: no #version, a float times an int.
+    const std::string source = R"(varying vec2 v_texCoord;
+uniform sampler2D maskTexture;
+uniform float Intensity;
+void main()
+{
+    vec4 maskTexColor = texture2D(maskTexture, v_texCoord);
+    gl_FragColor = vec4((1.0 - maskTexColor.a * 10) * Intensity);
+}
+)";
+    CHECK(!compile(Stage::Fragment, source).ok);
+    std::string repaired;
+    const CompileResult result = compileTolerant(Stage::Fragment, source, repaired);
+    if (!result.ok) std::fprintf(stderr, "%s\n", result.log.c_str());
+    CHECK(result.ok);
+    CHECK(result.log.find("compiled as GLSL 1.20") != std::string::npos);
+    CHECK(repaired.rfind("#version 120\n", 0) == 0);
+    // A shader that declares #version 110 asked for the specification's rules.
+    std::string declared = "#version 110\n" + source;
+    CHECK(!compileTolerant(Stage::Fragment, declared, repaired).ok);
+}
+
 TEST(shader_tolerates_uniform_redeclared_from_block) {
     using namespace wmgl::shader;
     // RenderPearl through Iris 1.11.7: the block's member, declared again.
