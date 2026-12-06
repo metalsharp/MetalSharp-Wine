@@ -24,7 +24,7 @@ The same changes are in `patches/` as git patches against the upstream tags. `pa
 | Path | Contents |
 |---|---|
 | `scripts/` | Build, staging, test, audit, benchmark, packaging and signing scripts |
-| `patches/` | `wine/`, `fex/`, `mullion/`, `winemetalgl/`, `mesa/` (applied by `build-kosmickrisp.sh`), and `wine-x86_64/` (the x86_64 build, against WineForge `a05564cf`) |
+| `patches/` | `wine/`, `fex/`, `mullion/`, `winemetalgl/`, `mesa/` (applied by `build-kosmickrisp.sh`), `gst-plugins-bad/` (GStreamer's VideoToolbox decoder, applied by `build-deps.sh` and `build-deps-x86_64.sh`), and `wine-x86_64/` (the x86_64 build, against WineForge `a05564cf`) |
 | `resources/` | The app icon (`MetalSharp-Wine.icon`, an Icon Composer document) |
 | `tests/src/` | Smoke tests and benchmarks (native ARM64, x86_64 and i386) |
 | `docs/` | Status, testing, performance, the WineForge port plan, and provenance and licenses (`PROVENANCE.md`) |
