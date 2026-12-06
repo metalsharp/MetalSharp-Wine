@@ -171,17 +171,16 @@ WMGL_EXPORT int wmgl_initialize(unsigned int abi_version) {
         NSSetUncaughtExceptionHandler(onObjcException);
     });
     if (abi_version != WMGL_DRIVER_ABI_VERSION) {
-        logBanner(WMGL_VERSION, WMGL_COMMIT, nullptr);
+        logBanner(WMGL_VERSION, WMGL_COMMIT);
         WMGL_ERR(Driver, "driver ABI mismatch: caller %u, core %u", abi_version, WMGL_DRIVER_ABI_VERSION);
         return -1;
     }
-    const bool device = Device::get().mtl() != nil;
-    logBanner(WMGL_VERSION, WMGL_COMMIT, device ? Device::get().name() : nullptr);
-    if (!device) {
-        WMGL_ERR(Driver, "no Metal device: the core cannot start");
-        return -1;
-    }
-    WMGL_INFO(Driver, "WineMetalGL core on %s", Device::get().name());
+    // No Metal device yet: the first context or surface makes it
+    // (Device::get). A process that loads the core and never draws leaves
+    // Metal untouched, and another Metal user in it (D3DMetal beside an
+    // imported opengl32) can still choose its shader cache, which Metal takes
+    // only before the process's first device (issue #121).
+    logBanner(WMGL_VERSION, WMGL_COMMIT);
     return 0;
 }
 
@@ -275,6 +274,13 @@ WMGL_EXPORT int wmgl_surface_present_bytes(wmgl_surface* handle, void* bytes, si
 WMGL_EXPORT wmgl_context* wmgl_context_create(int format, wmgl_context* share, const int* attribs, int* error) {
     CallPool pool;  // see CallPool (context.h)
     if (error) *error = WMGL_ERROR_NONE;
+    // The Metal device is made here, or by the first surface: without one
+    // there is no context (wmgl_initialize no longer looks).
+    if (!Device::get().mtl()) {
+        WMGL_ERR(Driver, "no Metal device: no context");
+        if (error) *error = WMGL_ERROR_NO_DEVICE;
+        return nullptr;
+    }
     ContextConfig config;
     int requestedMajor = 1, requestedMinor = 0, flags = 0, profile = kCoreBit;
     bool profileGiven = false;

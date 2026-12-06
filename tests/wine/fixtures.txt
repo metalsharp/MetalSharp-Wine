@@ -4,6 +4,7 @@
 # optionally; built with -DWINEMETALGL_GL4 they require them.
 # opengl_load_probe and opengl_runtime write their marker to the file named by their argument.
 opengl_load_probe - gate 
+opengl_unload - gate WINEMETALGL_UNLOAD_OK WINEMETALGL_UNLOAD_HOOKED_OK
 opengl_runtime - gate OPENGL_RUNTIME_ALL_OK
 opengl_contexts - gate WINEMETALGL_WGL_MULTI_CONTEXT_OK WINEMETALGL_WGL_SWAP_INTERVAL_OK WINEMETALGL_WGL_CONTEXT_STATE_OK WINEMETALGL_WGL_CONTEXT_THREADS_OK
 opengl_wgl_modern - gate WINEMETALGL_WGL_MODERN_CONTEXT_OK
@@ -79,3 +80,4 @@ opengl_batched_calls - gate WINEMETALGL_BATCHED_CALLS_OK
 opengl_call_overhead - bench WINEMETALGL_CALL_OVERHEAD_OK
 opengl_frame_bench - bench WINEMETALGL_FRAME_BENCH_OK
 opengl_upscale - bench WINEMETALGL_UPSCALE_OK
+opengl_upscale_webview2 - gate WINEMETALGL_UPSCALE_WEBVIEW2_OK

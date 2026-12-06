@@ -500,7 +500,38 @@ void logSetHost(const char* program, const char* hostVersion) {
     if (hostVersion && *hostVersion) s.hostVersion = hostVersion;
 }
 
-void logBanner(const char* version, const char* commit, const char* gpu) {
+namespace {
+// The banner's GPU line: in the banner once both exist, whichever comes first.
+std::atomic<bool> g_gpuKnown{false};
+char g_gpu[128];
+
+std::string gpuLine() { return std::string("GPU ") + (g_gpu[0] ? g_gpu : "none"); }
+}  // namespace
+
+void logBannerGpu(const char* gpu) {
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (g_gpuKnown.load(std::memory_order_acquire)) return;
+    std::snprintf(g_gpu, sizeof(g_gpu), "%s", gpu ? gpu : "");
+    g_gpuKnown.store(true, std::memory_order_release);
+    // The banner was written without it: the line follows, in the banner
+    // kept for a file opened later and in a file that is open.
+    const size_t length = g_bannerLength.load(std::memory_order_acquire);
+    if (!length) return;
+    std::string line;
+    addBannerLine(line, gpuLine());
+    if (length + line.size() <= sizeof(g_banner)) {
+        std::memcpy(g_banner + length, line.data(), line.size());
+        g_bannerLength.store(length + line.size(), std::memory_order_release);
+    }
+    if (const int fd = s.fd.load(std::memory_order_acquire); fd >= 0) writeAll(fd, line.data(), line.size());
+    if (s.levels.stderrLevel[static_cast<int>(LogCategory::General)] >= static_cast<int>(LogLevel::Info)) {
+        const std::string out = "winemetalgl:info: " + gpuLine() + "\n";
+        std::fwrite(out.data(), 1, out.size(), stderr);
+    }
+}
+
+void logBanner(const char* version, const char* commit) {
     static std::once_flag once;
     std::call_once(once, [&] {
         State& s = state();
@@ -529,7 +560,6 @@ void logBanner(const char* version, const char* commit, const char* gpu) {
         addBannerLine(banner, "macOS " + sysctlString("kern.osproductversion") + " (" + sysctlString("kern.osversion") + "), " +
                                   sysctlString("hw.model") + ", " + std::to_string(sysctlInt("hw.logicalcpu")) + " CPUs, " +
                                   std::to_string(memory > 0 ? memory >> 30 : 0) + " GB");
-        addBannerLine(banner, std::string("GPU ") + (gpu ? gpu : "none"));
         addBannerLine(banner, "log WINEMETALGL_LOG=" + (s.spec.empty() ? std::string("(unset)") : s.spec) + ", file " +
                                   (path.empty() ? std::string("none") : path));
         // Settings that change what WineMetalGL, Metal or Wine do.
@@ -543,9 +573,16 @@ void logBanner(const char* version, const char* commit, const char* gpu) {
                 }
             }
         }
-        const size_t n = std::min(banner.size(), sizeof(g_banner));
-        std::memcpy(g_banner, banner.data(), n);
-        g_bannerLength.store(n, std::memory_order_release);
+        size_t n;
+        {
+            // With the GPU's line when the device exists already; otherwise
+            // logBannerGpu adds it.
+            std::lock_guard<std::mutex> lock(s.mutex);
+            if (g_gpuKnown.load(std::memory_order_acquire)) addBannerLine(banner, gpuLine());
+            n = std::min(banner.size(), sizeof(g_banner));
+            std::memcpy(g_banner, banner.data(), n);
+            g_bannerLength.store(n, std::memory_order_release);
+        }
         // Also where info messages go (WINEMETALGL_LOG=2): stderr, and the
         // file, which opening writes the banner into.
         const int general = static_cast<int>(LogCategory::General);

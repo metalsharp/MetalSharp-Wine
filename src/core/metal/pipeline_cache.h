@@ -87,17 +87,18 @@ struct SamplerKey {
     float lodBias;  // TEXTURE_LOD_BIAS (macOS 26+)
 };
 
-// Render pipelines are created against a binary archive on disk, one per
-// program (WINEMETALGL_PIPELINE_CACHE, pipeline_cache.mm), so a pipeline
-// compiles once ever rather than once per run. And they are predicted: the
-// render state of each new pipeline (formats, blending, vertex layout) is
-// built in the background for the other programs with the same vertex inputs
-// and fragment outputs, and a program that links gets the states seen so far,
-// so an effect's first draw usually finds its pipeline made
+// Render and compute pipelines are created against a binary archive on disk,
+// one per program instance (WINEMETALGL_PIPELINE_CACHE, pipeline_cache.mm), so
+// a pipeline compiles once ever rather than once per run. Render pipelines are
+// also predicted: the render state of each new pipeline (formats, blending,
+// vertex layout) is built in the background for the other programs with the
+// same vertex inputs and fragment outputs, and a program that links gets the
+// states seen so far, so an effect's first draw usually finds its pipeline made
 // (WINEMETALGL_PREDICT_PIPELINES=0 turns that off).
 // Starts reading the on-disk pipeline cache in the background (a context
 // was made: its first pipelines then rarely wait for it).
 void startPipelineArchive();
+id<MTLComputePipelineState> createComputePipeline(MTLComputePipelineDescriptor* desc, NSError** error);
 
 class PipelineCache {
 public:

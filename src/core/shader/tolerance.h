@@ -23,6 +23,9 @@ namespace wmgl::shader {
 //   an offset that is not a constant expression (a function's parameter, in
 //   Arc's final pass): the lookup is made at the coordinates the offset
 //   gives, which is the same texel.
+// - A shader without #version that converts an int to a float implicitly
+//   ("a * 10"): it is compiled as GLSL 1.20, which added those conversions
+//   (GLSL 1.20 section 4.1.10). A shader that declares #version 110 is not.
 CompileResult compileTolerant(Stage stage, const std::string& source, std::string& repaired);
 
 // WINEMETALGL_STRICT_GLSL=1 turns all of it off. OpenGL ES contexts never
