@@ -177,6 +177,7 @@ private:
   void FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode);
   template<bool kAPFLG>
   void FoldNegImmAddSub(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp, uint32_t LiveFlags);
+  void SinkCarryInvert(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
   CondClass X86ToArmFloatCond(CondClass X86);
   // kSolve: SolveFromNothingLive, which also narrows LoadNZCV reads and, with
   // kDryRun, computes the result without changing the IR (APFLG only).
@@ -711,6 +712,74 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
 }
 
 template<bool kAPFLG>
+
+void DeadFlagCalculationEliminination::SinkCarryInvert(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG) {
+  // When an uninverted flag producer (e.g. ADD, TEST, 8/16-bit logical) feeds a CondJump
+  // where FLAG_C is live on ONLY ONE successor edge (commonly the cold exit of a loop or
+  // far-branch exit block), FlushRegisterCache emits OP_CARRYINVERT (`cfinv`) right before
+  // the branch on the hot path. Sink `cfinv` into the single non-entry, single-predecessor
+  // successor block that actually needs FLAG_C so the hot path executes zero `cfinv` ops.
+  for (auto [Block, _] : CurrentIR.GetBlocks()) {
+    auto BlockIROp = CurrentIR.GetOp<IR::IROp_CodeBlock>(Block);
+    auto CodeLast = CurrentIR.at(BlockIROp->Last);
+    --CodeLast;
+
+    auto [ExitNode, ExitOp] = CodeLast();
+    if (ExitOp->Op != IR::OP_CONDJUMP) {
+      continue;
+    }
+
+    auto* CondOp = ExitOp->CW<IR::IROp_CondJump>();
+    bool FlipCarryCond = false;
+    if (CondOp->FromNZCV) {
+      if (CondOp->Cond == CondClass::ULE || CondOp->Cond == CondClass::UGT) {
+        continue;
+      }
+      FlipCarryCond = (CondOp->Cond == CondClass::ULT || CondOp->Cond == CondClass::UGE);
+    }
+
+    const bool TrueLiveC = (CFG.Get(CondOp->TrueBlock)->Flags & FLAG_C) != 0;
+    const bool FalseLiveC = (CFG.Get(CondOp->FalseBlock)->Flags & FLAG_C) != 0;
+    if (TrueLiveC == FalseLiveC) {
+      continue;
+    }
+
+    const OrderedNodeWrapper LiveTargetWrap = TrueLiveC ? CondOp->TrueBlock : CondOp->FalseBlock;
+    auto* LiveTargetInfo = CFG.Get(LiveTargetWrap);
+    const auto* LiveTargetBlock = CurrentIR.GetOp<IR::IROp_CodeBlock>(LiveTargetWrap);
+    if (LiveTargetBlock->ID == BlockIROp->ID || LiveTargetBlock->EntryPoint || LiveTargetInfo->Predecessors.size() != 1) {
+      continue;
+    }
+
+    auto PrevWrap = ExitNode->Header.Previous;
+    Ref CarryInvNode = nullptr;
+    while (!PrevWrap.IsInvalid()) {
+      Ref Node = CurrentIR.GetNode(PrevWrap);
+      const auto PrevOp = CurrentIR.GetOp<IR::IROp_Header>(Node)->Op;
+      if (PrevOp == OP_CARRYINVERT) {
+        CarryInvNode = Node;
+        break;
+      }
+      if (PrevOp == OP_STOREREGISTER || PrevOp == OP_STOREPF || PrevOp == OP_STOREAF || PrevOp == OP_STOREAPFLG ||
+          PrevOp == OP_INVALIDATEFLAGS || PrevOp == OP_GUESTOPCODE || PrevOp == OP_INLINECONSTANT) {
+        PrevWrap = Node->Header.Previous;
+        continue;
+      }
+      break;
+    }
+
+    if (!CarryInvNode) {
+      continue;
+    }
+
+    if (FlipCarryCond) {
+      CondOp->Cond = (CondOp->Cond == CondClass::ULT) ? CondClass::UGE : CondClass::ULT;
+    }
+    IREmit->Remove(CarryInvNode);
+    IREmit->SetWriteCursor(CurrentIR.GetNode(LiveTargetBlock->Begin));
+    IREmit->_CarryInvert();
+  }
+}
 void DeadFlagCalculationEliminination::FoldNegImmAddSub(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp,
                                                         uint32_t LiveFlags) {
   if (IROp->Size < OpSize::i32Bit) {
@@ -1081,6 +1150,9 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
     SolveFromNothingLive(IREmit, CurrentIR, CFG);
   }
 
+  CurrentIR = IREmit->ViewIR();
+
+  SinkCarryInvert(IREmit, CurrentIR, CFG);
   // Fold compares into branches now that we're otherwise optimized. This needs
   // to run after eliminating carries etc and it needs the global flag metadata.
   // But it only needs to run once, we don't do it in the loop.
