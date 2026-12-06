@@ -90,6 +90,9 @@ AC_ARG_WITH(system-dllpath,AS_HELP_STRING([--with-system-dllpath=PATH],[load ext
 AC_ARG_WITH(wine-tools,AS_HELP_STRING([--with-wine-tools=DIR],[use Wine tools from directory DIR]))
 AC_ARG_WITH(wine64,    AS_HELP_STRING([--with-wine64=DIR],[use the 64-bit Wine in DIR for a Wow64 build]))
 
+AC_ARG_VAR(CODESIGN_IDENTITY,[Code signing identity to use on ARM64 macOS])
+AC_ARG_VAR(PROVISIONING_PROFILE,[Path to a provisioning profile to use on ARM64 macOS])
+
 AC_CANONICAL_HOST
 AC_SUBST(srcdir)
 
@@ -960,6 +963,7 @@ AC_SUBST(UNIXDLLFLAGS,"-fPIC")
 AC_SUBST(UNIXLDFLAGS,["-shared -Wl,-Bsymbolic -Wl,-soname,\$(UNIXLIB)"])
 AC_SUBST(TOP_INSTALL_LIB,"")
 AC_SUBST(TOP_INSTALL_DEV,"")
+AC_SUBST(WINELOADER_PROGRAMS,"wine")
 AC_SUBST(WINELOADER_LDFLAGS,"")
 AC_SUBST(WINEPRELOADER_LDFLAGS,"")
 LIBEXT="so"
@@ -990,24 +994,25 @@ case $host_os in
 
     case $HOST_ARCH in
       aarch64)
+        wine_use_preloader=no
+        dnl MetalSharp Wine keeps its own arm64 loader, not Wine 12's wine.app with an 8GB PAGEZERO
+        dnl (-x86_64_layout_emulation) and the custom x18 ABI of macOS 26.5: scripts/sign-app.sh
+        dnl wraps and signs the loader, and it runs on macOS 15.
         dnl arm64 macOS enforces a PAGEZERO of at least 4G, so keep the default one.
         dnl The kernel preserves x18 (the Windows TEB register) only for main executables
         dnl whose LC_BUILD_VERSION sdk is 12.0 or older; minos is unaffected.
         wine_darwin_minos=${MACOSX_DEPLOYMENT_TARGET:-11.0}
-        WINELOADER_LDFLAGS="-Wl,-sectcreate,__TEXT,__info_plist,loader/wine_info.plist -Wl,-platform_version,macos,$wine_darwin_minos,12.0" ;;
-      *)
-        WINELOADER_LDFLAGS="-Wl,-segalign,0x1000,-pagezero_size,0x1000,-sectcreate,__TEXT,__info_plist,loader/wine_info.plist" ;;
-    esac
-
-    case $HOST_ARCH in
+        WINELOADER_LDFLAGS="-Wl,-sectcreate,__TEXT,__info_plist,loader/wine_info.plist -Wl,-platform_version,macos,$wine_darwin_minos,12.0"
+        ;;
       x86_64)
+        WINELOADER_LDFLAGS="$WINELOADER_LDFLAGS -Wl,-segalign,0x1000,-pagezero_size,0x1000"
+        WINELOADER_LDFLAGS="$WINELOADER_LDFLAGS -Wl,-sectcreate,__TEXT,__info_plist,loader/wine_info.plist"
         dnl If the -no_huge linker option is present (added in Xcode 15.3), use zerofill sections instead of the preloader
         WINE_TRY_CFLAGS([-Wl,-no_huge],
            [wine_use_preloader=no
             WINELOADER_LDFLAGS="$WINELOADER_LDFLAGS -Wl,-no_pie,-image_base,0x200000000,-no_huge,-no_fixup_chains,-segalign,0x1000,-segaddr,WINE_RESERVE,0x1000"],
            [wine_use_preloader=yes])
         ;;
-      *)    wine_use_preloader=no ;;
     esac
 
     if test "$wine_use_preloader" = "yes"
@@ -2091,8 +2096,6 @@ then
 fi
 
 dnl **** Platform-specific checks ****
-
-AC_SUBST(WINELOADER_PROGRAMS,"wine")
 
 case $host_os in
   linux*)

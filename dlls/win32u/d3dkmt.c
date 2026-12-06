@@ -149,6 +149,7 @@ struct d3dkmt_object
     D3DKMT_HANDLE       global;         /* object global handle */
     BOOL                shared;         /* object is shared using nt handles */
     HANDLE              handle;         /* internal handle of the server object */
+    struct fd_desc      fd_desc;        /* host specific fd metadata */
 };
 
 struct d3dkmt_mutex
@@ -166,6 +167,12 @@ struct d3dkmt_resource
 {
     struct d3dkmt_object obj;
     D3DKMT_HANDLE allocation;
+};
+
+struct d3dkmt_allocation
+{
+    struct d3dkmt_object obj;
+    struct d3dkmt_resource *resource;
 };
 
 struct d3dkmt_adapter
@@ -198,6 +205,11 @@ struct swapchain_desc
     SIZE size;
 };
 
+struct swapchain_state
+{
+    UINT free_mask;
+};
+
 struct d3dkmt_swapchain
 {
     struct d3dkmt_object obj;
@@ -207,6 +219,7 @@ struct d3dkmt_swapchain
     struct d3dkmt_sync *sync;
 };
 
+static const struct fd_desc no_fd;
 static pthread_mutex_t d3dkmt_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct list d3dkmt_vidpn_sources = LIST_INIT( d3dkmt_vidpn_sources );   /* VidPN source information list */
 
@@ -320,23 +333,33 @@ static NTSTATUS d3dkmt_object_alloc( UINT size, enum d3dkmt_type type, void **ob
 }
 
 /* create a global generic D3DKMT object, with optional NT sharing, use type-specific helpers below instead */
-static NTSTATUS d3dkmt_object_create( struct d3dkmt_object *object, int fd, UINT value, BOOL shared,
-                                      const void *runtime, UINT runtime_size )
+static NTSTATUS d3dkmt_object_create( struct d3dkmt_object *object, int fd, struct fd_desc fd_desc,
+                                      UINT value, BOOL shared, const void *runtime, UINT runtime_size )
 {
     NTSTATUS status;
 
-    if (fd >= 0) wine_server_send_fd( fd );
+#ifdef __APPLE__
+    if (fd_desc.type == FD_MACH_PORT)
+    {
+        if (!MACH_PORT_VALID(fd)) return STATUS_INVALID_PARAMETER;
+        wine_server_send_mach_port( fd );
+    }
+    else
+#endif /* __APPLE__ */
+    if (fd_desc.type) wine_server_send_fd( fd );
 
     SERVER_START_REQ( d3dkmt_object_create )
     {
         req->type = object->type;
         req->fd = fd;
         req->value = value;
+        req->fd_desc = fd_desc;
         if (runtime_size) wine_server_add_data( req, runtime, runtime_size );
         status = wine_server_call( req );
         object->handle = wine_server_ptr_handle( reply->handle );
         object->global = reply->global;
         object->shared = shared;
+        object->fd_desc = fd_desc;
     }
     SERVER_END_REQ;
 
@@ -381,6 +404,7 @@ static NTSTATUS d3dkmt_object_open( struct d3dkmt_object *obj, D3DKMT_HANDLE glo
         obj->handle = wine_server_ptr_handle( reply->handle );
         obj->global = reply->global;
         obj->shared = !global;
+        obj->fd_desc = reply->fd_desc;
         *runtime_size = reply->runtime_size;
     }
     SERVER_END_REQ;
@@ -444,26 +468,28 @@ static struct d3dkmt_adapter *get_d3dkmt_adapter( D3DKMT_HANDLE handle )
     return CONTAINING_RECORD( obj, struct d3dkmt_adapter, obj );
 }
 
-static void d3dkmt_allocation_free( struct d3dkmt_object *allocation )
+static void d3dkmt_allocation_free( struct d3dkmt_allocation *allocation )
 {
-    if (allocation) d3dkmt_object_free( allocation );
+    if (allocation) d3dkmt_object_free( &allocation->obj );
 }
 
-static NTSTATUS d3dkmt_allocation_alloc( struct d3dkmt_object **ret )
+static NTSTATUS d3dkmt_allocation_alloc( struct d3dkmt_allocation **ret )
 {
-    struct d3dkmt_object *allocation;
+    struct d3dkmt_allocation *allocation;
     NTSTATUS status;
 
     if ((status = d3dkmt_object_alloc( sizeof(*allocation), D3DKMT_ALLOCATION, (void **)&allocation ))) goto done;
-    if ((status = alloc_object_handle( allocation ))) d3dkmt_allocation_free( allocation );
+    if ((status = alloc_object_handle( &allocation->obj ))) d3dkmt_allocation_free( allocation );
 done:
     *ret = status ? NULL : allocation;
     return status;
 }
 
-static struct d3dkmt_object *get_d3dkmt_allocation( D3DKMT_HANDLE handle )
+static struct d3dkmt_allocation *get_d3dkmt_allocation( D3DKMT_HANDLE handle )
 {
-    return get_d3dkmt_object( handle, D3DKMT_ALLOCATION );
+    struct d3dkmt_object *obj;
+    if (!(obj = get_d3dkmt_object( handle, D3DKMT_ALLOCATION ))) return NULL;
+    return CONTAINING_RECORD( obj, struct d3dkmt_allocation, obj );
 }
 
 static void d3dkmt_device_free( struct d3dkmt_device *device )
@@ -501,7 +527,7 @@ static NTSTATUS d3dkmt_mutex_create( UINT value, BOOL shared, const void *runtim
     NTSTATUS status;
 
     if ((status = d3dkmt_object_alloc( sizeof(*mutex), D3DKMT_MUTEX, (void **)&mutex ))) goto done;
-    if ((status = d3dkmt_object_create( &mutex->obj, -1, value, shared, runtime, runtime_size ))) d3dkmt_mutex_free( mutex );
+    if ((status = d3dkmt_object_create( &mutex->obj, -1, no_fd, value, shared, runtime, runtime_size ))) d3dkmt_mutex_free( mutex );
 done:
     *ret = status ? NULL : mutex;
     return status;
@@ -543,13 +569,14 @@ done:
     return status;
 }
 
-static NTSTATUS d3dkmt_resource_create( int fd, BOOL shared, const void *runtime, UINT runtime_size, struct d3dkmt_resource **ret )
+static NTSTATUS d3dkmt_resource_create( int fd, struct fd_desc fd_desc, BOOL shared, const void *runtime,
+                                        UINT runtime_size, struct d3dkmt_resource **ret )
 {
     struct d3dkmt_resource *resource;
     NTSTATUS status;
 
     if ((status = d3dkmt_object_alloc( sizeof(*resource), D3DKMT_RESOURCE, (void **)&resource ))) goto done;
-    if ((status = d3dkmt_object_create( &resource->obj, fd, 0, shared, runtime, runtime_size ))) d3dkmt_resource_free( resource );
+    if ((status = d3dkmt_object_create( &resource->obj, fd, fd_desc, 0, shared, runtime, runtime_size ))) d3dkmt_resource_free( resource );
 done:
     *ret = status ? NULL : resource;
     return status;
@@ -591,13 +618,13 @@ done:
     return status;
 }
 
-static NTSTATUS d3dkmt_sync_create( int fd, BOOL shared, struct d3dkmt_sync **ret )
+static NTSTATUS d3dkmt_sync_create( int fd, struct fd_desc fd_desc, BOOL shared, struct d3dkmt_sync **ret )
 {
     struct d3dkmt_sync *sync;
     NTSTATUS status;
 
     if ((status = d3dkmt_object_alloc( sizeof(*sync), D3DKMT_SYNC, (void **)&sync ))) goto done;
-    if ((status = d3dkmt_object_create( &sync->obj, fd, 0, shared, NULL, 0 ))) d3dkmt_sync_free( sync );
+    if ((status = d3dkmt_object_create( &sync->obj, fd, fd_desc, 0, shared, NULL, 0 ))) d3dkmt_sync_free( sync );
 done:
     *ret = status ? NULL : sync;
     return status;
@@ -667,6 +694,70 @@ NTSTATUS WINAPI NtGdiDdDDIOpenAdapterFromHdc( D3DKMT_OPENADAPTERFROMHDC *desc )
     return STATUS_NO_MEMORY;
 }
 
+static struct d3dkmt_object *get_allocation_resource_object( struct d3dkmt_object *object )
+{
+    struct d3dkmt_allocation *allocation = CONTAINING_RECORD( object, struct d3dkmt_allocation, obj );
+    return allocation->resource ? &allocation->resource->obj : object;
+}
+
+static D3DKMT_FD_DESC_WINE wine_server_get_d3dkmt_fd_desc( struct fd_desc desc )
+{
+    D3DKMT_FD_DESC_WINE d3dkmt = {0};
+
+    switch (desc.type)
+    {
+    case FD_NONE: d3dkmt.Type = D3DKMT_FD_NONE_WINE; return d3dkmt;
+    case FD_OPAQUE: d3dkmt.Type = D3DKMT_FD_OPAQUE_WINE; return d3dkmt;
+    case FD_DMA_BUF:
+        d3dkmt.Type = D3DKMT_FD_DMA_BUF_WINE;
+        d3dkmt.FourCC = desc.format;
+        d3dkmt.Modifier = desc.dma_buf.modifier;
+        d3dkmt.Offset = desc.dma_buf.offset;
+        d3dkmt.Stride = desc.dma_buf.stride;
+        return d3dkmt;
+    case FD_MACH_PORT:
+        d3dkmt.Type = D3DKMT_MACH_PORT_WINE;
+        d3dkmt.Format = desc.format;
+        d3dkmt.Plane = desc.mach_port.plane;
+        d3dkmt.Width = desc.mach_port.width;
+        d3dkmt.Height = desc.mach_port.height;
+        d3dkmt.Levels = desc.mach_port.levels;
+        return d3dkmt;
+    }
+
+    FIXME( "Unsupported fd_desc type %#x\n", desc.type );
+    return d3dkmt;
+}
+
+struct fd_desc wine_server_fd_desc_from_d3dkmt( D3DKMT_FD_DESC_WINE d3dkmt )
+{
+    struct fd_desc desc = {0};
+
+    switch (d3dkmt.Type)
+    {
+    case D3DKMT_FD_NONE_WINE: desc.type = FD_NONE; return desc;
+    case D3DKMT_FD_OPAQUE_WINE: desc.type = FD_OPAQUE; return desc;
+    case D3DKMT_FD_DMA_BUF_WINE:
+        desc.type = FD_DMA_BUF;
+        desc.format = d3dkmt.FourCC;
+        desc.dma_buf.modifier = d3dkmt.Modifier;
+        desc.dma_buf.offset = d3dkmt.Offset;
+        desc.dma_buf.stride = d3dkmt.Stride;
+        return desc;
+    case D3DKMT_MACH_PORT_WINE:
+        desc.type = FD_MACH_PORT;
+        desc.format = d3dkmt.Format;
+        desc.mach_port.plane = d3dkmt.Plane;
+        desc.mach_port.width = d3dkmt.Width;
+        desc.mach_port.height = d3dkmt.Height;
+        desc.mach_port.levels = d3dkmt.Levels;
+        return desc;
+    }
+
+    FIXME( "Unsupported D3DKMT_FD_TYPE_WINE %#x\n", d3dkmt.Type );
+    return desc;
+}
+
 /******************************************************************************
  *           NtGdiDdDDIEscape    (win32u.@)
  */
@@ -689,7 +780,7 @@ NTSTATUS WINAPI NtGdiDdDDIEscape( const D3DKMT_ESCAPE *desc )
     {
         HWND hwnd = UlongToHandle( desc->hContext );
         RECT *rect = desc->pPrivateDriverData;
-        struct ratio dpi = get_dpi_for_window( hwnd );
+        UINT dpi = get_dpi_for_window( hwnd );
         WND *win;
 
         if (desc->PrivateDriverDataSize != sizeof(*rect)) return STATUS_INVALID_PARAMETER;
@@ -701,6 +792,78 @@ NTSTATUS WINAPI NtGdiDdDDIEscape( const D3DKMT_ESCAPE *desc )
 
         return STATUS_SUCCESS;
     }
+
+    case D3DKMT_ESCAPE_GET_FD_DESC_WINE:
+    {
+        D3DKMT_FD_DESC_WINE d3dkmt_desc, *ret = desc->pPrivateDriverData;
+        struct d3dkmt_object *object;
+
+        TRACE( "D3DKMT_ESCAPE_GET_FD_DESC_WINE hContext %#x, pPrivateDriverData %p, PrivateDriverDataSize %#x\n",
+               desc->hContext, desc->pPrivateDriverData, desc->PrivateDriverDataSize );
+
+        if (!(object = get_d3dkmt_object( desc->hContext, -1 ))) return STATUS_INVALID_PARAMETER;
+        /* We currently attach the fds to the resources directly, use the resource if an allocation handle is queried */
+        if (object->type == D3DKMT_ALLOCATION) object = get_allocation_resource_object( object );
+        d3dkmt_desc = wine_server_get_d3dkmt_fd_desc( object->fd_desc );
+        memcpy( ret, &d3dkmt_desc, min( desc->PrivateDriverDataSize, sizeof(d3dkmt_desc) ) );
+        return STATUS_SUCCESS;
+    }
+
+    case D3DKMT_ESCAPE_GET_UNIX_FD_WINE:
+    {
+        struct d3dkmt_object *object;
+        NTSTATUS status;
+        int fd;
+
+        TRACE( "D3DKMT_ESCAPE_GET_UNIX_FD_WINE hContext %#x, pPrivateDriverData %p, PrivateDriverDataSize %#x\n",
+               desc->hContext, desc->pPrivateDriverData, desc->PrivateDriverDataSize );
+
+        if (desc->PrivateDriverDataSize != sizeof(fd)) return STATUS_INVALID_PARAMETER;
+        if (!(object = get_d3dkmt_object( desc->hContext, -1 ))) return STATUS_INVALID_PARAMETER;
+        /* We currently attach the fds to the resources directly, use the resource if an allocation handle is queried */
+        if (object->type == D3DKMT_ALLOCATION) object = get_allocation_resource_object( object );
+        if (object->fd_desc.type == FD_NONE) return STATUS_INVALID_PARAMETER;
+        if (object->fd_desc.type == FD_MACH_PORT) return STATUS_INVALID_PARAMETER;
+
+        if ((status = wine_server_handle_to_fd( object->handle, GENERIC_ALL, &fd, NULL )))
+        {
+            WARN( "Failed to receive object %p/%#x fd, status %#x\n", object, desc->hContext, status );
+            return status;
+        }
+
+        *(int *)desc->pPrivateDriverData = fd;
+        return STATUS_SUCCESS;
+    }
+
+    case D3DKMT_ESCAPE_GET_MACH_PORT_WINE:
+#ifdef __APPLE__
+    {
+        struct d3dkmt_object *object;
+        mach_port_t port;
+        NTSTATUS status;
+
+        TRACE( "D3DKMT_ESCAPE_GET_MACH_PORT_WINE hContext %#x, pPrivateDriverData %p, PrivateDriverDataSize %#x\n",
+               desc->hContext, desc->pPrivateDriverData, desc->PrivateDriverDataSize );
+
+        if (desc->PrivateDriverDataSize != sizeof(port)) return STATUS_INVALID_PARAMETER;
+        if (!(object = get_d3dkmt_object( desc->hContext, -1 ))) return STATUS_INVALID_PARAMETER;
+        /* We currently attach the fds to the resources directly, use the resource if an allocation handle is queried */
+        if (object->type == D3DKMT_ALLOCATION) object = get_allocation_resource_object( object );
+        if (object->fd_desc.type != FD_MACH_PORT) return STATUS_INVALID_PARAMETER;
+
+        if ((status = wine_server_handle_to_mach_port( object->handle, GENERIC_ALL, &port )))
+        {
+            WARN( "Failed to receive object %p/%#x fd, status %#x\n", object, desc->hContext, status );
+            return status;
+        }
+
+        *(mach_port_t *)desc->pPrivateDriverData = port;
+        return STATUS_SUCCESS;
+    }
+#else
+        ERR( "D3DKMT_ESCAPE_GET_MACH_PORT_WINE not supported\n" );
+        return STATUS_NOT_SUPPORTED;
+#endif /* __APPLE__ */
 
     default:
         FIXME( "(%p): stub\n", desc );
@@ -1239,7 +1402,7 @@ NTSTATUS WINAPI NtGdiDdDDICreateAllocation2( D3DKMT_CREATEALLOCATION *params )
     D3DKMT_CREATESTANDARDALLOCATION *standard;
     struct d3dkmt_resource *resource = NULL;
     D3DDDI_ALLOCATIONINFO *alloc_info;
-    struct d3dkmt_object *allocation;
+    struct d3dkmt_allocation *allocation;
     struct d3dkmt_device *device;
     NTSTATUS status;
 
@@ -1266,7 +1429,7 @@ NTSTATUS WINAPI NtGdiDdDDICreateAllocation2( D3DKMT_CREATEALLOCATION *params )
             return STATUS_INVALID_HANDLE;
 
         if (!params->Flags.CreateShared) status = d3dkmt_resource_alloc( &resource );
-        else status = d3dkmt_resource_create( -1, params->Flags.NtSecuritySharing, params->pPrivateRuntimeData,
+        else status = d3dkmt_resource_create( -1, no_fd, params->Flags.NtSecuritySharing, params->pPrivateRuntimeData,
                                               params->PrivateRuntimeDataSize, &resource );
         if (status) return status;
 
@@ -1285,8 +1448,8 @@ NTSTATUS WINAPI NtGdiDdDDICreateAllocation2( D3DKMT_CREATEALLOCATION *params )
     }
 
     if ((status = d3dkmt_allocation_alloc( &allocation ))) goto failed;
-    if (resource) resource->allocation = allocation->local;
-    alloc_info->hAllocation = allocation->local;
+    if ((allocation->resource = resource)) resource->allocation = allocation->obj.local;
+    alloc_info->hAllocation = allocation->obj.local;
     return STATUS_SUCCESS;
 
 failed:
@@ -1307,7 +1470,7 @@ NTSTATUS WINAPI NtGdiDdDDICreateAllocation( D3DKMT_CREATEALLOCATION *params )
  */
 NTSTATUS WINAPI NtGdiDdDDIDestroyAllocation2( const D3DKMT_DESTROYALLOCATION2 *params )
 {
-    struct d3dkmt_object *allocation;
+    struct d3dkmt_allocation *allocation;
     D3DKMT_HANDLE alloc_handle = 0;
     struct d3dkmt_device *device;
     UINT i;
@@ -1365,7 +1528,7 @@ NTSTATUS WINAPI NtGdiDdDDIDestroyAllocation( const D3DKMT_DESTROYALLOCATION *par
 NTSTATUS WINAPI NtGdiDdDDIOpenResource( D3DKMT_OPENRESOURCE *params )
 {
     D3DDDI_OPENALLOCATIONINFO *alloc_info;
-    struct d3dkmt_object *allocation;
+    struct d3dkmt_allocation *allocation;
     struct d3dkmt_resource *resource;
     struct d3dkmt_device *device;
     UINT runtime_size;
@@ -1385,8 +1548,9 @@ NTSTATUS WINAPI NtGdiDdDDIOpenResource( D3DKMT_OPENRESOURCE *params )
     if ((status = d3dkmt_resource_open( params->hGlobalShare, NULL, params->pPrivateRuntimeData, &runtime_size, &resource ))) return status;
 
     if ((status = d3dkmt_allocation_alloc( &allocation ))) goto failed;
-    resource->allocation = allocation->local;
-    alloc_info->hAllocation = allocation->local;
+    allocation->resource = resource;
+    resource->allocation = allocation->obj.local;
+    alloc_info->hAllocation = allocation->obj.local;
     alloc_info->PrivateDriverDataSize = 0;
 
     params->hResource = resource->obj.local;
@@ -1407,7 +1571,7 @@ NTSTATUS WINAPI NtGdiDdDDIOpenResource2( D3DKMT_OPENRESOURCE *params )
 {
     D3DDDI_OPENALLOCATIONINFO2 *alloc_info;
     struct d3dkmt_resource *resource;
-    struct d3dkmt_object *allocation;
+    struct d3dkmt_allocation *allocation;
     struct d3dkmt_device *device;
     UINT runtime_size;
     NTSTATUS status;
@@ -1426,8 +1590,9 @@ NTSTATUS WINAPI NtGdiDdDDIOpenResource2( D3DKMT_OPENRESOURCE *params )
     if ((status = d3dkmt_resource_open( params->hGlobalShare, NULL, params->pPrivateRuntimeData, &runtime_size, &resource ))) return status;
 
     if ((status = d3dkmt_allocation_alloc( &allocation ))) goto failed;
-    resource->allocation = allocation->local;
-    alloc_info->hAllocation = allocation->local;
+    allocation->resource = resource;
+    resource->allocation = allocation->obj.local;
+    alloc_info->hAllocation = allocation->obj.local;
     alloc_info->PrivateDriverDataSize = 0;
 
     params->hResource = resource->obj.local;
@@ -1824,7 +1989,7 @@ NTSTATUS WINAPI NtGdiDdDDICreateSynchronizationObject2( D3DKMT_CREATESYNCHRONIZA
     if (params->Info.Flags.NtSecuritySharing && !params->Info.Flags.Shared) return STATUS_INVALID_PARAMETER;
 
     if (!params->Info.Flags.Shared) status = d3dkmt_sync_alloc( &sync );
-    else status = d3dkmt_sync_create( -1, params->Info.Flags.NtSecuritySharing, &sync );
+    else status = d3dkmt_sync_create( -1, no_fd, params->Info.Flags.NtSecuritySharing, &sync );
     if (status) return status;
 
     if (params->Info.Flags.Shared) params->Info.SharedHandle = sync->obj.shared ? 0 : sync->obj.global;
@@ -2023,37 +2188,19 @@ static void get_resource_global_keyed_mutex( struct d3dkmt_dxgi_desc *desc, D3DK
     }
 }
 
-/* get a locally opened D3DKMT object host-specific fd */
-int d3dkmt_object_get_fd( D3DKMT_HANDLE local )
-{
-    struct d3dkmt_object *object;
-    NTSTATUS status;
-    int fd;
-
-    TRACE( "local %#x\n", local );
-
-    if (!(object = get_d3dkmt_object( local, -1 ))) return -1;
-    if ((status = wine_server_handle_to_fd( object->handle, GENERIC_ALL, &fd, NULL )))
-    {
-        WARN( "Failed to receive object %p/%#x fd, status %#x\n", object, local, status );
-        return -1;
-    }
-
-    return fd;
-}
-
 /* create a D3DKMT global or shared resource from a host-specific fd */
-D3DKMT_HANDLE d3dkmt_create_resource( int fd, D3DKMT_HANDLE *global )
+D3DKMT_HANDLE d3dkmt_create_resource( int fd, struct fd_desc fd_desc, D3DKMT_HANDLE *global )
 {
     struct d3dkmt_resource *resource;
-    struct d3dkmt_object *allocation;
+    struct d3dkmt_allocation *allocation;
     NTSTATUS status;
 
     TRACE( "fd %d, global %p\n", fd, global );
 
-    if ((status = d3dkmt_resource_create( fd, !global, NULL, 0, &resource ))) return status;
+    if ((status = d3dkmt_resource_create( fd, fd_desc, !global, NULL, 0, &resource ))) return status;
     if ((status = d3dkmt_allocation_alloc( &allocation ))) goto failed;
-    resource->allocation = allocation->local;
+    allocation->resource = resource;
+    resource->allocation = allocation->obj.local;
 
     if (global) *global = resource->obj.global;
     return resource->obj.local;
@@ -2065,12 +2212,13 @@ failed:
 }
 
 /* open a D3DKMT global or shared resource */
-D3DKMT_HANDLE d3dkmt_open_resource( D3DKMT_HANDLE global, HANDLE shared, D3DKMT_HANDLE *mutex_local, D3DKMT_HANDLE *sync_local )
+D3DKMT_HANDLE d3dkmt_open_resource( D3DKMT_HANDLE global, HANDLE shared, struct fd_desc *desc,
+                                    D3DKMT_HANDLE *mutex_local, D3DKMT_HANDLE *sync_local )
 {
     UINT runtime_size, mutex_size = 0;
     D3DKMT_HANDLE mutex_global = 0, sync_global = 0;
     struct d3dkmt_resource *resource = NULL;
-    struct d3dkmt_object *allocation = NULL;
+    struct d3dkmt_allocation *allocation = NULL;
     struct d3dkmt_mutex *mutex = NULL;
     struct d3dkmt_sync *sync = NULL;
     void *runtime_data = NULL;
@@ -2083,7 +2231,8 @@ D3DKMT_HANDLE d3dkmt_open_resource( D3DKMT_HANDLE global, HANDLE shared, D3DKMT_
 
     if ((status = d3dkmt_resource_open( global, shared, runtime_data, &runtime_size, &resource ))) goto failed;
     if ((status = d3dkmt_allocation_alloc( &allocation ))) goto failed;
-    resource->allocation = allocation->local;
+    allocation->resource = resource;
+    resource->allocation = allocation->obj.local;
 
     if (!runtime_data || runtime_size <= sizeof(struct d3dkmt_dxgi_desc)) WARN( "Unsupported runtime data size %#x\n", runtime_size );
     else get_resource_global_keyed_mutex( runtime_data, &mutex_global, &sync_global );
@@ -2103,6 +2252,7 @@ D3DKMT_HANDLE d3dkmt_open_resource( D3DKMT_HANDLE global, HANDLE shared, D3DKMT_
     }
 
     free( runtime_data );
+    *desc = resource->obj.fd_desc;
     return resource->obj.local;
 
 failed:
@@ -2130,20 +2280,20 @@ NTSTATUS d3dkmt_destroy_resource( D3DKMT_HANDLE local )
 }
 
 /* create a D3DKMT global or shared sync */
-D3DKMT_HANDLE d3dkmt_create_sync( int fd, D3DKMT_HANDLE *global )
+D3DKMT_HANDLE d3dkmt_create_sync( int fd, struct fd_desc fd_desc, D3DKMT_HANDLE *global )
 {
     struct d3dkmt_sync *sync;
     NTSTATUS status;
 
     TRACE( "global %p\n", global );
 
-    if ((status = d3dkmt_sync_create( fd, !global, &sync ))) return status;
+    if ((status = d3dkmt_sync_create( fd, fd_desc, !global, &sync ))) return status;
     if (global) *global = sync->obj.global;
     return sync->obj.local;
 }
 
 /* open a D3DKMT global or shared sync */
-D3DKMT_HANDLE d3dkmt_open_sync( D3DKMT_HANDLE global, HANDLE shared )
+D3DKMT_HANDLE d3dkmt_open_sync( D3DKMT_HANDLE global, HANDLE shared, struct fd_desc *desc )
 {
     struct d3dkmt_sync *sync;
     NTSTATUS status;
@@ -2151,6 +2301,7 @@ D3DKMT_HANDLE d3dkmt_open_sync( D3DKMT_HANDLE global, HANDLE shared )
     TRACE( "global %#x, shared %p\n", global, shared );
 
     if ((status = d3dkmt_sync_open( global, shared, &sync ))) return status;
+    *desc = sync->obj.fd_desc;
     return sync->obj.local;
 }
 
@@ -2188,7 +2339,8 @@ static struct d3dkmt_swapchain *get_d3dkmt_swapchain( D3DKMT_HANDLE handle )
 static NTSTATUS d3dkmt_swapchain_open( D3DKMT_HANDLE global, SIZE *size, D3DKMT_HANDLE *local )
 {
     struct d3dkmt_swapchain *swapchain = NULL;
-    UINT desc_size = sizeof(swapchain->desc), dummy = 0;
+    struct swapchain_state state;
+    UINT desc_size = sizeof(swapchain->desc), state_size = sizeof(state), dummy = 0;
     NTSTATUS status;
 
     if ((status = d3dkmt_object_alloc( sizeof(*swapchain), D3DKMT_SWAPCHAIN, (void **)&swapchain ))) return status;
@@ -2199,7 +2351,7 @@ static NTSTATUS d3dkmt_swapchain_open( D3DKMT_HANDLE global, SIZE *size, D3DKMT_
         status = d3dkmt_resource_open( swapchain->desc.resources[i], NULL, NULL, &dummy, &swapchain->resources[i] );
         if (status) goto failed;
     }
-    if ((status = d3dkmt_mutex_open( swapchain->desc.mutex, NULL, NULL, &dummy, &swapchain->mutex ))) goto failed;
+    if ((status = d3dkmt_mutex_open( swapchain->desc.mutex, NULL, &state, &state_size, &swapchain->mutex ))) goto failed;
     if ((status = d3dkmt_sync_open( swapchain->desc.sync, NULL, &swapchain->sync ))) goto failed;
 
     *size = swapchain->desc.size;
@@ -2252,6 +2404,7 @@ NTSTATUS d3dkmt_swapchain_destroy_remote( D3DKMT_HANDLE local )
 NTSTATUS d3dkmt_swapchain_acquire_image( D3DKMT_HANDLE local, UINT *index )
 {
     struct d3dkmt_swapchain *swapchain;
+    NTSTATUS status;
     HWND toplevel;
     SIZE size;
 
@@ -2265,7 +2418,31 @@ NTSTATUS d3dkmt_swapchain_acquire_image( D3DKMT_HANDLE local, UINT *index )
     size = get_client_swapchain_size( swapchain->desc.toplevel, swapchain->desc.hwnd );
     if (memcmp( &size, &swapchain->desc.size, sizeof(size) )) return STATUS_GRAPHICS_ALLOCATION_CONTENT_LOST;
 
-    return STATUS_SUCCESS;
+    for (;;)
+    {
+        D3DKMT_HANDLE mutex = swapchain->mutex->obj.local, sync = swapchain->sync->obj.local;
+        struct swapchain_state state;
+        UINT64 value = 0;
+
+        D3DKMT_ACQUIREKEYEDMUTEX2 acquire = { .hKeyedMutex = mutex, .pPrivateRuntimeData = &state, .PrivateRuntimeDataSize = sizeof(state) };
+        D3DKMT_RELEASEKEYEDMUTEX2 release = { .hKeyedMutex = mutex, .pPrivateRuntimeData = &state, .PrivateRuntimeDataSize = sizeof(state) };
+        D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait = { .ObjectCount = 1, .ObjectHandleArray = &sync, .FenceValueArray = &value };
+
+        status = STATUS_SUCCESS;
+
+        NtGdiDdDDIAcquireKeyedMutex2( &acquire );
+        release.FenceValue = acquire.FenceValue;
+        if (state.free_mask == -1) status = STATUS_GRAPHICS_ALLOCATION_CONTENT_LOST;
+        else if (BitScanForward( index, state.free_mask )) state.free_mask &= ~(1 << *index);
+        else value = acquire.FenceValue + 1;
+        NtGdiDdDDIReleaseKeyedMutex2( &release );
+        if (!value) break;
+
+        NtGdiDdDDIWaitForSynchronizationObjectFromCpu( &wait );
+    }
+
+    TRACE( "returning %#x index %d\n", status, *index );
+    return status;
 }
 
 NTSTATUS d3dkmt_swapchain_queue_present( D3DKMT_HANDLE local, UINT index )
@@ -2279,10 +2456,36 @@ NTSTATUS d3dkmt_swapchain_queue_present( D3DKMT_HANDLE local, UINT index )
     return STATUS_SUCCESS;
 }
 
+NTSTATUS d3dkmt_swapchain_release_image( D3DKMT_HANDLE local, UINT index )
+{
+    struct d3dkmt_swapchain *swapchain;
+    struct swapchain_state state;
+    UINT64 value = 0;
+
+    D3DKMT_ACQUIREKEYEDMUTEX2 acquire = { .pPrivateRuntimeData = &state, .PrivateRuntimeDataSize = sizeof(state) };
+    D3DKMT_RELEASEKEYEDMUTEX2 release = { .pPrivateRuntimeData = &state, .PrivateRuntimeDataSize = sizeof(state) };
+    D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU signal = { .ObjectCount = 1, .FenceValueArray = &value };
+
+    TRACE( "local %#x index %#x\n", local, index );
+
+    if (!(swapchain = get_d3dkmt_swapchain( local ))) return STATUS_INVALID_PARAMETER;
+    acquire.hKeyedMutex = release.hKeyedMutex = swapchain->mutex->obj.local;
+    signal.ObjectHandleArray = &swapchain->sync->obj.local;
+
+    NtGdiDdDDIAcquireKeyedMutex2( &acquire );
+    value = release.FenceValue = acquire.FenceValue + 1;
+    if (state.free_mask != -1) state.free_mask |= (1 << index);
+    NtGdiDdDDISignalSynchronizationObjectFromCpu( &signal );
+    NtGdiDdDDIReleaseKeyedMutex2( &release );
+
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS d3dkmt_swapchain_create( HWND toplevel, HWND hwnd, SIZE size, D3DKMT_HANDLE resources[3],
                                   D3DKMT_HANDLE *local, D3DKMT_HANDLE *global )
 {
     struct d3dkmt_swapchain *swapchain = NULL;
+    struct swapchain_state state = { 0 };
     NTSTATUS status;
 
     TRACE( "toplevel %p hwnd %p size %s resources %p local %p global %p\n", toplevel, hwnd,
@@ -2294,16 +2497,17 @@ NTSTATUS d3dkmt_swapchain_create( HWND toplevel, HWND hwnd, SIZE size, D3DKMT_HA
     {
         if (!(swapchain->resources[i] = get_d3dkmt_resource( resources[i] ))) break;
         swapchain->desc.resources[i] = swapchain->resources[i]->obj.global;
+        state.free_mask |= 1 << i;
     }
-    if ((status = d3dkmt_mutex_create( 0, FALSE, NULL, 0, &swapchain->mutex ))) goto failed;
+    if ((status = d3dkmt_mutex_create( 0, FALSE, &state, sizeof(state), &swapchain->mutex ))) goto failed;
     swapchain->desc.mutex = swapchain->mutex->obj.global;
-    if ((status = d3dkmt_sync_create( -1, FALSE, &swapchain->sync ))) goto failed;
+    if ((status = d3dkmt_sync_create( -1, no_fd, FALSE, &swapchain->sync ))) goto failed;
     swapchain->desc.sync = swapchain->sync->obj.global;
     swapchain->desc.toplevel = toplevel;
     swapchain->desc.hwnd = hwnd;
     swapchain->desc.size = size;
 
-    if ((status = d3dkmt_object_create( &swapchain->obj, -1, 0, FALSE, &swapchain->desc, sizeof(swapchain->desc) ))) goto failed;
+    if ((status = d3dkmt_object_create( &swapchain->obj, -1, no_fd, 0, FALSE, &swapchain->desc, sizeof(swapchain->desc) ))) goto failed;
     *local = swapchain->obj.local;
     *global = swapchain->obj.global;
 
@@ -2318,12 +2522,36 @@ failed:
 
 NTSTATUS d3dkmt_swapchain_destroy( D3DKMT_HANDLE local )
 {
+    struct swapchain_state state = { 0 };
+    UINT64 value;
+
+    D3DKMT_ACQUIREKEYEDMUTEX2 acquire = { .pPrivateRuntimeData = &state, .PrivateRuntimeDataSize = sizeof(state) };
+    D3DKMT_RELEASEKEYEDMUTEX2 release = { .pPrivateRuntimeData = &state, .PrivateRuntimeDataSize = sizeof(state) };
+    D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU signal = { .ObjectCount = 1, .FenceValueArray = &value };
     struct d3dkmt_swapchain *swapchain;
 
     TRACE( "local %#x\n", local );
 
     if (!(swapchain = get_d3dkmt_swapchain( local ))) return STATUS_INVALID_PARAMETER;
-    d3dkmt_swapchain_free( swapchain );
+    release.hKeyedMutex = acquire.hKeyedMutex = swapchain->mutex->obj.local;
+    signal.ObjectHandleArray = &swapchain->sync->obj.local;
 
+    /* invalidate the swapchain and signal any acquire_image waiter */
+    NtGdiDdDDIAcquireKeyedMutex2( &acquire );
+    value = release.FenceValue = acquire.FenceValue + 1;
+    state.free_mask = -1;
+    NtGdiDdDDISignalSynchronizationObjectFromCpu( &signal );
+    NtGdiDdDDIReleaseKeyedMutex2( &release );
+
+    d3dkmt_swapchain_free( swapchain );
     return STATUS_SUCCESS;
+}
+
+D3DKMT_HANDLE d3dkmt_swapchain_get_image( D3DKMT_HANDLE local, UINT index, SIZE *size )
+{
+    struct d3dkmt_swapchain *swapchain;
+
+    if (!(swapchain = get_d3dkmt_swapchain( local ))) return 0;
+    *size = swapchain->desc.size;
+    return swapchain->resources[index]->obj.local;
 }

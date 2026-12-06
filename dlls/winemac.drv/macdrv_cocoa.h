@@ -97,6 +97,7 @@ DECLARE_CLASS(WineWindow);
 DECLARE_CLASS(WineRemoteChild);
 DECLARE_CLASS(CAMetalLayer);
 DECLARE_PROTO(MTLDevice);
+DECLARE_PROTO(MTLTexture);
 DECLARE_PROTO(WineMetalSwapChain);
 #undef DECLARE_INTERFACE
 
@@ -231,7 +232,7 @@ static inline CGPoint cgpoint_win_from_mac_screen(CGPoint point)
 /* MetalSharp: shows the virtual desktop's frame window, `size` in Win32 pixels (once per process) */
 extern void macdrv_show_desktop_frame(CGSize size);
 
-extern int macdrv_start_cocoa_app(unsigned long long tickcount);
+extern bool macdrv_start_cocoa_app(unsigned long long tickcount);
 extern void macdrv_window_rejected_focus(const struct macdrv_event *event);
 extern void macdrv_beep(void);
 extern void macdrv_set_application_icon(CFArrayRef images);
@@ -281,8 +282,6 @@ struct macdrv_monitor
     CGRect rc_monitor;
     /* as RcWork in MONITORINFO struct after conversion by rect_from_cgrect */
     CGRect rc_work;
-    unsigned char *edid;
-    uint32_t edid_len;
     bool hdr_enabled;
 };
 
@@ -292,7 +291,7 @@ extern void macdrv_free_gpus(struct macdrv_gpu* gpus);
 extern int macdrv_get_adapters(uint64_t gpu_id, struct macdrv_adapter** adapters, int* count);
 extern void macdrv_free_adapters(struct macdrv_adapter* adapters);
 extern int macdrv_get_monitors(CGDirectDisplayID adapter_id, struct macdrv_monitor** monitors, int* count);
-extern void macdrv_free_monitors(struct macdrv_monitor* monitors, int monitor_count);
+extern CFDataRef macdrv_copy_display_edid(CGDirectDisplayID display_id);
 
 
 /* event */
