@@ -105,7 +105,7 @@ Its FEX (`source/fex-darwin`) is [Zagrios/FEX](https://github.com/Zagrios/FEX) a
 | --- | --- | --- | --- |
 | [Wine](https://www.winehq.org/) | The Wine project | LGPL 2.1 or later | `source/wine` branch; `patches/wine/` against the upstream tag |
 | CrossOver macOS work | CodeWeavers | LGPL 2.1 or later (as part of Wine) | Same |
-| Wine (x86_64 build), on [WineForge](https://github.com/Alien4042x/WineForge)'s Wine 11.22 | The Wine project, Radim Vesely | LGPL 2.1 or later | `source/wine-x86_64` branch; `patches/wine-x86_64/` against WineForge `a05564cf`, then after the merge of WineForge `ce7ab1bc` |
+| Wine (x86_64 build), on [WineForge](https://github.com/Alien4042x/WineForge)'s Wine 11.22 | The Wine project, Radim Vesely | LGPL 2.1 or later | `source/wine-x86_64` branch; `patches/wine-x86_64/` against WineForge `a05564cf`, then after the merge of WineForge `ce7ab1bc`; Wine 12.0-rc1 is merged in by patch 0112 |
 | [WFDXCompat](https://github.com/Alien4042x/WFDXCompat) | Radim Vesely | LGPL 2.1 or later | `source/wfdxcompat` branch |
 | Native Steam bridge (x86_64 build): `lsteamclient` and ntdll's bridge | Valve (Proton's `lsteamclient`), [NotProton](https://github.com/NotProtonNot/NotProton)'s macOS adaptations, WineForge contributors | `lsteamclient`: Valve's Steamworks SDK license (`share/licenses/lsteamclient`); ntdll's bridge: LGPL 2.1 or later | In `source/wine-x86_64`, from WineForge's Wine 11.22 |
 | [FEX](https://github.com/FEX-Emu/FEX) | FEX-Emu contributors | MIT | `source/fex` branch; `patches/fex/` |

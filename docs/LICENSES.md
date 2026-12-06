@@ -3,7 +3,7 @@
 - **MetalSharp Wine's own material** (scripts, docs, tests and build glue): [AGPL-3.0](../LICENSE), like MetalSharp.
 - **Wine and the Wine changes:** LGPL-2.1-or-later. The notices of the third-party code Wine imports are in Wine's `NOTICES.md`, which both apps carry in `share/licenses/wine/`.
 - **WineForge** (Radim Vesely; [Alien4042x/WineForge](https://github.com/Alien4042x/WineForge)): LGPL-2.1-or-later, like Wine.
-  - The x86_64 build's Wine is WineForge's Wine 11.22 with MetalSharp's changes.
+  - The x86_64 build's Wine is Wine 12.0-rc1 on WineForge's port of Wine 11.22, with MetalSharp's changes.
   - Both builds carry WineForge's launcher, game and macOS fixes, and msync, which is WineForge's USync 6, renamed.
   - Its notices are kept in the sources ([PROVENANCE.md](PROVENANCE.md)).
 - **WFDXCompat** (WineForge's DirectX compatibility companion, Radim Vesely): LGPL-2.1-or-later. The apps carry its license in `share/licenses/wfdxcompat/` and next to its runtime.

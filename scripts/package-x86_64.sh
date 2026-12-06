@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds MetalSharp-Wine-x86_64.app: the regular build's x86_64 runtime (Wine 11.22 under Rosetta) as one signed
+# Builds MetalSharp-Wine-x86_64.app: the regular build's x86_64 runtime (Wine 12.0-rc1 under Rosetta) as one signed
 # app, as MetalSharp-Wine.app is for the FEX build. Its layout is the x86_64 install's:
 #
 #   Contents/MacOS, bin -> MacOS       runtime/wine/bin's Mach-O programs (wine, wineserver, tools)
@@ -430,7 +430,7 @@ for p in "${LICENSED[@]}"; do
 done
 [ -n "${LICENSES_EXTRA:-}" ] && cp -R "$LICENSES_EXTRA"/. "$LIC/"
 mkdir -p "$LIC/wine" "$LIC/zlib" "$LIC/mullion" "$LIC/dxvk-macos" "$LIC/vkd3d-proton" "$LIC/wfdxcompat"
-# Wine (WineForge's Wine 11.22 with MetalSharp's changes, LGPL-2.1-or-later), and NOTICES.md: the notices of the
+# Wine (Wine 12.0-rc1 on WineForge's port, with MetalSharp's changes, LGPL-2.1-or-later), and NOTICES.md: the notices of the
 # third-party code Wine imports
 [ -n "${WINE_SRC:-}" ] && cp -p "$WINE_SRC/COPYING.LIB" "$WINE_SRC/LICENSE" "$WINE_SRC/AUTHORS" "$WINE_SRC/NOTICES.md" "$LIC/wine/"
 # lsteamclient (WineForge's native Steam bridge, from Proton's lsteamclient with NotProton's macOS adaptations):
@@ -469,7 +469,7 @@ cat > "$C/Info.plist" <<EOF
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>$VERSION</string>
-  <key>CFBundleGetInfoString</key><string>MetalSharp Wine $VERSION (Wine 11.22, x86_64, Rosetta)</string>
+  <key>CFBundleGetInfoString</key><string>MetalSharp Wine $VERSION (Wine 12.0-rc1, x86_64, Rosetta)</string>
   <key>LSArchitecturePriority</key><array><string>x86_64</string></array>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.games</string>

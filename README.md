@@ -18,7 +18,7 @@ The open-source Wine behind [MetalSharp](https://github.com/metalsharp/MetalShar
 
 ## What it is
 
-MetalSharp Wine is [Wine 11.22](https://www.winehq.org/) built as a native macOS app for Apple silicon. It runs Windows programs directly, with their graphics drawn through Apple's Metal.
+MetalSharp Wine is [Wine 12.0-rc1](https://www.winehq.org/) built as a native macOS app for Apple silicon. It runs Windows programs directly, with their graphics drawn through Apple's Metal.
 
 - **64-bit and 32-bit Windows programs.** In the main (arm64) app, ARM64 programs run natively and x86 ones are translated by [FEX](https://github.com/FEX-Emu/FEX), natively on Apple silicon.
 - **Direct3D 3 to 12 and OpenGL up to 4.6**, on Metal.

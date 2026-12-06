@@ -15,6 +15,15 @@ x86_64 build:
 
 Both builds:
 
+- **Wine 12.0-rc1**, from Wine 11.22 (#203 for arm64, patch 0285; #204 for x86_64, patch 0112). The `wine-12.0-rc1` tag is merged into both trees, with the fixes the merge needed to build: user shared data pages are mapped with the new page allocator, win32u's cursor clip takes a DPI, vkd3d's `tpf.c` no longer names two opcodes that became one, and a duplicate `RtlGetEnabledExtendedFeatures` is gone. The version still reads "MetalSharp Wine 12.0".
+- **Mullion `fc6c4d65`** (from `e2da7d29`):
+  - **A game no longer stops while DLSS starts** (aaf2tbz/mullion#26). MetalFX loads what a temporal scaler needs at the scaler's first frame, which held the game for a fraction of a second to minutes. The scaler is now made ready on a thread of its own, and frames are upscaled by MetalFX's spatial scaler until it is. `MULLION_METALFX_WARM=0` turns this off.
+  - **Phantom Blade Zero no longer runs out of memory** (aaf2tbz/mullion#27). D3D12 format list casting (`RelaxedFormatCastingSupported`), turned on by the upstream merge in `e2da7d29`, is reported only with `MULLION_D3D12_FORMAT_CASTING=1`: a game that sees it makes its textures with format lists, which cost memory here.
+  - **Metal's record of archive use is removed before it fills** (aaf2tbz/mullion#26), so Metal stops logging `MDB_MAP_FULL` at every write.
+- **MetalVulkan 8.0, `068b5c83`** (from `1d1f2c3a`): the memory budget follows macOS's memory pressure, DXVK builds earlier launches' pipelines ahead of their draws, MoltenVK compiles fragment shaders alongside vertex shaders, D3D12 DXIL compute shaders go to Metal Shader Converter without a SPIR-V compile first, and damaged caches are recovered from (metalsharp/MetalVulkan#34).
+
+Earlier pin moves, both builds:
+
 - **Mullion `e2da7d29`** (from `6336fc32`):
   - **GTA V Enhanced starts and plays** (aaf2tbz/mullion#19, by multision). Mullion's D3D12 core exports `D3D12SDKVersion`, its DXGI factory implements `IDXGIFactory7`, the Social Club overlay can hook `ExecuteCommandLists` and `Signal` on ARM64EC, and recorded pipelines are replayed only on a device that has been built (the Rockstar Games Launcher died with a divide by zero on x86_64).
   - **Up to date with upstream** (dttdrv/mullion `8af591ce`, from `0c637785`).
