@@ -48,6 +48,24 @@ std::string codeOnly(const std::string& source) {
 
 bool word(char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; }
 
+// Whether a line of `source` is a #version directive.
+bool hasVersionDirective(const std::string& source) {
+    size_t at = 0;
+    while (at < source.size()) {
+        size_t i = at;
+        while (i < source.size() && (source[i] == ' ' || source[i] == '\t')) ++i;
+        if (i < source.size() && source[i] == '#') {
+            ++i;
+            while (i < source.size() && (source[i] == ' ' || source[i] == '\t')) ++i;
+            if (source.compare(i, 7, "version") == 0) return true;
+        }
+        const size_t end = source.find('\n', at);
+        if (end == std::string::npos) break;
+        at = end + 1;
+    }
+    return false;
+}
+
 struct Function {
     std::string name;
     size_t begin, bodyBegin, end;  // [begin, end): the definition; the body's '{' at bodyBegin
@@ -276,6 +294,18 @@ CompileResult compileTolerant(Stage stage, const std::string& source, std::strin
         return v && v[0] == '1';
     }();
     if (strict) return first;
+    // GLSL 1.10 has no implicit int-to-float conversion ("x * 10"); 1.20 added
+    // it, and desktop drivers allow it in shaders without a #version. Such a
+    // shader is compiled as 1.20, its lines kept by #line.
+    if (first.log.find("(or there is no acceptable conversion)") != std::string::npos && !hasVersionDirective(source)) {
+        const std::string raised = "#version 120\n#line 0\n" + source;
+        CompileResult result = compile(stage, raised);
+        if (!result.ok) return first;
+        result.log = "WARNING: 0:0: '#version' : no #version and an implicit conversion GLSL 1.10 does not have; "
+                     "compiled as GLSL 1.20\n" + result.log;
+        repaired = raised;
+        return result;
+    }
     static const std::regex error("ERROR: 0:(\\d+): '([\\w ]+)' : (undeclared identifier|redefinition|no matching overloaded function "
                                   "found|argument must be compile-time constant)");
     std::string current = source, notes;
