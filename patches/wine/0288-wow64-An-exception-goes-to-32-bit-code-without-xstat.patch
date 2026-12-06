@@ -1,0 +1,39 @@
+From 35e1d0da2b120004d9f5fee11de4f03196c09f60 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Sun, 6 Dec 2026 10:40:49 -0700
+Subject: [PATCH 288/288] wow64: An exception goes to 32-bit code without xstate when
+ there is none.
+
+Since Wine 12.0-rc1 call_user_exception_dispatcher also takes the xstate
+flag from the CPU area. Under FEX on arm64 that flag can be set while no
+x86 xstate is enabled, so RtlGetExtendedContextLength failed, its result
+was not checked, and the frame was placed with a length that was never
+set: the context was written past the top of the 32-bit stack, the fault
+came back through the same path and the thread ran out of stack.
+
+Microsoft's VC++ 2022 installers hung at 'Updating session' this way,
+which stopped MetalSharp's prefix setup.
+---
+ dlls/wow64/syscall.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/wow64/syscall.c b/dlls/wow64/syscall.c
+index 44719d9c8cc..da6243f0e26 100644
+--- a/dlls/wow64/syscall.c
++++ b/dlls/wow64/syscall.c
+@@ -245,7 +245,14 @@ static void __attribute__((used)) call_user_exception_dispatcher( EXCEPTION_RECO
+             flags = ctx.ContextFlags;
+             if (src_ex) flags |= CONTEXT_I386_XSTATE;
+ 
+-            RtlGetExtendedContextLength( flags, &context_length );
++            if (RtlGetExtendedContextLength( flags, &context_length ))
++            {
++                /* no x86 xstate here (an emulator's CPU area can still carry the flag): without this the
++                 * length is not set and the frame lands wherever it points */
++                flags &= ~(CONTEXT_I386_XSTATE & ~CONTEXT_i386);
++                src_ex = NULL;
++                RtlGetExtendedContextLength( flags, &context_length );
++            }
+ 
+             esp = LOWORD(ctx.SegSs) != ss32_sel ? NtCurrentTeb32()->SystemReserved1[0] : ctx.Esp;
+             stack = (struct exc_stack_layout32 *)ULongToPtr( (esp - offsetof(struct exc_stack_layout32, context) - context_length) & ~3 );

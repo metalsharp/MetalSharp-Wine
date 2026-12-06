@@ -1,0 +1,42 @@
+From 8a4e487c4a990098fa47e9ad3000900e0f100d75 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Sun, 6 Dec 2026 10:32:56 -0700
+Subject: [PATCH 287/287] ntdll: RtlWow64GetCpuAreaInfo works out a machine's context
+ length once.
+
+Since Wine 12.0-rc1 it asked RtlGetExtendedContextLength on every call,
+and wow64 calls it on every system call of a 32-bit program. The length
+depends only on the machine, and each call printed a +seh trace line: a
+32-bit cmd that echoes one word printed 676 of them, and a loop of 300
+dir commands wrote 4.7 million lines and took twice as long as untraced
+(MetalSharp-Wine#165).
+---
+ dlls/ntdll/process.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/process.c b/dlls/ntdll/process.c
+index 75a506159e5..87bab309a5f 100644
+--- a/dlls/ntdll/process.c
++++ b/dlls/ntdll/process.c
+@@ -179,6 +179,8 @@ NTSTATUS WINAPI RtlWow64GetCpuAreaInfo( WOW64_CPURESERVED *cpu, ULONG reserved,
+         ENTRY( IMAGE_FILE_MACHINE_ARM64, ARM64_NT_CONTEXT, CONTEXT_ARM64 )
+ #undef ENTRY
+     };
++    /* the length depends only on the machine; this runs on every wow64 system call */
++    static ULONG ext_sizes[ARRAY_SIZE(data)];
+     unsigned int i;
+     ULONG ext_size;
+ 
+@@ -187,7 +189,11 @@ NTSTATUS WINAPI RtlWow64GetCpuAreaInfo( WOW64_CPURESERVED *cpu, ULONG reserved,
+ #define ALIGN(ptr,align) ((void *)(((ULONG_PTR)(ptr) + (align) - 1) & ~((ULONG_PTR)(align) - 1)))
+         if (data[i].machine != cpu->Machine) continue;
+         info->Context = ALIGN( cpu + 1, data[i].align );
+-        if (RtlGetExtendedContextLength( data[i].flag, &ext_size )) ext_size = data[i].size;
++        if (!(ext_size = ext_sizes[i]))
++        {
++            if (RtlGetExtendedContextLength( data[i].flag, &ext_size )) ext_size = data[i].size;
++            ext_sizes[i] = ext_size;
++        }
+         info->ContextEx = ALIGN( (char *)info->Context + ext_size, sizeof(void *) );
+         info->ContextFlagsLocation = (char *)info->Context + data[i].offset;
+         info->ContextFlag = data[i].flag;

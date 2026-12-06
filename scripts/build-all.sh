@@ -88,8 +88,7 @@ skipped() { [[ " $SKIP " == *" $1 "* ]] || { [[ " $SKIP " == *" linuxhost "* ]] 
 missing=()
 tools=(cmake ninja meson pkgconf nasm gperf zstd rsync xz)
 skipped mullion || tools+=(osslsigncode gh)
-{ skipped mullion && skipped metalvr && skipped mullion-native } || [[ -x $HOME/.cargo/bin/cargo ]] ||
-  tools+=(cargo)   # build-mullion.sh, build-mullion-native.sh and build-metalvr.sh add rustup's to PATH
+skipped metalvr || [[ -x $HOME/.cargo/bin/cargo ]] || tools+=(cargo)   # build-metalvr.sh adds rustup's to PATH
 skipped lkd || tools+=(zig)
 for t in $tools; do command -v $t >/dev/null || missing+=($t); done
 kegs=(bison flex gettext)

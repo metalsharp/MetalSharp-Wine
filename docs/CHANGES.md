@@ -4,8 +4,20 @@ The [release notes](https://github.com/metalsharp/MetalSharp-Wine/releases) have
 
 ## Unreleased
 
+arm64 build:
+
+- **The Battle.net setup gets past 25%** (#213, patch 0289). Every 32-bit thread's CPU area said it had x86 extended state, which under FEX it has no room for. Wine 12.0-rc1 reads the state the flag promises: a system call read past the thread's stack and the thread ended, so the setup stopped after "Initializing cdn config" with its connections open.
+- **Microsoft's VC++ 2022 installers no longer hang at "Updating session"**, which stopped MetalSharp's prefix setup (#212, patch 0288). An exception going to 32-bit code took the same flag, the length of the extended context could not be worked out, and the context was written past the top of the 32-bit stack.
+
 Both builds:
 
+- **A 32-bit program's system calls are no slower under `+seh`** (#165; #210 for arm64, patch 0287; #211 for x86_64, patch 0114). Since Wine 12.0-rc1 `RtlWow64GetCpuAreaInfo` worked out the machine's context length on every system call and traced each one: a loop of 300 `dir` commands wrote 4.7 million lines and took twice as long as untraced. The length is worked out once.
+- **Mullion `9d73e8ae`** (from `fc6c4d65`):
+  - **Phantom Blade Zero's DLSS scaler is not made again each time its inputs change** (#209, aaf2tbz/mullion#28). The game goes between two input sizes for one output, and each change made a new temporal scaler, with frames upscaled spatially until it was ready. The scalers and frame interpolators of the two sets of inputs before the current one are kept.
+  - **Diablo II Resurrected no longer takes a null pointer exception right after launch** (aaf2tbz/mullion#30). With LLVM 23, the shader compiler erased an instruction still in use where a sparse buffer read was the end of its block, and the compute pipeline was not made.
+  - **The Rust port is reverted** (aaf2tbz/mullion#29, #31): the shader store, DXBC reading, the recording arena and compile scheduling are C++ again. It showed no measurable gain in games and added a second toolchain to every build. `build-mullion.sh`, `build-mullion-x86_64.sh` and `build-mullion-native.sh` no longer ask for `cargo`; MetalVR still needs it.
+- **MetalVulkan `5744f9fb`** (from `068b5c83`): a draw after `vkCmdClearAttachments` in a render pass no longer reads the clear colors as descriptor set 0's argument buffer (metalsharp/MetalVulkan#36, #37).
+- **MetalVR `9c76b0b3`** (from `4963c57f`): a Vive Pro's wands are identified. Their configuration reads are tried again, with a delay, off the HID run loop (metalsharp/MetalVR#17, by maerten).
 - **Video is decoded in hardware.** GStreamer's VideoToolbox decoder (`libgstapplemedia.dylib`: `vtdec_hw`, `vtdec`) is built and packaged, and Media Foundation and DirectShow use it for H.264, HEVC, MPEG-2, JPEG and ProRes in place of FFmpeg's software decoders: about a quarter of the CPU time for 1080p H.264 and 4K HEVC, with identical frames. Upstream's plugin needs GstGL, which this GStreamer is built without, so `patches/gst-plugins-bad` builds the decoder alone with system-memory output. VP9 and AV1 stay on FFmpeg (GStreamer 1.26's decoder doesn't take them). `GST_PLUGIN_FEATURE_RANK=vtdec_hw:NONE,vtdec:NONE` turns it off.
 
 ## 13.0
