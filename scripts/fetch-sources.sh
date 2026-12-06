@@ -1,7 +1,7 @@
 #!/bin/zsh
 # Check out the source trees the build scripts use, into src/. In a clone of this repository they
 # are submodules pinned to the commits a release was built from:
-#   src/wine         Wine 11.22 + MetalSharp (branch source/wine of this repository)
+#   src/wine         Wine 12.0-rc1 + MetalSharp (branch source/wine of this repository)
 #   src/FEX          FEX-2610 + MetalSharp (branch source/fex), with its own submodules
 #   src/winemetalgl  WineMetalGL, arm64 Wine module (branch source/winemetalgl)
 #   src/mullion      Mullion (DXMT fork, aaf2tbz/mullion); its work goes upstream as pull requests
@@ -18,7 +18,7 @@
 #   src/metalvr      MetalVR (metalsharp/MetalVR, branch main): the OpenXR runtime and streaming server for VR
 #                    games, built and installed by build-metalvr.sh with MetalVR's own scripts, which fetch the
 #                    OpenXR headers, ALVR and OpenComposite it builds against into src/metalvr/external
-#   src/wine-x86_64  with `fetch-sources.sh x86_64` only: the x86_64 Wine (Wine 11.22 + WineForge + MetalSharp,
+#   src/wine-x86_64  with `fetch-sources.sh x86_64` only: the x86_64 Wine (Wine 12.0-rc1 + WineForge + MetalSharp,
 #                    branch source/wine-x86_64) that MetalSharp-Wine-x86_64.app is built from (docs/X86_64.md)
 # Outside a git checkout, the branches are cloned instead. patches/ has the same changes as git
 # patches against the upstream tags.

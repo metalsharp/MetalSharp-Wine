@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Configures an x86_64 build tree for src/wine-x86_64 (Wine 11.22 + WineForge + MetalSharp), for build-wine-x86_64.sh:
+# Configures an x86_64 build tree for src/wine-x86_64 (Wine 12.0-rc1 + WineForge + MetalSharp), for build-wine-x86_64.sh:
 #
 #   X86_WINE_BUILD=<new build dir> [X86_DEPS=<an x86_64 MetalSharp-Wine-x86_64.app/Contents>] zsh scripts/configure-wine-x86_64.sh
 #

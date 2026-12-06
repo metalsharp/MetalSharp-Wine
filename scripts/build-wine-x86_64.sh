@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Builds the x86_64 MetalSharp Wine (Wine 11.22 + WineForge + MetalSharp, src/wine-x86_64) in an x86_64 build tree
+# Builds the x86_64 MetalSharp Wine (Wine 12.0-rc1 + WineForge + MetalSharp, src/wine-x86_64) in an x86_64 build tree
 # (configure-wine-x86_64.sh) and installs it for package-x86_64.sh (WINE_INSTALL), which puts it in place of the
 # bundles release's Wine (see docs/X86_64.md):
 #
