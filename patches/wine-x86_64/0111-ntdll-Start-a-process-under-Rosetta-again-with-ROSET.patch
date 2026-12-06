@@ -1,0 +1,89 @@
+From c150a5c871e5c0738482b94837bcbee068ab4a4d Mon Sep 17 00:00:00 2001
+From: Mason <masond3v@protonmail.com>
+Date: Sat, 5 Dec 2026 00:30:18 -0500
+Subject: [PATCH 111/111] ntdll: Start a process under Rosetta again with
+ ROSETTA_ADVERTISE_AVX if it lacks it.
+
+Rosetta shows a process AVX and AVX2 only when ROSETTA_ADVERTISE_AVX is
+in the environment it starts with, and a Wine process passes its Unix
+environment on to every process it starts. MetalSharp sets the variable
+for the programs it starts, but a prefix's session can be started by a
+Wine process it doesn't set it for (a `wine reg` call, for example), and
+services.exe and every service then run without AVX while the launchers
+and games have it.
+
+The Rockstar Games Launcher can't work across that line: its handshake
+with the Rockstar Games Library Service times out whichever side lacks
+AVX, and it shows "Failed to connect to the Rockstar Games Library
+Service". GTA V Enhanced from the Epic Games Store couldn't start on
+MetalSharp 1.9.0's x86_64 route because of it.
+
+Have every translated process see the same CPU: one started without the
+variable sets it to 1 and execs the loader again, once, right after
+init_paths. One that has it, whatever its value, is left as it is, as is
+one x87sidecar started, whose handshake can't be repeated.
+---
+ dlls/ntdll/unix/loader.c | 36 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 36 insertions(+)
+
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index 666d95254ae..4be27719e85 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -2957,6 +2957,35 @@ static void x87_cooperative_handshake(void)
+ }
+ #endif
+ 
++#if defined(__APPLE__) && defined(__x86_64__)
++/***********************************************************************
++ *           advertise_rosetta_avx
++ *
++ * MetalSharp: Rosetta shows a process AVX and AVX2 only when ROSETTA_ADVERTISE_AVX is in the environment it
++ * starts with, and a process passes its environment on to every process it starts (spawn_wineloader). MetalSharp
++ * sets the variable for the programs it starts, but a prefix's session can be started by a Wine process it doesn't
++ * set it for, and services.exe and every service then run without AVX while the launchers and games have it.
++ * Programs that talk across that line fail: the Rockstar Games Launcher's handshake with its Rockstar Game Library
++ * Service times out either way round ("Failed to connect to the Rockstar Games Library Service"). A translated
++ * process started without the variable starts again with it, so every process sees the same CPU. One that has it,
++ * whatever its value, is left as it is, as is one x87sidecar started (its handshake cannot be repeated).
++ */
++static void advertise_rosetta_avx( char *argv[] )
++{
++    static char avx_env[] = "ROSETTA_ADVERTISE_AVX=1";
++    int translated = 0;
++    size_t size = sizeof(translated);
++
++    if (getenv( "ROSETTA_ADVERTISE_AVX" ) || !wineloader) return;
++    if (sysctlbyname( "sysctl.proc_translated", &translated, &size, NULL, 0 ) || translated != 1) return;
++    putenv( avx_env );
++    execv( wineloader, argv );
++    /* not started again: its children would see another CPU than it does */
++    WARN( "could not start again with ROSETTA_ADVERTISE_AVX: %s\n", strerror( errno ));
++    unsetenv( "ROSETTA_ADVERTISE_AVX" );
++}
++#endif
++
+ /***********************************************************************
+  *           __wine_main
+  *
+@@ -2964,6 +2993,10 @@ static void x87_cooperative_handshake(void)
+  */
+ DECLSPEC_EXPORT void __wine_main( int argc, char *argv[] )
+ {
++#if defined(__APPLE__) && defined(__x86_64__)
++    BOOL x87_started = getenv( X87_COOP_ENV ) != NULL;
++#endif
++
+     main_argc = argc;
+     main_argv = argv;
+ 
+@@ -2972,6 +3005,9 @@ DECLSPEC_EXPORT void __wine_main( int argc, char *argv[] )
+ #endif
+ 
+     init_paths();
++#if defined(__APPLE__) && defined(__x86_64__)
++    if (!x87_started) advertise_rosetta_avx( argv );
++#endif
+     if (!getenv( "WINELOADERNOEXEC" ) || argc <= 1) check_command_line( argc, argv );
+     unsetenv( "WINELOADERNOEXEC" );
+ 
