@@ -1,5 +1,6 @@
 #include "core/metal/pipeline_cache.h"
 
+#include <TargetConditionals.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -7,14 +8,20 @@
 #include <ctime>
 #include <cstring>
 #include <dirent.h>
+#include <limits.h>
 #include <mutex>
 #include <cstdlib>
 #include <cctype>
 #include <iterator>
 #include <optional>
+#include <strings.h>
 #include <sys/sysctl.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
+#if TARGET_OS_OSX
+#include <crt_externs.h>
+#endif
 
 #import <objc/message.h>
 
@@ -43,11 +50,46 @@ std::string fileSafe(const char* text) {
     return out;
 }
 
-// The render pipelines of a program, compiled, in a Metal binary archive on
-// disk: ~/Library/Caches/WineMetalGL/pipelines (WINEMETALGL_PIPELINE_CACHE
-// names another directory; 0 turns it off), one file per program,
-// WineMetalGL build, GPU and macOS build (a compiled pipeline is only valid
-// for those). A pipeline the archive has is created without compiling.
+// JVM hosts ("java") share one executable name across every Minecraft instance
+// or Java program: append a hash of --gameDir (or the working directory) so
+// instances do not overwrite or fill one shared archive.
+std::string archiveProgramKey(bool& hasInstanceHash) {
+    hasInstanceHash = false;
+    std::string name = logProgramName();
+    if (::strcasecmp(name.c_str(), "java") && ::strcasecmp(name.c_str(), "javaw") &&
+        ::strcasecmp(name.c_str(), "java.exe") && ::strcasecmp(name.c_str(), "javaw.exe"))
+        return name;
+    const char* dir = nullptr;
+#if TARGET_OS_OSX
+    if (int* argc = _NSGetArgc(); argc && _NSGetArgv() && *_NSGetArgv()) {
+        char** argv = *_NSGetArgv();
+        for (int i = 1; i < *argc && argv[i]; ++i) {
+            if (!std::strcmp(argv[i], "--")) break;
+            if (!std::strcmp(argv[i], "--gameDir") && i + 1 < *argc && argv[i + 1] && argv[i + 1][0]) dir = argv[++i];
+            else if (!std::strncmp(argv[i], "--gameDir=", 10) && argv[i][10]) dir = argv[i] + 10;
+        }
+    }
+#endif
+    char resolved[PATH_MAX];
+    std::string scope;
+    if (dir && ::realpath(dir, resolved)) scope = resolved;
+    else if (dir && dir[0] == '/') scope = dir;
+    else if (::realpath(".", resolved)) scope = dir ? std::string(resolved) + "/" + dir : std::string(resolved);
+    if (scope.empty()) return name;
+    uint64_t hash = 14695981039346656037ull;
+    for (unsigned char c : scope) hash = (hash ^ c) * 1099511628211ull;
+    char hex[16];
+    std::snprintf(hex, sizeof(hex), "-%012llx", static_cast<unsigned long long>(hash & 0xffffffffffffull));
+    hasInstanceHash = true;
+    return name + hex;
+}
+
+// The render and compute pipelines of a program, compiled, in a Metal binary
+// archive on disk: ~/Library/Caches/WineMetalGL/pipelines
+// (WINEMETALGL_PIPELINE_CACHE names another directory; 0 turns it off), one
+// file per program instance, WineMetalGL build, GPU and macOS build (a compiled
+// pipeline is only valid for those). A pipeline the archive has is created
+// without compiling.
 //
 // The archive loaded from disk is only read, by any thread; pipelines
 // compiled in this run are added on a serial queue to a second copy, which
@@ -64,20 +106,11 @@ public:
     // Starts reading the archive (a game's archive can be hundreds of MB).
     static void start() { get(); }
 
-    // Creates the pipeline from the archive, or compiles it and adds it.
+    // Creates the render pipeline from the archive, or compiles it and adds it.
     id<MTLRenderPipelineState> create(MTLRenderPipelineDescriptor* desc, NSError** error) {
         id<MTLDevice> device = Device::get().mtl();
-        if (!loadedReady_.load(std::memory_order_acquire)) {
-            // Still reading (a large archive takes seconds; it started when
-            // the context was made, usually long before the first draw): a
-            // short wait, then a compile, which Metal's own shader cache
-            // often makes quick, rather than holding the draw.
-            std::unique_lock<std::mutex> lock(loadMutex_);
-            loadDone_.wait_for(lock, std::chrono::milliseconds(50),
-                               [&] { return loadedReady_.load(std::memory_order_acquire); });
-        }
-        if (loadedReady_.load(std::memory_order_acquire) && loaded_) {
-            desc.binaryArchives = @[ loaded_ ];
+        if (id<MTLBinaryArchive> archive = loadedArchive()) {
+            desc.binaryArchives = @[ archive ];
             id<MTLRenderPipelineState> state = [device newRenderPipelineStateWithDescriptor:desc
                                                                                     options:MTLPipelineOptionFailOnBinaryArchiveMiss
                                                                                  reflection:nil
@@ -93,7 +126,43 @@ public:
         return state;
     }
 
+    // Creates the compute pipeline from the archive, or compiles it and adds it.
+    id<MTLComputePipelineState> create(MTLComputePipelineDescriptor* desc, NSError** error) {
+        id<MTLDevice> device = Device::get().mtl();
+        if (id<MTLBinaryArchive> archive = loadedArchive()) {
+            desc.binaryArchives = @[ archive ];
+            id<MTLComputePipelineState> state = [device newComputePipelineStateWithDescriptor:desc
+                                                                                      options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                                                   reflection:nil
+                                                                                        error:nil];
+            if (state) {
+                stats::count(&stats::Frame::pipelineArchiveHits);
+                return state;
+            }
+            desc.binaryArchives = nil;
+        }
+        id<MTLComputePipelineState> state = [device newComputePipelineStateWithDescriptor:desc
+                                                                                  options:MTLPipelineOptionNone
+                                                                               reflection:nil
+                                                                                    error:error];
+        if (state) add(desc);
+        return state;
+    }
+
 private:
+    id<MTLBinaryArchive> loadedArchive() {
+        if (!loadedReady_.load(std::memory_order_acquire)) {
+            // Still reading (a large archive takes seconds; it started when
+            // the context was made, usually long before the first draw): a
+            // short wait, then a compile, which Metal's own shader cache
+            // often makes quick, rather than holding the draw.
+            std::unique_lock<std::mutex> lock(loadMutex_);
+            loadDone_.wait_for(lock, std::chrono::milliseconds(50),
+                               [&] { return loadedReady_.load(std::memory_order_acquire); });
+        }
+        return loadedReady_.load(std::memory_order_acquire) ? loaded_ : nil;
+    }
+
     PipelineArchive() {
 #if TARGET_OS_SIMULATOR
         return;  // the simulator's Metal cannot write binary archives (it aborts)
@@ -104,6 +173,7 @@ private:
         if (v && *v) dir = v;
         else if (const char* home = std::getenv("HOME")) dir = std::string(home) + "/Library/Caches/WineMetalGL/pipelines";
         else return;
+        const bool defaultDir = !(v && *v);
         for (size_t at = 1; at <= dir.size(); ++at)
             if (at == dir.size() || dir[at] == '/') ::mkdir(dir.substr(0, at).c_str(), 0755);
         id<MTLDevice> device = Device::get().mtl();
@@ -118,8 +188,13 @@ private:
         // Functions compiled with another math mode (program.mm) are kept apart.
         const char* math = std::getenv("WINEMETALGL_SAFE_MATH");
         const std::string mathSuffix = math && (math[0] == '0' || math[0] == '1') ? std::string("-math") + math[0] : "";
-        path_ = dir + "/" + logProgramName() + "-" + version + mathSuffix + "-" + fileSafe(device.name.UTF8String) + "-" +
-                fileSafe(build) + ".metallib";
+        bool hasInstanceHash = false;
+        const std::string programKey = archiveProgramKey(hasInstanceHash);
+        const std::string buildSuffix = "-" + fileSafe(build) + ".metallib";
+        const std::string deviceBuildSuffix = "-" + fileSafe(device.name.UTF8String) + buildSuffix;
+        const std::string fileName = programKey + "-" + version + mathSuffix + deviceBuildSuffix;
+        const std::string instancePrefix = hasInstanceHash ? programKey + "-" : std::string();
+        path_ = dir + "/" + fileName;
         url_ = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path_.c_str()]];
         dir_ = dir;
         queue_ = dispatch_queue_create_with_target("winemetalgl.pipeline-archive", DISPATCH_QUEUE_SERIAL,
@@ -133,6 +208,7 @@ private:
                 const bool exists = ::stat(path_.c_str(), &st) == 0 && st.st_size > 0;
                 id<MTLBinaryArchive> loaded = exists ? open(true) : nil;
                 if (exists && !loaded) ::unlink(path_.c_str());
+                if (loaded) ::utimes(path_.c_str(), nullptr);  // recently used: kept by maintainDirectory
                 full_ = loaded && st.st_size > kMaxBytes;
                 WMGL_INFO(Pipeline, "pipeline cache %s (%s)", path_.c_str(), loaded ? "loaded" : "new");
                 {
@@ -141,7 +217,9 @@ private:
                     loadedReady_.store(true, std::memory_order_release);
                 }
                 loadDone_.notify_all();
-                removeStaleTemporaries();
+                dispatch_async(queue_, ^{
+                    if (!stopping_) maintainDirectory(fileName, buildSuffix, deviceBuildSuffix, instancePrefix, defaultDir);
+                });
             }
         });
         // Saved at exit too (a short session ends before the delayed save),
@@ -161,20 +239,66 @@ private:
         return archive;
     }
 
-    // Temporary files of saves that never finished (a process that ended
-    // while writing), an hour old or more.
-    void removeStaleTemporaries() {
+    // Cleans stale temporary files (>1h), and in the default cache directory
+    // (or when WINEMETALGL_PIPELINE_CACHE_MAX_MB is set) removes archives from
+    // previous macOS builds, superseded WineMetalGL builds of this JVM instance
+    // on the same GPU, and least recently used archives past kMaxDirectoryBytes.
+    void maintainDirectory(const std::string& activeFile, const std::string& buildSuffix,
+                           const std::string& deviceBuildSuffix, const std::string& instancePrefix, bool defaultDir) {
         DIR* d = ::opendir(dir_.c_str());
         if (!d) return;
+        const char* envMb = std::getenv("WINEMETALGL_PIPELINE_CACHE_MAX_MB");
+        const long long configuredMb = envMb ? std::atoll(envMb) : 0;
+        const bool pruneArchives = defaultDir || configuredMb > 0;
         const time_t now = ::time(nullptr);
+        struct File {
+            std::string path;
+            uint64_t bytes;
+            time_t mtime;
+        };
+        std::vector<File> archives;
+        uint64_t total = 0;
         while (dirent* e = ::readdir(d)) {
-            const size_t n = std::strlen(e->d_name);
-            if (n < 4 || std::strcmp(e->d_name + n - 4, ".tmp") != 0 || !std::strstr(e->d_name, ".metallib.")) continue;
-            const std::string file = dir_ + "/" + e->d_name;
+            const std::string name = e->d_name;
+            const std::string full = dir_ + "/" + name;
             struct stat st;
-            if (::stat(file.c_str(), &st) == 0 && now - st.st_mtimespec.tv_sec > 3600) ::unlink(file.c_str());
+            if (::stat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+            if (name.size() >= 4 && name.compare(name.size() - 4, 4, ".tmp") == 0 &&
+                name.find(".metallib.") != std::string::npos) {
+                if (now - st.st_mtimespec.tv_sec > 3600) ::unlink(full.c_str());
+                continue;
+            }
+            if (!pruneArchives || name.size() <= 9 || name.compare(name.size() - 9, 9, ".metallib") != 0 ||
+                std::count(name.begin(), name.end(), '-') < 3)
+                continue;
+            if (name == activeFile) {
+                total += static_cast<uint64_t>(st.st_size);
+                continue;
+            }
+            const bool staleOsBuild = name.size() <= buildSuffix.size() ||
+                                      name.compare(name.size() - buildSuffix.size(), buildSuffix.size(), buildSuffix) != 0;
+            const bool sameDevice =
+                name.size() > deviceBuildSuffix.size() &&
+                name.compare(name.size() - deviceBuildSuffix.size(), deviceBuildSuffix.size(), deviceBuildSuffix) == 0;
+            const bool superseded = sameDevice && !instancePrefix.empty() && name.rfind(instancePrefix, 0) == 0;
+            if (staleOsBuild || superseded) {
+                ::unlink(full.c_str());
+                continue;
+            }
+            const uint64_t bytes = static_cast<uint64_t>(st.st_size);
+            total += bytes;
+            archives.push_back({full, bytes, st.st_mtimespec.tv_sec});
         }
         ::closedir(d);
+
+        const uint64_t maxBytes = configuredMb > 0 ? (static_cast<uint64_t>(configuredMb) << 20) : kMaxDirectoryBytes;
+        if (!pruneArchives || total <= maxBytes) return;
+        const uint64_t keepBytes = maxBytes - (maxBytes >> 2);
+        std::sort(archives.begin(), archives.end(), [](const File& a, const File& b) { return a.mtime < b.mtime; });
+        for (const File& file : archives) {
+            if (total <= keepBytes) break;
+            if (::unlink(file.path.c_str()) == 0) total -= file.bytes;
+        }
     }
 
     void finish() {
@@ -186,14 +310,13 @@ private:
         });
     }
 
-    void add(MTLRenderPipelineDescriptor* desc) {
+    void addFunctions(BOOL (^op)(id<MTLBinaryArchive>, NSError**)) {
         if (full_ || !enabled_) return;
         dispatch_async(queue_, ^{
             if (stopping_) return;
             @autoreleasepool {
                 // The copy written back: the file's contents, read here the first time.
                 if (!writing_) {
-                    // After the read: a copy started before it would replace the file's pipelines.
                     {
                         std::unique_lock<std::mutex> lock(loadMutex_);
                         loadDone_.wait(lock, [&] { return loadedReady_.load(std::memory_order_acquire); });
@@ -202,11 +325,9 @@ private:
                     if (!writing_) writing_ = open(false);
                     if (!writing_) return;
                 }
-                // Compiles the pipeline's functions for the archive (a second
-                // compile, off the drawing thread).
                 NSError* error = nil;
                 const uint64_t start = stats::nowNanos();
-                const BOOL added = [writing_ addRenderPipelineFunctionsWithDescriptor:desc error:&error];
+                const BOOL added = op(writing_, &error);
                 stats::g_predictNanos.fetch_add(stats::nowNanos() - start, std::memory_order_relaxed);
                 if (added) {
                     ++unsaved_;
@@ -219,6 +340,18 @@ private:
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), queue_, ^{ save(); });
                 }
             }
+        });
+    }
+
+    void add(MTLRenderPipelineDescriptor* desc) {
+        addFunctions(^BOOL(id<MTLBinaryArchive> archive, NSError** error) {
+            return [archive addRenderPipelineFunctionsWithDescriptor:desc error:error];
+        });
+    }
+
+    void add(MTLComputePipelineDescriptor* desc) {
+        addFunctions(^BOOL(id<MTLBinaryArchive> archive, NSError** error) {
+            return [archive addComputePipelineFunctionsWithDescriptor:desc error:error];
         });
     }
 
@@ -279,9 +412,11 @@ private:
         }
     }
 
-    // Reading an archive takes about a second per 70 MB: past this size it
-    // takes no more pipelines.
+    // Reading an archive takes about a second per 70 MB: past kMaxBytes an
+    // archive takes no more pipelines; past kMaxDirectoryBytes the directory
+    // drops the least recently used archives down to 75% (768 MB).
     static constexpr off_t kMaxBytes = off_t(256) << 20;
+    static constexpr uint64_t kMaxDirectoryBytes = uint64_t(1024) << 20;
     std::string path_, dir_;
     NSURL* url_ = nil;
     bool enabled_ = false;
@@ -300,6 +435,10 @@ private:
 }  // namespace
 
 void startPipelineArchive() { PipelineArchive::start(); }
+
+id<MTLComputePipelineState> createComputePipeline(MTLComputePipelineDescriptor* desc, NSError** error) {
+    return PipelineArchive::get().create(desc, error);
+}
 
 namespace {
 
