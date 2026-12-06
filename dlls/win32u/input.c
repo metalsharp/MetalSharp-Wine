@@ -2876,7 +2876,7 @@ BOOL clip_fullscreen_window( HWND hwnd, BOOL reset )
         RECT current;
 
         /* already clipping, unless a game window moved or changed size since */
-        if (!game || !get_clip_cursor( &current, no_dpi, MDT_RAW_DPI ) || EqualRect( &current, &clip_rect ))
+        if (!game || !get_clip_cursor( &current, 0, MDT_RAW_DPI ) || EqualRect( &current, &clip_rect ))
             return FALSE;
     }
 

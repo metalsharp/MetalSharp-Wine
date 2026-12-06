@@ -31,6 +31,8 @@
 #include <IOKit/hidsystem/IOHIDLib.h>
 #include <IOKit/hidsystem/IOHIDParameter.h>
 
+WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
+
 #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
 
 

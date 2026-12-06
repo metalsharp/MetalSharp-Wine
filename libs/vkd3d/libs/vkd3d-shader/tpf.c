@@ -1470,8 +1470,10 @@ static void init_sm4_lookup_tables(struct vkd3d_sm4_lookup_tables *lookup)
         {VKD3D_SM4_OP_CONTINUEC,                        VSIR_OP_CONTINUEP,                        "",     "u",
                 shader_sm4_read_conditional_op, true},
         {VKD3D_SM4_OP_CUT,                              VSIR_OP_CUT,                              "",     ""},
-        {VKD3D_SM4_OP_CALL,                             VSIR_OP_CALL,                             "",     "O"},
-        {VKD3D_SM4_OP_CALLC,                            VSIR_OP_CALLNZ,                           "",     "uO",
+        /* vkd3d 1.19 has no call opcodes (d3dbc.c reads SM1's as NOP too): parsed so that scanning a
+         * shader with subroutine calls gets past them */
+        {VKD3D_SM4_OP_CALL,                             VSIR_OP_NOP,                              "",     "O"},
+        {VKD3D_SM4_OP_CALLC,                            VSIR_OP_NOP,                              "",     "uO",
                 shader_sm4_read_callc, true},
         {VKD3D_SM4_OP_DEFAULT,                          VSIR_OP_DEFAULT,                          "",     ""},
         {VKD3D_SM4_OP_DERIV_RTX,                        VSIR_OP_DSX,                              "f",    "f"},

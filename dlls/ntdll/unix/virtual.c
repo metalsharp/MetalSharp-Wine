@@ -4465,7 +4465,8 @@ struct thread_data *virtual_alloc_first_thread_data(void)
     /* reserved, with only its first page committed: a page of the block left accessible would share the shared
      * page's host page */
     status = map_view( &view, user_shared_data, 0x10000, 0, 0, 0, 0, 0 );
-    if (!status) set_vprot( view, user_shared_data, page_size, VPROT_READ | VPROT_COMMITTED );
+    if (!status && alloc_pages_vprot( user_shared_data, page_size ))
+        set_vprot( view, user_shared_data, page_size, VPROT_READ | VPROT_COMMITTED );
 #endif
 #if defined(__APPLE__) && defined(__aarch64__)
     if (status)
@@ -4481,7 +4482,7 @@ struct thread_data *virtual_alloc_first_thread_data(void)
     /* Obelisk: commit the syscall dispatcher page read-write, for signal_init_process() and
      * set_process_instrumentation_callback(). Left read-only in the view, the first mprotect_range() over it
      * (virtual_set_force_exec() when a 32-bit module lacks NX_COMPAT) took it from under every 64-bit syscall stub. */
-    if (!status)
+    if (!status && alloc_pages_vprot( (char *)user_shared_data + USD_SYSCALL_DISPATCHER_OFFSET, page_size ))
         set_vprot( view, (char *)user_shared_data + USD_SYSCALL_DISPATCHER_OFFSET, page_size,
                    VPROT_READ | VPROT_WRITE | VPROT_COMMITTED );
 #endif

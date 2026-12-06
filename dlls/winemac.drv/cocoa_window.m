@@ -2926,8 +2926,7 @@ static inline BOOL stage_manager_enabled(void)
     {
         macdrv_event* event;
 
-        TRACE("win %p/%p
-", self.hwnd, self);
+        TRACE("win %p/%p\n", self.hwnd, self);
 
         if (causing_becomeKeyWindow) return;
 
