@@ -315,6 +315,7 @@ void uploadRegion(Context& ctx, Texture& tex, int face, int level, int x, int y,
     if (!src || w <= 0 || h <= 0 || d <= 0) return;
     TextureImage& image = tex.image(face, level);
     if (!image.format) return;
+    requireExactPackedFloatBits(tex, image.format->storage);
     const size_t texel = storageBytes(image.format->storage);
     const size_t bytes = static_cast<size_t>(w) * h * d * texel;
     PixelStoreParams ps = pixelStoreParams(ctx.state.unpack, threeDTarget(tex.target));
@@ -364,6 +365,7 @@ bool uploadFromUnpackBuffer(Context& ctx, Texture& tex, int face, int level, int
     if (!image.format || image.format->compressed || tex.target == GL_TEXTURE_1D_ARRAY) return false;
     PixelStoreParams ps = pixelStoreParams(ctx.state.unpack, threeD);
     if (ps.swapBytes || (ctx.isEs() && image.format->isDepth()) || !storedLayout(format, type, *image.format)) return false;
+    requireExactPackedFloatBits(tex, image.format->storage);
     if (!imageHasStorage(ctx, tex, face, level) || !tex.mtl || tex.mtl.pixelFormat == MTLPixelFormatDepth32Float_Stencil8)
         return false;
     const TransferLayout l = transferLayout(format, type, w, h, d, ps);
@@ -2180,6 +2182,7 @@ void clearTexture(Context& ctx, const char* command, GLuint texture, GLint level
             return ctx.setError(GL_INVALID_OPERATION);
     }
     if (!w || !h || !d) return;
+    requireExactPackedFloatBits(*tex, info.storage);
     if (!ensureTextureStorage(ctx, *tex) || !imageHasStorage(ctx, *tex, 0, level)) return;
     const size_t bytes = storageBytes(info.storage);
     std::vector<uint8_t> texel(std::max<size_t>(bytes, 8), 0);
