@@ -69,7 +69,7 @@ SharedCodeBufferManager::SharedCodeBufferManager() {
   NameJITBuffers = !(GlobalJITNaming || LibraryJITNaming || BlockJITNaming);
 }
 
-fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size) {
+fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNewLocked(size_t Size, std::unique_lock<std::mutex>& lk) {
 #ifndef _WIN32
   // MDWE (Memory-Deny-Write-Execute) is a new Linux 6.3 feature.
   // It's equivalent to systemd's `MemoryDenyWriteExecute` but implemented entirely in the kernel.
@@ -103,30 +103,38 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size) 
     RetirePending.store(true, std::memory_order_release);
   }
 
+  lk.unlock();
   OnCodeBufferAllocated(Buffer);
 
   return Buffer;
 }
 
+
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest() {
+  std::unique_lock lk {LatestMutex};
   if (!Latest) {
-    AllocateNew(INITIAL_CODE_SIZE);
+    return AllocateNewLocked(INITIAL_CODE_SIZE, lk);
   }
   return Latest;
 }
 
-fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer() {
+fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer(const fextl::shared_ptr<CodeBuffer>& ExpectedCurrent) {
+  std::unique_lock lk {LatestMutex};
   if (!Latest) {
-    // Allocate initial CodeBuffer and return it
-    return GetLatest();
+    return AllocateNewLocked(INITIAL_CODE_SIZE, lk);
+  }
+  if (Latest != ExpectedCurrent) {
+    return Latest;
   }
 
-  auto NewCodeBufferSize = GetLatest()->TotalAllocationSize();
+  auto NewCodeBufferSize = Latest->TotalAllocationSize();
   NewCodeBufferSize = std::min<size_t>(NewCodeBufferSize * 2, MaxCodeSize());
-  return AllocateNew(NewCodeBufferSize);
+  return AllocateNewLocked(NewCodeBufferSize, lk);
 }
 
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartMaximalCodeBuffer() {
-  return AllocateNew(MaxCodeSize());
+  std::unique_lock lk {LatestMutex};
+  return AllocateNewLocked(MaxCodeSize(), lk);
 }
+
 } // namespace FEXCore::CPU

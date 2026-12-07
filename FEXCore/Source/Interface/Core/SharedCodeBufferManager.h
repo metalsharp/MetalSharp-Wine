@@ -15,6 +15,7 @@ $end_info$
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 
 namespace FEXCore {
 struct GuestToHostMap;
@@ -124,8 +125,8 @@ public:
   fextl::shared_ptr<CodeBuffer> GetLatest();
 
   // Allocate a new CodeBuffer with geometric growth up to an internal maximum.
-  // Subsequent calls to GetLatest will point to the returned buffer.
-  fextl::shared_ptr<CodeBuffer> StartLargerCodeBuffer();
+  // If another thread already replaced ExpectedCurrent, returns that newer buffer instead of allocating another one.
+  fextl::shared_ptr<CodeBuffer> StartLargerCodeBuffer(const fextl::shared_ptr<CodeBuffer>& ExpectedCurrent);
 
   // Allocate a new CodeBuffer with maximum internal size.
   // Subsequent calls to GetLatest will point to the returned buffer.
@@ -139,13 +140,15 @@ public:
 
   // Returns the latest CodeBuffer without allocating one. May be nullptr before the first allocation.
   CodeBuffer* GetLatestIfAllocated() const {
+    std::scoped_lock lk {LatestMutex};
     return Latest.get();
   }
 
 private:
+  mutable std::mutex LatestMutex;
   fextl::shared_ptr<CodeBuffer> Latest;
 
-  fextl::shared_ptr<CodeBuffer> AllocateNew(size_t Size);
+  fextl::shared_ptr<CodeBuffer> AllocateNewLocked(size_t Size, std::unique_lock<std::mutex>& lk);
 
   bool NameJITBuffers {true};
 };
