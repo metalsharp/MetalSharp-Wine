@@ -2,7 +2,7 @@
 
 The [release notes](https://github.com/metalsharp/MetalSharp-Wine/releases) have the full list for each release.
 
-## Unreleased
+## 14.0
 
 arm64 build:
 
@@ -21,6 +21,7 @@ Both builds:
 - **MetalVulkan `5744f9fb`** (from `068b5c83`): a draw after `vkCmdClearAttachments` in a render pass no longer reads the clear colors as descriptor set 0's argument buffer (metalsharp/MetalVulkan#36, #37).
 - **MetalVR `9c76b0b3`** (from `4963c57f`): a Vive Pro's wands are identified. Their configuration reads are tried again, with a delay, off the HID run loop (metalsharp/MetalVR#17, by maerten).
 - **Video is decoded in hardware.** GStreamer's VideoToolbox decoder (`libgstapplemedia.dylib`: `vtdec_hw`, `vtdec`) is built and packaged, and Media Foundation and DirectShow use it for H.264, HEVC, MPEG-2, JPEG and ProRes in place of FFmpeg's software decoders: about a quarter of the CPU time for 1080p H.264 and 4K HEVC, with identical frames. Upstream's plugin needs GstGL, which this GStreamer is built without, so `patches/gst-plugins-bad` builds the decoder alone with system-memory output. VP9 and AV1 stay on FFmpeg (GStreamer 1.26's decoder doesn't take them). `GST_PLUGIN_FEATURE_RANK=vtdec_hw:NONE,vtdec:NONE` turns it off.
+- **The version reads "MetalSharp Wine 14.0"** (#219, #220; patches 0291 and 0116).
 
 ## 13.0
 

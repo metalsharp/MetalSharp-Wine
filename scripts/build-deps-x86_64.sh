@@ -86,7 +86,7 @@ build() {
                  -Dflv=enabled -Did3demux=enabled -Dicydemux=enabled -Dapetag=enabled -Dautodetect=enabled \
                  -Dosxaudio=enabled -Ddeinterlace=enabled -Dvideofilter=enabled -Daudiofx=enabled -Drtp=enabled ;;
     gstbad)   # applemedia is the VideoToolbox decoder alone (patches/gst-plugins-bad): hardware video decoding
-              for p in $ROOT/patches/gst-plugins-bad/*.patch; do patch -p1 -d $S -i $p; done
+              for f in $ROOT/patches/gst-plugins-bad/*.patch; do patch -p1 -d $S -i $f; done   # not p: the package loop's
               ms -Dtests=disabled -Dexamples=disabled -Ddoc=disabled -Dorc=disabled -Dauto_features=disabled \
                  -Dvideoparsers=enabled -Daudiobuffersplit=enabled -Dmpegtsdemux=enabled \
                  -Dmpegdemux=enabled -Did3tag=enabled -Dasfmux=enabled -Dvideoframe_audiolevel=enabled \
