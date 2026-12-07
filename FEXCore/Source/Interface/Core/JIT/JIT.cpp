@@ -632,6 +632,16 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
   // Lock here is necessary to prevent simultaneous linking and delinking
   auto lk = Thread->LookupCache->AcquireWriteLock();
 
+  // CodeInvalidationMutex was dropped since HostCode was looked up. If RetireOldCodeBuffers ran meanwhile, this generation's
+  // links are already severed and its blocks get copied elsewhere by ReuseRetiredBlock, so a branch patched in now would land
+  // at a stale relative target in the copy. If invalidation ran, HostCode is gone. Either way, look the target up again.
+  const auto& BlockList = Thread->LookupCache->Shared->BlockList;
+  auto BlockIt = BlockList.find(GuestRip);
+  if (static_cast<Arm64JITCore*>(Thread->CPUBackend.get())->CurrentCodeBuffer->Retired || BlockIt == BlockList.end() ||
+      BlockIt->second.HostCode != HostCode) {
+    return Frame->Pointers.DispatcherLoopTop;
+  }
+
   // For non-calls, this would extend into the block's code, however that's fine as an out-of-range adr would never
   // be generated avoiding any false positives.
   uintptr_t KnownCallMarkerAddr = CallerAddress - 0x8;
@@ -659,7 +669,7 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
     std::atomic_ref<uint64_t>(Record->HostCode).store(HostCode, std::memory_order::seq_cst);
 #ifdef ARCHITECTURE_arm64
     // Make memory write visible to other threads reading the same location
-    asm volatile("dc cvau, %0; dsb ish" : : "r"(Record->HostCode) :);
+    asm volatile("dc cvau, %0; dsb ish" : : "r"(&Record->HostCode) :);
 #endif
 
     uint32_t LdrInst = 0;
