@@ -701,17 +701,22 @@ TEST(gpu_window_surface_direct_blit_and_mailbox) {
         CHECK(wmgl_surface_swap(win) != 0);
     }
 
-    // 4. Full-surface FBO -> FBO 0 blit followed immediately by SwapBuffers (fast path).
+    // 4. Full-surface FBO -> FBO 0 blit (including non-immutable mipmapped glTexImage2D FBOs)
+    //    cancels any pending clear on FBO 0 and defers presentation to SwapBuffers without
+    //    opening a render pass on Surface::color_.
     glBindFramebuffer(GL_FRAMEBUFFER, fb);
     glClearColor(0.2f, 0.8f, 0.4f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
     glFinish();
     {
         gpu::Counters counters;
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, fb);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
         glBlitFramebuffer(0, 0, 64, 64, 0, 0, 64, 64, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-        // No render pass opened on Surface::color_ at all!
+        // Deferred blit cancels the pending FBO 0 clear; fallback tryCopy would resolve it into a pass.
         CHECK_EQ(counters["passes"], 0ull);
         CHECK(wmgl_surface_swap(win) != 0);
         CHECK_EQ(counters["passes"], 0ull);
