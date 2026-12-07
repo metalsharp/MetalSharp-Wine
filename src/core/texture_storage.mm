@@ -248,14 +248,11 @@ bool ensureTextureStorage(Context& ctx, Texture& tex) {
         tex.shaderWrite && !format->compressed ? MTLTextureUsageShaderWrite | (atomics ? MTLTextureUsageShaderAtomic : 0) : 0;
     // Multisample storage cannot be copied into new storage later: it has
     // format views from the start (glClearTexImage and glCopyImageSubData
-    // view it in other formats). The packed float formats keep them too:
-    // they have several encodings of one value, and compressed storage
-    // gives back another encoding than was stored (glCopyImageSubData and
-    // readback must see the bits uploaded; KHR-GL46.copy_image).
-    const MTLTextureUsage viewUsage =
-        tex.formatViews || samples > 1 || format->storage == Storage::RGB9E5Float || format->storage == Storage::RG11B10Float
-            ? MTLTextureUsagePixelFormatView
-            : 0;
+    // view it in other formats). Packed float formats only mark formatViews
+    // when client texels or cross-format copies write raw bits (api/texture.mm,
+    // api/copy_image.mm), keeping lossless compression on R11F_G11F_B10F
+    // render targets.
+    const MTLTextureUsage viewUsage = tex.formatViews || samples > 1 ? MTLTextureUsagePixelFormatView : 0;
     // Reuse the existing storage if it already has this shape.
     if (tex.mtl && tex.storage == format->storage && tex.mtl.pixelFormat == pixelFormat && tex.mtlWidth == w0 &&
         tex.mtlHeight == h0 && tex.mtlDepth == d0 &&

@@ -471,6 +471,13 @@ id<MTLTexture> Surface::upscale(id<MTLCommandBuffer> commandBuffer, id<MTLTextur
         return source;
     }
 #if WMGL_METALFX
+    if (source.mipmapLevelCount > 1) {
+        id<MTLTexture> level0 = [source newTextureViewWithPixelFormat:source.pixelFormat
+                                                          textureType:MTLTextureType2D
+                                                               levels:NSMakeRange(0, 1)
+                                                               slices:NSMakeRange(0, 1)];
+        if (level0) source = level0;
+    }
     id<MTLFXSpatialScaler> scaler = upscaler_;
     if (!scaler || scaler.inputWidth != source.width || scaler.inputHeight != source.height ||
         scaler.colorTextureFormat != source.pixelFormat || scaler.outputWidth != outWidth ||

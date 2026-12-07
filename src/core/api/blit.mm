@@ -509,7 +509,6 @@ void BlitFramebuffer(Context& ctx, GLint srcX0, GLint srcY0, GLint srcX1, GLint 
         !(dstFormats.alphaIsOne[0] && !(colorInfo && colorInfo->storedAlphaIsOne)) &&
         dst.color[0].texture && srcColor.texture && srcColor.texture.sampleCount == 1 &&
         srcColor.texture.textureType == MTLTextureType2D && srcColor.level == 0 && srcColor.slice == 0 &&
-        srcColor.texture.mipmapLevelCount == 1 &&
         srcColor.texture.pixelFormat == dst.color[0].texture.pixelFormat &&
         (srcColor.texture.pixelFormat == MTLPixelFormatRGBA8Unorm ||
          srcColor.texture.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB) &&
