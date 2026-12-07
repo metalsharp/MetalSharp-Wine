@@ -2,14 +2,14 @@
 //
 // The default framebuffer is an offscreen back buffer in GL row order (row 0
 // is the bottom). Swapping draws it, flipped, into the CAMetalLayer's
-// drawable. Reads of GL_FRONT/GL_BACK and swap-copy semantics therefore
-// never depend on the drawable.
+// drawable (or directly from a deferred full-surface FBO blit). Reads of
+// GL_FRONT/GL_BACK therefore never depend on the drawable.
 //
 // With a swap interval of 1 or more, SwapBuffers waits for a drawable, which
 // paces the application at the display rate. With interval 0 it must not
-// wait for the window server: frames go through a mailbox. The swap copies
-// the back buffer into a free slot on the GPU and returns; a presenter
-// thread shows the newest finished slot and drops older ones.
+// wait for the window server: frames go through a mailbox. The swap rotates
+// the back buffer into a free slot (or copies a deferred blit source) and
+// returns; a presenter thread shows the newest finished slot and drops older ones.
 #pragma once
 
 #import <Metal/Metal.h>
@@ -86,7 +86,11 @@ public:
     // first, for a host that shows frames from memory (the Linux engine's window server). `bytes` and `length` are
     // page-aligned; `stride` is a multiple of 256. Returns once the GPU has written the frame.
     bool presentToBytes(CommandStream& stream, void* bytes, size_t length, size_t stride, int width, int height);
-    // Resolves multisampled colour into the single-sample texture for reads.
+    // Defers a full-surface 1:1 colour blit from `source` so swap() presents
+    // directly from `source` without writing or reading `color_` unless a
+    // later command reads or modifies either texture before SwapBuffers.
+    void deferBlit(CommandStream& stream, id<MTLTexture> source);
+    // Resolves multisampled colour (and any deferred blit) into the single-sample texture for reads.
     void resolveForRead(CommandStream& stream);
     // The depth/stencil buffer for reads: resolved (sample 0) into a
     // single-sample texture when multisampled.
@@ -94,8 +98,10 @@ public:
 
 private:
     void allocate();
+    void materializeBlit(CommandStream& stream);
+    id<MTLTexture> consumePendingBlit(CommandStream& stream);
     struct Mailbox;
-    bool swapMailbox(CommandStream& stream);
+    bool swapMailbox(CommandStream& stream, id<MTLTexture> directSource);
     void stopMailbox();
     // WINEMETALGL_MAX_FRAME_RATE: waits until the next frame's time (see surface.mm).
     void limitFrameRate();
@@ -111,6 +117,9 @@ private:
     uint32_t samples_ = 1;
     int interval_ = 1;
     id<MTLTexture> color_ = nil, resolve_ = nil, depthStencil_ = nil, depthResolve_ = nil, linearColor_ = nil;
+    mutable bool freshDepthStencil_ = true;
+    id<MTLTexture> pendingBlit_ = nil;
+    CommandStream* pendingBlitStream_ = nullptr;
     std::mutex pipelineMutex_;
     id<MTLRenderPipelineState> presentPipeline_ = nil;
     id<MTLSamplerState> presentSampler_ = nil;
