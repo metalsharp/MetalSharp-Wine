@@ -111,6 +111,8 @@ void CommandStream::startRender(const RenderTargetDesc& target) {
     const bool clearsApply = pending_.any() && pendingTarget_ == target;
     // Attachments invalidated since the last work recorded are not loaded.
     const Discard noLoad = loadDiscard_.any() && discardTarget_ == target ? loadDiscard_ : Discard();
+    const bool freshDS = target.freshDepthStencil && *target.freshDepthStencil;
+    if (target.freshDepthStencil) *target.freshDepthStencil = false;
     loadDiscard_ = Discard();
     storeDiscard_ = Discard();
     for (size_t i = 0; i < target.color.size(); ++i) {
@@ -136,7 +138,7 @@ void CommandStream::startRender(const RenderTargetDesc& target) {
         d.level = target.depth.level;
         d.slice = target.depth.slice;
         d.loadAction = clearsApply && pending_.depth ? MTLLoadActionClear
-                       : noLoad.depth                ? MTLLoadActionDontCare
+                       : (noLoad.depth || freshDS)   ? MTLLoadActionDontCare
                                                      : MTLLoadActionLoad;
         d.clearDepth = pending_.depthValue;
         d.storeAction = MTLStoreActionUnknown;
@@ -147,7 +149,7 @@ void CommandStream::startRender(const RenderTargetDesc& target) {
         s.level = target.stencil.level;
         s.slice = target.stencil.slice;
         s.loadAction = clearsApply && pending_.stencil ? MTLLoadActionClear
-                       : noLoad.stencil                ? MTLLoadActionDontCare
+                       : (noLoad.stencil || freshDS)   ? MTLLoadActionDontCare
                                                        : MTLLoadActionLoad;
         s.clearStencil = pending_.stencilValue;
         s.storeAction = MTLStoreActionUnknown;
@@ -239,6 +241,7 @@ id<MTLRenderCommandEncoder> CommandStream::render(const RenderTargetDesc& target
 }
 
 id<MTLRenderCommandEncoder> CommandStream::renderDraw(const RenderTargetDesc& target) {
+    if (__builtin_expect(surfaceBlit_ != nullptr, 0)) flushSurfaceBlit();
     if (__builtin_expect(deferred_ != nullptr, 0)) runDeferred();
     ++renderCalls_;
     // A clear recorded for another target while this pass stayed open runs
@@ -264,6 +267,7 @@ void CommandStream::invalidate(const RenderTargetDesc& target, uint8_t colorMask
 }
 
 bool CommandStream::clearWithLoadAction(const RenderTargetDesc& target, const PendingClear& clear) {
+    if (__builtin_expect(surfaceBlit_ != nullptr, 0)) flushSurfaceBlit();
     if (render_ && target_ == target && drawsInPass_) return false;
     if (pending_.any() && pendingTarget_ != target) resolvePendingClear();
     if (render_ && target_ == target) endEncoder(PassEnd::Clear);  // pass has no draws: restart it with clears
@@ -297,6 +301,29 @@ bool CommandStream::resolveOpenPass(id<MTLTexture> color) {
     resolveAtEnd_ = true;
     endEncoder(PassEnd::Other);
     return true;
+}
+
+void CommandStream::discardOpenDepthStencil(id<MTLTexture> depthStencil) {
+    if (!render_ || !depthStencil) return;
+    if (target_.depth.texture == depthStencil) storeDiscard_.depth = true;
+    if (target_.stencil.texture == depthStencil) storeDiscard_.stencil = true;
+}
+
+void CommandStream::prepareSurfaceBlit(id<MTLTexture> surfaceColor) {
+    auto sameColor = [&](id<MTLTexture> t) {
+        return t && surfaceColor && (t == surfaceColor || t.parentTexture == surfaceColor || surfaceColor.parentTexture == t);
+    };
+    if (pending_.any()) {
+        if (sameColor(pendingTarget_.color[0].texture)) {
+            pending_.colorMask &= ~1u;
+        } else {
+            resolvePendingClear();
+        }
+    }
+    if (render_ && sameColor(target_.color[0].texture)) {
+        storeDiscard_.color |= 1u;
+        endEncoder(PassEnd::Blit);
+    }
 }
 
 bool CommandStream::pendingClearUses(id<MTLTexture> texture) const {
@@ -474,6 +501,7 @@ void CommandStream::endTiming(TimingMark& last) {
 }
 
 id<MTLBlitCommandEncoder> CommandStream::uploadBlit(bool keepPendingClear) {
+    if (__builtin_expect(surfaceBlit_ != nullptr, 0)) flushSurfaceBlit();
     loadDiscard_ = Discard();  // the copies may write the invalidated attachments
     // A clear recorded after this encoder opened must run before new commands.
     if (blit_ && (keepPendingClear || !pending_.any())) return blit_;
@@ -509,6 +537,7 @@ id<MTLCommandBuffer> CommandStream::preludeInit() {
 }
 
 id<MTLBlitCommandEncoder> CommandStream::preludeUpload() {
+    if (__builtin_expect(surfaceBlit_ != nullptr, 0)) flushSurfaceBlit();
     if (hoistBlocked_) return nil;
     loadDiscard_ = Discard();  // the upload may write an invalidated attachment
     if (!preludeUpload_) {
@@ -522,6 +551,7 @@ id<MTLBlitCommandEncoder> CommandStream::preludeUpload() {
 }
 
 id<MTLComputeCommandEncoder> CommandStream::compute(bool keepPendingClear) {
+    if (__builtin_expect(surfaceBlit_ != nullptr, 0)) flushSurfaceBlit();
     if (__builtin_expect(deferred_ != nullptr, 0)) runDeferred();
     hoistBlocked_ = true;  // a dispatch that may read or write any texture
     loadDiscard_ = Discard();  // the dispatches may write the invalidated attachments
@@ -565,6 +595,7 @@ void CommandStream::present(id<CAMetalDrawable> drawable) {
 }
 
 id<MTLRenderCommandEncoder> CommandStream::preludeRender() {
+    if (__builtin_expect(surfaceBlit_ != nullptr, 0)) flushSurfaceBlit();
     if (__builtin_expect(deferred_ != nullptr, 0)) runDeferred();
     if (preludeRender_) return preludeRender_;
     if (!preludeRenderBuffer_) {
@@ -580,6 +611,7 @@ id<MTLRenderCommandEncoder> CommandStream::preludeRender() {
 }
 
 id<MTLComputeCommandEncoder> CommandStream::preludeCompute() {
+    if (__builtin_expect(surfaceBlit_ != nullptr, 0)) flushSurfaceBlit();
     if (__builtin_expect(deferred_ != nullptr, 0)) runDeferred();
     if (preludeCompute_) return preludeCompute_;
     if (!preludeComputeBuffer_) {
@@ -591,6 +623,7 @@ id<MTLComputeCommandEncoder> CommandStream::preludeCompute() {
 }
 
 id<MTLComputeCommandEncoder> CommandStream::preludeStep(PreludeStep step) {
+    if (__builtin_expect(surfaceBlit_ != nullptr, 0)) flushSurfaceBlit();
     if (__builtin_expect(deferred_ != nullptr, 0)) runDeferred();
     const int i = static_cast<int>(step);
     if (stepEncoders_[i]) return stepEncoders_[i];
@@ -650,6 +683,7 @@ void CommandStream::waitForPrelude() {
 
 uint64_t CommandStream::flush(bool keepPendingClear) {
     flushDeferred_ = false;
+    if (!keepPendingClear && __builtin_expect(surfaceBlit_ != nullptr, 0)) flushSurfaceBlit();
     if (__builtin_expect(deferred_ != nullptr, 0)) runDeferred();
     if (!keepPendingClear) resolvePendingClear();
     endEncoder(PassEnd::Commit);
