@@ -491,6 +491,7 @@ void ContextImpl::DestroyThread(FEXCore::Core::InternalThreadState* Thread) {
 
 #ifndef _WIN32
 void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread, bool Child) {
+  DiskCache.UnlockAfterFork(LiveThread, Child);
   Allocator::UnlockAfterFork(LiveThread, Child);
 
   Profiler::PostForkAction(Child);
@@ -523,6 +524,8 @@ void ContextImpl::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {
   if (Config.StrictInProcessSplitLocks) {
     FEXCore::Utils::SpinWaitLock::lock(&StrictSplitLockMutex);
   }
+
+  DiskCache.LockBeforeFork(Thread);
 }
 #endif
 
