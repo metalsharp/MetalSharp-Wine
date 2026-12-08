@@ -1274,3 +1274,53 @@ void main() {
     CHECK(regionId && regionId->blockIndex < 0 && regionId->location >= 0);
     CHECK(r.stages[0].msl.find("struct PC") == std::string::npos);
 }
+
+TEST(shader_helper_invocation_discard_in_helper_function) {
+    // Fragment shader using gl_HelperInvocation in main() and calling a helper
+    // function whose discard sits in a branch block with no other ops (OpKill).
+    // SPIRV-Cross must still pass gl_HelperInvocation into the helper function.
+    const std::string vs = R"(#version 460 core
+in vec2 pos;
+out vec2 uv;
+void main() {
+    uv = pos * 0.5 + 0.5;
+    gl_Position = vec4(pos, 0.0, 1.0);
+}
+)";
+    const std::string fs = R"(#version 460 core
+in vec2 uv;
+out vec4 fragColor;
+vec4 shade(float alpha) {
+    if (alpha < 0.5) {
+        discard;
+    }
+    return vec4(uv, alpha, 1.0);
+}
+void main() {
+    vec2 d = dFdx(uv);
+    if (gl_HelperInvocation) return;
+    if (d.x > 10.0) discard;
+    fragColor = shade(uv.x);
+}
+)";
+    LinkInput in;
+    in.shaders.push_back({Stage::Vertex, vs});
+    in.shaders.push_back({Stage::Fragment, fs});
+    const LinkResult r = link(in);
+    if (!r.ok) std::fprintf(stderr, "%s\n", r.log.c_str());
+    CHECK(r.ok);
+    const std::string& msl = r.stages[4].msl;
+    const size_t fn = msl.find("shade(");
+    if (fn == std::string::npos) std::fprintf(stderr, "%s\n", msl.c_str());
+    CHECK(fn != std::string::npos);
+    if (fn != std::string::npos) {
+        const size_t sigEnd = msl.find(')', fn);
+        CHECK(sigEnd != std::string::npos);
+        if (sigEnd != std::string::npos) {
+            const std::string sig = msl.substr(fn, sigEnd - fn);
+            if (sig.find("gl_HelperInvocation") == std::string::npos) std::fprintf(stderr, "%s\n", msl.c_str());
+            CHECK(sig.find("gl_HelperInvocation") != std::string::npos);
+        }
+    }
+    CHECK(msl.find("gl_HelperInvocation = true, discard_fragment()") != std::string::npos);
+}

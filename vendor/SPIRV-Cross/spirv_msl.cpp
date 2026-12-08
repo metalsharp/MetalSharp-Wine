@@ -1741,6 +1741,7 @@ void CompilerMSL::extract_global_variables_from_functions()
 					SPIRV_CROSS_THROW("simd_is_helper_thread() requires version 2.1 on macOS.");
 				// Make sure this is declared and initialized.
 				// Force this to have the proper name.
+				builtin_helper_invocation_id = var.self;
 				set_name(var.self, builtin_to_glsl(BuiltInHelperInvocation, StorageClassInput));
 				auto &entry_func = this->get<SPIRFunction>(ir.default_entry_point);
 				entry_func.add_local_variable(var.self);
@@ -2048,14 +2049,14 @@ void CompilerMSL::extract_global_variables_from_function(uint32_t func_id, std::
 				break;
 			}
 
-			if (needs_manual_helper_invocation_updates() && b.terminator == SPIRBlock::Kill &&
-			    (active_input_builtins.get(BuiltInHelperInvocation) || needs_helper_invocation))
-				added_arg_ids.insert(builtin_helper_invocation_id);
-
 			// TODO: Add all other operations which can affect memory.
 			// We should consider a more unified system here to reduce boiler-plate.
 			// This kind of analysis is done in several places ...
 		}
+
+		if (needs_manual_helper_invocation_updates() && b.terminator == SPIRBlock::Kill &&
+		    (active_input_builtins.get(BuiltInHelperInvocation) || needs_helper_invocation))
+			added_arg_ids.insert(builtin_helper_invocation_id);
 	}
 
 	function_global_vars[func_id] = added_arg_ids;
