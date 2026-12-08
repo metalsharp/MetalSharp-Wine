@@ -662,6 +662,9 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_07h(uint32_t Leaf) const {
   // to harm performance.
   const uint32_t SupportsAVXVNNI = SupportsAVX() && (CTX->HostFeatures.SupportsI8MM || CTX->HostFeatures.SupportsDotProd);
 
+  // CMPCCXADD is only enabled when we have suitable atomic operations (i.e., CAS).
+  const uint32_t SupportsCMPCCXADD = CTX->HostFeatures.SupportsAtomics;
+
   if (Leaf == 0) {
 #ifndef _WIN32
     constexpr uint32_t SUPPORTS_RDPID = 1;
@@ -683,7 +686,7 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_07h(uint32_t Leaf) const {
     // Number of subfunctions
     // TODO: For now, subfunction 1 only exposes AVX-VNNI so we make it conditional
     // on AVX-VNNI support. We should revisit this if/when we add more to this leaf.
-    Res.eax = SupportsAVXVNNI;
+    Res.eax = uint32_t(SupportsAVXVNNI || SupportsCMPCCXADD);
     Res.ebx = (1 << 0) |                       // FS/GS support
               (0 << 1) |                       // TSC adjust MSR
               (0 << 2) |                       // SGX
@@ -790,7 +793,7 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_07h(uint32_t Leaf) const {
               (SupportsAVXVNNI << 4) | // AVX_VNNI
               (0U << 5) |              // AVX512_BF16
               (0U << 6) |              // LASS (Linear Address Space Separation)
-              (0U << 7) |              // CMPCCXADD
+              (SupportsCMPCCXADD << 7) | // CMPCCXADD
               (0U << 8) |              // ARCH_PERFMON_EXT
               (0U << 9) |              // Reserved
               (0U << 10) |             // FAST_REP_MOVSB
