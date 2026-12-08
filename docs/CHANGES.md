@@ -2,6 +2,12 @@
 
 The [release notes](https://github.com/metalsharp/MetalSharp-Wine/releases) have the full list for each release.
 
+## Unreleased
+
+Both builds:
+
+- **MetalVulkan 9.0, `cc56f74a`** (from `5744f9fb`): VKD3D-Proton is rebased onto upstream `91320c71` and DXVK is 3.2.1, so each Direct3D 11 to 3 game rebuilds its DXVK shader cache once. MoltenVK shares Metal command buffers and render passes across small submissions, does an MSAA resolve in the render pass that drew its source, and runs single dispatches between UAV barriers in serial encoders; aliasing barriers no longer end the render pass (metalsharp/MetalVulkan#38, #39).
+
 ## 14.0
 
 arm64 build:
