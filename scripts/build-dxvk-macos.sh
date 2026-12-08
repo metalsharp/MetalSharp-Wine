@@ -1,5 +1,5 @@
 #!/bin/zsh
-# DXVK (src/metalvulkan/dxvk: DXVK 3.1.1 ported to MoltenVK, in metalsharp/MetalVulkan) for GRAPHICS_BACKEND=dxvk
+# DXVK (src/metalvulkan/dxvk: DXVK 3.2.1 ported to MoltenVK, in metalsharp/MetalVulkan) for GRAPHICS_BACKEND=dxvk
 # and the VKD3D lane's DXGI and D3D11 to D3D3:
 # D3D7 to D3D11 and DXGI on MoltenVK (ddraw.dll, D3D7/6/5/3, is d7vk's). Built as ARM64X PE modules
 # (build-arm64x.txt), which x86_64 programs load as ARM64EC under FEX and native arm64 programs load as arm64, and
