@@ -58,7 +58,7 @@ Each program runs on one graphics lane. Pick a lane with `GRAPHICS_BACKEND`, set
 | Lane | Supports | Route |
 |---|---|---|
 | **Mullion** | Direct3D 10, 11 and 12 | `GRAPHICS_BACKEND=dxmt` (the arm64 app's default) |
-| **VKD3D-Proton** | Direct3D 12, with DXVK for Direct3D 3 to 11 | `GRAPHICS_BACKEND=vkd3d` |
+| **VKD3D-Proton** | Direct3D 12, with DXVK / D7VK for Direct3D 3 to 11 | `GRAPHICS_BACKEND=vkd3d` |
 | **DXVK** | Direct3D 3 to 11 | `GRAPHICS_BACKEND=dxvk` |
 | **D3DMetal** (x86_64 app) | Direct3D 10, 11 and 12 | `GRAPHICS_BACKEND=d3dmetal` |
 | **WineMetalGL** | OpenGL 1.0 to 4.6 | Used for OpenGL by default |
