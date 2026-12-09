@@ -470,6 +470,8 @@ __attribute__((naked)) extern "C" uint64_t SEHFrameTrampoline1Args(void* Arg0, v
 }
 
 // Calls a 2-argument function `Func` setting the parent unwind frame information to the given SP and PC
+
+// Calls a 2-argument function `Func` setting the parent unwind frame information to the given SP and PC
 __attribute__((naked)) extern "C" uint64_t SEHFrameTrampoline2Args(void* Arg0, void* Arg1, void* Func, uint64_t Sp, uint64_t Pc) {
   asm(".seh_proc SEHFrameTrampoline2Args;"
       "stp x3, x4, [sp, #-0x10]!;"
@@ -561,6 +563,7 @@ public:
 };
 
 FEX_DEFINE_WINE_APFLG_CPSR_PROBE(ProbeWineAPFLGCPSR, "NtContinue")
+
 
 
 void BTCpuProcessInit() {
@@ -1033,9 +1036,13 @@ void BTCpuNotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After, 
 
   // See arm64ec `BTCpu64NotifyReadFile` for why this like this.
   if (!After) {
-    std::scoped_lock Lock(ThreadCreationMutex);
-    std::scoped_lock CodeLock(CTX->GetCodeInvalidationMutex());
-    InvalidationTracker->BeginUntrackedWriteLocked(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
+    Context::LockJITContext(Context::NeedStateSave::False);
+    {
+      std::scoped_lock Lock(ThreadCreationMutex);
+      std::scoped_lock CodeLock(CTX->GetCodeInvalidationMutex());
+      InvalidationTracker->BeginUntrackedWriteLocked(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
+    }
+    Context::UnlockJITContext();
   } else if (Status == STATUS_SUCCESS) {
     Context::LockJITContext(Context::NeedStateSave::False);
     {
