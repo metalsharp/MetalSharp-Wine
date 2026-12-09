@@ -157,6 +157,54 @@ GPU_TEST_VERSION(gpu_gl46_multi_draw_indirect_on_the_cpu, 46) {
     glDeleteProgram(p);
 }
 
+// Shaders reading gl_BaseInstance (and gl_InstanceID) stay on the GPU indirect
+// path via Metal's native [[base_instance]] attribute.
+GPU_TEST_VERSION(gpu_gl46_indirect_base_instance_on_gpu, 46) {
+    GLuint p = gpu::program(
+        "#version 460 core\n"
+        "flat out vec4 color;\n"
+        "void main() {\n"
+        "    vec2 pixel = vec2(8 + 8 * gl_BaseInstance, 8 + 16 * gl_InstanceID) + 0.5;\n"
+        "    gl_Position = vec4(pixel / 32.0 - 1.0, 0.0, 1.0);\n"
+        "    color = vec4(gl_BaseInstance, gl_InstanceID, gl_VertexID, 255) / 255.0;\n"
+        "}\n",
+        kColorFs);
+    glUseProgram(p);
+    GLuint vao = 0, buffers[3];
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(3, buffers);
+    const uint16_t indices[2] = {0, 2};
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffers[0]);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
+    // count, instanceCount, firstIndex, baseVertex, baseInstance
+    const uint32_t commands[3][5] = {{1, 2, 0, 5, 1}, {1, 2, 1, 10, 3}, {1, 1, 0, 20, 5}};
+    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, buffers[1]);
+    glBufferData(GL_DRAW_INDIRECT_BUFFER, sizeof(commands), commands, GL_STATIC_DRAW);
+    const uint32_t drawCount = 3;
+    glBindBuffer(GL_PARAMETER_BUFFER, buffers[2]);
+    glBufferData(GL_PARAMETER_BUFFER, sizeof(drawCount), &drawCount, GL_STATIC_DRAW);
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+    {
+        gpu::Counters counters;
+        glMultiDrawElementsIndirectCount(GL_POINTS, GL_UNSIGNED_SHORT, nullptr, 0, 3, 0);
+        CHECK_EQ(counters["indirectGpu"], 3ull);
+        CHECK_EQ(counters["indirectCpu"], 0ull);
+    }
+    CHECK_GL();
+    CHECK(pixelIs(16, 8, 1, 0, 5));
+    CHECK(pixelIs(16, 24, 1, 1, 5));
+    CHECK(pixelIs(32, 8, 3, 0, 12));
+    CHECK(pixelIs(32, 24, 3, 1, 12));
+    CHECK(pixelIs(48, 8, 5, 0, 20));
+    CHECK(pixelIs(48, 24, 0, 0, 0, 0));
+    glBindBuffer(GL_PARAMETER_BUFFER, 0);
+    glDeleteBuffers(3, buffers);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(p);
+}
+
 // GL_ARB_transform_feedback_overflow_query: overflow only when a primitive
 // does not fit.
 GPU_TEST_VERSION(gpu_gl46_transform_feedback_overflow, 46) {

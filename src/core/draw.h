@@ -215,7 +215,7 @@ private:
     // Why a draw of `mode` (`type`: of indices, or GL_NONE) with the current
     // state cannot take its command from the GPU: something needs the
     // command's values on the CPU (vertex ranges to convert, indices to
-    // rewrite, emulated stages, counting queries, gl_BaseVertex/BaseInstance).
+    // rewrite, emulated stages, counting queries, gl_BaseVertex).
     // stats::kIndirectCpuReasons when it can.
     stats::IndirectCpu indirectCpuReason(GLenum mode, GLenum type, LinkedProgram& program);
     // WINEMETALGL_STATS: counts and describes `reason` for the draw.

@@ -2764,8 +2764,8 @@ stats::IndirectCpu DrawState::indirectCpuReason(GLenum mode, GLenum type, Linked
     bool needsIndices = false;
     nativePrimitive(mode, needsIndices);
     if (needsIndices || pointPolygons(mode) || rotateProvoking(mode, program)) return stats::kIndirectPrimitive;
-    // gl_BaseVertex and gl_BaseInstance are uniforms set from the command
-    // (gl_InstanceID and gl_VertexID come from Metal; gl_DrawID is the caller's).
+    // gl_BaseVertex is a uniform set from the command (gl_BaseInstance,
+    // gl_InstanceID and gl_VertexID come from Metal; gl_DrawID is the caller's).
     if (Program* owner = stageProgram(program, static_cast<int>(Stage::Vertex)); owner && owner->linked) {
         const shader::LinkResult::BuiltinUniforms& b = owner->linked->link.builtinUniforms;
         if (b.baseVertex >= 0 || b.baseInstance >= 0) return stats::kIndirectParameters;
@@ -4821,6 +4821,7 @@ bool DrawState::canBatchPatchCommands() {
     if (Program* owner = stageProgram(*lp, static_cast<int>(Stage::Vertex)); owner && owner->linked) {
         const shader::LinkResult::BuiltinUniforms& b = owner->linked->link.builtinUniforms;
         if (b.drawId >= 0 || b.baseVertex >= 0 || b.baseInstance >= 0) return false;
+        if (owner->linked->stage(Stage::Vertex).msl.find("gl_BaseInstance [[base_instance]]") != std::string::npos) return false;
     }
     return true;
 }

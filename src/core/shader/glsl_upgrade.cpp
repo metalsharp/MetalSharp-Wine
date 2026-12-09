@@ -868,7 +868,6 @@ std::string lowerBuiltinUniforms(Stage stage, const std::string& source) {
     // Vertex shaders' draw parameters (GL 4.6 names, or the ARB ones with the extension).
     bool drawParameters = false, drawParametersArb = false;
     if (stage == Stage::Vertex && (source.find("gl_BaseVertex") != std::string::npos ||
-                                   source.find("gl_BaseInstance") != std::string::npos ||
                                    source.find("gl_DrawID") != std::string::npos)) {
         static const std::regex kVersion(R"(#[ \t]*version[ \t]+([0-9]+))");
         std::smatch m;
@@ -884,7 +883,7 @@ std::string lowerBuiltinUniforms(Stage stage, const std::string& source) {
     out.reserve(source.size() + 256);
     bool depthRange = false, numSamples = false, lineStart = true;
     bool inDefine = false;  // in a #define line: its body is rewritten, but declarations never go there
-    std::set<std::string> parameters;  // draw parameters used: "BaseVertex", "BaseInstance", "DrawID"
+    std::set<std::string> parameters;  // draw parameters used: "BaseVertex", "DrawID"
     size_t insertAt = std::string::npos;  // before the first token, outside any #if block
     int conditionalDepth = 0;
     size_t conditionalStart = 0;
@@ -962,9 +961,8 @@ std::string lowerBuiltinUniforms(Stage stage, const std::string& source) {
             } else if (fragment && word == "gl_NumSamples") {
                 numSamples = true;
                 out += prefix + word.substr(3);
-            } else if ((drawParameters && (word == "gl_BaseVertex" || word == "gl_BaseInstance" || word == "gl_DrawID")) ||
-                       (drawParametersArb &&
-                        (word == "gl_BaseVertexARB" || word == "gl_BaseInstanceARB" || word == "gl_DrawIDARB"))) {
+            } else if ((drawParameters && (word == "gl_BaseVertex" || word == "gl_DrawID")) ||
+                       (drawParametersArb && (word == "gl_BaseVertexARB" || word == "gl_DrawIDARB"))) {
                 const std::string name = word.substr(3, word.size() - 3 - (word.back() == 'B' ? 3 : 0));
                 parameters.insert(name);
                 out += prefix + name;

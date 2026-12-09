@@ -594,9 +594,27 @@ void instanceIdFromZero(std::string& msl) {
     const std::string param = "uint gl_InstanceIndex [[instance_id]]";
     const size_t at = msl.find(param);
     if (at == std::string::npos) return;
-    msl.replace(at, param.size(), "uint wmgl_instance_index [[instance_id]], uint wmgl_base_instance [[base_instance]]");
     const size_t body = msl.find('{', at);
-    msl.insert(body + 1, "\n    uint gl_InstanceIndex = wmgl_instance_index - wmgl_base_instance;");
+    if (body == std::string::npos) return;
+    const size_t open = msl.rfind('(', at);
+    const size_t baseAttr = open != std::string::npos ? msl.find("[[base_instance]]", open) : std::string::npos;
+    if (baseAttr != std::string::npos && baseAttr < body) {
+        // The shader already reads gl_BaseInstance, so SPIRV-Cross emitted a
+        // [[base_instance]] parameter; reuse it rather than declaring a second.
+        size_t nameEnd = baseAttr;
+        while (nameEnd > open && std::isspace(static_cast<unsigned char>(msl[nameEnd - 1]))) --nameEnd;
+        size_t nameStart = nameEnd;
+        while (nameStart > open && (std::isalnum(static_cast<unsigned char>(msl[nameStart - 1])) || msl[nameStart - 1] == '_'))
+            --nameStart;
+        const std::string baseName = nameStart < nameEnd ? msl.substr(nameStart, nameEnd - nameStart) : "gl_BaseInstance";
+        msl.replace(at, param.size(), "uint wmgl_instance_index [[instance_id]]");
+        const size_t newBody = msl.find('{', at);
+        msl.insert(newBody + 1, "\n    uint gl_InstanceIndex = wmgl_instance_index - " + baseName + ";");
+        return;
+    }
+    msl.replace(at, param.size(), "uint wmgl_instance_index [[instance_id]], uint wmgl_base_instance [[base_instance]]");
+    const size_t newBody = msl.find('{', at);
+    msl.insert(newBody + 1, "\n    uint gl_InstanceIndex = wmgl_instance_index - wmgl_base_instance;");
 }
 
 // Separable programs (GL_ARB_separate_shader_objects) are linked alone, so

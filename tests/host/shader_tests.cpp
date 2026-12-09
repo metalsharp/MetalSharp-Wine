@@ -416,6 +416,28 @@ TEST(shader_instance_id_excludes_base_instance) {
     CHECK(msl.find("[[base_instance]]") != std::string::npos);
 }
 
+TEST(shader_base_instance_uses_native_attribute) {
+    // gl_BaseInstance (and gl_BaseInstanceARB) maps directly to Metal's
+    // [[base_instance]] rather than a uniform, and reading gl_InstanceID in the
+    // same vertex stage reuses that parameter instead of declaring a second.
+    auto checkNative = [](const char* vs) {
+        LinkInput in;
+        in.shaders.push_back({Stage::Vertex, vs});
+        in.shaders.push_back({Stage::Fragment, "#version 450 core\nflat in ivec2 ids; out vec4 o; void main() { o = vec4(ids, 0, 1); }\n"});
+        LinkResult r = link(in);
+        CHECK(r.ok);
+        CHECK_EQ(r.builtinUniforms.baseInstance, -1);
+        const std::string& msl = r.stages[static_cast<int>(Stage::Vertex)].msl;
+        const size_t first = msl.find("[[base_instance]]");
+        CHECK(first != std::string::npos);
+        CHECK(msl.find("[[base_instance]]", first + 1) == std::string::npos);
+        CHECK(msl.find("wmgl_instance_index - ") != std::string::npos);
+    };
+    checkNative("#version 460 core\nflat out ivec2 ids; void main() { ids = ivec2(gl_BaseInstance, gl_InstanceID); gl_Position = vec4(0.0); }\n");
+    checkNative("#version 450 core\n#extension GL_ARB_shader_draw_parameters : require\n"
+                "flat out ivec2 ids; void main() { ids = ivec2(gl_BaseInstanceARB, gl_InstanceID); gl_Position = vec4(0.0); }\n");
+}
+
 TEST(shader_explicit_attrib_location_beats_binding) {
     // layout(location) wins over glBindAttribLocation, and stays reserved.
     LinkInput in;
