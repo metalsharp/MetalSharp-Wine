@@ -2591,6 +2591,35 @@ bool DrawState::noMetalRestartIndex(Buffer& buffer, GLenum type) {
     return !buffer.hasMaxIndex[wide];
 }
 
+id<MTLBuffer> DrawState::expandedByteIndices(Buffer& elements) {
+    if (elements.mappedNonPersistent() || (elements.mapped && (elements.mapAccess & GL_MAP_WRITE_BIT)) || elements.pinned ||
+        !elements.mtl || elements.size <= 0)
+        return nil;
+    const bool useShadow = elements.shadowCurrent();
+    if (!useShadow && elements.lastWriteSerial && !ctx_.stream().queue().isComplete(elements.lastWriteSerial)) return nil;
+    Buffer::ExpandedByteIndices& exp = elements.expandedByteIndices;
+    if (exp.version == elements.version && exp.mtl) return exp.mtl;
+    const size_t count = static_cast<size_t>(elements.size);
+    const size_t neededBytes = (count * 2 + 3u) & ~size_t(3u);
+    if (count > Buffer::kMaxConvertedBytes / 2 || neededBytes > Buffer::kMaxConvertedBytes) return nil;
+    const size_t prev = exp.bytes;
+    if (neededBytes > prev && Buffer::convertedBytes() + (neededBytes - prev) > Buffer::kMaxConvertedBytes) {
+        exp.clear();
+        return nil;
+    }
+    id<MTLBuffer> buf = [Device::get().mtl() newBufferWithLength:neededBytes options:MTLResourceStorageModeShared];
+    if (!buf) return nil;
+    const uint8_t* src = useShadow ? elements.shadow.data() : elements.contents();
+    uint16_t* dst = static_cast<uint16_t*>(buf.contents);
+    for (size_t i = 0; i < count; ++i) dst[i] = src[i];
+    if (prev) Buffer::convertedBytes() -= prev;
+    Buffer::convertedBytes() += neededBytes;
+    exp.mtl = buf;
+    exp.bytes = neededBytes;
+    exp.version = elements.version;
+    return exp.mtl;
+}
+
 id<MTLBuffer> DrawState::rotatedTriangleIndices(Buffer& elements, GLenum type, size_t minByte, size_t maxByte) {
     if (!elements.mtl || elements.size <= 0 || elements.mappedNonPersistent()) return nil;
     const bool wide = type == GL_UNSIGNED_INT;
@@ -2764,8 +2793,8 @@ stats::IndirectCpu DrawState::indirectCpuReason(GLenum mode, GLenum type, Linked
     bool needsIndices = false;
     nativePrimitive(mode, needsIndices);
     if (needsIndices || pointPolygons(mode) || rotateProvoking(mode, program)) return stats::kIndirectPrimitive;
-    // gl_BaseVertex and gl_BaseInstance are uniforms set from the command
-    // (gl_InstanceID and gl_VertexID come from Metal; gl_DrawID is the caller's).
+    // gl_BaseVertex is a uniform set from the command (gl_BaseInstance,
+    // gl_InstanceID and gl_VertexID come from Metal; gl_DrawID is the caller's).
     if (Program* owner = stageProgram(program, static_cast<int>(Stage::Vertex)); owner && owner->linked) {
         const shader::LinkResult::BuiltinUniforms& b = owner->linked->link.builtinUniforms;
         if (b.baseVertex >= 0 || b.baseInstance >= 0) return stats::kIndirectParameters;
@@ -2778,6 +2807,18 @@ stats::IndirectCpu DrawState::indirectCpuReason(GLenum mode, GLenum type, Linked
             plan.how[static_cast<size_t>(input.location)] == VertexInputPlan::Converted)
             return stats::kIndirectConverted;
     if (type == GL_NONE) return stats::kIndirectCpuReasons;
+    if (type == GL_UNSIGNED_BYTE) {
+        Buffer* elements = st.vertexArray->elementBuffer.get();
+        if (!elements || elements->mappedNonPersistent()) return stats::kIndirectElementsMapped;
+        if (st.primitiveRestart && (st.primitiveRestartFixedIndex || st.primitiveRestartIndex <= 0xffu))
+            return stats::kIndirectRestart;
+        if ((elements->mapped && (elements->mapAccess & GL_MAP_WRITE_BIT)) || elements->pinned || !elements->mtl)
+            return stats::kIndirectElementsMapped;
+        if (!elements->shadowCurrent() && elements->lastWriteSerial &&
+            !ctx_.stream().queue().isComplete(elements->lastWriteSerial))
+            return stats::kIndirectElementsWriting;
+        return expandedByteIndices(*elements) ? stats::kIndirectCpuReasons : stats::kIndirectIndexType;
+    }
     // Indices Metal reads as GL does: 16 or 32 bits, with no index where one
     // of them restarts and the other does not (noMetalRestartIndex).
     if (type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_INT) return stats::kIndirectIndexType;
@@ -2872,10 +2913,16 @@ GLsizei DrawState::drawIndirect(GLenum mode, GLenum type, Buffer& commands, uint
     stats::count(&stats::Frame::indirectGpu, static_cast<uint64_t>(count));
     if (count > 1) stats::count(&stats::Frame::indirectGpuBatches);
     Buffer* elements = type != GL_NONE ? ctx_.state.vertexArray->elementBuffer.get() : nullptr;
+    id<MTLBuffer> indexBuffer = elements ? elements->mtl : nil;
+    MTLIndexType indexType = type == GL_UNSIGNED_SHORT ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
+    if (type == GL_UNSIGNED_BYTE) {
+        indexBuffer = elements ? expandedByteIndices(*elements) : nil;
+        if (!indexBuffer) return 0;
+        indexType = MTLIndexTypeUInt16;
+    }
     const IndirectSource source{commands.mtl, static_cast<NSUInteger>(offset), static_cast<NSUInteger>(count),
                                 static_cast<NSUInteger>(stride)};
-    issue(mode, 0, 0, 1, nullptr, elements ? elements->mtl : nil, 0,
-          type == GL_UNSIGNED_SHORT ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32, 0, 0, 0, false, &source);
+    issue(mode, 0, 0, 1, nullptr, indexBuffer, 0, indexType, 0, 0, 0, false, &source);
     const uint64_t serial = ctx_.stream().serial();
     commands.lastUseSerial = serial;
     if (elements) elements->lastUseSerial = serial;
@@ -4821,6 +4868,7 @@ bool DrawState::canBatchPatchCommands() {
     if (Program* owner = stageProgram(*lp, static_cast<int>(Stage::Vertex)); owner && owner->linked) {
         const shader::LinkResult::BuiltinUniforms& b = owner->linked->link.builtinUniforms;
         if (b.drawId >= 0 || b.baseVertex >= 0 || b.baseInstance >= 0) return false;
+        if (owner->linked->stage(Stage::Vertex).msl.find("gl_BaseInstance [[base_instance]]") != std::string::npos) return false;
     }
     return true;
 }

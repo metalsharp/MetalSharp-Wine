@@ -177,6 +177,23 @@ public:
         ~RotatedTriangles() { clear(); }
     };
     RotatedTriangles rotatedTriangles[2];
+    // DrawState::drawIndirect's 16-bit copy of a GL_UNSIGNED_BYTE element
+    // buffer (Metal has no 8-bit index type), valid while `version` matches.
+    struct ExpandedByteIndices {
+        id<MTLBuffer> mtl = nil;
+        size_t bytes = 0;
+        uint64_t version = ~0ull;
+        void clear() {
+            if (bytes) {
+                convertedBytes() -= bytes;
+                bytes = 0;
+            }
+            mtl = nil;
+            version = ~0ull;
+        }
+        ~ExpandedByteIndices() { clear(); }
+    };
+    ExpandedByteIndices expandedByteIndices;
 
     uint8_t* contents() const { return mtl ? static_cast<uint8_t*>(mtl.contents) : nullptr; }
     // Mapped in a way that forbids GPU use (persistent mappings allow it).

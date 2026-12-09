@@ -212,10 +212,14 @@ private:
     // rotated (e.g. budget exceeded or pending unshadowed GPU write).
     id<MTLBuffer> rotatedTriangleIndices(Buffer& elements, GLenum type, size_t minByte, size_t maxByte);
     void markRotatedTrianglesUsed(Buffer& elements, GLenum type, size_t minByte, size_t maxByte, uint64_t serial);
+    // Returns a cached UInt16 copy of a static GL_UNSIGNED_BYTE element buffer
+    // for GPU indirect draws (Metal has no 8-bit index type), or nil if the
+    // buffer cannot be cached (writable-mapped, pinned, GPU-writing, or over budget).
+    id<MTLBuffer> expandedByteIndices(Buffer& elements);
     // Why a draw of `mode` (`type`: of indices, or GL_NONE) with the current
     // state cannot take its command from the GPU: something needs the
     // command's values on the CPU (vertex ranges to convert, indices to
-    // rewrite, emulated stages, counting queries, gl_BaseVertex/BaseInstance).
+    // rewrite, emulated stages, counting queries, gl_BaseVertex).
     // stats::kIndirectCpuReasons when it can.
     stats::IndirectCpu indirectCpuReason(GLenum mode, GLenum type, LinkedProgram& program);
     // WINEMETALGL_STATS: counts and describes `reason` for the draw.
