@@ -120,7 +120,7 @@ struct FrontendThreadData {
   EXCEPTION_RECORD TmpRecord {};
 
   FrontendThreadData(const TLS& TLS) {
-    CpuArea.SuspendDoorbell = reinterpret_cast<ULONG*>(&TLS.ThreadState()->CurrentFrame->SuspendDoorbell);
+    CpuArea.SuspendDoorbell = reinterpret_cast<ULONG*>(&TLS.ThreadState()->InterruptFaultPage.InternalData.SuspendDoorbell);
     TLS.CpuArea() = &CpuArea;
   }
 };

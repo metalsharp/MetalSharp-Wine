@@ -116,7 +116,7 @@ DEF_OP(ExitFunction) {
         });
         auto& QpcStub = PendingQPCFallbackStubs.back();
         const Arm64ECFastLeafOffsets Offsets {
-          .SuspendDoorbell = offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell),
+          .SuspendDoorbell = offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage.InternalData.SuspendDoorbell) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState),
           .CallRetSP = offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp),
           .StateRIP = offsetof(FEXCore::Core::CpuStateFrame, State.rip),
           .ExitFunctionEC = offsetof(FEXCore::Core::CpuStateFrame, Pointers.ExitFunctionEC),

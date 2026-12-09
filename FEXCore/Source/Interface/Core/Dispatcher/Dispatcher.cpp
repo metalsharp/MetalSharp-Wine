@@ -332,8 +332,8 @@ void Dispatcher::EmitDispatcher() {
     str(TMP2, STATE, offsetof(FEXCore::Core::CPUState, DeferredSignalRefCount));
 
     // Trigger segfault if any deferred signals are pending
-    constexpr size_t InterruptPageOffset =
-      offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+    constexpr size_t InterruptPageOffset = offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage.InternalData.FaultAccess) -
+                                           offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
     if constexpr (InterruptPageOffset <= 32760) {
       str(ARMEmitter::XReg::zr, STATE, InterruptPageOffset);
     } else {
@@ -732,7 +732,7 @@ void Dispatcher::EmitDispatcher() {
 #ifdef ARCHITECTURE_arm64ec
   {
     const Arm64ECFastLeafOffsets Offsets {
-      .SuspendDoorbell = offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell),
+      .SuspendDoorbell = offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage.InternalData.SuspendDoorbell) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState),
       .CallRetSP = offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp),
       .StateRIP = offsetof(FEXCore::Core::CpuStateFrame, State.rip),
       .ExitFunctionEC = offsetof(FEXCore::Core::CpuStateFrame, Pointers.ExitFunctionEC),
