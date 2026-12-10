@@ -652,6 +652,7 @@ public:
   ISAR2Reg ISAR2;
   DCZIDReg DCZID;
   SVEVLReg SVEVL;
+  uint64_t CTRReg {};
 
   static_assert(FEXCore::ToUnderlying(Feature::MAX) < 128);
   static_assert((FEXCore::ToUnderlying(Feature::MAX) / (sizeof(uint64_t) * 8)) == 1);

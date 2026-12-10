@@ -123,6 +123,7 @@ public:
     MMFR1.SetReg(ReadRegU64(Key, "CP 4039"));
     ISAR2.SetReg(ReadRegU64(Key, "CP 4032"));
     DCZID.SetReg(Get_DCZID_EL0());
+    CTRReg = ReadRegU64(Key, "CP 5801");
     FillFeatureFlags();
   }
 };
