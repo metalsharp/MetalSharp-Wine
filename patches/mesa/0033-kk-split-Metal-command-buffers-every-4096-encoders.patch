@@ -1,0 +1,183 @@
+From ca38c69bd1f0ce8253ab77ff78d6c8e5abdebe21 Mon Sep 17 00:00:00 2001
+From: Catalin <catalinb13@gmail.com>
+Date: Thu, 10 Dec 2026 17:13:31 +0200
+Subject: [PATCH] kk: split Metal command buffers every 4096 encoders (steamac
+ 0104)
+
+Metal 4 fails a command buffer with too many encoders at commit (OutOfMemory, nothing runs). Record into a fresh buffer on the same allocator once the current one has 4096 encoders, between encoders only (every encoder already ends with a barrier after all stages, so order is kept); submit commits the whole list in order. Adapted from steamac 0104 to the Nov tree, which had a single buffer per command buffer.
+---
+ src/kosmickrisp/vulkan/kk_cmd_buffer.c | 67 +++++++++++++++++++++++++-
+ src/kosmickrisp/vulkan/kk_cmd_buffer.h |  2 +
+ src/kosmickrisp/vulkan/kk_queue.c      |  5 +-
+ 3 files changed, 71 insertions(+), 3 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index b739464..c75d3c6 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -85,8 +85,15 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
+ 
+    /* Ensure closed command buffer for safe returns to pool */
+    end_recording(cmd);
+-   if (cmd->metal.cmd_buf)
+-      kk_cmd_pool_return_cmd_buf(pool, cmd->metal.cmd_buf);
++   {
++      uint32_t n = util_dynarray_num_elements(&cmd->metal.cmd_bufs,
++                                              mtl_command_buffer *);
++      mtl_command_buffer **bufs =
++         (mtl_command_buffer **)cmd->metal.cmd_bufs.data;
++      for (uint32_t i = 0; i != n; ++i)
++         kk_cmd_pool_return_cmd_buf(pool, bufs[i]);
++      util_dynarray_clear(&cmd->metal.cmd_bufs);
++   }
+    cmd->metal.cmd_buf = NULL;
+ 
+    mtl_release(cmd->argument_table);
+@@ -99,6 +106,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
+    util_dynarray_fini(&cmd->post_render_writes);
+    util_dynarray_fini(&cmd->ts_resolves);
+    util_dynarray_fini(&cmd->ts_stage_map);
++   util_dynarray_fini(&cmd->metal.cmd_bufs);
+ 
+    vk_free(&pool->vk.alloc, cmd);
+ }
+@@ -131,6 +139,7 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
+    cmd->ts_resolves = UTIL_DYNARRAY_INIT;
+    cmd->ts_stage_map = UTIL_DYNARRAY_INIT;
+    cmd->post_render_writes = UTIL_DYNARRAY_INIT;
++   cmd->metal.cmd_bufs = UTIL_DYNARRAY_INIT;
+ 
+    {
+       mtl_argument_table_descriptor *desc = mtl_new_argument_table_descriptor();
+@@ -165,6 +174,20 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
+ 
+    /* Ensure closed command buffer so we can start it again */
+    end_recording(cmd);
++   {
++      struct kk_cmd_pool *pool = kk_cmd_buffer_pool(cmd);
++      uint32_t n = util_dynarray_num_elements(&cmd->metal.cmd_bufs,
++                                              mtl_command_buffer *);
++      mtl_command_buffer **bufs =
++         (mtl_command_buffer **)cmd->metal.cmd_bufs.data;
++      for (uint32_t i = 0; i != n; ++i) {
++         if (bufs[i] != cmd->metal.cmd_buf)
++            kk_cmd_pool_return_cmd_buf(pool, bufs[i]);
++      }
++      util_dynarray_clear(&cmd->metal.cmd_bufs);
++      if (cmd->metal.cmd_buf)
++         util_dynarray_append(&cmd->metal.cmd_bufs, cmd->metal.cmd_buf);
++   }
+    kk_cmd_release_resources(dev, cmd);
+ 
+    cmd->uploader.bo = NULL;
+@@ -211,6 +234,8 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+       if (cmd->vk.base.object_name)
+          mtl_command_buffer_set_label(cmd->metal.cmd_buf,
+                                       cmd->vk.base.object_name);
++      util_dynarray_clear(&cmd->metal.cmd_bufs);
++      util_dynarray_append(&cmd->metal.cmd_bufs, cmd->metal.cmd_buf);
+    }
+ 
+    vk_command_buffer_begin(&cmd->vk, pBeginInfo);
+@@ -218,6 +243,7 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+       pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    cmd->compile_budget_ns = kk_cmd_buffer_device(cmd)->draw_compile_budget_ns;
+    cmd->rendered = false;
++   cmd->metal.encoder_count = 0;
+ 
+    /* vk_command_buffer_begin will reset the command buffer meaning the
+     * allocator may be returned to the pool. Request a new one. */
+@@ -274,6 +300,39 @@ kk_encoder_wait_for_sparse_binds(struct kk_cmd_buffer *cmd,
+                                      MTL_STAGE_ALL);
+ }
+ 
++/* The recording goes on in `next`, a new Metal command buffer on the same
++ * allocator. Only between encoders: every encoder ends with a barrier after
++ * all its stages before all later queue stages, later command buffers
++ * included, so the split keeps the order. */
++static void
++kk_cmd_switch_cmd_buf(struct kk_cmd_buffer *cmd, mtl_command_buffer *next)
++{
++   assert(cmd->metal.render == NULL && cmd->metal.compute == NULL);
++   mtl_end_command_buffer(cmd->metal.cmd_buf);
++   mtl_begin_command_buffer(next, cmd->metal.allocator);
++   if (cmd->vk.base.object_name)
++      mtl_command_buffer_set_label(next, cmd->vk.base.object_name);
++   util_dynarray_append(&cmd->metal.cmd_bufs, next);
++   cmd->metal.cmd_buf = next;
++   cmd->metal.encoder_count = 0;
++}
++
++/* Metal 4 fails a command buffer with too many encoders at commit
++ * (OutOfMemory, nothing in it runs); one buffer per 4096 encoders keeps
++ * recording well below every measured limit at negligible cost. */
++#define KK_ENCODERS_PER_CMD_BUF 4096u
++
++static void
++kk_cmd_split_if_full(struct kk_cmd_buffer *cmd)
++{
++   if (cmd->metal.encoder_count < KK_ENCODERS_PER_CMD_BUF)
++      return;
++
++   mtl_command_buffer *next = kk_cmd_pool_get_cmd_buf(kk_cmd_buffer_pool(cmd));
++   if (next != NULL)
++      kk_cmd_switch_cmd_buf(cmd, next);
++}
++
+ void
+ cs_start_render(struct kk_cmd_buffer *cmd)
+ {
+@@ -283,9 +342,11 @@ cs_start_render(struct kk_cmd_buffer *cmd)
+ 
+    /* Ensure no other active encoder, aka compute */
+    cs_end(cmd);
++   kk_cmd_split_if_full(cmd);
+ 
+    cmd->metal.render = mtl_new_render_command_encoder_with_descriptor(
+       cmd->metal.cmd_buf, state->render_pass_descriptor);
++   cmd->metal.encoder_count++;
+ 
+    kk_encoder_update_debug(cmd, cmd->metal.render);
+    kk_encoder_wait_for_sparse_binds(cmd, cmd->metal.render);
+@@ -340,7 +401,9 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
+    }
+ 
+    if (cmd->metal.compute == NULL) {
++      kk_cmd_split_if_full(cmd);
+       cmd->metal.compute = mtl_new_compute_command_encoder(cmd->metal.cmd_buf);
++      cmd->metal.encoder_count++;
+       mtl_compute_set_argument_table(cmd->metal.compute, cmd->argument_table);
+       kk_encoder_update_debug(cmd, cmd->metal.compute);
+       kk_encoder_wait_for_sparse_binds(cmd, cmd->metal.compute);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index 6beb71a..75a4d07 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -257,6 +257,8 @@ struct kk_cmd_buffer {
+       mtl_command_buffer *cmd_buf;
+       mtl_render_encoder *render;
+       mtl_compute_encoder *compute;
++      struct util_dynarray cmd_bufs; /* mtl_command_buffer*, recording order */
++      uint32_t encoder_count;
+    } metal;
+    /* Pending timestamp resolves (struct kk_ts_resolve), flushed at cs_end. */
+    struct util_dynarray ts_resolves;
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index 1f93400..245bf89 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -99,7 +99,10 @@ kk_queue_commit(struct kk_queue *queue, struct kk_cmd_buffer *cmd,
+    mtl_commit_options *options = mtl_new_commit_options();
+    mtl_commit_options_add_feedback_handler(options, callback, user_data);
+ 
+-   mtl_command_queue_commit(queue->mtl_handle, &cmd->metal.cmd_buf, 1u,
++   mtl_command_queue_commit(queue->mtl_handle,
++                            (mtl_command_buffer **)cmd->metal.cmd_bufs.data,
++                            util_dynarray_num_elements(&cmd->metal.cmd_bufs,
++                                                         mtl_command_buffer *),
+                             options);
+    mtl_release(options);
+ }
+-- 
+2.56.1
+
