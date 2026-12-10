@@ -1,0 +1,1889 @@
+From d0ef6f0c237407d3703384f6cad4915e1d7161ed Mon Sep 17 00:00:00 2001
+From: AxxzyWasTaken <98161954+AxxzyWasTaken@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 14:05:49 +0000
+Subject: [PATCH 28/33] ARM64EC: implement lazy FEAT_AFP to eliminate FPCR
+ ping-pong on native calls (#79)
+
+Signed-off-by: Ryan Murray <ryan@aurorasilicon.org>
+---
+ .../Core/ArchHelpers/Arm64Emitter.cpp         |  87 ++--
+ FEXCore/Source/Interface/Core/Core.cpp        |   8 +
+ FEXCore/Source/Interface/Core/JIT/ALUOps.cpp  |   4 +
+ .../Source/Interface/Core/JIT/BranchOps.cpp   |   2 +
+ .../Interface/Core/JIT/ConversionOps.cpp      |  11 +
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp     |  55 +++
+ FEXCore/Source/Interface/Core/JIT/JITClass.h  |  19 +
+ FEXCore/Source/Interface/Core/JIT/MiscOps.cpp |  23 +-
+ .../Source/Interface/Core/JIT/VectorOps.cpp   |  69 ++-
+ FEXCore/include/FEXCore/Core/CoreState.h      |  10 +
+ FEXCore/include/FEXCore/Core/HostFeatures.h   |   4 +-
+ FEXCore/unittests/APITests/LazyAFPEmitter.cpp | 170 +++++++
+ Scripts/InstructionCountParser.py             |   2 +
+ Source/Tools/CodeSizeValidation/Main.cpp      |   4 +
+ Source/Windows/ARM64EC/Module.S               |  11 +-
+ Source/Windows/ARM64EC/Module.cpp             |  11 +-
+ Source/Windows/Common/Arm64ECFPCRState.h      |  32 ++
+ Source/Windows/Common/CPUFeatures.cpp         |   1 +
+ unittests/APITests/CMakeLists.txt             |   1 +
+ unittests/APITests/LazyAFP.cpp                | 425 ++++++++++++++++++
+ unittests/InstructionCountCI/AFP/LazyAFP.json | 123 +++++
+ 21 files changed, 1024 insertions(+), 48 deletions(-)
+ create mode 100644 FEXCore/unittests/APITests/LazyAFPEmitter.cpp
+ create mode 100644 Source/Windows/Common/Arm64ECFPCRState.h
+ create mode 100644 unittests/APITests/LazyAFP.cpp
+ create mode 100644 unittests/InstructionCountCI/AFP/LazyAFP.json
+
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+index aa860482e..dcffe9a71 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+@@ -661,40 +661,60 @@ void Arm64Emitter::FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Regi
+   if (EmitterCTX->HostFeatures.SupportsAFP && EmitAFPState) {
+     LOGMAN_THROW_A_FMT(TmpReg != TmpReg2, "FillSpecialRegs requires distinct temporary registers");
+ 
+-    // Enable AFP features when filling JIT state.
+-    // NEP(2): Changes ASIMD scalar instructions to insert in to the lower bits of the destination.
+-    // AH(1):  Changes NaN behaviour in some instructions. Specifically fmin, fmax.
+-    //
+-    // Additional interesting AFP bits:
+-    // FIZ(0): Flush Inputs to Zero
+-    //
+-    // Writing FPCR is expensive even when unchanged, so skip the msr if the target bits already match.
+-    // NZCV may be live here, so avoid flag-setting instructions.
+-    ARMEmitter::ForwardLabel SkipFPCR;
+-    mrs(TmpReg, ARMEmitter::SystemRegister::FPCR);
+-
+-    if (Options.SetFIZ) {
+-      // Insert MXCSR.DAZ in to FIZ while enabling NEP and AH.
+-      // Diff = (OldFPCR ^ DesiredLow3Bits) & 7; OldFPCR ^ Diff updates only bits [2:0].
+-      ldr(TmpReg2.W(), STATE.R(), offsetof(FEXCore::Core::CPUState, mxcsr));
+-      ubfx(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2, 6, 1);
+-      orr(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2,
+-          (1U << 2) |   // NEP
+-            (1U << 1)); // AH
+-      eor(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2, TmpReg);
+-      and_(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2, 7);
+-      (void)cbz(ARMEmitter::Size::i64Bit, TmpReg2, &SkipFPCR);
+-      eor(ARMEmitter::Size::i64Bit, TmpReg, TmpReg, TmpReg2);
+-      msr(ARMEmitter::SystemRegister::FPCR, TmpReg);
++    if (EmitterCTX->HostFeatures.LazyAFP) {
++      // ARM64EC uses lazy FEAT_AFP: JIT blocks enable FPCR.NEP|AH on demand and track it in
++      // CpuStateFrame::AFPActive. Do not eagerly set NEP|AH here; on FillStaticRegs (SetFIZ == true),
++      // sync FPCR.FIZ (bit 0) with guest MXCSR.DAZ (bit 6) and ensure NEP|AH are clear (matching AFPActive == 0).
++      // On DispatcherLoopTopEnterEC (SetFIZ == false), native code preserves FPCR.FIZ so skip FPCR completely.
++      if (Options.SetFIZ) {
++        ARMEmitter::ForwardLabel SkipFPCR;
++        mrs(TmpReg, ARMEmitter::SystemRegister::FPCR);
++        ldr(TmpReg2.W(), STATE.R(), offsetof(FEXCore::Core::CPUState, mxcsr));
++        ubfx(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2, 6, 1);
++        eor(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2, TmpReg);
++        and_(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2, 7);
++        (void)cbz(ARMEmitter::Size::i64Bit, TmpReg2, &SkipFPCR);
++        eor(ARMEmitter::Size::i64Bit, TmpReg, TmpReg, TmpReg2);
++        msr(ARMEmitter::SystemRegister::FPCR, TmpReg);
++        (void)Bind(&SkipFPCR);
++        strb(ARMEmitter::WReg::zr, STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
++      }
+     } else {
+-      orr(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg,
+-          (1U << 2) |   // NEP
+-            (1U << 1)); // AH
+-      eor(ARMEmitter::Size::i64Bit, TmpReg, TmpReg, TmpReg2);
+-      (void)cbz(ARMEmitter::Size::i64Bit, TmpReg, &SkipFPCR);
+-      msr(ARMEmitter::SystemRegister::FPCR, TmpReg2);
++      // Enable AFP features when filling JIT state.
++      // NEP(2): Changes ASIMD scalar instructions to insert in to the lower bits of the destination.
++      // AH(1):  Changes NaN behaviour in some instructions. Specifically fmin, fmax.
++      //
++      // Additional interesting AFP bits:
++      // FIZ(0): Flush Inputs to Zero
++      //
++      // Writing FPCR is expensive even when unchanged, so skip the msr if the target bits already match.
++      // NZCV may be live here, so avoid flag-setting instructions.
++      ARMEmitter::ForwardLabel SkipFPCR;
++      mrs(TmpReg, ARMEmitter::SystemRegister::FPCR);
++
++      if (Options.SetFIZ) {
++        // Insert MXCSR.DAZ in to FIZ while enabling NEP and AH.
++        // Diff = (OldFPCR ^ DesiredLow3Bits) & 7; OldFPCR ^ Diff updates only bits [2:0].
++        ldr(TmpReg2.W(), STATE.R(), offsetof(FEXCore::Core::CPUState, mxcsr));
++        ubfx(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2, 6, 1);
++        orr(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2,
++            (1U << 2) |   // NEP
++              (1U << 1)); // AH
++        eor(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2, TmpReg);
++        and_(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2, 7);
++        (void)cbz(ARMEmitter::Size::i64Bit, TmpReg2, &SkipFPCR);
++        eor(ARMEmitter::Size::i64Bit, TmpReg, TmpReg, TmpReg2);
++        msr(ARMEmitter::SystemRegister::FPCR, TmpReg);
++      } else {
++        orr(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg,
++            (1U << 2) |   // NEP
++              (1U << 1)); // AH
++        eor(ARMEmitter::Size::i64Bit, TmpReg, TmpReg, TmpReg2);
++        (void)cbz(ARMEmitter::Size::i64Bit, TmpReg, &SkipFPCR);
++        msr(ARMEmitter::SystemRegister::FPCR, TmpReg2);
++      }
++      (void)Bind(&SkipFPCR);
+     }
+-    (void)Bind(&SkipFPCR);
+   }
+ #endif
+ 
+@@ -743,6 +763,9 @@ void Arm64Emitter::SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOp
+           (1U << 0)); // FIZ
+     msr(ARMEmitter::SystemRegister::FPCR, TmpReg);
+     (void)Bind(&SkipFPCR);
++    if (EmitterCTX->HostFeatures.LazyAFP) {
++      strb(ARMEmitter::WReg::zr, STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
++    }
+   }
+ #endif
+ 
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 6cd7dd6a4..ab72d4802 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -117,6 +117,14 @@ ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features)
+   HostRNGAvailable = true;
+ #endif
+ 
++#ifdef ARCHITECTURE_arm64ec
++  HostFeatures.LazyAFP = HostFeatures.SupportsAFP;
++#else
++  if (!HostFeatures.SupportsAFP) {
++    HostFeatures.LazyAFP = false;
++  }
++#endif
++
+   DiskCache.Init(this);
+ }
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
+index fcc1b56df..cc15dfe6a 100644
+--- a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
+@@ -1387,6 +1387,7 @@ DEF_OP(Select) {
+       cmp(CompareEmitSize, Src1, Src2);
+     }
+   } else if (IsFPR(Op->Cmp1)) {
++    EnsureAFPActive();
+     const auto Src1 = GetVReg(Op->Cmp1);
+     const auto Src2 = GetVReg(Op->Cmp2);
+     fcmp(Op->CompareSize == IR::OpSize::i64Bit ? ARMEmitter::ScalarRegSize::i64Bit : ARMEmitter::ScalarRegSize::i32Bit, Src1, Src2);
+@@ -1519,6 +1520,7 @@ DEF_OP(VExtractToGPR) {
+ }
+ 
+ DEF_OP(Float_ToGPR_ZS) {
++  EnsureAFPActive();
+   auto Op = IROp->C<IR::IROp_Float_ToGPR_ZS>();
+ 
+   ARMEmitter::Register Dst = GetReg(Node);
+@@ -1532,6 +1534,7 @@ DEF_OP(Float_ToGPR_ZS) {
+ }
+ 
+ DEF_OP(Float_ToGPR_S) {
++  EnsureAFPActive();
+   auto Op = IROp->C<IR::IROp_Float_ToGPR_S>();
+ 
+   ARMEmitter::Register Dst = GetReg(Node);
+@@ -1547,6 +1550,7 @@ DEF_OP(Float_ToGPR_S) {
+ }
+ 
+ DEF_OP(FCmp) {
++  EnsureAFPActive();
+   auto Op = IROp->C<IR::IROp_FCmp>();
+   const auto EmitSubSize = Op->ElementSize == IR::OpSize::i64Bit ? ARMEmitter::ScalarRegSize::i64Bit : ARMEmitter::ScalarRegSize::i32Bit;
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index 4c76e4d6d..507cd8333 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -372,6 +372,7 @@ DEF_OP(Thunk) {
+   FillStaticRegs({
+     .NZCV = false,
+   });
++  InvalidateBlockAFPEnsured();
+   if (CTX->Config.NeedsPendingInterruptFaultCheck) {
+     ldr(TMP1, STATE, offsetof(FEXCore::Core::CPUState, DeferredSignalRefCount));
+     sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1);
+@@ -519,6 +520,7 @@ DEF_OP(XGetBV) {
+   }
+ 
+   FillStaticRegs();
++  InvalidateBlockAFPEnsured();
+ 
+   PopDynamicRegs();
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/ConversionOps.cpp b/FEXCore/Source/Interface/Core/JIT/ConversionOps.cpp
+index 03cc9af41..bd4879138 100644
+--- a/FEXCore/Source/Interface/Core/JIT/ConversionOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/ConversionOps.cpp
+@@ -134,6 +134,7 @@ DEF_OP(VDupFromGPR) {
+ }
+ 
+ DEF_OP(Float_FromGPR_S) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_Float_FromGPR_S>();
+ 
+   const uint16_t ElementSize = IR::OpSizeToSize(Op->Header.ElementSize);
+@@ -174,6 +175,7 @@ DEF_OP(Float_FromGPR_S) {
+ }
+ 
+ DEF_OP(Float_FToF) {
++  EnsureAFPActive();
+   auto Op = IROp->C<IR::IROp_Float_FToF>();
+   const uint16_t Conv = (IR::OpSizeToSize(Op->Header.ElementSize) << 8) | IR::OpSizeToSize(Op->SrcElementSize);
+ 
+@@ -210,6 +212,7 @@ DEF_OP(Float_FToF) {
+ }
+ 
+ DEF_OP(Vector_SToF) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_Vector_SToF>();
+   const auto OpSize = IROp->Size;
+ 
+@@ -243,6 +246,7 @@ DEF_OP(Vector_SToF) {
+ }
+ 
+ DEF_OP(Vector_FToZS) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_Vector_FToZS>();
+   const auto OpSize = IROp->Size;
+ 
+@@ -276,6 +280,7 @@ DEF_OP(Vector_FToZS) {
+ }
+ 
+ DEF_OP(Vector_FToS) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_Vector_FToS>();
+   const auto OpSize = IROp->Size;
+ 
+@@ -303,6 +308,7 @@ DEF_OP(Vector_FToS) {
+ }
+ 
+ DEF_OP(Vector_FToF) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_Vector_FToF>();
+   const auto OpSize = IROp->Size;
+ 
+@@ -373,6 +379,7 @@ DEF_OP(Vector_FToF) {
+ }
+ 
+ DEF_OP(VFCVTL2) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_VFCVTL2>();
+ 
+   const auto SubEmitSize = ConvertSubRegSize248(IROp);
+@@ -384,6 +391,7 @@ DEF_OP(VFCVTL2) {
+ }
+ 
+ DEF_OP(VFCVTN2) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_VFCVTN2>();
+ 
+   const auto SubEmitSize = ConvertSubRegSize248(IROp);
+@@ -406,6 +414,7 @@ DEF_OP(VFCVTN2) {
+ }
+ 
+ DEF_OP(Vector_FToI) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_Vector_FToI>();
+   const auto OpSize = IROp->Size;
+ 
+@@ -468,6 +477,7 @@ DEF_OP(Vector_FToI) {
+ }
+ 
+ DEF_OP(Vector_FToISized) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_Vector_FToISized>();
+ 
+   const auto ElementSize = Op->Header.ElementSize;
+@@ -522,6 +532,7 @@ DEF_OP(Vector_FToISized) {
+ }
+ 
+ DEF_OP(Vector_F64ToI32) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_Vector_F64ToI32>();
+   const auto OpSize = IROp->Size;
+   const auto Round = Op->Round;
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index d57c76806..1c640ffd1 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -539,6 +539,8 @@ void Arm64JITCore::Op_Unhandled(const IR::IROp_Header* IROp, IR::Ref Node) {
+ #endif
+       break;
+     }
++    // Fallback ABI calls spill/fill static regs (clearing FPCR.NEP|AH and AFPActive when LazyAFP is active).
++    InvalidateBlockAFPEnsured();
+   }
+ }
+ 
+@@ -683,6 +685,7 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
+   , HostSupportsAVX256 {ctx->HostFeatures.SupportsAVX && ctx->HostFeatures.SupportsSVE256}
+   , HostSupportsRPRES {ctx->HostFeatures.SupportsRPRES != 0}
+   , HostSupportsAFP {ctx->HostFeatures.SupportsAFP != 0}
++  , HostLazyAFP {ctx->HostFeatures.SupportsAFP != 0 && ctx->HostFeatures.LazyAFP != 0}
+   , HostSupportsAPFLG {ctx->HostFeatures.SupportsAPFLG != 0}
+   , CTX {ctx}
+   , TempCodeBufferAllocator(ctx->CPUBackendAllocator, 0) {
+@@ -944,6 +947,19 @@ void Arm64JITCore::EmitAFPEnable() {
+   (void)Bind(&l_AFPSet);
+ }
+ 
++void Arm64JITCore::EnsureAFPActive() {
++  if (!HostLazyAFP || BlockAFPEnsured) {
++    return;
++  }
++  BlockAFPEnsured = true;
++  PendingAFPColdStubs.emplace_back();
++  auto& Stub = PendingAFPColdStubs.back();
++  // Hot path: 2 instructions, not-taken branch when AFP is already active; preserves all RA regs (incl. LR) and NZCV.
++  ldrb(TMP1.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
++  cbz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, &Stub.ColdLabel);
++  BindOrRestart(&Stub.ResumeLabel);
++}
++
+ void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF, bool CheckSuspend) {
+   // Get the address of the JITCodeHeader and store in to the core state.
+   // Two instruction cost, each 1 cycle.
+@@ -1028,6 +1044,8 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+   JumpTargets.clear();
+   CallReturnTargets.clear();
+   PendingJumpThunks.clear();
++  PendingAFPColdStubs.clear();
++  BlockAFPEnsured = false;
+   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
+   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
+ 
+@@ -1107,6 +1125,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+ #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+     LOGMAN_THROW_A_FMT(BlockIROp->Header.Op == IR::OP_CODEBLOCK, "IR type failed to be a code block");
+ #endif
++    InvalidateBlockAFPEnsured();
+ 
+     auto BlockStartHostCode = GetCursorAddress<uint8_t*>();
+     {
+@@ -1190,6 +1209,42 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+   }
+   PendingTargetLabel = nullptr;
+ 
++  if (PendingCallReturnTargetLabel) {
++    b_OrRestart(PendingCallReturnTargetLabel);
++    PendingCallReturnTargetLabel = nullptr;
++  }
++
++  if (!PendingAFPColdStubs.empty()) {
++    auto EmitEnableAFPBody = [&]() {
++      // Set AFPActive = 1 BEFORE msr fpcr so FPCR.NEP|AH == 1 is never observed with AFPActive == 0.
++      movz(ARMEmitter::Size::i32Bit, TMP1, 1);
++      strb(TMP1.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
++      mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
++      orr(ARMEmitter::Size::i64Bit, TMP1, TMP1,
++          (1U << 2) |   // NEP
++            (1U << 1)); // AH
++      msr(ARMEmitter::SystemRegister::FPCR, TMP1);
++    };
++
++    if (PendingAFPColdStubs.size() == 1 || RequiresFarARM64Jumps) {
++      for (auto& Stub : PendingAFPColdStubs) {
++        BindOrRestart(&Stub.ColdLabel);
++        EmitEnableAFPBody();
++        b_OrRestart(&Stub.ResumeLabel);
++      }
++    } else {
++      ARMEmitter::ForwardLabel SharedEnableAFP;
++      for (auto& Stub : PendingAFPColdStubs) {
++        BindOrRestart(&Stub.ColdLabel);
++        adr_OrRestart(TMP2, &Stub.ResumeLabel);
++        b_OrRestart(&SharedEnableAFP);
++      }
++      BindOrRestart(&SharedEnableAFP);
++      EmitEnableAFPBody();
++      br(TMP2);
++    }
++  }
++
+   ARMEmitter::ForwardLabel l_ExitLink;
+   for (auto& PendingJumpThunk : PendingJumpThunks) {
+     // Align as 64-bit atomics are used on the HostCode field.
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index 4086d7462..2f271b357 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -69,6 +69,14 @@ private:
+   const bool HostSupportsAVX256 {};
+   const bool HostSupportsRPRES {};
+   const bool HostSupportsAFP {};
++  const bool HostLazyAFP {};
++  // ARM64EC lazy FEAT_AFP: emit a 2-instruction (3 under far jumps) fast-path guard (ldrb + cbz to cold stub)
++  // before the first AFP-dependent op in a basic block so FPCR.NEP|AH are only enabled on demand.
++  void EnsureAFPActive();
++  void InvalidateBlockAFPEnsured() {
++    BlockAFPEnsured = false;
++  }
++
+   // Apple APFLG: guest PF/AF live in NZCV bits 26/27, so 8/16-bit flag
+   // operations must leave the x86 values of the narrow result there.
+   const bool HostSupportsAPFLG {};
+@@ -120,6 +128,17 @@ private:
+   };
+   fextl::vector<PendingJumpThunk> PendingJumpThunks;
+ 
++  // Lazy FEAT_AFP state within the current IR CodeBlock (used when HostLazyAFP is true).
++  // True once EnsureAFPActive() has been emitted in the current basic block and no mid-block
++  // SpillStaticRegs/FillStaticRegs or PopRoundingMode has intervened.
++  bool BlockAFPEnsured {};
++
++  struct PendingAFPColdStub {
++    ARMEmitter::ForwardLabel ColdLabel;
++    ARMEmitter::BackwardLabel ResumeLabel;
++  };
++  fextl::vector<PendingAFPColdStub> PendingAFPColdStubs;
++
+   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
+ 
+   static uint64_t ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record);
+diff --git a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+index 991d6f0f2..f59705d01 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -152,6 +152,10 @@ DEF_OP(PushRoundingMode) {
+   auto Op = IROp->C<IR::IROp_PushRoundingMode>();
+   auto Dest = GetReg(Node);
+ 
++  // Activate lazy AFP before saving FPCR so SavedFPCR carries NEP|AH == 1 and PopRoundingMode does
++  // not turn AFP off mid-block before subsequent FP ops.
++  EnsureAFPActive();
++
+   // Save the old rounding mode
+   mrs(Dest, ARMEmitter::SystemRegister::FPCR);
+ 
+@@ -178,7 +182,19 @@ DEF_OP(PushRoundingMode) {
+ 
+ DEF_OP(PopRoundingMode) {
+   auto Op = IROp->C<IR::IROp_PopRoundingMode>();
+-  msr(ARMEmitter::SystemRegister::FPCR, GetReg(Op->FPCR));
++  auto SavedFPCR = GetReg(Op->FPCR);
++  if (HostLazyAFP) {
++    // Set AFPActive non-zero before msr so hardware NEP|AH == 1 is never observed with AFPActive == 0,
++    // then synchronize AFPActive with the restored FPCR's NEP|AH bits (bits [2:1]) without clobbering NZCV.
++    movz(ARMEmitter::Size::i32Bit, TMP1, 1);
++    strb(TMP1.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
++  }
++  msr(ARMEmitter::SystemRegister::FPCR, SavedFPCR);
++  if (HostLazyAFP) {
++    and_(ARMEmitter::Size::i64Bit, TMP1, SavedFPCR, (1U << 2) | (1U << 1));
++    strb(TMP1.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
++    InvalidateBlockAFPEnsured();
++  }
+ }
+ 
+ DEF_OP(Print) {
+@@ -207,6 +223,7 @@ DEF_OP(Print) {
+   }
+ 
+   FillStaticRegs();
++  InvalidateBlockAFPEnsured();
+   PopDynamicRegs();
+ }
+ 
+@@ -226,6 +243,7 @@ DEF_OP(PrintMsg) {
+   }
+ 
+   FillStaticRegs();
++  InvalidateBlockAFPEnsured();
+   PopDynamicRegs();
+ }
+ 
+@@ -314,6 +332,7 @@ DEF_OP(ProcessorID) {
+     .GPRFillMask = SpillMask,
+     .FPRs = false,
+   });
++  InvalidateBlockAFPEnsured();
+ 
+   // Now the registers we've spilled are back in their original host registers
+   // We can safely claim we are no longer in a syscall
+@@ -356,6 +375,7 @@ DEF_OP(RDRAND) {
+   }
+ 
+   FillStaticRegs();
++  InvalidateBlockAFPEnsured();
+   PopDynamicRegs();
+ 
+   // Results are in x0, x1
+@@ -405,6 +425,7 @@ DEF_OP(MonoBackpatcherWrite) {
+ #endif
+ 
+   FillStaticRegs();
++  InvalidateBlockAFPEnsured();
+   PopDynamicRegs();
+ }
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/VectorOps.cpp b/FEXCore/Source/Interface/Core/JIT/VectorOps.cpp
+index f45ca9e3c..885a5039f 100644
+--- a/FEXCore/Source/Interface/Core/JIT/VectorOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/VectorOps.cpp
+@@ -12,8 +12,11 @@ $end_info$
+ 
+ namespace FEXCore::CPU {
+ 
+-#define DEF_UNOP(FEXOp, ARMOp, ScalarCase)                                                                                          \
++#define DEF_UNOP(FEXOp, ARMOp, ScalarCase, NeedsAFP)                                                                                \
+   DEF_OP(FEXOp) {                                                                                                                   \
++    if constexpr (NeedsAFP) {                                                                                                       \
++      EnsureAFPActive();                                                                                                            \
++    }                                                                                                                               \
+     const auto Op = IROp->C<IR::IROp_##FEXOp>();                                                                                    \
+     const auto OpSize = IROp->Size;                                                                                                 \
+                                                                                                                                     \
+@@ -101,8 +104,11 @@ namespace FEXCore::CPU {
+     }                                                                                                                               \
+   }
+ 
+-#define DEF_FUNOP(FEXOp, ARMOp)                                                                                                     \
++#define DEF_FUNOP(FEXOp, ARMOp, NeedsAFP)                                                                                           \
+   DEF_OP(FEXOp) {                                                                                                                   \
++    if constexpr (NeedsAFP) {                                                                                                       \
++      EnsureAFPActive();                                                                                                            \
++    }                                                                                                                               \
+     const auto Op = IROp->C<IR::IROp_##FEXOp>();                                                                                    \
+     const auto OpSize = IROp->Size;                                                                                                 \
+                                                                                                                                     \
+@@ -141,6 +147,7 @@ namespace FEXCore::CPU {
+ 
+ #define DEF_FBINOP(FEXOp, ARMOp)                                                                                                    \
+   DEF_OP(FEXOp) {                                                                                                                   \
++    EnsureAFPActive();                                                                                                              \
+     const auto Op = IROp->C<IR::IROp_##FEXOp>();                                                                                    \
+     const auto OpSize = IROp->Size;                                                                                                 \
+                                                                                                                                     \
+@@ -221,10 +228,10 @@ namespace FEXCore::CPU {
+     VFScalarFMAOperation(IROp->Size, ElementSize, ScalarEmit, Dst, Upper, Vector1, Vector2, Addend);                         \
+   }
+ 
+-DEF_UNOP(VAbs, abs, true)
+-DEF_UNOP(VPopcount, cnt, true)
+-DEF_UNOP(VNeg, neg, false)
+-DEF_UNOP(VFNeg, fneg, false)
++DEF_UNOP(VAbs, abs, true, false)
++DEF_UNOP(VPopcount, cnt, true, false)
++DEF_UNOP(VNeg, neg, false, false)
++DEF_UNOP(VFNeg, fneg, false, true)
+ 
+ DEF_BITOP(VAnd, and_)
+ DEF_BITOP(VAndn, bic)
+@@ -245,8 +252,8 @@ DEF_ZIPOP(VUnZip2, uzp2)
+ DEF_ZIPOP(VTrn, trn1)
+ DEF_ZIPOP(VTrn2, trn2)
+ 
+-DEF_FUNOP(VFSqrt, fsqrt)
+-DEF_FUNOP(VFAbs, fabs)
++DEF_FUNOP(VFSqrt, fsqrt, true)
++DEF_FUNOP(VFAbs, fabs, true)
+ 
+ DEF_FBINOP(VFAdd, fadd)
+ DEF_FBINOP(VFSub, fsub)
+@@ -269,6 +276,7 @@ void Arm64JITCore::VFScalarFMAOperation(IR::OpSize OpSize, IR::OpSize ElementSiz
+ 
+   LOGMAN_THROW_A_FMT(ElementSize == IR::OpSize::i16Bit || ElementSize == IR::OpSize::i32Bit || ElementSize == IR::OpSize::i64Bit, "Invalid "
+                                                                                                                                   "size");
++  EnsureAFPActive();
+   if (HostSupportsAFP && Upper == Addend) {
+     // Under FEAT_AFP (FPCR.NEP == 1), 3-input scalar FMA copies upper bits [127:esize] directly from Va (Addend).
+     ScalarEmit(Dst, Vector1, Vector2, Addend);
+@@ -302,6 +310,7 @@ void Arm64JITCore::VFScalarOperation(IR::OpSize OpSize, IR::OpSize ElementSize,
+   // The upper bits of the destination comes from Vector1.
+   LOGMAN_THROW_A_FMT(ElementSize == IR::OpSize::i16Bit || ElementSize == IR::OpSize::i32Bit || ElementSize == IR::OpSize::i64Bit, "Invalid "
+                                                                                                                                   "size");
++  EnsureAFPActive();
+   if (HostSupportsAFP && HardwareMergesUpper && (!Is256Bit || ZeroUpperBits)) {
+     // Under FEAT_AFP (FPCR.NEP == 1), supported 2-input scalar FP ops copy upper bits [127:esize]
+     // directly from Vector1 into Dst (and zero [VL-1:128] on SVE), regardless of register aliasing.
+@@ -381,6 +390,7 @@ void Arm64JITCore::VFScalarUnaryOperation(IR::OpSize OpSize, IR::OpSize ElementS
+ 
+   LOGMAN_THROW_A_FMT(ElementSize == IR::OpSize::i16Bit || ElementSize == IR::OpSize::i32Bit || ElementSize == IR::OpSize::i64Bit, "Invalid "
+                                                                                                                                   "size");
++  EnsureAFPActive();
+   const auto SubRegSize = ARMEmitter::ToVectorSizePair(ElementSize == IR::OpSize::i16Bit ? ARMEmitter::SubRegSize::i16Bit :
+                                                        ElementSize == IR::OpSize::i32Bit ? ARMEmitter::SubRegSize::i32Bit :
+                                                                                            ARMEmitter::SubRegSize::i64Bit);
+@@ -676,6 +686,7 @@ DEF_OP(VSToFVectorInsert) {
+   }
+ 
+   // Dealing with the odd case of this being actually a vector operation rather than scalar.
++  EnsureAFPActive();
+   const auto Is256Bit = IROp->Size == IR::OpSize::i256Bit;
+   LOGMAN_THROW_A_FMT(!Is256Bit || HostSupportsSVE256, "Need SVE256 support in order to use {} with 256-bit operation", __func__);
+   constexpr auto Predicate = ARMEmitter::PReg::p0;
+@@ -1169,6 +1180,7 @@ DEF_OP(VOrn) {
+ }
+ 
+ DEF_OP(VFAddV) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_VFAddV>();
+   const auto OpSize = IROp->Size;
+   const auto Is256Bit = OpSize == IR::OpSize::i256Bit;
+@@ -1306,6 +1318,7 @@ DEF_OP(VURAvg) {
+ }
+ 
+ DEF_OP(VFAddP) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_VFAddP>();
+   const auto OpSize = IROp->Size;
+ 
+@@ -1348,6 +1361,7 @@ DEF_OP(VFAddP) {
+ }
+ 
+ DEF_OP(VFDiv) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_VFDiv>();
+   const auto OpSize = IROp->Size;
+ 
+@@ -1404,6 +1418,7 @@ DEF_OP(VFDiv) {
+ }
+ 
+ DEF_OP(VFMin) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_VFMin>();
+   const auto OpSize = IROp->Size;
+ 
+@@ -1477,6 +1492,7 @@ DEF_OP(VFMin) {
+ }
+ 
+ DEF_OP(VFMax) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_VFMax>();
+   const auto OpSize = IROp->Size;
+ 
+@@ -1536,6 +1552,7 @@ DEF_OP(VFMax) {
+ }
+ 
+ DEF_OP(VFRecp) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_VFRecp>();
+   const auto OpSize = IROp->Size;
+ 
+@@ -1610,6 +1627,7 @@ DEF_OP(VFRecp) {
+ }
+ 
+ DEF_OP(VFRecpPrecision) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_VFRecpPrecision>();
+   const auto OpSize = IROp->Size;
+   const auto ElementSize = Op->Header.ElementSize;
+@@ -1650,6 +1668,7 @@ DEF_OP(VFRecpPrecision) {
+ }
+ 
+ DEF_OP(VFRSqrt) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_VFRSqrt>();
+   const auto OpSize = IROp->Size;
+ 
+@@ -1719,6 +1738,7 @@ DEF_OP(VFRSqrt) {
+ }
+ 
+ DEF_OP(VFRSqrtPrecision) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_VFRSqrtPrecision>();
+   const auto OpSize = IROp->Size;
+   const auto ElementSize = Op->Header.ElementSize;
+@@ -2298,6 +2318,7 @@ DEF_OP(VCMPLTZ) {
+ }
+ 
+ DEF_OP(VFCMPEQ) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_VFCMPEQ>();
+   const auto OpSize = IROp->Size;
+ 
+@@ -2337,6 +2358,7 @@ DEF_OP(VFCMPEQ) {
+ }
+ 
+ DEF_OP(VFCMPNEQ) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_VFCMPNEQ>();
+   const auto OpSize = IROp->Size;
+ 
+@@ -2378,6 +2400,7 @@ DEF_OP(VFCMPNEQ) {
+ }
+ 
+ DEF_OP(VFCMPLT) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_VFCMPLT>();
+   const auto OpSize = IROp->Size;
+ 
+@@ -2417,6 +2440,7 @@ DEF_OP(VFCMPLT) {
+ }
+ 
+ DEF_OP(VFCMPGT) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_VFCMPGT>();
+   const auto OpSize = IROp->Size;
+ 
+@@ -2456,6 +2480,7 @@ DEF_OP(VFCMPGT) {
+ }
+ 
+ DEF_OP(VFCMPLE) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_VFCMPLE>();
+   const auto OpSize = IROp->Size;
+ 
+@@ -2495,6 +2520,7 @@ DEF_OP(VFCMPLE) {
+ }
+ 
+ DEF_OP(VFCMPORD) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_VFCMPORD>();
+   const auto OpSize = IROp->Size;
+ 
+@@ -2546,6 +2572,7 @@ DEF_OP(VFCMPORD) {
+ }
+ 
+ DEF_OP(VFCMPUNO) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_VFCMPUNO>();
+   const auto OpSize = IROp->Size;
+ 
+@@ -4490,6 +4517,7 @@ DEF_OP(VRev64) {
+ }
+ 
+ DEF_OP(VFCADD) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_VFCADD>();
+   const auto OpSize = IROp->Size;
+ 
+@@ -4537,6 +4565,7 @@ DEF_OP(VFMLA) {
+   // - SVE    - FMLA
+   // - ASIMD  - FMLA
+   // - Scalar - FMADD
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_VFMLA>();
+   const auto OpSize = IROp->Size;
+ 
+@@ -4603,6 +4632,7 @@ DEF_OP(VFMLS) {
+   // - SVE    - FNMLS
+   // - ASIMD  - FMLA (With negated addend)
+   // - Scalar - FNMSUB
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_VFMLS>();
+   const auto OpSize = IROp->Size;
+ 
+@@ -4690,6 +4720,7 @@ DEF_OP(VFNMLA) {
+   // - SVE    - FMLS
+   // - ASIMD  - FMLS
+   // - Scalar - FMSUB
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_VFNMLA>();
+   const auto OpSize = IROp->Size;
+ 
+@@ -4758,6 +4789,7 @@ DEF_OP(VFNMLS) {
+   // - ASIMD  - FMLS (With Negated addend)
+   // - Scalar - FNMADD
+ 
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_VFNMLS>();
+   const auto OpSize = IROp->Size;
+ 
+@@ -4964,6 +4996,7 @@ DEF_OP(VFCopySign) {
+ }
+ 
+ DEF_OP(F64FPREM) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_F64FPREM>();
+   const auto Dst = GetVReg(Node);
+   const auto Src1 = GetVReg(Op->Src1);
+@@ -4976,9 +5009,12 @@ DEF_OP(F64FPREM) {
+   blr(TMP1);
+   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+   fmov(Dst.D(), VTMP1.D());
++  // The handler's out-of-range fallback calls ABIHandler (SpillStaticRegs/FillStaticRegs), clearing AFPActive.
++  InvalidateBlockAFPEnsured();
+ }
+ 
+ DEF_OP(F64FPREM1) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_F64FPREM1>();
+   const auto Dst = GetVReg(Node);
+   const auto Src1 = GetVReg(Op->Src1);
+@@ -4991,9 +5027,11 @@ DEF_OP(F64FPREM1) {
+   blr(TMP1);
+   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+   fmov(Dst.D(), VTMP1.D());
++  InvalidateBlockAFPEnsured();
+ }
+ 
+ DEF_OP(F64SIN) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_F64SIN>();
+   const auto Src = GetVReg(Op->Src);
+   const auto Dst = GetVReg(Node);
+@@ -5004,9 +5042,11 @@ DEF_OP(F64SIN) {
+   blr(TMP1);
+   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+   fmov(Dst.D(), VTMP1.D());
++  InvalidateBlockAFPEnsured();
+ }
+ 
+ DEF_OP(F64COS) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_F64COS>();
+   const auto Src = GetVReg(Op->Src);
+   const auto Dst = GetVReg(Node);
+@@ -5017,9 +5057,11 @@ DEF_OP(F64COS) {
+   blr(TMP1);
+   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+   fmov(Dst.D(), VTMP1.D());
++  InvalidateBlockAFPEnsured();
+ }
+ 
+ DEF_OP(F64TAN) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_F64TAN>();
+   const auto Src = GetVReg(Op->Src);
+   const auto Dst = GetVReg(Node);
+@@ -5030,10 +5072,12 @@ DEF_OP(F64TAN) {
+   blr(TMP1);
+   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+   fmov(Dst.D(), VTMP1.D());
++  InvalidateBlockAFPEnsured();
+ }
+ 
+ // Src1=y(ST1), Src2=x(ST0). Marshal into VTMP1/VTMP2 and dispatch the shared handler.
+ DEF_OP(F64ATAN) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_F64ATAN>();
+   const auto Src1 = GetVReg(Op->Src1);
+   const auto Src2 = GetVReg(Op->Src2);
+@@ -5046,10 +5090,12 @@ DEF_OP(F64ATAN) {
+   blr(TMP1);
+   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+   fmov(Dst.D(), VTMP1.D());
++  InvalidateBlockAFPEnsured();
+ }
+ 
+ // Src=x(ST0), Src2=y(ST1). Marshal into VTMP1/VTMP2 and dispatch the shared handler.
+ DEF_OP(F64FYL2X) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_F64FYL2X>();
+   const auto Src = GetVReg(Op->Src);
+   const auto Src2 = GetVReg(Op->Src2);
+@@ -5062,10 +5108,12 @@ DEF_OP(F64FYL2X) {
+   blr(TMP1);
+   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+   fmov(Dst.D(), VTMP1.D());
++  InvalidateBlockAFPEnsured();
+ }
+ 
+ // Src=x(ST0), Src2=y(ST1). Marshal into VTMP1/VTMP2 and dispatch the shared handler.
+ DEF_OP(F64FYL2XP1) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_F64FYL2XP1>();
+   const auto Src = GetVReg(Op->Src);
+   const auto Src2 = GetVReg(Op->Src2);
+@@ -5078,9 +5126,11 @@ DEF_OP(F64FYL2XP1) {
+   blr(TMP1);
+   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+   fmov(Dst.D(), VTMP1.D());
++  InvalidateBlockAFPEnsured();
+ }
+ 
+ DEF_OP(F64SCALE) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_F64SCALE>();
+   const auto Src1 = GetVReg(Op->Src1);
+   const auto Src2 = GetVReg(Op->Src2);
+@@ -5093,9 +5143,11 @@ DEF_OP(F64SCALE) {
+   blr(TMP1);
+   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+   fmov(Dst.D(), VTMP1.D());
++  InvalidateBlockAFPEnsured();
+ }
+ 
+ DEF_OP(F64F2XM1) {
++  EnsureAFPActive();
+   const auto Op = IROp->C<IR::IROp_F64F2XM1>();
+   const auto Src = GetVReg(Op->Src);
+   const auto Dst = GetVReg(Node);
+@@ -5106,6 +5158,7 @@ DEF_OP(F64F2XM1) {
+   blr(TMP1);
+   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+   fmov(Dst.D(), VTMP1.D());
++  InvalidateBlockAFPEnsured();
+ }
+ 
+ 
+diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+index a64403cfc..c0f69cf6c 100644
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -454,11 +454,21 @@ struct CpuStateFrame {
+ #ifdef _WIN32
+   // Set by the kernel on ARM64EC whenever the JIT should cooperatively suspend running guest code.
+   uint32_t SuspendDoorbell {};
++  // Non-zero when ARM64EC lazy FEAT_AFP has enabled FPCR.NEP|AH in hardware.
++  // Always 0 when FPCR.NEP|AH are clear (including when AFP is unsupported/disabled).
++  uint8_t AFPActive {};
+ #endif
+ 
+   // Pointers that the JIT needs to load to remove relocations
+   JITPointers Pointers;
++
++#ifndef _WIN32
++  // Placed after Pointers on non-Win32 builds so Linux CpuStateFrame::Pointers offsets stay unchanged
++  // while allowing host unit tests and InstructionCountCI to exercise lazy FEAT_AFP codegen.
++  uint8_t AFPActive {};
++#endif
+ };
++static_assert(offsetof(CpuStateFrame, AFPActive) <= 4095, "AFPActive must fit 12-bit unsigned byte offset");
+ static_assert(offsetof(CpuStateFrame, State) == 0, "CPUState must be first member in CpuStateFrame");
+ static_assert(offsetof(CpuStateFrame, Pointers) % 8 == 0, "JITPointers need to be aligned to 8 bytes");
+ static_assert(offsetof(CpuStateFrame, Pointers) + sizeof(CpuStateFrame::Pointers) <= 32760, "JITPointers maximum pointer needs to be less "
+diff --git a/FEXCore/include/FEXCore/Core/HostFeatures.h b/FEXCore/include/FEXCore/Core/HostFeatures.h
+index 1dd350c1c..4c21a57ff 100644
+--- a/FEXCore/include/FEXCore/Core/HostFeatures.h
++++ b/FEXCore/include/FEXCore/Core/HostFeatures.h
+@@ -104,9 +104,11 @@ struct HostFeatures {
+   // NZCV bits 26 and 27, and FEX keeps PF/AF there instead of in REG_PF/REG_AF. Independent of SupportsAFP: a
+   // core with FEAT_AFP uses both.
+   uint32_t SupportsAPFLG : 1 {};
++  // ARM64EC lazy FEAT_AFP codegen (blocks guard FPCR.NEP|AH on demand).
++  uint32_t LazyAFP : 1 {};
+   // Flag if this is InstCountCI
+   uint32_t IsInstCountCI : 1 {};
+-  uint32_t pad           : 24 {};
++  uint32_t pad           : 23 {};
+ 
+   // This affects codegen, but it isn't machine state
+   HostTypeEnum HostType {};
+diff --git a/FEXCore/unittests/APITests/LazyAFPEmitter.cpp b/FEXCore/unittests/APITests/LazyAFPEmitter.cpp
+new file mode 100644
+index 000000000..507fe8a5b
+--- /dev/null
++++ b/FEXCore/unittests/APITests/LazyAFPEmitter.cpp
+@@ -0,0 +1,170 @@
++// SPDX-License-Identifier: MIT
++#include "Interface/Context/Context.h"
++#include "Interface/Core/ArchHelpers/Arm64Emitter.h"
++
++#include <FEXCore/Config/Config.h>
++#include <FEXCore/Core/CoreState.h>
++#include <FEXCore/Core/HostFeatures.h>
++#include <FEXCore/fextl/fmt.h>
++#include <FEXCore/fextl/string.h>
++#include <FEXCore/fextl/vector.h>
++
++#include <aarch64/disasm-aarch64.h>
++#include <aarch64/instructions-aarch64.h>
++#include <catch2/catch_test_macros.hpp>
++
++#include <cstdio>
++#include <memory>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <sys/mman.h>
++
++namespace {
++class EmptyLayer final : public FEXCore::Config::Layer {
++public:
++  EmptyLayer()
++    : FEXCore::Config::Layer(FEXCore::Config::LayerType::LAYER_MAIN) { }
++
++  void Load() override { }
++};
++
++class TestArm64Emitter final : public FEXCore::CPU::Arm64Emitter {
++public:
++  explicit TestArm64Emitter(FEXCore::Context::ContextImpl* ctx)
++    : Arm64Emitter(ctx) {
++    Buf = reinterpret_cast<uint8_t*>(mmap(nullptr, BufSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
++    REQUIRE(Buf != MAP_FAILED);
++    SetBuffer(Buf, BufSize);
++  }
++
++  ~TestArm64Emitter() {
++    if (Buf && Buf != MAP_FAILED) {
++      munmap(Buf, BufSize);
++    }
++  }
++
++  fextl::vector<fextl::string> EmitFillSpecialRegs(bool SetFIZ, bool SetAFP = true) {
++    SetCursorOffset(0);
++    FillSpecialRegs(FEXCore::CPU::TMP1, FEXCore::CPU::TMP2, {.SetFIZ = SetFIZ, .SetPredRegs = false, .SetAFP = SetAFP});
++    return DisassembleEmitted();
++  }
++
++  fextl::vector<fextl::string> EmitSpillFPCR() {
++    SetCursorOffset(0);
++    SpillStaticRegs(FEXCore::CPU::TMP1, {.GPRSpillMask = 0, .FPRs = false, .NZCV = false, .FPCR = true});
++    return DisassembleEmitted();
++  }
++
++private:
++  fextl::vector<fextl::string> DisassembleEmitted() {
++    FILE* fp = tmpfile();
++    REQUIRE(fp != nullptr);
++    vixl::aarch64::PrintDisassembler Disasm(fp);
++    const auto* Begin = reinterpret_cast<const vixl::aarch64::Instruction*>(Buf);
++    const auto* End = GetCursorAddress<const vixl::aarch64::Instruction*>();
++    Disasm.DisassembleBuffer(Begin, End);
++    fseek(fp, 0, SEEK_SET);
++
++    fextl::vector<fextl::string> Lines;
++    char Tmp[512];
++    uint64_t Addr {};
++    uint32_t Encoding {};
++    while (fscanf(fp, "0x%lx %x %[^\n]\n", &Addr, &Encoding, Tmp) == 3) {
++      Lines.emplace_back(Tmp);
++    }
++    fclose(fp);
++    return Lines;
++  }
++
++  static constexpr size_t BufSize = 64 * 1024;
++  uint8_t* Buf {};
++};
++
++std::optional<size_t> FindFirst(const fextl::vector<fextl::string>& Lines, std::string_view Needle) {
++  for (size_t i = 0; i < Lines.size(); ++i) {
++    if (Lines[i].find(Needle) != fextl::string::npos) {
++      return i;
++    }
++  }
++  return std::nullopt;
++}
++
++struct EmitterScope {
++  fextl::unique_ptr<FEXCore::Context::Context> CTX;
++  std::unique_ptr<TestArm64Emitter> Emitter;
++
++  EmitterScope(bool SupportsAFP, bool LazyAFP) {
++    FEXCore::Config::Shutdown();
++    FEXCore::Config::Initialize();
++    FEXCore::Config::AddLayer(fextl::make_unique<EmptyLayer>());
++    FEXCore::Config::ReloadMetaLayer();
++    FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
++
++    FEXCore::HostFeatures Features {};
++    Features.SupportsAFP = SupportsAFP;
++    Features.LazyAFP = LazyAFP;
++    Features.ProcessFeatures.Is64BitMode = true;
++
++    CTX = FEXCore::Context::Context::CreateNewContext(Features);
++    Emitter = std::make_unique<TestArm64Emitter>(static_cast<FEXCore::Context::ContextImpl*>(CTX.get()));
++  }
++
++  ~EmitterScope() {
++    Emitter.reset();
++    CTX.reset();
++    FEXCore::Config::Shutdown();
++  }
++};
++} // namespace
++
++TEST_CASE("Arm64Emitter - LazyAFP FillSpecialRegs and SpillStaticRegs") {
++  const auto ClearAFPActive = fextl::fmt::format("strb wzr, [x28, #{}]", offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
++
++  SECTION("LazyAFP=true, SetFIZ=false (DispatcherLoopTopEnterEC) skips FPCR completely") {
++    EmitterScope Scope(/*SupportsAFP=*/true, /*LazyAFP=*/true);
++    const auto Lines = Scope.Emitter->EmitFillSpecialRegs(/*SetFIZ=*/false);
++    CHECK(Lines.empty());
++  }
++
++  SECTION("LazyAFP=true, SetFIZ=true (FillStaticRegs) syncs FIZ, clears NEP|AH, and zeroes AFPActive after msr") {
++    EmitterScope Scope(/*SupportsAFP=*/true, /*LazyAFP=*/true);
++    const auto Lines = Scope.Emitter->EmitFillSpecialRegs(/*SetFIZ=*/true);
++    const auto MrsIdx = FindFirst(Lines, "mrs x0, fpcr");
++    const auto MsrIdx = FindFirst(Lines, "msr fpcr, x0");
++    const auto StrbIdx = FindFirst(Lines, ClearAFPActive);
++    REQUIRE(MrsIdx.has_value());
++    REQUIRE(MsrIdx.has_value());
++    REQUIRE(StrbIdx.has_value());
++    // Must NOT eagerly set NEP|AH (#0x6).
++    CHECK_FALSE(FindFirst(Lines, "#0x6").has_value());
++    // AFPActive must be cleared AFTER msr fpcr so hardware NEP|AH == 1 is never observed with AFPActive == 0.
++    CHECK(*MrsIdx < *MsrIdx);
++    CHECK(*MsrIdx < *StrbIdx);
++  }
++
++  SECTION("LazyAFP=true, SpillStaticRegs clears FPCR.NEP|AH|FIZ and zeroes AFPActive after msr") {
++    EmitterScope Scope(/*SupportsAFP=*/true, /*LazyAFP=*/true);
++    const auto Lines = Scope.Emitter->EmitSpillFPCR();
++    const auto MrsIdx = FindFirst(Lines, "mrs x0, fpcr");
++    const auto MsrIdx = FindFirst(Lines, "msr fpcr, x0");
++    const auto StrbIdx = FindFirst(Lines, ClearAFPActive);
++    REQUIRE(MrsIdx.has_value());
++    REQUIRE(MsrIdx.has_value());
++    REQUIRE(StrbIdx.has_value());
++    CHECK(*MrsIdx < *MsrIdx);
++    CHECK(*MsrIdx < *StrbIdx);
++  }
++
++  SECTION("LazyAFP=false (Linux/WOW64 default) eagerly enables NEP|AH and never writes AFPActive") {
++    EmitterScope Scope(/*SupportsAFP=*/true, /*LazyAFP=*/false);
++    const auto EnterLines = Scope.Emitter->EmitFillSpecialRegs(/*SetFIZ=*/false);
++    CHECK(FindFirst(EnterLines, "orr x1, x0, #0x6").has_value());
++    CHECK(FindFirst(EnterLines, "msr fpcr, x1").has_value());
++    CHECK_FALSE(FindFirst(EnterLines, ClearAFPActive).has_value());
++
++    const auto SpillLines = Scope.Emitter->EmitSpillFPCR();
++    CHECK(FindFirst(SpillLines, "msr fpcr, x0").has_value());
++    CHECK_FALSE(FindFirst(SpillLines, ClearAFPActive).has_value());
++  }
++}
+diff --git a/Scripts/InstructionCountParser.py b/Scripts/InstructionCountParser.py
+index 65acce0d7..144cfc1ac 100755
+--- a/Scripts/InstructionCountParser.py
++++ b/Scripts/InstructionCountParser.py
+@@ -63,6 +63,7 @@ class HostFeatures(Flag) :
+     FEATURE_I8MM   = (1 << 18)
+     FEATURE_DOTPROD = (1 << 19)
+     FEATURE_APFLG   = (1 << 22)
++    FEATURE_LAZYAFP = (1 << 23)
+ 
+ HostFeaturesLookup = {
+     "SVE128"  : HostFeatures.FEATURE_SVE128,
+@@ -86,6 +87,7 @@ HostFeaturesLookup = {
+     "I8MM"    : HostFeatures.FEATURE_I8MM,
+     "DOTPROD" : HostFeatures.FEATURE_DOTPROD,
+     "APFLG" : HostFeatures.FEATURE_APFLG,
++    "LAZYAFP" : HostFeatures.FEATURE_LAZYAFP,
+ }
+ 
+ def GetHostFeatures(data):
+diff --git a/Source/Tools/CodeSizeValidation/Main.cpp b/Source/Tools/CodeSizeValidation/Main.cpp
+index 45db5d8c5..4faae7356 100644
+--- a/Source/Tools/CodeSizeValidation/Main.cpp
++++ b/Source/Tools/CodeSizeValidation/Main.cpp
+@@ -557,6 +557,7 @@ int main(int argc, char** argv, char** const envp) {
+     FEATURE_I8MM = (1U << 18),
+     FEATURE_DOTPROD = (1U << 19),
+     FEATURE_APFLG = (1U << 22),
++    FEATURE_LAZYAFP = (1U << 23),
+   };
+ 
+   uint64_t SVEWidth = 0;
+@@ -704,6 +705,9 @@ int main(int argc, char** argv, char** const envp) {
+   {
+     auto HostFeatures = FEX::FetchHostFeatures();
+     HostFeatures.IsInstCountCI = true;
++    if (TestHeaderData->EnabledHostFeatures & FEATURE_LAZYAFP) {
++      HostFeatures.LazyAFP = HostFeatures.SupportsAFP;
++    }
+     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
+   }
+ 
+diff --git a/Source/Windows/ARM64EC/Module.S b/Source/Windows/ARM64EC/Module.S
+index 0d6805261..352ebe28e 100644
+--- a/Source/Windows/ARM64EC/Module.S
++++ b/Source/Windows/ARM64EC/Module.S
+@@ -55,12 +55,15 @@ BeginSimulation:
+   // Expects the target code address in x9
+ .global ExitFunctionEC
+ ExitFunctionEC:
+-  // Clear any the AFP NEP and AH bits in FPCR as native code won't expect their behaviour. Only translated code
+-  // that computes with FPRs sets them, so skip the FPCR write (several nanoseconds) when they are clear.
++  // Lazy FEAT_AFP: only clear FPCR.NEP|AH when JIT actually enabled them.
++  // Avoids both mrs fpcr and msr fpcr on the fast path (and whenever AFP is disabled).
++  // Shares the same cache line as SuspendDoorbell (0x530).
++  ldrb w17, [x28, #0x534] // CpuStateFrame::AFPActive (verified by static_assert in Module.cpp)
++  cbz w17, 1f
+   mrs x17, fpcr
+-  tbz x17, #2, 1f // NEP is set with AH; tbz leaves NZCV alone
+-  and x17, x17, #~6
++  and x17, x17, #~6 // NEP + AH (preserve FIZ = MXCSR.DAZ)
+   msr fpcr, x17
++  strb wzr, [x28, #0x534] // CpuStateFrame::AFPActive = 0
+ 1:
+   ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+   strb wzr, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 28a81fae2..cdcde2bb7 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -33,6 +33,7 @@ $end_info$
+ #include <FEXCore/Utils/SignalScopeGuards.h>
+ 
+ #include "Windows/Common/Allocator.h"
++#include "Windows/Common/Arm64ECFPCRState.h"
+ #include "Windows/Common/EnvironmentVariablesHandling.h"
+ #include "Windows/Common/FEXUnixLib.h"
+ #include "Common/CallRetStack.h"
+@@ -82,6 +83,7 @@ extern uint64_t SyscallTable[];
+ extern uint64_t SyscallTableEnd[];
+ 
+ static_assert(offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell) == 0x530, "Module.S ExitFunctionEC SuspendDoorbell offset mismatch");
++static_assert(offsetof(FEXCore::Core::CpuStateFrame, AFPActive) == 0x534, "Module.S ExitFunctionEC AFPActive offset mismatch");
+ 
+ void* X64ReturnInstr; // See Module.S
+ uintptr_t NtDllBase;
+@@ -569,7 +571,8 @@ static ARM64_NT_CONTEXT StoreStateToPackedECContext(FEXCore::Core::InternalThrea
+ 
+   // Clear FEX's internal AFP bits (NEP/AH) so native ARM64EC handlers and exception
+   // dispatchers never observe FEX's modified scalar/NaN semantics.
+-  ECContext.Fpcr = FPCR & ~6U;
++  ECContext.Fpcr = FEX::Windows::ARM64EC::ClearAFPBits(FPCR);
++  Thread->CurrentFrame->AFPActive = 0;
+   ECContext.Fpsr = FPSR;
+ 
+   return ECContext;
+@@ -676,6 +679,7 @@ public:
+ extern "C" void SyncThreadContext(CONTEXT* Context) {
+   ProcessPendingCrossProcessEmulatorWork();
+   auto* Thread = GetCPUArea().ThreadState();
++  Thread->CurrentFrame->AFPActive = 0;
+   // All other EFlags bits are lost when converting to/from an ARM64EC context, so merge them in from the current JIT state.
+   // This is advisable over dropping their values as thread suspend/resume uses this function, and that can happen at any point in guest code.
+   static constexpr uint32_t ECValidEFlagsMask {(1U << FEXCore::X86State::RFLAG_OF_RAW_LOC) | (1U << FEXCore::X86State::RFLAG_CF_RAW_LOC) |
+@@ -863,6 +867,7 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+           CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
+         // If we are not patching ourself (single inst block case) and potentially patching the current block, this is inline SMC. Reconstruct the current context (before the SMC write) then single step the write to reduce it to regular SMC.
+         Exception::ReconstructThreadState(Thread, *NativeContext);
++        FEX::Windows::ARM64EC::ClearLazyAFPStateOnJITExit(NativeContext->Fpcr, Thread->CurrentFrame->AFPActive);
+         LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", NativeContext->Pc,
+                           Thread->CurrentFrame->State.rip, FaultAddress);
+         NativeContext->Pc = CPUArea.DispatcherLoopTopEnterECFillSRA();
+@@ -883,7 +888,7 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+     return true;
+   }
+ 
+-  if (!IsJIT && !IsDispatcherAddress(NativeContext->Pc)) {
++  if (!FEX::Windows::ARM64EC::ShouldClearLazyAFPOnExceptionExit(IsJIT, IsDispatcherAddress(NativeContext->Pc))) {
+     LogMan::Msg::DFmt("Passing through exception");
+     return false;
+   }
+@@ -904,6 +909,8 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+     LogMan::Msg::DFmt("Rethrowing onto guest stack: {:X}", NativeContext->Sp);
+     return true;
+   } else {
++    // Exiting JIT/dispatcher simulation on unexpected exception: clear FEX's AFP bits and tracking flag.
++    FEX::Windows::ARM64EC::ClearLazyAFPStateOnJITExit(NativeContext->Fpcr, Thread->CurrentFrame->AFPActive);
+     LogMan::Msg::EFmt("Unexpected exception in JIT code on guest stack");
+     return false;
+   }
+diff --git a/Source/Windows/Common/Arm64ECFPCRState.h b/Source/Windows/Common/Arm64ECFPCRState.h
+new file mode 100644
+index 000000000..fc1938e09
+--- /dev/null
++++ b/Source/Windows/Common/Arm64ECFPCRState.h
+@@ -0,0 +1,32 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include <cstdint>
++#include <type_traits>
++
++namespace FEX::Windows::ARM64EC {
++// FPCR bit 1 (AH) and bit 2 (NEP) belong to FEX's internal FEAT_AFP mode.
++// Bit 0 (FIZ) mirrors guest MXCSR.DAZ and is preserved across native/EC transitions.
++inline constexpr uint32_t FPCR_AFP_MASK = (1U << 2) | (1U << 1);
++
++inline constexpr uint32_t ClearAFPBits(uint32_t FPCR) {
++  return FPCR & ~FPCR_AFP_MASK;
++}
++
++// Clear FEX's internal FPCR.NEP|AH bits and lazy tracking flag when leaving JIT/dispatcher
++// execution (inline SMC redirect, suspend trap, guest exception rethrow, or unexpected JIT fault).
++// Must NOT be called on pass-through native exceptions (!IsJIT && !IsDispatcherAddress).
++template<typename FPCRType>
++inline void ClearLazyAFPStateOnJITExit(FPCRType& FPCR, uint8_t& AFPActive) {
++  static_assert(std::is_unsigned_v<FPCRType> && sizeof(FPCRType) >= sizeof(uint32_t));
++  FPCR &= ~static_cast<FPCRType>(FPCR_AFP_MASK);
++  AFPActive = 0;
++}
++
++// Unhandled exceptions exiting ResetToConsistentStateImpl should only clear FEX's internal
++// FPCR.NEP|AH bits and AFPActive when the fault originated in JIT or dispatcher code.
++// Native pass-through exceptions must leave NativeContext->Fpcr and AFPActive untouched.
++inline constexpr bool ShouldClearLazyAFPOnExceptionExit(bool IsJIT, bool IsDispatcherAddress) {
++  return IsJIT || IsDispatcherAddress;
++}
++} // namespace FEX::Windows::ARM64EC
+diff --git a/Source/Windows/Common/CPUFeatures.cpp b/Source/Windows/Common/CPUFeatures.cpp
+index 9a995229b..f4f24bcca 100644
+--- a/Source/Windows/Common/CPUFeatures.cpp
++++ b/Source/Windows/Common/CPUFeatures.cpp
+@@ -172,6 +172,7 @@ CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostFeatures::HostTypeEnum
+   }
+ 
+   HostFeatures.HostType = HostType;
++  HostFeatures.LazyAFP = HostType == FEXCore::HostFeatures::HostTypeEnum::Arm64ec && HostFeatures.SupportsAFP;
+   FEX_CONFIG_OPT(HostFeaturesOpt, HOSTFEATURES);
+   const bool DisableAPFLG = (HostFeaturesOpt() & FEXCore::Config::HostFeatures::DISABLEAPFLG) != 0;
+   HostFeatures.SupportsAPFLG = false;
+diff --git a/unittests/APITests/CMakeLists.txt b/unittests/APITests/CMakeLists.txt
+index db3ccf122..456909a12 100644
+--- a/unittests/APITests/CMakeLists.txt
++++ b/unittests/APITests/CMakeLists.txt
+@@ -6,6 +6,7 @@ set(TESTS
+   FileMappingBaseAddress
+   Filesystem
+   InterruptableConditionVariable
++  LazyAFP
+   StringUtils
+   WildcardMatcher)
+ 
+diff --git a/unittests/APITests/LazyAFP.cpp b/unittests/APITests/LazyAFP.cpp
+new file mode 100644
+index 000000000..cc683ce04
+--- /dev/null
++++ b/unittests/APITests/LazyAFP.cpp
+@@ -0,0 +1,425 @@
++// SPDX-License-Identifier: MIT
++#include "Common/HostFeatures.h"
++#include "Windows/Common/Arm64ECFPCRState.h"
++
++#include <FEXCore/Config/Config.h>
++#include <FEXCore/Core/Context.h>
++#include <FEXCore/Core/CoreState.h>
++#include <FEXCore/Core/HostFeatures.h>
++#include <FEXCore/Core/SignalDelegator.h>
++#include <FEXCore/Debug/InternalThreadState.h>
++#include <FEXCore/HLE/SyscallHandler.h>
++#include <FEXCore/Utils/Allocator.h>
++#include <FEXCore/Utils/LogManager.h>
++#include <FEXCore/Utils/SignalScopeGuards.h>
++#include <FEXCore/fextl/fmt.h>
++#include <FEXCore/fextl/string.h>
++#include <FEXCore/fextl/vector.h>
++
++#include <catch2/catch_test_macros.hpp>
++
++#include <cstdint>
++#include <cstring>
++#include <initializer_list>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <sys/mman.h>
++
++namespace {
++class EmptyLayer final : public FEXCore::Config::Layer {
++public:
++  EmptyLayer()
++    : FEXCore::Config::Layer(FEXCore::Config::LayerType::LAYER_MAIN) { }
++
++  void Load() override { }
++};
++
++class DummySignalDelegator final : public FEXCore::SignalDelegator { };
++
++class DummySyscallHandler final : public FEXCore::HLE::SyscallHandler {
++public:
++  void HandleSyscall(FEXCore::Core::CpuStateFrame*) override { }
++
++  std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t) override {
++    return std::nullopt;
++  }
++
++  FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t) override {
++    return {0, UINT64_MAX, true};
++  }
++};
++
++struct DisasmCapture {
++  bool Capturing {};
++  fextl::vector<fextl::string> Lines;
++
++  void Reset() {
++    Capturing = false;
++    Lines.clear();
++  }
++};
++
++DisasmCapture* ActiveCapture {};
++
++void CaptureMsgHandler(LogMan::DebugLevels, const char* Message) {
++  if (!ActiveCapture) {
++    return;
++  }
++  std::string_view View {Message};
++  if (View.find("Disassemble Begin") != std::string_view::npos) {
++    ActiveCapture->Lines.clear();
++    ActiveCapture->Capturing = true;
++    return;
++  }
++  if (View.find("Disassemble End") != std::string_view::npos) {
++    ActiveCapture->Capturing = false;
++    return;
++  }
++  if (ActiveCapture->Capturing) {
++    ActiveCapture->Lines.emplace_back(View);
++  }
++}
++
++struct JITCompileEnv {
++  fextl::unique_ptr<FEXCore::Context::Context> CTX;
++  DummySignalDelegator SignalDelegation;
++  DummySyscallHandler SyscallHandler;
++  FEXCore::Core::InternalThreadState* Thread {};
++  FEXCore::Core::CPUState::gdt_segment GDT[32] {};
++  void* CodeBuf {};
++  DisasmCapture Capture;
++  static constexpr size_t CodeBufSize = 4096;
++
++  JITCompileEnv(bool EnableAFP, bool EnableLazyAFP, bool EnableRPRES = true, bool X87ReducedPrecision = false) {
++    FEXCore::Config::Shutdown();
++    FEXCore::Config::Initialize();
++    FEXCore::Config::AddLayer(fextl::make_unique<EmptyLayer>());
++    FEXCore::Config::ReloadMetaLayer();
++    FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
++    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISASSEMBLE,
++                         fextl::fmt::format("{}", static_cast<uint64_t>(FEXCore::Config::Disassemble::BLOCKS)));
++    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLETELEMETRY, "1");
++    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLE_VIXL_INDIRECT_RUNTIME_CALLS, "1");
++    FEXCore::Config::Set(FEXCore::Config::CONFIG_TSOENABLED, "0");
++    FEXCore::Config::Set(FEXCore::Config::CONFIG_X87REDUCEDPRECISION, X87ReducedPrecision ? "1" : "0");
++
++    auto HostFeatures = FEX::FetchHostFeatures(true);
++    HostFeatures.IsInstCountCI = true;
++    HostFeatures.SupportsAFP = EnableAFP;
++    HostFeatures.SupportsRPRES = EnableAFP && EnableRPRES;
++    HostFeatures.ProcessFeatures.SupportsAVX = true;
++    HostFeatures.ProcessFeatures.SupportsSVE128 = false;
++    HostFeatures.ProcessFeatures.SupportsSVE256 = false;
++    HostFeatures.ProcessFeatures.LazyAFP = EnableLazyAFP;
++
++    ActiveCapture = &Capture;
++    LogMan::Msg::InstallHandler(CaptureMsgHandler);
++
++    CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
++    CTX->SetSignalDelegator(&SignalDelegation);
++    CTX->SetSyscallHandler(&SyscallHandler);
++    REQUIRE(CTX->InitCore());
++    Thread = CTX->CreateThread();
++    REQUIRE(Thread != nullptr);
++
++    auto* Frame = Thread->CurrentFrame;
++    Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT] = &GDT[0];
++    Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = &GDT[0];
++    Frame->State.cs_idx = FEXCore::Core::CPUState::DEFAULT_USER_CS << 3;
++    auto* CSGDT = FEXCore::Core::CPUState::GetSegmentFromIndex(Frame->State, Frame->State.cs_idx);
++    FEXCore::Core::CPUState::SetGDTBase(CSGDT, 0);
++    FEXCore::Core::CPUState::SetGDTLimit(CSGDT, 0xF'FFFFU);
++    CSGDT->L = 1;
++    CSGDT->D = 0;
++    Frame->State.cs_cached = FEXCore::Core::CPUState::CalculateGDTBase(*CSGDT);
++
++    CodeBuf = FEXCore::Allocator::mmap(nullptr, CodeBufSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    REQUIRE(CodeBuf != MAP_FAILED);
++  }
++
++  ~JITCompileEnv() {
++    ActiveCapture = nullptr;
++    if (CodeBuf && CodeBuf != MAP_FAILED) {
++      FEXCore::Allocator::munmap(CodeBuf, CodeBufSize);
++    }
++    if (Thread) {
++      CTX->DestroyThread(Thread);
++    }
++    CTX.reset();
++    FEXCore::Config::Shutdown();
++  }
++
++  fextl::vector<fextl::string> CompileBytes(std::initializer_list<uint8_t> Bytes, int32_t MaxInst = -1) {
++    REQUIRE(Bytes.size() <= CodeBufSize);
++    {
++      auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSection(CTX->GetCodeInvalidationMutex(), Thread);
++      CTX->InvalidateCodeBuffersCodeRange(reinterpret_cast<uint64_t>(CodeBuf), CodeBufSize);
++      CTX->InvalidateThreadCachedCodeRange(Thread, reinterpret_cast<uint64_t>(CodeBuf), CodeBufSize);
++    }
++    std::memcpy(CodeBuf, Bytes.begin(), Bytes.size());
++    Capture.Reset();
++    if (MaxInst > 0) {
++      CTX->CompileRIPCount(Thread, reinterpret_cast<uint64_t>(CodeBuf), static_cast<uint64_t>(MaxInst));
++    } else {
++      CTX->CompileRIP(Thread, reinterpret_cast<uint64_t>(CodeBuf));
++    }
++    return Capture.Lines;
++  }
++};
++
++std::string AFPActiveOffsetToken() {
++  const auto Str = fextl::fmt::format("[x28, #{}]", offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
++  return std::string(Str.data(), Str.size());
++}
++
++size_t CountContaining(const fextl::vector<fextl::string>& Lines, std::string_view Needle) {
++  size_t Count = 0;
++  for (const auto& Line : Lines) {
++    if (Line.find(Needle) != fextl::string::npos) {
++      ++Count;
++    }
++  }
++  return Count;
++}
++
++std::optional<size_t> FindFirstContaining(const fextl::vector<fextl::string>& Lines, std::string_view Needle) {
++  for (size_t i = 0; i < Lines.size(); ++i) {
++    if (Lines[i].find(Needle) != fextl::string::npos) {
++      return i;
++    }
++  }
++  return std::nullopt;
++}
++
++void VerifySingleLazyAFPGuardBeforeOp(const fextl::vector<fextl::string>& Lines, std::string_view ExpectedOpMnemonic) {
++  const auto OffsetTok = AFPActiveOffsetToken();
++  const auto LoadGuard = std::string("ldrb w0, ") + OffsetTok;
++  const auto StoreStub = std::string("strb w0, ") + OffsetTok;
++
++  REQUIRE(CountContaining(Lines, LoadGuard) == 1);
++  REQUIRE(CountContaining(Lines, StoreStub) == 1);
++  REQUIRE(CountContaining(Lines, "mrs x0, fpcr") == 1);
++  REQUIRE(CountContaining(Lines, "orr x0, x0, #0x6") == 1);
++  REQUIRE(CountContaining(Lines, "msr fpcr, x0") == 1);
++
++  const auto LoadIdx = FindFirstContaining(Lines, LoadGuard);
++  const auto OpIdx = FindFirstContaining(Lines, ExpectedOpMnemonic);
++  const auto StoreIdx = FindFirstContaining(Lines, StoreStub);
++  const auto MrsIdx = FindFirstContaining(Lines, "mrs x0, fpcr");
++  const auto MsrIdx = FindFirstContaining(Lines, "msr fpcr, x0");
++
++  REQUIRE(LoadIdx.has_value());
++  REQUIRE(OpIdx.has_value());
++  REQUIRE(StoreIdx.has_value());
++  REQUIRE(MrsIdx.has_value());
++  REQUIRE(MsrIdx.has_value());
++
++  // Fast-path guard (ldrb + cbz) must precede the FP op.
++  CHECK(*LoadIdx + 1 < *OpIdx);
++  CHECK(Lines[*LoadIdx + 1].find("cbz w0,") != fextl::string::npos);
++
++  // Cold stub must set AFPActive = 1 BEFORE msr fpcr so hardware NEP|AH == 1 is never observed with AFPActive == 0.
++  CHECK(*StoreIdx < *MrsIdx);
++  CHECK(*MrsIdx < *MsrIdx);
++}
++} // namespace
++
++TEST_CASE("LazyAFP - ProcessFeaturesHash and CpuStateFrame layout") {
++  static_assert(sizeof(FEXCore::HostFeatures::ProcessFeaturesHash) == 1);
++  static_assert(offsetof(FEXCore::Core::CpuStateFrame, AFPActive) <= 4095);
++
++  FEXCore::Core::CpuStateFrame Frame {};
++  CHECK(Frame.AFPActive == 0);
++
++  FEXCore::HostFeatures Base {};
++  Base.SupportsAFP = true;
++  Base.ProcessFeatures.HostType = FEXCore::HostFeatures::HostTypeEnum::Arm64ec;
++  Base.ProcessFeatures.Is64BitMode = true;
++  Base.ProcessFeatures.LazyAFP = false;
++
++  FEXCore::HostFeatures Lazy = Base;
++  Lazy.ProcessFeatures.LazyAFP = true;
++
++  const auto BaseHash = Base.HashForCaching();
++  const auto LazyHash = Lazy.HashForCaching();
++  CHECK(std::memcmp(&BaseHash.ProcessFeaturesHash, &LazyHash.ProcessFeaturesHash, sizeof(BaseHash.ProcessFeaturesHash)) != 0);
++  // MachineBucketHash must stay identical across LazyAFP configurations.
++  CHECK(BaseHash.HostFeaturesHash == LazyHash.HostFeaturesHash);
++}
++
++TEST_CASE("LazyAFP - Integer-only and bitwise vector blocks emit zero FPCR or AFPActive guards") {
++  SECTION("Integer-only block") {
++    JITCompileEnv Env(/*EnableAFP=*/true, /*EnableLazyAFP=*/true);
++    // add rax, rbx; xor ecx, edx; imul rax, rcx; ud2
++    const auto Lines = Env.CompileBytes({
++      0x48, 0x01, 0xd8,       // add rax, rbx
++      0x31, 0xd1,             // xor ecx, edx
++      0x48, 0x0f, 0xaf, 0xc1, // imul rax, rcx
++      0x0f, 0x0b,             // ud2
++    });
++    REQUIRE(!Lines.empty());
++    CHECK(CountContaining(Lines, AFPActiveOffsetToken()) == 0);
++    CHECK(CountContaining(Lines, "fpcr") == 0);
++  }
++
++  SECTION("Bitwise vector moves and logic remain unguarded") {
++    JITCompileEnv Env(/*EnableAFP=*/true, /*EnableLazyAFP=*/true);
++    // movaps xmm0, xmm1; pxor xmm0, xmm2; pand xmm0, xmm3; ud2
++    const auto Lines = Env.CompileBytes({
++      0x0f, 0x28, 0xc1,       // movaps xmm0, xmm1
++      0x66, 0x0f, 0xef, 0xc2, // pxor xmm0, xmm2
++      0x66, 0x0f, 0xdb, 0xc3, // pand xmm0, xmm3
++      0x0f, 0x0b,             // ud2
++    });
++    REQUIRE(!Lines.empty());
++    CHECK(CountContaining(Lines, AFPActiveOffsetToken()) == 0);
++    CHECK(CountContaining(Lines, "fpcr") == 0);
++  }
++
++  SECTION("Non-LazyAFP mode (Linux/WOW64 default) emits zero AFPActive guards") {
++    JITCompileEnv NonLazyEnv(/*EnableAFP=*/true, /*EnableLazyAFP=*/false);
++    // addss xmm0, xmm1; ud2
++    const auto Lines = NonLazyEnv.CompileBytes({0xf3, 0x0f, 0x58, 0xc1, 0x0f, 0x0b});
++    REQUIRE(!Lines.empty());
++    CHECK(CountContaining(Lines, AFPActiveOffsetToken()) == 0);
++    CHECK(CountContaining(Lines, "fpcr") == 0);
++  }
++}
++
++TEST_CASE("LazyAFP - Every FP arithmetic, conv, compare, min/max, RPRES, FMA, and x87 F64 op activates FPCR.AH|NEP") {
++  SECTION("SSE/AVX/FMA/F16C guarded FP ops") {
++    JITCompileEnv Env(/*EnableAFP=*/true, /*EnableLazyAFP=*/true, /*EnableRPRES=*/true);
++
++    // Scalar & packed FP arithmetic
++    VerifySingleLazyAFPGuardBeforeOp(Env.CompileBytes({0xf3, 0x0f, 0x58, 0xc1, 0x0f, 0x0b}), "fadd ");  // addss xmm0, xmm1
++    VerifySingleLazyAFPGuardBeforeOp(Env.CompileBytes({0xf2, 0x0f, 0x5c, 0xc1, 0x0f, 0x0b}), "fsub ");  // subsd xmm0, xmm1
++    VerifySingleLazyAFPGuardBeforeOp(Env.CompileBytes({0x0f, 0x59, 0xc1, 0x0f, 0x0b}), "fmul ");        // mulps xmm0, xmm1
++    VerifySingleLazyAFPGuardBeforeOp(Env.CompileBytes({0x66, 0x0f, 0x5e, 0xc1, 0x0f, 0x0b}), "fdiv ");  // divpd xmm0, xmm1
++    VerifySingleLazyAFPGuardBeforeOp(Env.CompileBytes({0xf3, 0x0f, 0x51, 0xc1, 0x0f, 0x0b}), "fsqrt "); // sqrtss xmm0, xmm1
++    VerifySingleLazyAFPGuardBeforeOp(Env.CompileBytes({0x0f, 0x51, 0xc1, 0x0f, 0x0b}), "fsqrt ");       // sqrtps xmm0, xmm1
++    VerifySingleLazyAFPGuardBeforeOp(Env.CompileBytes({0xf2, 0x0f, 0x7c, 0xc1, 0x0f, 0x0b}), "faddp "); // haddps xmm0, xmm1
++
++    // Min / Max (require FPCR.AH == 1 for x86 NaN/signed-zero semantics)
++    VerifySingleLazyAFPGuardBeforeOp(Env.CompileBytes({0xf3, 0x0f, 0x5d, 0xc1, 0x0f, 0x0b}), "fmin "); // minss xmm0, xmm1
++    VerifySingleLazyAFPGuardBeforeOp(Env.CompileBytes({0xf2, 0x0f, 0x5f, 0xc1, 0x0f, 0x0b}), "fmax "); // maxsd xmm0, xmm1
++    VerifySingleLazyAFPGuardBeforeOp(Env.CompileBytes({0x0f, 0x5d, 0xc1, 0x0f, 0x0b}), "fmin ");       // minps xmm0, xmm1
++    VerifySingleLazyAFPGuardBeforeOp(Env.CompileBytes({0x66, 0x0f, 0x5f, 0xc1, 0x0f, 0x0b}), "fmax "); // maxpd xmm0, xmm1
++
++    // Reciprocal / Rsqrt (RPRES requires FPCR.AH == 1 for 12-bit precision)
++    VerifySingleLazyAFPGuardBeforeOp(Env.CompileBytes({0xf3, 0x0f, 0x53, 0xc1, 0x0f, 0x0b}), "frecpe ");  // rcpss xmm0, xmm1
++    VerifySingleLazyAFPGuardBeforeOp(Env.CompileBytes({0xf3, 0x0f, 0x52, 0xc1, 0x0f, 0x0b}), "frsqrte "); // rsqrtss xmm0, xmm1
++    VerifySingleLazyAFPGuardBeforeOp(Env.CompileBytes({0x0f, 0x53, 0xc1, 0x0f, 0x0b}), "frecpe ");        // rcpps xmm0, xmm1
++    VerifySingleLazyAFPGuardBeforeOp(Env.CompileBytes({0x0f, 0x52, 0xc1, 0x0f, 0x0b}), "frsqrte ");       // rsqrtps xmm0, xmm1
++
++    // Comparisons (require FPCR.AH == 1 so FTZ without DAZ does not flush subnormal inputs)
++    VerifySingleLazyAFPGuardBeforeOp(Env.CompileBytes({0x0f, 0x2e, 0xc1, 0x0f, 0x0b}), "fcmp ");               // ucomiss xmm0, xmm1
++    VerifySingleLazyAFPGuardBeforeOp(Env.CompileBytes({0xf3, 0x0f, 0xc2, 0xc1, 0x00, 0x0f, 0x0b}), "fcmeq ");  // cmpss xmm0, xmm1, 0
++    VerifySingleLazyAFPGuardBeforeOp(Env.CompileBytes({0x0f, 0xc2, 0xc1, 0x01, 0x0f, 0x0b}), "fcmgt ");        // cmpps xmm0, xmm1, 1
++
++    // Conversions & rounding
++    VerifySingleLazyAFPGuardBeforeOp(Env.CompileBytes({0xf3, 0x0f, 0x2a, 0xc0, 0x0f, 0x0b}), "scvtf ");              // cvtsi2ss xmm0, eax
++    VerifySingleLazyAFPGuardBeforeOp(Env.CompileBytes({0xf3, 0x0f, 0x2c, 0xc0, 0x0f, 0x0b}), "fcvtzs ");             // cvttss2si eax, xmm0
++    VerifySingleLazyAFPGuardBeforeOp(Env.CompileBytes({0xf3, 0x0f, 0x5a, 0xc1, 0x0f, 0x0b}), "fcvt ");               // cvtss2sd xmm0, xmm1
++    VerifySingleLazyAFPGuardBeforeOp(Env.CompileBytes({0x0f, 0x5b, 0xc1, 0x0f, 0x0b}), "scvtf ");                    // cvtdq2ps xmm0, xmm1
++    VerifySingleLazyAFPGuardBeforeOp(Env.CompileBytes({0xf3, 0x0f, 0x5b, 0xc1, 0x0f, 0x0b}), "fcvtzs ");             // cvttps2dq xmm0, xmm1
++    VerifySingleLazyAFPGuardBeforeOp(Env.CompileBytes({0x66, 0x0f, 0x3a, 0x0a, 0xc1, 0x00, 0x0f, 0x0b}), "frintn "); // roundss xmm0, xmm1, 0
++    VerifySingleLazyAFPGuardBeforeOp(Env.CompileBytes({0x66, 0x0f, 0x3a, 0x08, 0xc1, 0x01, 0x0f, 0x0b}), "frintm "); // roundps xmm0, xmm1, 1
++
++    // Scalar & packed FMA (FPCR.NEP + FPCR.AH)
++    VerifySingleLazyAFPGuardBeforeOp(Env.CompileBytes({0xc4, 0xe2, 0x71, 0xa9, 0xc2, 0x0f, 0x0b}), "fmadd "); // vfmadd213ss xmm0, xmm1, xmm2
++    VerifySingleLazyAFPGuardBeforeOp(Env.CompileBytes({0xc4, 0xe2, 0x71, 0xa8, 0xc2, 0x0f, 0x0b}), "fmla ");  // vfmadd213ps xmm0, xmm1, xmm2
++
++    // PushRoundingMode / PopRoundingMode (vcvtps2ph xmm0, xmm1, 0 with explicit rounding mode):
++    // EnsureAFPActive runs before PushRoundingMode so SavedFPCR preserves NEP|AH, and PopRoundingMode
++    // keeps AFPActive synchronized across msr fpcr.
++    {
++      const auto Lines = Env.CompileBytes({0xc4, 0xe3, 0x79, 0x1d, 0xc8, 0x00, 0x0f, 0x0b}); // vcvtps2ph xmm0, xmm1, 0
++      const auto OffsetTok = AFPActiveOffsetToken();
++      const auto LoadGuard = std::string("ldrb w0, ") + OffsetTok;
++      const auto LoadIdx = FindFirstContaining(Lines, LoadGuard);
++      const auto FcvtnIdx = FindFirstContaining(Lines, "fcvtn ");
++      REQUIRE(LoadIdx.has_value());
++      REQUIRE(FcvtnIdx.has_value());
++      CHECK(*LoadIdx < *FcvtnIdx);
++      // PopRoundingMode updates AFPActive from bits [2:1] (#0x6) of the restored FPCR.
++      CHECK(CountContaining(Lines, "and x0, ") >= 1);
++    }
++  }
++
++  SECTION("x87 F64 reduced precision helper guards before call and invalidates BlockAFPEnsured after call") {
++    JITCompileEnv X87Env(/*EnableAFP=*/true, /*EnableLazyAFP=*/true, /*EnableRPRES=*/true, /*X87ReducedPrecision=*/true);
++    // fsin; fadd st0, st1; ud2
++    const auto Lines = X87Env.CompileBytes({0xd9, 0xfe, 0xd8, 0xc1, 0x0f, 0x0b});
++    const auto OffsetTok = AFPActiveOffsetToken();
++    const auto LoadGuard = std::string("ldrb w0, ") + OffsetTok;
++    // Two guards: one before F64SIN, and one after F64SIN before the subsequent fadd because F64SIN's
++    // out-of-range fallback path can call ABIHandler (SpillStaticRegs/FillStaticRegs).
++    CHECK(CountContaining(Lines, LoadGuard) == 2);
++  }
++}
++
++TEST_CASE("LazyAFP - Per-block amortization and multi-block shared cold stub") {
++  JITCompileEnv Env(/*EnableAFP=*/true, /*EnableLazyAFP=*/true, /*EnableRPRES=*/true);
++
++  SECTION("Multiple FP ops in one basic block emit only ONE guard and ONE cold stub") {
++    // addss xmm0, xmm1; mulss xmm0, xmm2; minss xmm0, xmm3; ucomiss xmm0, xmm4; ud2
++    const auto Lines = Env.CompileBytes({
++      0xf3, 0x0f, 0x58, 0xc1, // addss xmm0, xmm1
++      0xf3, 0x0f, 0x59, 0xc2, // mulss xmm0, xmm2
++      0xf3, 0x0f, 0x5d, 0xc3, // minss xmm0, xmm3
++      0x0f, 0x2e, 0xc4,       // ucomiss xmm0, xmm4
++      0x0f, 0x0b,             // ud2
++    });
++    const auto OffsetTok = AFPActiveOffsetToken();
++    CHECK(CountContaining(Lines, std::string("ldrb w0, ") + OffsetTok) == 1);
++    CHECK(CountContaining(Lines, "msr fpcr, x0") == 1);
++  }
++
++  SECTION("Multiple FP basic blocks in one multiblock share one EnableAFP body") {
++    // test eax, eax; jz +4; addss xmm0, xmm1; ud2; mulss xmm0, xmm2; ud2
++    const auto Lines = Env.CompileBytes({
++      0x85, 0xc0,             // test eax, eax
++      0x74, 0x06,             // jz +6 (over addss + ud2)
++      0xf3, 0x0f, 0x58, 0xc1, // addss xmm0, xmm1
++      0x0f, 0x0b,             // ud2
++      0xf3, 0x0f, 0x59, 0xc2, // mulss xmm0, xmm2
++      0x0f, 0x0b,             // ud2
++    });
++    const auto OffsetTok = AFPActiveOffsetToken();
++    CHECK(CountContaining(Lines, std::string("ldrb w0, ") + OffsetTok) == 2);
++    // Shared cold body: only ONE msr fpcr, x0 shared via adr x1 + b -> br x1.
++    CHECK(CountContaining(Lines, "msr fpcr, x0") == 1);
++    CHECK(CountContaining(Lines, "br x1") == 1);
++  }
++}
++
++TEST_CASE("LazyAFP - ARM64EC native exception pass-through preserves FPCR and AFPActive") {
++  using namespace FEX::Windows::ARM64EC;
++
++  // Pass-through native exception (!IsJIT && !IsDispatcherAddress) must NEVER clear FPCR or AFPActive.
++  {
++    uint32_t NativeFPCR = (1U << 24) | (2U << 22) | (1U << 2) | (1U << 1) | (1U << 0); // FZ | RM=2 | NEP | AH | FIZ
++    uint8_t AFPActive = 1;
++    const bool ShouldClear = ShouldClearLazyAFPOnExceptionExit(/*IsJIT=*/false, /*IsDispatcherAddress=*/false);
++    CHECK_FALSE(ShouldClear);
++    if (ShouldClear) {
++      ClearLazyAFPStateOnJITExit(NativeFPCR, AFPActive);
++    }
++    CHECK(NativeFPCR == ((1U << 24) | (2U << 22) | (1U << 2) | (1U << 1) | (1U << 0)));
++    CHECK(AFPActive == 1);
++  }
++
++  // JIT or dispatcher exit MUST clear only NEP|AH (bits [2:1]), preserving FIZ (bit 0), FZ (bit 24), RM (bits [23:22]),
++  // and clear AFPActive to 0.
++  for (const auto [IsJIT, IsDisp] : std::initializer_list<std::pair<bool, bool>> {{true, false}, {false, true}, {true, true}}) {
++    uint32_t ContextFPCR = (1U << 24) | (3U << 22) | (1U << 2) | (1U << 1) | (1U << 0);
++    uint8_t AFPActive = 1;
++    const bool ShouldClear = ShouldClearLazyAFPOnExceptionExit(IsJIT, IsDisp);
++    CHECK(ShouldClear);
++    ClearLazyAFPStateOnJITExit(ContextFPCR, AFPActive);
++    CHECK((ContextFPCR & FPCR_AFP_MASK) == 0);
++    CHECK(ContextFPCR == ((1U << 24) | (3U << 22) | (1U << 0)));
++    CHECK(AFPActive == 0);
++  }
++}
+diff --git a/unittests/InstructionCountCI/AFP/LazyAFP.json b/unittests/InstructionCountCI/AFP/LazyAFP.json
+new file mode 100644
+index 000000000..0316d8626
+--- /dev/null
++++ b/unittests/InstructionCountCI/AFP/LazyAFP.json
+@@ -0,0 +1,123 @@
++{
++  "Features": {
++    "Bitness": 64,
++    "EnabledHostFeatures": [
++      "AFP",
++      "RPRES",
++      "LazyAFP"
++    ],
++    "DisabledHostFeatures": [
++      "SVE128",
++      "SVE256"
++    ],
++    "BinaryCacheVersion": 49
++  },
++  "Comment": [
++    "ARM64EC lazy FEAT_AFP codegen: integer and bitwise ops stay FPCR-free, guarded FP ops emit one 2-instruction guard per basic block"
++  ],
++  "Instructions": {
++    "add rax, rbx (unguarded integer)": {
++      "x86InstructionCount": 1,
++      "ExpectedInstructionCount": 4,
++      "x86Insts": [
++        "add rax, rbx"
++      ],
++      "ExpectedArm64ASM": [
++        "eor x27, x4, x6",
++        "adds x26, x4, x6",
++        "cfinv",
++        "mov x4, x26"
++      ]
++    },
++    "pxor xmm0, xmm1 (unguarded bitwise vector)": {
++      "x86InstructionCount": 1,
++      "ExpectedInstructionCount": 1,
++      "x86Insts": [
++        "pxor xmm0, xmm1"
++      ],
++      "ExpectedArm64ASM": [
++        "eor v16.16b, v16.16b, v17.16b"
++      ]
++    },
++    "addss xmm0, xmm1 (guarded scalar FP)": {
++      "x86InstructionCount": 1,
++      "ExpectedInstructionCount": 3,
++      "x86Insts": [
++        "addss xmm0, xmm1"
++      ],
++      "ExpectedArm64ASM": [
++        "ldrb w0, [x28, #3616]",
++        "cbz w0, #+0x10",
++        "fadd s16, s16, s17"
++      ]
++    },
++    "minss xmm0, xmm1 (guarded FPCR.AH fmin)": {
++      "x86InstructionCount": 1,
++      "ExpectedInstructionCount": 3,
++      "x86Insts": [
++        "minss xmm0, xmm1"
++      ],
++      "ExpectedArm64ASM": [
++        "ldrb w0, [x28, #3616]",
++        "cbz w0, #+0x10",
++        "fmin s16, s16, s17"
++      ]
++    },
++    "rcpss xmm0, xmm1 (guarded RPRES frecpe)": {
++      "x86InstructionCount": 1,
++      "ExpectedInstructionCount": 3,
++      "x86Insts": [
++        "rcpss xmm0, xmm1"
++      ],
++      "ExpectedArm64ASM": [
++        "ldrb w0, [x28, #3616]",
++        "cbz w0, #+0x10",
++        "frecpe s16, s17"
++      ]
++    },
++    "ucomiss xmm0, xmm1 (guarded FP compare)": {
++      "x86InstructionCount": 1,
++      "ExpectedInstructionCount": 6,
++      "x86Insts": [
++        "ucomiss xmm0, xmm1"
++      ],
++      "ExpectedArm64ASM": [
++        "ldrb w0, [x28, #3616]",
++        "cbz w0, #+0x1c",
++        "fcmp s16, s17",
++        "cset x26, vc",
++        "mov w27, #0x0",
++        "axflag"
++      ]
++    },
++    "vfmadd231ss xmm0, xmm1, xmm2 (guarded scalar FMA NEP fast path)": {
++      "x86InstructionCount": 1,
++      "ExpectedInstructionCount": 4,
++      "x86Insts": [
++        "vfmadd231ss xmm0, xmm1, xmm2"
++      ],
++      "ExpectedArm64ASM": [
++        "ldrb w0, [x28, #3616]",
++        "cbz w0, #+0x14",
++        "fmadd s16, s17, s18, s16",
++        "stp xzr, xzr, [x28, #192]"
++      ]
++    },
++    "addss + mulss + minss (amortized single guard per block)": {
++      "x86InstructionCount": 3,
++      "ExpectedInstructionCount": 5,
++      "x86Insts": [
++        "addss xmm0, xmm1",
++        "mulss xmm0, xmm2",
++        "minss xmm0, xmm3"
++      ],
++      "ExpectedArm64ASM": [
++        "ldrb w0, [x28, #3616]",
++        "cbz w0, #+0x18",
++        "fadd s16, s16, s17",
++        "fmul s16, s16, s18",
++        "fmin s16, s16, s19"
++      ]
++    }
++  }
++}
+-- 
+2.56.1
+

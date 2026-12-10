@@ -1,0 +1,143 @@
+From b60278b4d4f17980def314f5d05a00dafeb5646c Mon Sep 17 00:00:00 2001
+From: Erik Bourget <erik@ebourget.net>
+Date: Sun, 22 Nov 2026 02:14:46 -0500
+Subject: [PATCH 13/33] Windows: enable Apple APFLG through FEXUnixLib
+
+On Windows/Wine builds (_WIN32), Source/Common/HostFeatures.cpp skips
+the Linux getauxval(AT_HWCAP3) / prctl(PR_AURORA_SET_X86_FLAGS) probe,
+leaving HostFeatures.SupportsAPFLG permanently disabled for ARM64EC and
+WOW64 under Wine.
+
+Add an EnableAPFLG unixlib call in FEXUnixLib (checking
+HWCAP3_APPLE_APFLG and calling prctl(PR_AURORA_SET_X86_FLAGS, 1) on
+aarch64 Linux, inherited by child threads) and probe it in
+FEX::Windows::CPUFeatures::FetchHostFeatures when running under Wine
+with FlagM support and FEX_HOSTFEATURES=disableapflg unset.
+
+Signed-off-by: Erik Bourget <erik@ebourget.net>
+---
+ Source/Windows/Common/CPUFeatures.cpp |  7 +++++++
+ Source/Windows/Common/FEXUnixLib.cpp  |  8 ++++++++
+ Source/Windows/Common/FEXUnixLib.h    |  3 +++
+ Source/Windows/UnixLib/FEXUnixLib.cpp | 24 ++++++++++++++++++++++++
+ Source/Windows/UnixLib/FEXUnixLib.h   |  1 +
+ 5 files changed, 43 insertions(+)
+
+diff --git a/Source/Windows/Common/CPUFeatures.cpp b/Source/Windows/Common/CPUFeatures.cpp
+index 53b1a3508..93001f9f5 100644
+--- a/Source/Windows/Common/CPUFeatures.cpp
++++ b/Source/Windows/Common/CPUFeatures.cpp
+@@ -129,6 +129,13 @@ FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostF
+   }
+ 
+   HostFeatures.HostType = HostType;
++  FEX_CONFIG_OPT(HostFeaturesOpt, HOSTFEATURES);
++  const bool DisableAPFLG = (HostFeaturesOpt() & FEXCore::Config::HostFeatures::DISABLEAPFLG) != 0;
++  if (IsWine && !DisableAPFLG && HostFeatures.SupportsFlagM && FEX::Windows::UnixLib::TryEnableAPFLG()) {
++    HostFeatures.SupportsAPFLG = true;
++  } else {
++    HostFeatures.SupportsAPFLG = false;
++  }
+   HostFeatures.ProcessPID = ProcessPID;
+ 
+   if (IsWine) {
+diff --git a/Source/Windows/Common/FEXUnixLib.cpp b/Source/Windows/Common/FEXUnixLib.cpp
+index e2239b748..a4c7dd29a 100644
+--- a/Source/Windows/Common/FEXUnixLib.cpp
++++ b/Source/Windows/Common/FEXUnixLib.cpp
+@@ -233,4 +233,12 @@ bool ProbeCPUIndexInTPIDR(uint32_t NumCPUs) {
+   return Available() && Call(FEXUnixLibFunctions::ProbeCPUIndexInTPIDR, &Args) == STATUS_SUCCESS;
+ }
+ 
++bool TryEnableAPFLG() {
++  if (!Available()) {
++    return false;
++  }
++
++  return Call(FEXUnixLibFunctions::EnableAPFLG, nullptr) == STATUS_SUCCESS;
++}
++
+ } // namespace FEX::Windows::UnixLib
+diff --git a/Source/Windows/Common/FEXUnixLib.h b/Source/Windows/Common/FEXUnixLib.h
+index 22134e7b9..0d8c95cde 100644
+--- a/Source/Windows/Common/FEXUnixLib.h
++++ b/Source/Windows/Common/FEXUnixLib.h
+@@ -60,4 +60,7 @@ void JITWriteProtect(bool Enable);
+ // Whether the unix side confirmed, for NumCPUs processors, that TPIDR_EL0's low 12 bits hold the processor number.
+ bool ProbeCPUIndexInTPIDR(uint32_t NumCPUs);
+ 
++// Probes HWCAP3_APPLE_APFLG and enables PR_AURORA_SET_X86_FLAGS on the current thread.
++bool TryEnableAPFLG();
++
+ } // namespace FEX::Windows::UnixLib
+diff --git a/Source/Windows/UnixLib/FEXUnixLib.cpp b/Source/Windows/UnixLib/FEXUnixLib.cpp
+index 0a2571a3b..0a98b480e 100644
+--- a/Source/Windows/UnixLib/FEXUnixLib.cpp
++++ b/Source/Windows/UnixLib/FEXUnixLib.cpp
+@@ -11,6 +11,9 @@ static inline int prctl(int, ...) {
+   return -1;
+ }
+ #else
++#ifdef __aarch64__
++#include <sys/auxv.h>
++#endif
+ #include <sys/prctl.h>
+ #endif
+ #include <unistd.h>
+@@ -61,6 +64,15 @@ constexpr NTSTATUS STATUS_INTERNAL_ERROR = 0xC00000E5;
+ #define PR_SET_VMA_ANON_NAME 0
+ #endif
+ 
++#ifndef AT_HWCAP3
++#define AT_HWCAP3 29
++#endif
++#ifndef HWCAP3_APPLE_APFLG
++#define HWCAP3_APPLE_APFLG (1UL << 63)
++#endif
++#ifndef PR_AURORA_SET_X86_FLAGS
++#define PR_AURORA_SET_X86_FLAGS 0x41555006
++#endif
+ static NTSTATUS FEXUnixLib_SetHardwareTSOControlHandler(void* _Args) {
+   auto Args = reinterpret_cast<const FEXUnixLib_SetHardwareTSOControlArgs*>(_Args);
+   if (Args->Enable) {
+@@ -203,6 +215,17 @@ static NTSTATUS FEXUnixLib_GetPIDHandler(void* _Args) {
+   Args->Result = ::getpid();
+   return STATUS_SUCCESS;
+ }
++
++static NTSTATUS FEXUnixLib_EnableAPFLGHandler(void*) {
++#ifdef __aarch64__
++  if (!(getauxval(AT_HWCAP3) & HWCAP3_APPLE_APFLG)) {
++    return STATUS_NOT_SUPPORTED;
++  }
++  return prctl(PR_AURORA_SET_X86_FLAGS, 1, 0, 0, 0) == 0 ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
++#else
++  return STATUS_NOT_SUPPORTED;
++#endif
++}
+ // MetalSharp: on macOS, asks Wine to back the JIT code buffers with MAP_JIT memory. From then on every write to them
+ // must be bracketed by JITWriteProtect(false/true) on the writing thread. Wine without the export keeps emulating W+X.
+ static NTSTATUS FEXUnixLib_EnableMapJitHandler(void*) {
+@@ -379,6 +402,7 @@ extern "C" const unixlib_entry_t __wine_unix_call_funcs[] = {
+   FEXUnixLib_EnableMapJitHandler,
+   FEXUnixLib_JITWriteProtectHandler,
+   FEXUnixLib_ProbeCPUIndexInTPIDRHandler,
++  FEXUnixLib_EnableAPFLGHandler,
+ };
+ 
+ static_assert(sizeof(__wine_unix_call_funcs) / sizeof(__wine_unix_call_funcs[0]) == ToUnderlying(FEXUnixLibFunctions::MAX));
+diff --git a/Source/Windows/UnixLib/FEXUnixLib.h b/Source/Windows/UnixLib/FEXUnixLib.h
+index 16fc05538..83d63b4c3 100644
+--- a/Source/Windows/UnixLib/FEXUnixLib.h
++++ b/Source/Windows/UnixLib/FEXUnixLib.h
+@@ -15,6 +15,7 @@ enum class FEXUnixLibFunctions : uint32_t {
+   EnableMapJit,
+   JITWriteProtect,
+   ProbeCPUIndexInTPIDR,
++  EnableAPFLG,
+   MAX,
+ };
+ 
+-- 
+2.56.1
+

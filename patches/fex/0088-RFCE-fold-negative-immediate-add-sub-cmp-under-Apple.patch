@@ -1,0 +1,371 @@
+From 0e8626d9bd128a590c0f45a2be4387af08dc1b85 Mon Sep 17 00:00:00 2001
+From: AxxzyWasTaken <axxzytte@gmail.com>
+Date: Sat, 28 Nov 2026 02:20:18 +0000
+Subject: [PATCH 23/33] RFCE: fold negative-immediate add/sub/cmp under Apple
+ APFLG when AF permits
+
+Under Apple APFLG, CalculateFlags_ADD and CalculateFlags_SUB intentionally
+avoid rewriting negative immediates during frontend dispatch because flipping
+ADD/SUB with a negative immediate changes hardware AF. However, once dead-flag
+analysis has run, the rewrite is completely sound whenever:
+- the op is non-flag-setting (OP_ADD/OP_SUB, including downgraded flag ops),
+- FLAG_A is dead after the instruction, or
+- the negated immediate is a multiple of 16 ((AbsVal & 0xF) == 0), since a
+  zero low nibble produces zero carry/borrow out of bit 3 in both directions.
+
+Add FoldNegImmAddSub in DeadFlagCalculationEliminination::ProcessBlock for
+32/64-bit OP_ADD, OP_SUB, OP_ADDWITHFLAGS, OP_SUBWITHFLAGS, OP_ADDNZCV, and
+OP_SUBNZCV when Src1 is a real GPR and -SignedVal fits ARMEmitter::IsImmAddSub,
+replacing the materialized OP_CONSTANT with an OP_INLINECONSTANT and flipping
+the opcode. Refresh CurrentIR before SolveFromNothingLive so APFLGScratch is
+sized for any newly inserted inline constants.
+
+Also add APFLG host-feature support to CodeSizeValidation and
+InstructionCountParser.py, and add FlagM/FlagOpts_APFLG.json covering folded
+(cmp -1; je, add -1; jnz, add/sub rsp -0x20, flags-dead add -1) and
+preserved-AF (add/sub + lahf, INT32_MIN) cases.
+
+Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
+---
+ .../RedundantFlagCalculationElimination.cpp   |  69 ++++++++
+ Scripts/InstructionCountParser.py             |   2 +
+ Source/Tools/CodeSizeValidation/Main.cpp      |   7 +
+ .../FlagM/FlagOpts_APFLG.json                 | 166 ++++++++++++++++++
+ 4 files changed, 244 insertions(+)
+ create mode 100644 unittests/InstructionCountCI/FlagM/FlagOpts_APFLG.json
+
+diff --git a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+index 999604c56..d3abfd2b9 100644
+--- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+@@ -175,6 +175,8 @@ private:
+   template<bool kDryRun>
+   [[gnu::always_inline]] bool EliminateDeadCode(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp);
+   void FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode);
++  template<bool kAPFLG>
++  void FoldNegImmAddSub(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp, uint32_t LiveFlags);
+   CondClass X86ToArmFloatCond(CondClass X86);
+   // kSolve: SolveFromNothingLive, which also narrows LoadNZCV reads and, with
+   // kDryRun, computes the result without changing the IR (APFLG only).
+@@ -708,6 +710,65 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
+   IREmit->Remove(CurrentIR.GetNode(PrevWrap));
+ }
+ 
++template<bool kAPFLG>
++void DeadFlagCalculationEliminination::FoldNegImmAddSub(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp,
++                                                        uint32_t LiveFlags) {
++  if (IROp->Size < OpSize::i32Bit) {
++    return;
++  }
++
++  IROps FlippedOp;
++  bool IsNonFlagOp = false;
++  switch (IROp->Op) {
++  case OP_ADD:
++    FlippedOp = OP_SUB;
++    IsNonFlagOp = true;
++    break;
++  case OP_SUB:
++    FlippedOp = OP_ADD;
++    IsNonFlagOp = true;
++    break;
++  case OP_ADDWITHFLAGS: FlippedOp = OP_SUBWITHFLAGS; break;
++  case OP_SUBWITHFLAGS: FlippedOp = OP_ADDWITHFLAGS; break;
++  case OP_ADDNZCV: FlippedOp = OP_SUBNZCV; break;
++  case OP_SUBNZCV: FlippedOp = OP_ADDNZCV; break;
++  default: return;
++  }
++
++  // ALUOps.cpp requires Src1 to be a real GPR when Src2 is an inline constant.
++  const auto Src1Op = CurrentIR.GetOp<IROp_Header>(IROp->Args[0])->Op;
++  if (Src1Op == OP_INLINECONSTANT || Src1Op == OP_INLINEENTRYPOINTOFFSET) {
++    return;
++  }
++
++  const auto Src2Header = CurrentIR.GetOp<IROp_Header>(IROp->Args[1]);
++  if (Src2Header->Op != OP_CONSTANT) {
++    return;
++  }
++
++  const uint64_t Val = Src2Header->C<IR::IROp_Constant>()->Constant;
++  const int64_t SignedVal = IROp->Size == OpSize::i32Bit ? static_cast<int64_t>(static_cast<int32_t>(Val)) : static_cast<int64_t>(Val);
++  if (SignedVal >= 0) {
++    return;
++  }
++
++  const uint64_t AbsVal = 0ULL - static_cast<uint64_t>(SignedVal);
++  if (!ARMEmitter::IsImmAddSub(AbsVal)) {
++    return;
++  }
++
++  // Flipping ADD/SUB with a negative immediate preserves NZCV and PF, but changes
++  // hardware AF unless the low 4 bits of the immediate are zero (no nibble carry/borrow).
++  if (!IsNonFlagOp && kAPFLG && (LiveFlags & FLAG_A) && (AbsVal & 0xF) != 0) {
++    return;
++  }
++
++  IROp->Op = FlippedOp;
++  IREmit->SetWriteCursorBefore(CodeNode);
++  Ref NewImm = IREmit->_InlineConstant(AbsVal);
++  IREmit->ReplaceNodeArgument(CodeNode, 1, NewImm);
++}
++
+ /**
+  * @brief This pass removes dead code locally.
+  */
+@@ -787,6 +848,7 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
+         }
+       }
+ 
++      const uint32_t PreFlagsRead = FlagsRead;
+       bool Eliminated = false;
+       if (!Info.Trivial()) {
+         if ((FlagsRead & Info.Write()) == 0) {
+@@ -819,6 +881,12 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
+         }
+       }
+ 
++      if constexpr (!kDryRun) {
++        if (!Eliminated) {
++          FoldNegImmAddSub<kAPFLG>(IREmit, CurrentIR, CodeNode, IROp, PreFlagsRead);
++        }
++      }
++
+       if (kSolve && !Eliminated && (IROp->Op == OP_RMIFNZCV || IROp->Op == OP_BFE || IROp->Op == OP_SBFE)) {
+         NoteLoadNZCVUses(CurrentIR, IROp);
+       } else if (kAPFLG && !kSolve && !Eliminated && IROp->Op == OP_STOREAPFLG && (ExitOp->Op == OP_JUMP || ExitOp->Op == OP_CONDJUMP)) {
+@@ -1009,6 +1077,7 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
+   }
+ 
+   if (APFLG && Scratch.WriteBack && CFG.BlockMap.size() > 1) {
++    CurrentIR = IREmit->ViewIR();
+     SolveFromNothingLive(IREmit, CurrentIR, CFG);
+   }
+ 
+diff --git a/Scripts/InstructionCountParser.py b/Scripts/InstructionCountParser.py
+index cc0a2b7f4..65acce0d7 100755
+--- a/Scripts/InstructionCountParser.py
++++ b/Scripts/InstructionCountParser.py
+@@ -62,6 +62,7 @@ class HostFeatures(Flag) :
+     FEATURE_MOPS   = (1 << 17)
+     FEATURE_I8MM   = (1 << 18)
+     FEATURE_DOTPROD = (1 << 19)
++    FEATURE_APFLG   = (1 << 22)
+ 
+ HostFeaturesLookup = {
+     "SVE128"  : HostFeatures.FEATURE_SVE128,
+@@ -84,6 +85,7 @@ HostFeaturesLookup = {
+     "MOPS"    : HostFeatures.FEATURE_MOPS,
+     "I8MM"    : HostFeatures.FEATURE_I8MM,
+     "DOTPROD" : HostFeatures.FEATURE_DOTPROD,
++    "APFLG" : HostFeatures.FEATURE_APFLG,
+ }
+ 
+ def GetHostFeatures(data):
+diff --git a/Source/Tools/CodeSizeValidation/Main.cpp b/Source/Tools/CodeSizeValidation/Main.cpp
+index 834691f14..45db5d8c5 100644
+--- a/Source/Tools/CodeSizeValidation/Main.cpp
++++ b/Source/Tools/CodeSizeValidation/Main.cpp
+@@ -556,6 +556,7 @@ int main(int argc, char** argv, char** const envp) {
+     FEATURE_MOPS = (1U << 17),
+     FEATURE_I8MM = (1U << 18),
+     FEATURE_DOTPROD = (1U << 19),
++    FEATURE_APFLG = (1U << 22),
+   };
+ 
+   uint64_t SVEWidth = 0;
+@@ -615,6 +616,9 @@ int main(int argc, char** argv, char** const envp) {
+   if (TestHeaderData->EnabledHostFeatures & FEATURE_DOTPROD) {
+     HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLEDOTPROD);
+   }
++  if (TestHeaderData->EnabledHostFeatures & FEATURE_APFLG) {
++    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLEAPFLG);
++  }
+ 
+   if (TestHeaderData->EnabledHostFeatures & FEATURE_TSO) {
+     FEXCore::Config::Set(FEXCore::Config::ConfigOption::CONFIG_TSOENABLED, "1");
+@@ -679,6 +683,9 @@ int main(int argc, char** argv, char** const envp) {
+   if (TestHeaderData->DisabledHostFeatures & FEATURE_DOTPROD) {
+     HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLEDOTPROD);
+   }
++  if (TestHeaderData->DisabledHostFeatures & FEATURE_APFLG) {
++    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLEAPFLG);
++  }
+ 
+   if (TestHeaderData->DisabledHostFeatures & FEATURE_TSO) {
+     FEXCore::Config::Set(FEXCore::Config::ConfigOption::CONFIG_TSOENABLED, "0");
+diff --git a/unittests/InstructionCountCI/FlagM/FlagOpts_APFLG.json b/unittests/InstructionCountCI/FlagM/FlagOpts_APFLG.json
+new file mode 100644
+index 000000000..d5695a12e
+--- /dev/null
++++ b/unittests/InstructionCountCI/FlagM/FlagOpts_APFLG.json
+@@ -0,0 +1,166 @@
++{
++  "Features": {
++    "Bitness": 64,
++    "EnabledHostFeatures": [
++      "FLAGM",
++      "FLAGM2",
++      "APFLG"
++    ],
++    "DisabledHostFeatures": [
++      "SVE128",
++      "SVE256",
++      "AFP"
++    ],
++    "BinaryCacheVersion": 47
++  },
++  "Instructions": {
++    "APFLG cmp -1; je": {
++      "x86InstructionCount": 4,
++      "ExpectedInstructionCount": 4,
++      "x86Insts": [
++        "cmp eax, -1",
++        "je .t",
++        "nop",
++        ".t: xor ecx, ecx"
++      ],
++      "ExpectedArm64ASM": [
++        "cmn w4, #0x1 (1)",
++        "b.eq #+0x4",
++        "cmp w7, w7",
++        "mov w7, #0x0"
++      ]
++    },
++    "APFLG add -1; jnz": {
++      "x86InstructionCount": 4,
++      "ExpectedInstructionCount": 4,
++      "x86Insts": [
++        "add eax, -1",
++        "jnz .t",
++        "nop",
++        ".t: xor ecx, ecx"
++      ],
++      "ExpectedArm64ASM": [
++        "subs w4, w4, #0x1 (1)",
++        "b.ne #+0x4",
++        "cmp w7, w7",
++        "mov w7, #0x0"
++      ]
++    },
++    "APFLG add rsp, -0x20": {
++      "x86InstructionCount": 1,
++      "ExpectedInstructionCount": 2,
++      "x86Insts": [
++        "add rsp, -0x20"
++      ],
++      "ExpectedArm64ASM": [
++        "subs x8, x8, #0x20 (32)",
++        "cfinv"
++      ]
++    },
++    "APFLG sub rsp, -0x20": {
++      "x86InstructionCount": 1,
++      "ExpectedInstructionCount": 1,
++      "x86Insts": [
++        "sub rsp, -0x20"
++      ],
++      "ExpectedArm64ASM": [
++        "adds x8, x8, #0x20 (32)"
++      ]
++    },
++    "APFLG add eax, -1 (flags dead)": {
++      "x86InstructionCount": 2,
++      "ExpectedInstructionCount": 3,
++      "x86Insts": [
++        "add eax, -1",
++        "xor ecx, ecx"
++      ],
++      "ExpectedArm64ASM": [
++        "sub w4, w4, #0x1 (1)",
++        "cmp w7, w7",
++        "mov w7, #0x0"
++      ]
++    },
++    "APFLG add eax, -1; lahf (must not fold)": {
++      "x86InstructionCount": 2,
++      "ExpectedInstructionCount": 13,
++      "x86Insts": [
++        "add eax, -1",
++        "lahf"
++      ],
++      "ExpectedArm64ASM": [
++        "mov w20, #0xffffffff",
++        "adds w4, w4, w20",
++        "cset x20, hs",
++        "mrs x21, nzcv",
++        "ubfx w22, w21, #26, #1",
++        "orr x20, x20, x22, lsl #2",
++        "ubfx w22, w21, #27, #1",
++        "orr x20, x20, x22, lsl #4",
++        "and x21, x21, #0xc0000000",
++        "orr x20, x20, x21, lsr #24",
++        "orr x20, x20, #0x2",
++        "bfi x4, x20, #8, #8",
++        "cfinv"
++      ]
++    },
++    "APFLG sub edx, -31; lahf (must not fold)": {
++      "x86InstructionCount": 2,
++      "ExpectedInstructionCount": 12,
++      "x86Insts": [
++        "sub edx, -31",
++        "lahf"
++      ],
++      "ExpectedArm64ASM": [
++        "mov w20, #0xffffffe1",
++        "subs w5, w5, w20",
++        "cset x20, lo",
++        "mrs x21, nzcv",
++        "ubfx w22, w21, #26, #1",
++        "orr x20, x20, x22, lsl #2",
++        "ubfx w22, w21, #27, #1",
++        "orr x20, x20, x22, lsl #4",
++        "and x21, x21, #0xc0000000",
++        "orr x20, x20, x21, lsr #24",
++        "orr x20, x20, #0x2",
++        "bfi x4, x20, #8, #8"
++      ]
++    },
++    "APFLG add rdi, -31; lahf (must not fold)": {
++      "x86InstructionCount": 2,
++      "ExpectedInstructionCount": 13,
++      "x86Insts": [
++        "add rdi, -31",
++        "lahf"
++      ],
++      "ExpectedArm64ASM": [
++        "mov x20, #0xffffffffffffffe1",
++        "adds x11, x11, x20",
++        "cset x20, hs",
++        "mrs x21, nzcv",
++        "ubfx w22, w21, #26, #1",
++        "orr x20, x20, x22, lsl #2",
++        "ubfx w22, w21, #27, #1",
++        "orr x20, x20, x22, lsl #4",
++        "and x21, x21, #0xc0000000",
++        "orr x20, x20, x21, lsr #24",
++        "orr x20, x20, #0x2",
++        "bfi x4, x20, #8, #8",
++        "cfinv"
++      ]
++    },
++    "APFLG add eax, INT32_MIN (must not fold)": {
++      "x86InstructionCount": 2,
++      "ExpectedInstructionCount": 4,
++      "x86Insts": [
++        "add eax, -2147483648",
++        "xor ecx, ecx"
++      ],
++      "ExpectedArm64ASM": [
++        "mov w20, #0x80000000",
++        "add w4, w4, w20",
++        "cmp w7, w7",
++        "mov w7, #0x0"
++      ]
++    }
++  }
++}
+-- 
+2.56.1
+

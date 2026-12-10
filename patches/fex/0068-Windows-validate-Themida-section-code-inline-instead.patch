@@ -1,0 +1,262 @@
+From ddcbb787ad009f54234ec7df80d526d3a907a4cb Mon Sep 17 00:00:00 2001
+From: Diljit Singh <hey@djdev.me>
+Date: Wed, 21 Oct 2026 16:01:52 -0400
+Subject: [PATCH 03/33] Windows: validate Themida section code inline instead
+ of trapping it
+
+Themida keeps data in the same RWX section (.themida) as code it runs,
+and passes pointers into that section to system calls. Once FEX compiles
+code from such a page it write-protects the page to detect
+self-modifying code. A guest write then faults into FEX and is handled,
+but Wine fails a system call that writes to the page with
+STATUS_ACCESS_VIOLATION, so the protected program never gets past its
+loader. SCP: Secret Laboratory hung this way: all 46 failed system call
+writes (NtOpenThreadToken, NtProtectVirtualMemory and others) landed in
+the .themida sections of SCPSL.exe and SL-AC.dll.
+
+Record the pages of .themida image sections and never write-protect
+them. QueryGuestExecutableRange reports writable code there as needing
+inline checks, and the frontend compiles blocks containing such code
+with the per-instruction validation that FEX_SMCCHECKS=full uses. All
+other code keeps page tracking. Because the answer now depends on the
+current protections, the decoder drops its cached range at the start of
+every block decode.
+
+SCP: Secret Laboratory now reaches its main menu with default settings
+and no failed system calls. At the menu the game uses 70% of a core,
+against 194% with FEX_SMCCHECKS=full. Skyrim SE, which has no Themida
+sections, is unchanged: over two A/B pairs, CPU time per frame stays
+within 2.5%. The Linux ASM tests (7548 JIT runs on 4 KiB pages) give the
+same per-test results before and after.
+
+(cherry picked from commit 845ef376c9747a344bef96250882d51216cbf56f)
+(cherry picked from commit 14d991c7569e0f2476f6a4dc7e0f069d44fd9eb0)
+---
+ FEXCore/Source/Interface/Core/Frontend.cpp    | 11 ++++
+ FEXCore/Source/Interface/Core/Frontend.h      |  3 +
+ FEXCore/include/FEXCore/HLE/SyscallHandler.h  |  2 +
+ Source/Windows/Common/InvalidationTracker.cpp | 57 +++++++++++++++++--
+ Source/Windows/Common/InvalidationTracker.h   |  6 ++
+ 5 files changed, 75 insertions(+), 4 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 57b1ab3f6..a6da65a55 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -100,6 +100,7 @@ bool Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
+     ExecutableRangeEnd = RangeInfo.Base + RangeInfo.Size;
+     ExecutableRangeWritable = RangeInfo.Writable;
+     ExecutableRangeValidate = RangeInfo.Validate;
++    ExecutableRangeNeedsInlineSMCChecks = RangeInfo.NeedsInlineSMCChecks;
+ 
+     if (RangeInfo.Size == 0) {
+       return false;
+@@ -107,11 +108,13 @@ bool Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
+ 
+     uint64_t RangeRemainingSize = ExecutableRangeEnd - Address;
+     if (Size > RangeRemainingSize) {
++      HitInlineSMCCheckRange |= ExecutableRangeNeedsInlineSMCChecks;
+       Size -= RangeRemainingSize;
+       Address += RangeRemainingSize;
+     }
+   }
+ 
++  HitInlineSMCCheckRange |= ExecutableRangeNeedsInlineSMCChecks;
+   return true;
+ }
+ 
+@@ -1078,6 +1081,7 @@ void Decoder::DecodeREXIfValid(int8_t ExpectedOffset) {
+ Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
+   // Will be set if DecodeInstructionImpl tries to read non-executable memory
+   HitNonExecutableRange = false;
++  HitInlineSMCCheckRange = false;
+   HitBadRelocation = false;
+   auto ErrorDuringDecoding = DecodeInstructionImpl(PC);
+ 
+@@ -1635,6 +1639,10 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+         BlockIt->ForceFullSMCDetection = true;
+       }
+ 
++      if (HitInlineSMCCheckRange) {
++        BlockIt->ForceFullSMCDetection = true;
++      }
++
+       // if we weren't provided relocations (guest JIT), try to detect what we can
+       if (WantsDataMasks && BlockIt->BlockStatus == DecodedBlockStatus::SUCCESS && BlockInfo.Is64BitMode && !Relocations) {
+         DetectDataMasks(OpAddress, *BlockIt);
+@@ -1771,6 +1779,9 @@ void Decoder::RestartDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadStat
+ }
+ 
+ void Decoder::ResetDecodeState(FEXCore::Core::InternalThreadState* Thread, uint64_t PC) {
++  // Protections may have changed since the last decode, and whether code needs inline SMC checks depends on them
++  ExecutableRangeBase = 0;
++  ExecutableRangeEnd = 0;
+   MaxCondBranchForward = 0;
+   MaxCondBranchBackwards = ~0ULL;
+ 
+diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
+index da6562bfc..329519b4e 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEXCore/Source/Interface/Core/Frontend.h
+@@ -156,6 +156,9 @@ private:
+   uint64_t ExecutableRangeEnd {};
+   bool ExecutableRangeWritable {};
+   bool ExecutableRangeValidate {};
++  bool ExecutableRangeNeedsInlineSMCChecks {};
++  // Set when any byte of the current instruction came from a range that needs inline SMC checks
++  bool HitInlineSMCCheckRange {};
+   bool HitNonExecutableRange {};
+   bool HitBadRelocation {};
+ 
+diff --git a/FEXCore/include/FEXCore/HLE/SyscallHandler.h b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+index fb63a8197..d52c5090e 100644
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -24,6 +24,8 @@ struct ExecutableRangeInfo {
+   // MetalSharp: the range may change without a write FEX can trap (another view of its section is written), so its
+   // code is checked against its bytes before each instruction.
+   bool Validate {};
++  // Writes to the range are not trapped, so code decoded from it must validate itself before running.
++  bool NeedsInlineSMCChecks {};
+ };
+ 
+ class SyscallHandler;
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 05097c75a..3070dad94 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ 
+ #include <FEXCore/Utils/LogManager.h>
++#include <FEXCore/Utils/MathUtils.h>
+ #include <FEXCore/Utils/TypeDefines.h>
+ #include <FEXCore/Utils/SignalScopeGuards.h>
+ #include <FEXCore/Core/Context.h>
+@@ -47,6 +48,15 @@ static bool ProtIsWritable(ULONG Prot) {
+   return (Prot & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+ }
+ 
++// Themida keeps data that its protected code writes, and passes to system calls, on the same writable pages as that
++// code. System calls fail rather than fault when they write to a trapped page, so code on these pages is validated
++// inline instead.
++static bool IsInlineSMCCheckSection(const IMAGE_SECTION_HEADER& Section) {
++  const std::string_view Name(reinterpret_cast<const char*>(Section.Name),
++                              strnlen(reinterpret_cast<const char*>(Section.Name), IMAGE_SIZEOF_SHORT_NAME));
++  return Name == ".themida";
++}
++
+ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, uint64_t Size, ULONG Prot) {
+   const auto AlignedBase = Address & FEXCore::Utils::FEX_PAGE_MASK;
+   const auto AlignedSize = (Address - AlignedBase + Size + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK;
+@@ -157,6 +167,12 @@ void InvalidationTracker::HandleImageMap(std::string_view Name, uint64_t Address
+       if (Section->Characteristics & IMAGE_SCN_MEM_WRITE) {
+         LogMan::Msg::DFmt("Add image SMC interval: {:X} - {:X}", SectionBase, SectionBase + Section->Misc.VirtualSize);
+         RWXIntervals.Insert({SectionBase, SectionBase + Section->Misc.VirtualSize});
++        if (IsInlineSMCCheckSection(*Section)) {
++          const auto InlineBase = SectionBase & FEXCore::Utils::FEX_PAGE_MASK;
++          const auto InlineEnd = FEXCore::AlignUp(SectionEnd, FEXCore::Utils::FEX_PAGE_SIZE);
++          LogMan::Msg::DFmt("Add inline SMC check interval: {:X} - {:X}", InlineBase, InlineEnd);
++          InlineSMCIntervals.Insert({InlineBase, InlineEnd});
++        }
+       }
+     }
+   }
+@@ -198,6 +214,7 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
+     std::unique_lock Lock(IntervalsLock);
+     XIntervals.Remove({SectionBase, SectionBase + SectionSize});
+     RWXIntervals.Remove({SectionBase, SectionBase + SectionSize});
++    InlineSMCIntervals.Remove({SectionBase, SectionBase + SectionSize});
+   }
+ 
+   return {SectionBase, SectionSize};
+@@ -231,6 +248,7 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
+     // Memory allocated here later starts fresh: left promoted, a page allocated executable would be trapped
+     // for writes without its execute permission (Mono's JIT reuses freed pages this way).
+     DEPPromotedIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
++    InlineSMCIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+   }
+ }
+ 
+@@ -292,6 +310,8 @@ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint
+     Info = {XResult.Interval.Offset, XResult.Interval.End - XResult.Interval.Offset, false};
+   }
+ 
++  Info = ClipToInlineSMCIntervals(Address, Info);
++
+   // Code in a view of a data section that has another view mapped: check its bytes as it runs, and keep the range
+   // to the view so code outside it isn't checked.
+   for (const auto& View : SectionViews) {
+@@ -321,6 +341,25 @@ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint
+   return Info;
+ }
+ 
++FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::ClipToInlineSMCIntervals(uint64_t Address, FEXCore::HLE::ExecutableRangeInfo Range) const {
++  const auto End = Range.Base + Range.Size;
++  if (SMCDetectionDisabled || !InlineSMCIntervals.Intersect({Range.Base, End})) {
++    return Range;
++  }
++
++  // The decoder applies the result to the whole range, so it must either need inline checks throughout or nowhere.
++  const auto InlineResult = InlineSMCIntervals.Query(Address);
++  if (InlineResult.Enclosed && Range.Writable) {
++    const auto ClippedBase = std::max(Range.Base, InlineResult.Interval.Offset);
++    const auto ClippedEnd = std::min(End, InlineResult.Interval.End);
++    return {ClippedBase, ClippedEnd - ClippedBase, true, true};
++  }
++
++  // A non-writable range may begin below writable pages that precede Address, so start at Address.
++  const auto ClippedEnd = (!InlineResult.Enclosed && InlineResult.Size) ? std::min(End, Address + InlineResult.Size) : End;
++  return {Address, ClippedEnd - Address, Range.Writable};
++}
++
+ void InvalidationTracker::HandleDataSectionMap(HANDLE Section, uint64_t Address, uint64_t Size, uint64_t Offset) {
+   if (!Section || !Address || !Size) {
+     return;
+@@ -488,10 +527,20 @@ bool InvalidationTracker::ProtectRWXIntervalsInternal(uint64_t Address, uint64_t
+         }
+         HitRWXInterval = true;
+       }
+-      void* TmpAddress = reinterpret_cast<void*>(Address);
+-      SIZE_T TmpSize = static_cast<SIZE_T>(std::min(End, Address + Query.Size) - Address);
+-      ULONG TmpProt;
+-      NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, ForWriteLocked ? GetUntrapProt(Address) : GetTrapProt(Address), &TmpProt);
++      const auto IntervalEnd = std::min(End, Address + Query.Size);
++      for (auto ProtAddress = Address; ProtAddress < IntervalEnd;) {
++        // Pages that rely on inline code checks are never trapped
++        const auto InlineQuery = ForWriteLocked ? decltype(InlineSMCIntervals)::QueryResult {} : InlineSMCIntervals.Query(ProtAddress);
++        const auto ProtEnd = InlineQuery.Size ? std::min(IntervalEnd, ProtAddress + InlineQuery.Size) : IntervalEnd;
++        if (!InlineQuery.Enclosed) {
++          void* TmpAddress = reinterpret_cast<void*>(ProtAddress);
++          SIZE_T TmpSize = static_cast<SIZE_T>(ProtEnd - ProtAddress);
++          ULONG TmpProt;
++          NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize,
++                                 ForWriteLocked ? GetUntrapProt(ProtAddress) : GetTrapProt(ProtAddress), &TmpProt);
++        }
++        ProtAddress = ProtEnd;
++      }
+     } else if (!Query.Size) {
+       // No more regions past `Address` in the interval list
+       break;
+diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
+index ede7c0d94..67fcad243 100644
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -72,8 +72,14 @@ private:
+   ULONG GetTrapProt(uint64_t Address) const;
+   ULONG GetUntrapProt(uint64_t Address) const;
+ 
++  // Narrows Range around Address so that it either lies within an inline SMC check interval or doesn't overlap one.
++  // NOTE: Must be called with IntervalsLock held.
++  FEXCore::HLE::ExecutableRangeInfo ClipToInlineSMCIntervals(uint64_t Address, FEXCore::HLE::ExecutableRangeInfo Range) const;
++
+   FEXCore::IntervalList<uint64_t> XIntervals;
+   FEXCore::IntervalList<uint64_t> RWXIntervals;
++  // Writable code ranges that are never trapped, code from them is validated inline instead.
++  FEXCore::IntervalList<uint64_t> InlineSMCIntervals;
+   std::shared_mutex IntervalsLock;
+   FEXCore::Context::Context& CTX;
+   const std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*>& Threads;
+-- 
+2.56.1
+

@@ -1,0 +1,190 @@
+From 481d6c447ca918971147fef38ec44f8f7455dab8 Mon Sep 17 00:00:00 2001
+From: Catalin <catalinb13@gmail.com>
+Date: Thu, 10 Dec 2026 19:12:47 +0200
+Subject: [PATCH 33/33] fix: build repairs for the aurora harvest on the
+ MetalSharp base
+
+MetalSharp CpuStateFrame is 312 bytes larger than aurora's at SuspendDoorbell (1640 vs 1328, probe-verified): update Module.S loads and static_asserts to 0x668/0x66C. Restore HTML-entity-escaped operators in CPUFeatures.cpp and WOW64/Module.cpp base code. Add FrontendThreadData::TmpRecord and JITPointers::SynchronousExceptionHandler (present in MetalSharp verify-fixed, missing in source/fex base; the WOW64 target did not build before this harvest either). Exclude __APPLE__ from the getauxval APFLG handler paths in the unixlib (no <sys/auxv.h> on macOS; the capability query then fails closed).
+
+Verified: libarm64ecfex.dll, libwow64fex.dll and the unixlib .so all build clean with scripts/build-fex.sh flags.
+---
+ .../Source/Interface/Core/Dispatcher/Dispatcher.cpp |  1 +
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp           | 13 +++++++++++++
+ FEXCore/Source/Interface/Core/JIT/JITClass.h        |  1 +
+ FEXCore/include/FEXCore/Core/CoreState.h            |  1 +
+ Source/Windows/ARM64EC/Module.S                     |  8 ++++----
+ Source/Windows/ARM64EC/Module.cpp                   |  4 ++--
+ Source/Windows/Common/CPUFeatures.cpp               |  4 ++--
+ Source/Windows/UnixLib/FEXUnixLib.cpp               |  4 ++--
+ Source/Windows/WOW64/Module.cpp                     |  5 +++--
+ 9 files changed, 29 insertions(+), 12 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 89a7c1248..c06a92d40 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -133,6 +133,7 @@ void Dispatcher::EmitDispatcher() {
+   ARMEmitter::ForwardLabel l_ReturnToNative;
+   ARMEmitter::ForwardLabel l_CallRetMiss;
+   ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, REG_CALLRET_SP);
++  ARMEmitter::ForwardLabel LoopTopECCheck;
+   // EC_CALL_CHECKER_PC_REG is REG_PF which isn't touched by any of the above
+   sub(ARMEmitter::Size::i64Bit, TMP1, EC_CALL_CHECKER_PC_REG, TMP1);
+   (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &l_NotReturn);
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 9be5eca7f..e6cadc170 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -960,6 +960,19 @@ void Arm64JITCore::EnsureAFPActive() {
+   BindOrRestart(&Stub.ResumeLabel);
+ }
+ 
++void Arm64JITCore::EmitPendingInterruptFaultCheck() {
++  // Trigger a fault if there are any pending interrupts
++  constexpr size_t InterruptPageOffset =
++    offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
++  if constexpr (InterruptPageOffset <= 32760) {
++    str(ARMEmitter::XReg::zr, STATE, InterruptPageOffset);
++  } else {
++    // Need to use vector 128-bit store for this range.
++    // Doesn't matter which register we use to store.
++    str(ARMEmitter::QReg::q0, STATE, InterruptPageOffset);
++  }
++}
++
+ void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF, bool CheckSuspend) {
+   // Get the address of the JITCodeHeader and store in to the core state.
+   // Two instruction cost, each 1 cycle.
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index e0986ea7a..fb79678a4 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -676,6 +676,7 @@ private:
+   void EmitTFCheck();
+ 
+   void EmitSuspendInterruptCheck();
++  void EmitPendingInterruptFaultCheck();
+ 
+   void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF, bool CheckSuspend = true);
+   bool NeedsAFP(const IR::IROp_Header* IROp) const;
+diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+index 7cc15c691..0f3943b74 100644
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -398,6 +398,7 @@ struct JITPointers {
+   uint64_t RDRANDFallback {};
+   uint64_t ProcessorIDFallback {};
+   uint64_t ThunkCallbackRet {};
++  uint64_t SynchronousExceptionHandler {};
+ 
+   // Handles returning/calling ARM64EC code from the JIT, expects the target PC in TMP3
+   uint64_t ExitFunctionEC {};
+diff --git a/Source/Windows/ARM64EC/Module.S b/Source/Windows/ARM64EC/Module.S
+index 352ebe28e..cf551b19c 100644
+--- a/Source/Windows/ARM64EC/Module.S
++++ b/Source/Windows/ARM64EC/Module.S
+@@ -57,17 +57,17 @@ BeginSimulation:
+ ExitFunctionEC:
+   // Lazy FEAT_AFP: only clear FPCR.NEP|AH when JIT actually enabled them.
+   // Avoids both mrs fpcr and msr fpcr on the fast path (and whenever AFP is disabled).
+-  // Shares the same cache line as SuspendDoorbell (0x530).
+-  ldrb w17, [x28, #0x534] // CpuStateFrame::AFPActive (verified by static_assert in Module.cpp)
++  // Shares the same cache line as SuspendDoorbell (0x668).
++  ldrb w17, [x28, #0x66C] // CpuStateFrame::AFPActive (verified by static_assert in Module.cpp)
+   cbz w17, 1f
+   mrs x17, fpcr
+   and x17, x17, #~6 // NEP + AH (preserve FIZ = MXCSR.DAZ)
+   msr fpcr, x17
+-  strb wzr, [x28, #0x534] // CpuStateFrame::AFPActive = 0
++  strb wzr, [x28, #0x66C] // CpuStateFrame::AFPActive = 0
+ 1:
+   ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+   strb wzr, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
+-  ldr w17, [x28, #0x530] // CpuStateFrame::SuspendDoorbell (verified by static_assert in Module.cpp)
++  ldr w17, [x28, #0x668] // CpuStateFrame::SuspendDoorbell (verified by static_assert in Module.cpp)
+   cbnz w17, ExitFunctionSuspendPoint
+ 
+ .global ExitFunctionSuspendResumePoint
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 28df6b5c3..714a2732c 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -85,8 +85,8 @@ extern void* ExitFunctionSuspendResumePoint;
+ extern uint64_t SyscallTable[];
+ extern uint64_t SyscallTableEnd[];
+ 
+-static_assert(offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell) == 0x530, "Module.S ExitFunctionEC SuspendDoorbell offset mismatch");
+-static_assert(offsetof(FEXCore::Core::CpuStateFrame, AFPActive) == 0x534, "Module.S ExitFunctionEC AFPActive offset mismatch");
++static_assert(offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell) == 0x668, "Module.S ExitFunctionEC SuspendDoorbell offset mismatch");
++static_assert(offsetof(FEXCore::Core::CpuStateFrame, AFPActive) == 0x66C, "Module.S ExitFunctionEC AFPActive offset mismatch");
+ 
+ void* X64ReturnInstr; // See Module.S
+ uintptr_t NtDllBase;
+diff --git a/Source/Windows/Common/CPUFeatures.cpp b/Source/Windows/Common/CPUFeatures.cpp
+index f4f24bcca..b9c1e9b69 100644
+--- a/Source/Windows/Common/CPUFeatures.cpp
++++ b/Source/Windows/Common/CPUFeatures.cpp
+@@ -191,9 +191,9 @@ CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostFeatures::HostTypeEnum
+   if (IsWine) {
+     // Wine exports the actual address of the shared user data page, see HostFeatures::KUSERSharedDataDelta.
+     const auto* SharedData =
+-      reinterpret_cast&lt;void* const*&gt;(GetProcAddress(GetModuleHandleA("ntdll.dll"), "__wine_user_shared_data"));
++      reinterpret_cast<void* const*>(GetProcAddress(GetModuleHandleA("ntdll.dll"), "__wine_user_shared_data"));
+     if (SharedData) {
+-      HostFeatures.KUSERSharedDataDelta = reinterpret_cast&lt;uint64_t&gt;(*SharedData) - 0x7ffe0000;
++      HostFeatures.KUSERSharedDataDelta = reinterpret_cast<uint64_t>(*SharedData) - 0x7ffe0000;
+     }
+   }
+   return HostFeatures;
+diff --git a/Source/Windows/UnixLib/FEXUnixLib.cpp b/Source/Windows/UnixLib/FEXUnixLib.cpp
+index 1b5b3d1a9..d0be1c8ab 100644
+--- a/Source/Windows/UnixLib/FEXUnixLib.cpp
++++ b/Source/Windows/UnixLib/FEXUnixLib.cpp
+@@ -227,7 +227,7 @@ static NTSTATUS FEXUnixLib_GetPIDHandler(void* _Args) {
+ }
+ 
+ static NTSTATUS FEXUnixLib_EnableAPFLGHandler(void*) {
+-#ifdef __aarch64__
++#if defined(__aarch64__) && !defined(__APPLE__)
+   if (!(getauxval(AT_HWCAP3) & HWCAP3_APPLE_APFLG)) {
+     return STATUS_NOT_SUPPORTED;
+   }
+@@ -270,7 +270,7 @@ static NTSTATUS FEXUnixLib_JITWriteProtectHandler(void* _Args) {
+ }
+ 
+ static NTSTATUS FEXUnixLib_SetAPFLGControlHandler(void* _Args) {
+-#ifdef __aarch64__
++#if defined(__aarch64__) && !defined(__APPLE__)
+   if (!_Args) {
+     return STATUS_NOT_SUPPORTED;
+   }
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 48e808b88..3360db758 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -117,6 +117,7 @@ WOW64_CONTEXT* GetWow64Context() {
+ struct FrontendThreadData {
+   bool InLockedRWXRead {};
+   CHPE_V2_CPU_AREA_INFO CpuArea {};
++  EXCEPTION_RECORD TmpRecord {};
+ 
+   FrontendThreadData(const TLS& TLS) {
+     CpuArea.SuspendDoorbell = reinterpret_cast<ULONG*>(&TLS.ThreadState()->CurrentFrame->SuspendDoorbell);
+@@ -1034,12 +1035,12 @@ void BTCpuNotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After,
+   if (!After) {
+     std::scoped_lock Lock(ThreadCreationMutex);
+     std::scoped_lock CodeLock(CTX->GetCodeInvalidationMutex());
+-    InvalidationTracker->BeginUntrackedWriteLocked(reinterpret_cast&lt;uint64_t&gt;(Address), static_cast&lt;uint64_t&gt;(Size));
++    InvalidationTracker->BeginUntrackedWriteLocked(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
+   } else if (Status == STATUS_SUCCESS) {
+     Context::LockJITContext(Context::NeedStateSave::False);
+     {
+       std::scoped_lock Lock(ThreadCreationMutex);
+-      InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast&lt;uint64_t&gt;(Address), static_cast&lt;uint64_t&gt;(Size), false);
++      InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+     }
+     Context::UnlockJITContext();
+   }
+-- 
+2.56.1
+
