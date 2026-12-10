@@ -1,0 +1,38 @@
+From 6ff76db235c0605aed9ffdc1d21abd8524d140d7 Mon Sep 17 00:00:00 2001
+From: Utkarsh Dalal <dalal.utkarsh@gmail.com>
+Date: Wed, 28 Oct 2026 20:02:49 +0530
+Subject: [PATCH 25/34] CodeCache: Keep the main dispatcher config when
+ creating the validation context
+
+The validation context shares the main context's SignalDelegator, and
+InitCore replaces the delegator config with the validation context's
+dispatcher. Exceptions and suspends for the main context then checked
+the ranges of a dispatcher that never runs guest code.
+
+Save the config before InitCore and restore it afterwards.
+
+(cherry picked from commit ef77e56064622f069954adf3d5ccc0dc588e7167)
+---
+ FEXCore/Source/Interface/Core/CodeCache.cpp | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
+index c8583e558..dc76d8509 100644
+--- a/FEXCore/Source/Interface/Core/CodeCache.cpp
++++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
+@@ -416,9 +416,12 @@ void CodeCache::Validate(const ExecutableFileSectionInfo& Section, fextl::set<ui
+     ValidationCTX->SetSignalDelegator(CTX.SignalDelegation);
+     ValidationCTX->SetSyscallHandler(CTX.SyscallHandler);
+     ValidationCTX->SetThunkHandler(CTX.ThunkHandler);
++    // InitCore points the shared SignalDelegator at the validation context's dispatcher; keep the main one
++    const auto SignalConfig = CTX.SignalDelegation->GetConfig();
+     if (!ValidationCTX->InitCore()) {
+       ERROR_AND_DIE_FMT("Failed to create cache load validation context");
+     }
++    CTX.SignalDelegation->SetConfig(SignalConfig);
+ 
+     ValidationThread.reset(ValidationCTX->CreateThread(nullptr));
+ 
+-- 
+2.56.1
+

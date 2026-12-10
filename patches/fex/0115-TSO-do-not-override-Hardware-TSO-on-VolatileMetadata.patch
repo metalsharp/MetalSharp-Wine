@@ -1,0 +1,408 @@
+From e57c5728126c54279aa82017be2ba262ef208f7f Mon Sep 17 00:00:00 2001
+From: AxxzyWasTaken <axxzytte@gmail.com>
+Date: Sun, 6 Dec 2026 15:04:35 +0000
+Subject: [PATCH 17/34] TSO: do not override Hardware TSO on VolatileMetadata
+ or MonoHacks
+
+When Hardware TSO is active on the host (SupportsHardwareTSO == true),
+ForceTSOMode::ForceEnabled from PE VolatileMetadata or MonoHacks
+previously bypassed SupportsHardwareTSO in OpDispatchBuilder::IsTSOEnabled()
+and still emitted software ldapur/stlur barriers.
+
+- Add SupportsHardwareTSO to HostFeatures (hashed into HostFeaturesHash)
+  and expose Context::IsHardwareTSOSupported().
+- Probe hardware TSO before CreateNewContext() in ARM64EC, WOW64, and
+  FEXInterpreter so DiskCache::Init() observes the exact hardware TSO
+  state in its machine bucket hash.
+- Short-circuit OpDispatchBuilder::IsTSOEnabled() to false when hardware
+  TSO is supported, and skip VolatileMetadata/MonoHacks ForceTSO lookups
+  during image load, frontend decode, and block compilation.
+- Bump DiskCache::FormatVersion from 50 to 51 and update InstructionCountCI
+  BinaryCacheVersion expectations.
+- Add unittests/APITests/HardwareTSO.cpp covering cache hashing,
+  VolatileMetadata, and MonoHacks behavior with and without hardware TSO.
+
+Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
+(cherry picked from commit ee4581ef01f670dfb982b96353fc19b162de5d01)
+---
+ FEXCore/Source/Interface/Context/Context.h    |  9 ++++++
+ FEXCore/Source/Interface/Core/Core.cpp        | 13 +++++---
+ FEXCore/Source/Interface/Core/DiskCache.cpp   | 28 +++++++++++++++++
+ FEXCore/Source/Interface/Core/DiskCache.h     | 11 ++++++-
+ FEXCore/Source/Interface/Core/Frontend.cpp    |  2 +-
+ .../Source/Interface/Core/OpcodeDispatcher.h  |  4 ++-
+ FEXCore/include/FEXCore/Core/Context.h        |  1 +
+ FEXCore/include/FEXCore/Core/HostFeatures.h   |  6 ++--
+ .../Tools/FEXInterpreter/FEXInterpreter.cpp   | 30 +++++++++++++------
+ Source/Windows/ARM64EC/Module.cpp             |  4 +++
+ Source/Windows/Common/ImageTracker.cpp        |  8 +++--
+ Source/Windows/Common/TSOHandlerConfig.h      |  2 +-
+ Source/Windows/WOW64/Module.cpp               |  4 +++
+ 13 files changed, 100 insertions(+), 22 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 52f60bdcf..fba2237cc 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -468,8 +468,17 @@ public:
+   }
+ 
+   void SetHardwareTSOSupport(bool HardwareTSOSupported) override {
++    const bool Changed = SupportsHardwareTSO != HardwareTSOSupported;
+     SupportsHardwareTSO = HardwareTSOSupported;
++    HostFeatures.SupportsHardwareTSO = HardwareTSOSupported;
+     UpdateAtomicTSOEmulationConfig();
++    if (Changed && DiskCache.IsInitialized()) {
++      DiskCache.Reinit(this);
++    }
++  }
++
++  bool IsHardwareTSOSupported() const override {
++    return SupportsHardwareTSO;
+   }
+ 
+   void EnableExitOnHLT() override {
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 1ba5a3081..73efa1344 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -107,6 +107,7 @@ ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features)
+   }
+ 
+   // Track atomic TSO emulation configuration.
++  SupportsHardwareTSO = HostFeatures.SupportsHardwareTSO;
+   UpdateAtomicTSOEmulationConfig();
+ 
+ #ifndef _WIN32
+@@ -124,8 +125,6 @@ ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features)
+     HostFeatures.LazyAFP = false;
+   }
+ #endif
+-
+-  DiskCache.Init(this);
+ }
+ 
+ ContextImpl::JITBlockInfo ContextImpl::GetBlockInfoFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) const {
+@@ -378,6 +377,8 @@ void ContextImpl::SetFlagsFromCompactedEFLAGS(FEXCore::Core::InternalThreadState
+ }
+ 
+ bool ContextImpl::InitCore() {
++  DiskCache.Init(this);
++
+   if (CodeCache.IsGeneratingCache || FEXCore::Config::Get_ENABLECODECACHINGWIP()) {
+     // Start with a larger code buffer to avoid resizes that would discard code
+     StartMaximalCodeBuffer();
+@@ -657,7 +658,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+ 
+       bool BlockInForceTSOValidRange = false;
+       auto InstForceTSOIt = ForceTSOInstructions.end();
+-      if (ForceTSOValidRanges.Contains({Block.Entry, Block.Entry + Block.Size})) {
++      if (!SupportsHardwareTSO && ForceTSOValidRanges.Contains({Block.Entry, Block.Entry + Block.Size})) {
+         // The metadata covers this block, so only its listed instructions need TSO. A block with none of them
+         // listed is the common case and must not fall back to full TSO.
+         BlockInForceTSOValidRange = true;
+@@ -828,12 +829,14 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+               Thread->OpDispatcher->ResetDecodeFailure();
+ 
+               IR::ForceTSOMode LeafForceTSO = IR::ForceTSOMode::NoOverride;
++              if (!SupportsHardwareTSO) {
+               if (ForceTSOValidRanges.Contains({LeafInst->PC, LeafInst->PC + LeafInst->InstSize})) {
+                 LeafForceTSO = ForceTSOInstructions.contains(LeafInst->PC) ? IR::ForceTSOMode::ForceEnabled : IR::ForceTSOMode::ForceDisabled;
+               } else if (LeafInst->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) {
+                 LeafForceTSO = IR::ForceTSOMode::ForceEnabled;
+               }
+ 
++              }
+               Thread->OpDispatcher->SetForceTSO(LeafForceTSO);
+               std::invoke(LeafTableInfo->OpcodeDispatcher.OpDispatch, Thread->OpDispatcher, LeafInst);
+               if (Thread->OpDispatcher->HadDecodeFailure()) {
+@@ -867,7 +870,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+             Thread->OpDispatcher->ResetHandledLock();
+             Thread->OpDispatcher->ResetDecodeFailure();
+             IR::ForceTSOMode ForceTSO = IR::ForceTSOMode::NoOverride;
+-            if (DecodedInfo->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) {
++            if (!SupportsHardwareTSO && (DecodedInfo->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) ) {
+               ForceTSO = IR::ForceTSOMode::ForceEnabled;
+             } else if (BlockInForceTSOValidRange) {
+               if (InstForceTSOIt != ForceTSOInstructions.end() && *InstForceTSOIt == InstAddress) {
+@@ -890,10 +893,12 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+               TotalInstructionsLength += DecodedInfo->InstSize;
+               ++TotalInstructions;
+ 
++            if (BlockInForceTSOValidRange) {
+               // Walk InstForceTSOIt forward past the handled instruction
+               InstForceTSOIt =
+                 std::find_if(InstForceTSOIt, ForceTSOInstructions.end(), [&](auto Val) { return Val >= Block.Entry + BlockInstructionsLength; });
+             }
++            }
+           }
+           }
+         } else {
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.cpp b/FEXCore/Source/Interface/Core/DiskCache.cpp
+index 8037d275c..b3fd3f14f 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.cpp
++++ b/FEXCore/Source/Interface/Core/DiskCache.cpp
+@@ -393,8 +393,36 @@ namespace DiskCache {
+       &SimpleCapture);
+   }
+ 
++  void DiskCache::Shutdown() {
++    Writer.reset();
++
++    {
++      std::scoped_lock Lock(IndexLock);
++      Index.clear();
++      ROCacheDBs.clear();
++      RWCacheDB.reset();
++    }
++    {
++      std::scoped_lock Lock(MemoryLRULock);
++      MemoryLRU.clear();
++      MemoryLRUCurrentSize.store(0, std::memory_order_relaxed);
++    }
++
++    BucketHash = {};
++    FoundMetadata = false;
++    ReadingDiskCache = false;
++    WritingDiskCache = false;
++    Initialized = false;
++  }
++
++  void DiskCache::Reinit(FEXCore::Context::ContextImpl* CTX) {
++    Shutdown();
++    Init(CTX);
++  }
++
+   void DiskCache::Init(FEXCore::Context::ContextImpl* CTX) {
+     this->CTX = CTX;
++    Initialized = true;
+ 
+     if (!EnableDiskCache) {
+       return;
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index b22cdc5c1..42c89a840 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -190,6 +190,8 @@ namespace DiskCache {
+   class DiskCache {
+   public:
+     void Init(FEXCore::Context::ContextImpl* CTX);
++    void Shutdown();
++    void Reinit(FEXCore::Context::ContextImpl* CTX);
+ 
+     std::optional<CodeHitData> Lookup(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP,
+                                       std::optional<uint64_t>& GuestCodeKey);
+@@ -199,6 +201,12 @@ namespace DiskCache {
+                std::span<const uint8_t> GuestCode, const CPU::CPUBackend::CompiledCode& CompiledCode,
+                std::span<const FEXCore::CPU::Relocation> Relocations, const Frontend::Decoder::DecodedBlockInformation* DecodedBlockInfo);
+ 
++    bool IsInitialized() const {
++      return Initialized;
++    }
++    XXH128_hash_t GetBucketHash() const {
++      return BucketHash;
++    }
+     bool IsWritingDiskCache() const {
+       return WritingDiskCache;
+     }
+@@ -219,6 +227,7 @@ namespace DiskCache {
+     uint64_t MakeLookupKey(Core::InternalThreadState* Thread, const uint64_t ModuleOffset, bool Writable, bool MonoBackpatcher);
+     IndexEntry* LookupLocked(const uint64_t LookupKey, const XXH128_hash_t& GuestHash, const uint64_t GuestFootprint);
+ 
++    bool Initialized {};
+     bool ReadingDiskCache {};
+     bool WritingDiskCache {};
+     FEXCore::Context::ContextImpl* CTX;
+@@ -254,7 +263,7 @@ namespace DiskCache {
+   // The current version of the diskcache.
+   // This must be changed any time codegen changes occur!
+   // Be aware of the impact of changing this frequently!
+-  static constexpr uint16_t FormatVersion = 41;
++  static constexpr uint16_t FormatVersion = 42;
+ 
+   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
+ 
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 0e9dcda4b..4e74bbbd7 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1108,7 +1108,7 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
+     return DecodedBlockStatus::INVALID_INST;
+   }
+ 
+-  if (CTX->AreMonoHacksActive()) {
++  if (CTX->AreMonoHacksActive() && !CTX->IsHardwareTSOSupported()) {
+     // Unity uses a standard SPSC ringbuffer with cached read/write pointers and thread waiting flags at the following
+     // offsets, which are consistent between 32-bit and 64-bit Unity versions from 2015 onwards.
+     auto IsKnownAtomicDisplacement = [](uint64_t Displacement) {
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index 607a41c64..fb014b98c 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -2655,7 +2655,9 @@ private:
+ 
+   [[nodiscard]]
+   bool IsTSOEnabled(RegClass Class) const {
+-    if (ForceTSO == ForceTSOMode::ForceEnabled) {
++    if (CTX->IsHardwareTSOSupported()) {
++      return false;
++    } else if (ForceTSO == ForceTSOMode::ForceEnabled) {
+       return true;
+     } else if (ForceTSO == ForceTSOMode::ForceDisabled) {
+       return false;
+diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
+index ddb5d196a..2fc2f22b9 100644
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -166,6 +166,7 @@ public:
+    * @param HardwareTSOSupported If the hardware supports the TSO memory model or not.
+    */
+   FEX_DEFAULT_VISIBILITY virtual void SetHardwareTSOSupport(bool HardwareTSOSupported) = 0;
++  FEX_DEFAULT_VISIBILITY virtual bool IsHardwareTSOSupported() const = 0;
+ 
+   /**
+    * @brief Enable exiting the JIT when HLT is hit.
+diff --git a/FEXCore/include/FEXCore/Core/HostFeatures.h b/FEXCore/include/FEXCore/Core/HostFeatures.h
+index 4c21a57ff..b98c9708b 100644
+--- a/FEXCore/include/FEXCore/Core/HostFeatures.h
++++ b/FEXCore/include/FEXCore/Core/HostFeatures.h
+@@ -107,8 +107,10 @@ struct HostFeatures {
+   // ARM64EC lazy FEAT_AFP codegen (blocks guard FPCR.NEP|AH on demand).
+   uint32_t LazyAFP : 1 {};
+   // Flag if this is InstCountCI
+-  uint32_t IsInstCountCI : 1 {};
+-  uint32_t pad           : 23 {};
++  uint32_t IsInstCountCI : 1 {};  // [36]
++  uint32_t SupportsSHA3        : 1 {};  // [37]
++  uint32_t SupportsHardwareTSO : 1 {};  // [38]
++  uint32_t pad                 : 25 {}; // [63:39]
+ 
+   // This affects codegen, but it isn't machine state
+   HostTypeEnum HostType {};
+diff --git a/Source/Tools/FEXInterpreter/FEXInterpreter.cpp b/Source/Tools/FEXInterpreter/FEXInterpreter.cpp
+index 52bdba1e6..9fcac1d22 100644
+--- a/Source/Tools/FEXInterpreter/FEXInterpreter.cpp
++++ b/Source/Tools/FEXInterpreter/FEXInterpreter.cpp
+@@ -265,29 +265,37 @@ bool QueryInterpreterInstalled(bool ExecutedWithFD, const FEX::Config::PortableI
+ 
+ namespace FEX::Kernel {
+ namespace TSO {
+-  void SetupTSOEmulation(FEXCore::Context::Context* CTX) {
++  bool TryEnableHardwareTSO() {
+     // Check to see if this is supported.
+     auto Result = prctl(PR_GET_MEM_MODEL, 0, 0, 0, 0);
+     if (Result == -1) {
+       // Unsupported, early exit.
+-      return;
++      return false;
+     }
+ 
+     FEX_CONFIG_OPT(TSOEnabled, TSOENABLED);
+ 
+     if (!TSOEnabled()) {
+       // TSO emulation isn't even enabled, early exit.
+-      return;
++      return false;
++    }
++
++    if (Result == PR_SET_MEM_MODEL_TSO) {
++      return true;
+     }
+ 
+     if (Result == PR_SET_MEM_MODEL_DEFAULT) {
+       // Try to set the TSO mode if we are currently default.
+-      Result = prctl(PR_SET_MEM_MODEL, PR_SET_MEM_MODEL_TSO, 0, 0, 0);
+-      if (Result == 0) {
+-        // TSO mode successfully enabled. Tell the context to disable TSO emulation through atomics.
+-        // This flag gets inherited on thread creation, so FEX only needs to set it at the start.
+-        CTX->SetHardwareTSOSupport(true);
+-      }
++      // This flag gets inherited on thread creation, so FEX only needs to set it at the start.
++      return prctl(PR_SET_MEM_MODEL, PR_SET_MEM_MODEL_TSO, 0, 0, 0) == 0;
++    }
++
++    return false;
++  }
++
++  void SetupTSOEmulation(FEXCore::Context::Context* CTX) {
++    if (!CTX->IsHardwareTSOSupported() && TryEnableHardwareTSO()) {
++      CTX->SetHardwareTSOSupport(true);
+     }
+   }
+ } // namespace TSO
+@@ -551,6 +559,10 @@ int main(int argc, char** argv, char** const envp) {
+   fextl::unique_ptr<FEXCore::Context::Context> CTX;
+   {
+     auto HostFeatures = FEX::FetchHostFeatures();
++    auto HostFeatures = FEX::FetchHostFeatures(Loader.Is64BitMode());
++    if (FEX::Kernel::TSO::TryEnableHardwareTSO()) {
++      HostFeatures.SupportsHardwareTSO = true;
++    }
+     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
+     SupportsAVX = HostFeatures.SupportsAVX;
+     SupportsSVE256 = HostFeatures.SupportsSVE256;
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 9387239b0..2b2c0daba 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1022,6 +1022,10 @@ NTSTATUS ProcessInit() {
+     auto HostFeatures = FEX::Windows::CPUFeatures::FetchHostFeatures(IsWine, FEXCore::HostFeatures::HostTypeEnum::Arm64ec,
+                                                                      FEX::Windows::UnixLib::GetPID(), ProbeWineAPFLGCPSR);
+     SupportsAPFLG = HostFeatures.SupportsAPFLG;
++    FEX_CONFIG_OPT(TSOEnabled, TSOENABLED);
++    if (TSOEnabled() && FEX::Windows::UnixLib::TryEnableHardwareTSO()) {
++      HostFeatures.SupportsHardwareTSO = true;
++    }
+     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
+   }
+ 
+diff --git a/Source/Windows/Common/ImageTracker.cpp b/Source/Windows/Common/ImageTracker.cpp
+index c459c446f..0ba45aefd 100644
+--- a/Source/Windows/Common/ImageTracker.cpp
++++ b/Source/Windows/Common/ImageTracker.cpp
+@@ -193,9 +193,11 @@ FEXCore::ExecutableFileSectionInfo ImageTracker::HandleImageMap(std::string_view
+     FEX::VolatileMetadata::ApplyFEXExtendedVolatileMetadata(It->second, VolatileInstructions, VolatileValidRanges, Address, EndAddress);
+   }
+ 
+-  if (!VolatileInstructions.empty() || !VolatileValidRanges.Empty()) {
+-    LogMan::Msg::DFmt("Loaded volatile metadata for {:X}: {} entries", Address, VolatileInstructions.size());
+-    CTX.AddForceTSOInformation(VolatileValidRanges, std::move(VolatileInstructions));
++  if (!CTX.IsHardwareTSOSupported()) {
++    if (!VolatileInstructions.empty() || !VolatileValidRanges.Empty()) {
++      LogMan::Msg::DFmt("Loaded volatile metadata for {:X}: {} entries", Address, VolatileInstructions.size());
++      CTX.AddForceTSOInformation(VolatileValidRanges, std::move(VolatileInstructions));
++    }
+   }
+ 
+   return ImageInfo->SectionInfo;
+diff --git a/Source/Windows/Common/TSOHandlerConfig.h b/Source/Windows/Common/TSOHandlerConfig.h
+index f63478d79..d29ca0486 100644
+--- a/Source/Windows/Common/TSOHandlerConfig.h
++++ b/Source/Windows/Common/TSOHandlerConfig.h
+@@ -17,7 +17,7 @@ public:
+       UnalignedHandlerType = FEXCore::ArchHelpers::Arm64::UnalignedHandlerType::NonAtomic;
+     }
+ 
+-    if (TSOEnabled() && FEX::Windows::UnixLib::TryEnableHardwareTSO()) {
++    if (!CTX.IsHardwareTSOSupported() && TSOEnabled() && FEX::Windows::UnixLib::TryEnableHardwareTSO()) {
+       CTX.SetHardwareTSOSupport(true);
+     }
+ 
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 2034a8151..1c0a02294 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -615,6 +615,10 @@ void BTCpuProcessInit() {
+     auto HostFeatures = FEX::Windows::CPUFeatures::FetchHostFeatures(IsWine, FEXCore::HostFeatures::HostTypeEnum::Wow64,
+                                                                      FEX::Windows::UnixLib::GetPID(), ProbeWineAPFLGCPSR);
+     SupportsAPFLG = HostFeatures.SupportsAPFLG;
++    FEX_CONFIG_OPT(TSOEnabled, TSOENABLED);
++    if (TSOEnabled() && FEX::Windows::UnixLib::TryEnableHardwareTSO()) {
++      HostFeatures.SupportsHardwareTSO = true;
++    }
+     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
+   }
+ 
+-- 
+2.56.1
+

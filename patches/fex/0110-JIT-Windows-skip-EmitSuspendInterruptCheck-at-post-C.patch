@@ -1,0 +1,149 @@
+From c4aa900f561edd9cfe007939536c2a1151388d82 Mon Sep 17 00:00:00 2001
+From: AxxzyWasTaken <axxzytte@gmail.com>
+Date: Sat, 5 Dec 2026 21:37:20 +0000
+Subject: [PATCH 12/34] JIT/Windows: skip EmitSuspendInterruptCheck at
+ post-CALL return points via cold external-entry stub
+
+On Windows (ARM64EC and WOW64), every post-CALL return entry point previously ran EmitSuspendInterruptCheck() (ldr + cbz + brk #0xCAFE) inline, redundantly checking SuspendDoorbell immediately after the callee already checked it.
+
+Split post-CALL return entry points (when !CheckTF and !BLOCK_DEBUGGING) into:
+- Internal l_CallReturn label (pushed onto CallRetStack by the caller): updates InlineJITBlockHeader (and adjusts SpillSlots if any) and falls straight into the post-CALL block with 0 suspend-check instructions and 0 branch slots.
+- Cold external-entry stub (registered in CodeData.EntryPoints and DebugData->GuestOpcodes at the end of the multiblock): updates InlineJITBlockHeader, runs EmitSuspendInterruptCheck(), and branches to the internal block target so direct external entries / CallRetStack misses still check SuspendDoorbell and RestoreRIPFromHostPC maps brk #0xCAFE to the exact post-CALL guest RIP.
+
+CheckTF keeps the inline check unchanged.
+
+Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
+(cherry picked from commit 9263a18a11d4fd354fd2571cf66d4436474fabaa)
+---
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp    | 62 +++++++++++++++++++-
+ FEXCore/Source/Interface/Core/JIT/JITClass.h | 10 ++++
+ 2 files changed, 71 insertions(+), 1 deletion(-)
+
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index e14850f81..67c2e5aba 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -1050,6 +1050,33 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+   RequiresFarARM64Jumps = false;
+   SSANodeMultiplier = 24;
+ 
++#ifdef _WIN32
++  IsCallReturnBlock.assign(IR->GetHeader()->BlockCount, 0);
++  if (!CheckTF && !Context::BLOCK_DEBUGGING) {
++    for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
++      auto BlockIROp = BlockHeader->CW<FEXCore::IR::IROp_CodeBlock>();
++      if (BlockIROp->Last == BlockIROp->Begin) {
++        continue;
++      }
++      auto CodeLast = IR->at(BlockIROp->Last);
++      auto [LastNode, LastOp] = CodeLast();
++      if (LastOp->Op == IR::OP_ENDBLOCK) {
++        --CodeLast;
++      }
++      auto [ExitNode, ExitOp] = CodeLast();
++      if (ExitOp->Op == IR::OP_EXITFUNCTION) {
++        auto ExitFnOp = ExitOp->C<IR::IROp_ExitFunction>();
++        if (ExitFnOp->Hint == IR::BranchHint::Call && !ExitFnOp->CallReturnBlock.IsInvalid()) {
++          auto ReturnBlock = IR->GetOp<FEXCore::IR::IROp_CodeBlock>(ExitFnOp->CallReturnBlock);
++          if (ReturnBlock->EntryPoint && ReturnBlock->GuestEntryOffset != 0) {
++            IsCallReturnBlock[ReturnBlock->ID] = 1;
++          }
++        }
++      }
++    }
++  }
++#endif
++
+   // Prepare restart via long jump in case branch encoding fails.
+   // This uses UncheckedLongJump since we don't implement std::longjmp in WoA setups
+   switch (static_cast<RestartOptions::Control>(FEXCore::UncheckedLongJump::SetJump(ThreadState->RestartJump))) {
+@@ -1075,6 +1102,9 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+ #endif
+   PendingRetMissStubs.clear();
+   PendingL1ColdStubs.clear();
++#ifdef _WIN32
++  PendingExternalEntryStubs.clear();
++#endif
+   BlockAFPEnsured = false;
+   BlockHasArm64ECFastLeaf = false;
+   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
+@@ -1191,10 +1221,28 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+         PendingCallReturnTargetLabel = nullptr;
+ 
+         BindOrRestart(&IsReturnTarget->second);
+-        CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
+         DebugData->GuestOpcodes.push_back({BlockIROp->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
+ 
++#ifdef _WIN32
++        if (!CheckTF && IsCallReturnBlock[BlockIROp->ID]) {
++          // Internal CallRetStack fast return path: update InlineJITBlockHeader (+ SpillSlots)
++          // and skip EmitSuspendInterruptCheck (callee already checked). External entries into
++          // this RIP route through a cold stub at the end of the multiblock that updates
++          // InlineJITBlockHeader, checks SuspendDoorbell, and branches back here.
++          EmitEntryPoint(JITCodeHeaderLabel, false, /*CheckSuspend=*/false);
++          PendingExternalEntryStubs.push_back({
++            .GuestRIP = BlockStartRIP,
++            .GuestEntryOffset = BlockIROp->GuestEntryOffset,
++            .InternalTarget = (SpillSlots == 0) ? Target : &IsReturnTarget->second,
++          });
++        } else {
++          CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
++          EmitEntryPoint(JITCodeHeaderLabel, CheckTF, true);
++        }
++#else
++        CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
+         EmitEntryPoint(JITCodeHeaderLabel, CheckTF, !IsCallReturn);
++#endif
+       }
+ 
+       if (PendingCallReturnTargetLabel) {
+@@ -1355,6 +1403,17 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+     }
+   }
+ 
++#ifdef _WIN32
++  for (auto& Stub : PendingExternalEntryStubs) {
++    CodeData.EntryPoints.emplace(Stub.GuestRIP, GetCursorAddress<uint8_t*>());
++    DebugData->GuestOpcodes.push_back({Stub.GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
++    adr_OrRestart(TMP1, &JITCodeHeaderLabel);
++    str(TMP1, STATE, offsetof(FEXCore::Core::CPUState, InlineJITBlockHeader));
++    EmitSuspendInterruptCheck();
++    b_OrRestart(Stub.InternalTarget);
++  }
++#endif
++
+   ARMEmitter::ForwardLabel l_ExitLink;
+   for (auto& PendingJumpThunk : PendingJumpThunks) {
+     // Align as 64-bit atomics are used on the HostCode field.
+@@ -1518,6 +1577,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+   return std::move(CodeData);
+ }
+ 
++
+ CPUBackend::CompiledCode Arm64JITCore::LoadCachedCode(std::span<const uint8_t> HostBytes) {
+   // we stored it aligned, better still be?
+   LOGMAN_THROW_A_FMT(HostBytes.size() % 16 == 0, "Needs to be 16B aligned!");
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index 3488916d1..b723213be 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -165,6 +165,16 @@ private:
+   };
+   fextl::vector<PendingL1ColdStub> PendingL1ColdStubs;
+ 
++#ifdef _WIN32
++  struct PendingExternalEntryStub {
++    uint64_t GuestRIP;
++    uint32_t GuestEntryOffset;
++    ARMEmitter::BiDirectionalLabel* InternalTarget;
++  };
++  fextl::vector<PendingExternalEntryStub> PendingExternalEntryStubs;
++  fextl::vector<uint8_t> IsCallReturnBlock;
++#endif
++
+   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
+ 
+   static uint64_t ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record);
+-- 
+2.56.1
+

@@ -1,0 +1,67 @@
+From be56610b619cc962643fa1d7ac118ec6969a294e Mon Sep 17 00:00:00 2001
+From: Jonathan Goyvaerts <jonathan.goyvaerts@gmail.com>
+Date: Mon, 7 Dec 2026 15:17:58 -0300
+Subject: [PATCH 08/34] FEXCore: do not patch links into retired or invalidated
+ code buffers
+
+Arm64JITCore::ExitFunctionLink drops CodeInvalidationMutex between
+looking up or compiling the target block and taking it again to patch
+the callsite. CompileBlock itself calls RetireOldCodeBuffers before
+it returns when a generation filled up.
+
+If RetireOldCodeBuffers ran in that window, it retired the generation
+that holds the callsite: it severed the generation's links and kept its
+blocks as ReuseSource, to be copied verbatim into the next generation
+by ReuseRetiredBlock. ExitFunctionLink still patched a direct branch
+into the retired block. Once that block was copied to another address,
+the PC-relative branch jumped to arbitrary code in the new buffer:
+SIGILL, SIGSEGV or a silent misbranch. An invalidation in the same
+window left a link to a block that no longer exists.
+
+With the locks held again, check that the thread's generation is not
+retired and that GuestRip still maps to HostCode. Otherwise return
+to the dispatcher without patching.
+
+The indirect-link path also cleaned the cache line at the target
+code address instead of the one holding Record->HostCode; clean
+&Record->HostCode.
+
+Signed-off-by: Jonathan Goyvaerts <jonathan.goyvaerts@gmail.com>
+(cherry picked from commit 39945d0fe7b8d61373bdf9727590f0cefaf66ab6)
+---
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 53d42ade6..fca18b4c8 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -632,6 +632,16 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
+   // Lock here is necessary to prevent simultaneous linking and delinking
+   auto lk = Thread->LookupCache->AcquireWriteLock();
+ 
++  // CodeInvalidationMutex was dropped since HostCode was looked up. If RetireOldCodeBuffers ran meanwhile, this generation's
++  // links are already severed and its blocks get copied elsewhere by ReuseRetiredBlock, so a branch patched in now would land
++  // at a stale relative target in the copy. If invalidation ran, HostCode is gone. Either way, look the target up again.
++  const auto& BlockList = Thread->LookupCache->Shared->BlockList;
++  auto BlockIt = BlockList.find(GuestRip);
++  if (static_cast<Arm64JITCore*>(Thread->CPUBackend.get())->CurrentCodeBuffer->Retired || BlockIt == BlockList.end() ||
++      BlockIt->second.HostCode != HostCode) {
++    return Frame->Pointers.DispatcherLoopTop;
++  }
++
+   // For non-calls, this would extend into the block's code, however that's fine as an out-of-range adr would never
+   // be generated avoiding any false positives.
+   uintptr_t KnownCallMarkerAddr = CallerAddress - 0x8;
+@@ -659,7 +669,7 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
+     std::atomic_ref<uint64_t>(Record->HostCode).store(HostCode, std::memory_order::seq_cst);
+ #ifdef ARCHITECTURE_arm64
+     // Make memory write visible to other threads reading the same location
+-    asm volatile("dc cvau, %0; dsb ish" : : "r"(Record->HostCode) :);
++    asm volatile("dc cvau, %0; dsb ish" : : "r"(&Record->HostCode) :);
+ #endif
+ 
+     uint32_t LdrInst = 0;
+-- 
+2.56.1
+

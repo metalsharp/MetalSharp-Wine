@@ -1,0 +1,988 @@
+From eae9ffdd08c8146bea43b993ffc81917e51a57e1 Mon Sep 17 00:00:00 2001
+From: AxxzyWasTaken <axxzytte@gmail.com>
+Date: Sun, 6 Dec 2026 18:42:07 +0000
+Subject: [PATCH 06/34] Frontend/Core: inline tiny non-branching read-only
+ direct-call leaves in multiblock
+
+Eliminate CallRetStack push/pop/verify, direct bl/ret branches, callee
+entry SuspendDoorbell checks, and basic-block splits for hot 1-4
+instruction x86-64 leaf getters called via direct CALL rel32:
+
+- Add Decoder::TryInlineTinyLeafCall for 64-bit multiblock direct CALL
+  rel32 targets inside the current executable section/range consisting
+  of 1-4 non-branching, non-storing, non-RSP-touching instructions
+  ending in near RET (0xC3). Rejects stores, implicit/explicit RSP ops,
+  LOCK/REP, branches, traps/div, ARM64EC native targets, single-step,
+  and full/inline-SMC or writable Mono/DataMask ranges.
+- Protect and record all callee code pages in BlockInfo.CodePages so
+  SMC / mprotect / munmap invalidation on any callee page invalidates
+  the caller multiblock. Merge windowed forward leaf extents into
+  DiskCache ExactGuestCodeExtents and skip DiskCache storage when an
+  inlined leaf falls outside the forward DiskCache window.
+- Preserve exact architectural fault semantics: widen IROp_GuestOpcode's
+  GuestEntryOffset from u32 to i64 so RestoreRIPFromHostPC reconstructs
+  exact callee RIP even for backward leaves (TargetRIP < GuestRIP). For
+  leaves with memory reads, push NextRIP onto guest RSP before the leaf
+  and advance RSP by 8 after (read-only leaves cannot overwrite [RSP]),
+  guaranteeing exact RIP/RSP/[RSP] for SEH/VEH/SIGSEGV unwinding. Pure
+  non-faulting ALU/LEA leaves omit the dead stack push/pop.
+- Add unittests/APITests/TinyLeafInline.cpp covering pure ALU inlining,
+  backward cross-page memory-reading getters, RestoreRIPFromHostPC
+  reconstruction, cross-page SMC invalidation, 4-insn boundary, and
+  rejection of unsafe callees.
+
+Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
+(cherry picked from commit 94f6860d13f9e2ed9e7eeaa52f88b538000820ab)
+---
+ FEXCore/Source/Interface/Core/Core.cpp        | 210 ++++++---
+ FEXCore/Source/Interface/Core/DiskCache.cpp   |  34 +-
+ FEXCore/Source/Interface/Core/Frontend.cpp    | 432 +++++++++++++++++-
+ FEXCore/Source/Interface/Core/Frontend.h      |  47 +-
+ FEXCore/Source/Interface/Core/JIT/MiscOps.cpp |   2 +-
+ .../Source/Interface/Core/OpcodeDispatcher.h  |  18 +
+ FEXCore/Source/Interface/IR/IR.json           |   2 +-
+ 7 files changed, 675 insertions(+), 70 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index bb84d4fcf..10cb80566 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -593,53 +593,57 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+   if (!HasCustomIR) {
+     const auto* GuestCode = reinterpret_cast<const uint8_t*>(GuestRIP);
+ 
+-    Thread->FrontendDecoder->DecodeLoop(GuestCode);
+-
+-    // MetalSharp: writable pages without code are not write-protected yet (a write unprotects a page and invalidates its
+-    // code), so a write that lands while they are decoded doesn't fault, and the block would keep the bytes from
+-    // before it, protected as if they were current, until the next write: another thread patching code (a hook,
+-    // an unpacker) left the old code running, or a half-written instruction. Protect them, then decode again: a
+-    // write from then on faults and waits on CodeInvalidationMutex for this compile, then invalidates its block.
+-    // Protecting a page twice (the frontend is told again when the block is added) is harmless.
+-    if (!Thread->FrontendDecoder->GetDecodedBlockInfo()->Blocks.empty()) {
+-      fextl::set<uint64_t> Protected;
+-      for (;;) {
+-        bool Fresh = false;
+-        for (auto CodePage : Thread->FrontendDecoder->GetDecodedBlockInfo()->CodePages) {
+-          if (!Protected.contains(CodePage) && !Thread->LookupCache->HasCodeInPage(CodePage) &&
+-              SyscallHandler->QueryGuestExecutableRange(Thread, CodePage).Writable) {
+-            SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+-            Protected.insert(CodePage);
+-            Fresh = true;
++    for (int Attempt = 0; Attempt < 2; ++Attempt) {
++      bool RetryWithoutTinyLeafInline {false};
++
++      Thread->FrontendDecoder->DecodeLoop(GuestCode);
++
++      // MetalSharp: writable pages without code are not write-protected yet (a write unprotects a page and invalidates its
++      // code), so a write that lands while they are decoded doesn't fault, and the block would keep the bytes from
++      // before it, protected as if they were current, until the next write: another thread patching code (a hook,
++      // an unpacker) left the old code running, or a half-written instruction. Protect them, then decode again: a
++      // write from then on faults and waits on CodeInvalidationMutex for this compile, then invalidates its block.
++      // Protecting a page twice (the frontend is told again when the block is added) is harmless.
++      if (!Thread->FrontendDecoder->GetDecodedBlockInfo()->Blocks.empty()) {
++        fextl::set<uint64_t> Protected;
++        for (;;) {
++          bool Fresh = false;
++          for (auto CodePage : Thread->FrontendDecoder->GetDecodedBlockInfo()->CodePages) {
++            if (!Protected.contains(CodePage) && !Thread->LookupCache->HasCodeInPage(CodePage) &&
++                SyscallHandler->QueryGuestExecutableRange(Thread, CodePage).Writable) {
++              SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
++              Protected.insert(CodePage);
++              Fresh = true;
++            }
+           }
++          if (!Fresh) {
++            break;
++          }
++          Thread->FrontendDecoder->RestartDecodeInstructionsAtEntry(Thread, GuestRIP);
++          Thread->FrontendDecoder->DecodeLoop(GuestCode);
+         }
+-        if (!Fresh) {
+-          break;
+-        }
+-        Thread->FrontendDecoder->RestartDecodeInstructionsAtEntry(Thread, GuestRIP);
+-        Thread->FrontendDecoder->DecodeLoop(GuestCode);
+       }
+-    }
+ 
+-    const auto* BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
+-    const auto& CodeBlocks = BlockInfo->Blocks;
+ 
+-    Thread->OpDispatcher->BeginFunction(GuestRIP, &CodeBlocks, BlockInfo->TotalInstructionCount, BlockInfo->Is64BitMode,
+-                                        AreMonoHacksActive() && MonoBackpatcherBlock.load(std::memory_order_relaxed) == GuestRIP);
++      const auto* BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
++      const auto& CodeBlocks = BlockInfo->Blocks;
++
++      Thread->OpDispatcher->BeginFunction(GuestRIP, &CodeBlocks, BlockInfo->TotalInstructionCount, BlockInfo->Is64BitMode,
++                                          AreMonoHacksActive() && MonoBackpatcherBlock.load(std::memory_order_relaxed) == GuestRIP);
+ 
+-    const auto GPRSize = Thread->OpDispatcher->GetGPROpSize();
++      const auto GPRSize = Thread->OpDispatcher->GetGPROpSize();
+ 
+ #ifdef ZYDIS_DISASSEMBLER
+-    const auto ZydisMachineMode = Config.Is64BitMode ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32;
+-    if (FEXCore::Config::Get_X86DISASSEMBLE()) {
+-      const uint64_t DecodedMin = Thread->FrontendDecoder->DecodedMinAddress;
+-      const uint64_t DecodedMax = Thread->FrontendDecoder->DecodedMaxAddress;
+-      LogMan::Msg::IFmt("Guest x86 Begin (RIP={:#x}, {:#x}-{:#x})", GuestRIP, DecodedMin, DecodedMax);
+-    }
++      const auto ZydisMachineMode = Config.Is64BitMode ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32;
++      if (FEXCore::Config::Get_X86DISASSEMBLE()) {
++        const uint64_t DecodedMin = Thread->FrontendDecoder->DecodedMinAddress;
++        const uint64_t DecodedMax = Thread->FrontendDecoder->DecodedMaxAddress;
++        LogMan::Msg::IFmt("Guest x86 Begin (RIP={:#x}, {:#x}-{:#x})", GuestRIP, DecodedMin, DecodedMax);
++      }
+ #endif
+ 
+-    for (size_t j = 0; j < CodeBlocks.size(); ++j) {
+-      const auto& Block = CodeBlocks[j];
++      for (size_t j = 0; j < CodeBlocks.size() && !RetryWithoutTinyLeafInline; ++j) {
++        const auto& Block = CodeBlocks[j];
+ 
+       // Dispatch failures and invalid instructions terminate only the decoded
+       // block that contains them. Other block targets in the same multiblock
+@@ -798,36 +802,101 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+         }
+ 
+         if (TableInfo && TableInfo->OpcodeDispatcher.OpDispatch) {
+-          auto Fn = TableInfo->OpcodeDispatcher.OpDispatch;
+-          Thread->OpDispatcher->ResetHandledLock();
+-          Thread->OpDispatcher->ResetDecodeFailure();
+-          IR::ForceTSOMode ForceTSO = IR::ForceTSOMode::NoOverride;
+-          if (DecodedInfo->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) {
+-            ForceTSO = IR::ForceTSOMode::ForceEnabled;
+-          } else if (BlockInForceTSOValidRange) {
+-            if (InstForceTSOIt != ForceTSOInstructions.end() && *InstForceTSOIt == InstAddress) {
+-              ForceTSO = IR::ForceTSOMode::ForceEnabled;
++          auto LeafIt = (DecodedInfo->OP == 0xE8 && (TableInfo->Flags & X86Tables::InstFlags::FLAGS_CALL) && !BlockInfo->InlinedLeaves.empty()) ?
++                          BlockInfo->InlinedLeaves.find(InstAddress) :
++                          BlockInfo->InlinedLeaves.end();
++          if (LeafIt != BlockInfo->InlinedLeaves.end()) {
++            const auto& Leaf = LeafIt->second;
++            if (Leaf.HasMemoryAccess) {
++              // Preserve exact architectural guest RSP and [RSP] = NextRIP before executing any
++              // potentially-faulting memory load so SEH/VEH/SIGSEGV unwinding sees exact callee state.
++              Thread->OpDispatcher->EmitInlinedLeafPushReturn(DecodedInfo);
+             } else {
+-              ForceTSO = IR::ForceTSOMode::ForceDisabled;
++              // Preserve architectural x86 CALL return-address write to [RSP - 8] without
++              // adjusting RSP twice; a fault on [RSP - 8] attributes to the CALL RIP.
++              Thread->OpDispatcher->EmitInlinedLeafWriteReturn(DecodedInfo);
+             }
+-          }
+ 
+-          Thread->OpDispatcher->SetForceTSO(ForceTSO);
+-          std::invoke(Fn, Thread->OpDispatcher, DecodedInfo);
+-          if (Thread->OpDispatcher->HadDecodeFailure()) {
+-            HadDispatchError = true;
+-          } else {
+-            if (Thread->OpDispatcher->HasHandledLock() != IsLocked) {
+-              HadDispatchError = true;
+-              LogMan::Msg::EFmt("Missing LOCK HANDLER at 0x{:x}{{'{}'}}", InstAddress, TableInfo->Name ?: "UND");
++            for (uint8_t k = 0; k < Leaf.NumBodyInstructions; ++k) {
++              const auto* LeafInst = &Leaf.BodyInstructions[k];
++              const auto* LeafTableInfo = LeafInst->TableInfo;
++              const bool LeafSideEffects = Leaf.HasMemoryAccess || Thread->OpDispatcher->CanHaveSideEffects(LeafTableInfo, LeafInst);
++              Thread->OpDispatcher->FlushRegisterCache(true, false, !LeafSideEffects);
++              if (ExtendedDebugInfo || LeafSideEffects) {
++                Thread->OpDispatcher->_GuestOpcode(LeafInst->PC - GuestRIP);
++              }
++
++              Thread->OpDispatcher->ResetHandledLock();
++              Thread->OpDispatcher->ResetDecodeFailure();
++
++              IR::ForceTSOMode LeafForceTSO = IR::ForceTSOMode::NoOverride;
++              if (ForceTSOValidRanges.Contains({LeafInst->PC, LeafInst->PC + LeafInst->InstSize})) {
++                LeafForceTSO = ForceTSOInstructions.contains(LeafInst->PC) ? IR::ForceTSOMode::ForceEnabled : IR::ForceTSOMode::ForceDisabled;
++              } else if (LeafInst->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) {
++                LeafForceTSO = IR::ForceTSOMode::ForceEnabled;
++              }
++
++              Thread->OpDispatcher->SetForceTSO(LeafForceTSO);
++              std::invoke(LeafTableInfo->OpcodeDispatcher.OpDispatch, Thread->OpDispatcher, LeafInst);
++              if (Thread->OpDispatcher->HadDecodeFailure()) {
++                RetryWithoutTinyLeafInline = true;
++                break;
++              }
++              ++TotalInstructions;
++            }
++
++
++            if (RetryWithoutTinyLeafInline) {
++              // Abort this compile pass without committing partial leaf IR or Push(NextRIP)
++              // and re-compile cleanly with tiny-leaf inlining disabled.
++              break;
++            }
++
++            if (Leaf.HasMemoryAccess) {
++              // Leaf is verified read-only (no memory writes), so [RSP] cannot have been modified.
++              Thread->OpDispatcher->EmitInlinedLeafPopReturn();
+             }
+             BlockInstructionsLength += DecodedInfo->InstSize;
+             TotalInstructionsLength += DecodedInfo->InstSize;
+             ++TotalInstructions;
+ 
+-            // Walk InstForceTSOIt forward past the handled instruction
+-            InstForceTSOIt =
+-              std::find_if(InstForceTSOIt, ForceTSOInstructions.end(), [&](auto Val) { return Val >= Block.Entry + BlockInstructionsLength; });
++            if (BlockInForceTSOValidRange) {
++              InstForceTSOIt =
++                std::find_if(InstForceTSOIt, ForceTSOInstructions.end(), [&](auto Val) { return Val >= Block.Entry + BlockInstructionsLength; });
++            }
++          } else {
++            auto Fn = TableInfo->OpcodeDispatcher.OpDispatch;
++            Thread->OpDispatcher->ResetHandledLock();
++            Thread->OpDispatcher->ResetDecodeFailure();
++            IR::ForceTSOMode ForceTSO = IR::ForceTSOMode::NoOverride;
++            if (DecodedInfo->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) {
++              ForceTSO = IR::ForceTSOMode::ForceEnabled;
++            } else if (BlockInForceTSOValidRange) {
++              if (InstForceTSOIt != ForceTSOInstructions.end() && *InstForceTSOIt == InstAddress) {
++                ForceTSO = IR::ForceTSOMode::ForceEnabled;
++              } else {
++                ForceTSO = IR::ForceTSOMode::ForceDisabled;
++              }
++            }
++
++            Thread->OpDispatcher->SetForceTSO(ForceTSO);
++            std::invoke(Fn, Thread->OpDispatcher, DecodedInfo);
++            if (Thread->OpDispatcher->HadDecodeFailure()) {
++              HadDispatchError = true;
++            } else {
++              if (Thread->OpDispatcher->HasHandledLock() != IsLocked) {
++                HadDispatchError = true;
++                LogMan::Msg::EFmt("Missing LOCK HANDLER at 0x{:x}{{'{}'}}", InstAddress, TableInfo->Name ?: "UND");
++              }
++              BlockInstructionsLength += DecodedInfo->InstSize;
++              TotalInstructionsLength += DecodedInfo->InstSize;
++              ++TotalInstructions;
++
++              // Walk InstForceTSOIt forward past the handled instruction
++              InstForceTSOIt =
++                std::find_if(InstForceTSOIt, ForceTSOInstructions.end(), [&](auto Val) { return Val >= Block.Entry + BlockInstructionsLength; });
++            }
++          }
+           }
+         } else {
+           // Invalid instruction
+@@ -876,13 +945,28 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+       }
+     }
+ 
++      if (RetryWithoutTinyLeafInline) {
++        const bool Protect = Thread->FrontendDecoder->IsProtectingCodePages();
++        const bool FileBacked = Thread->FrontendDecoder->IsCurrentBlockFileBacked();
++        Thread->FrontendDecoder->DelayedDisownBuffer();
++        Thread->OpDispatcher->DelayedDisownBuffer();
++        Thread->OpDispatcher->ResetWorkingList();
++        TotalInstructions = 0;
++        TotalInstructionsLength = 0;
++        Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst, Protect, FileBacked);
++        Thread->FrontendDecoder->SetAllowTinyLeafInlining(false);
++        continue;
++      }
++
+ #ifdef ZYDIS_DISASSEMBLER
+-    if (FEXCore::Config::Get_X86DISASSEMBLE()) {
+-      LogMan::Msg::IFmt("Guest x86 End");
+-    }
++      if (FEXCore::Config::Get_X86DISASSEMBLE()) {
++        LogMan::Msg::IFmt("Guest x86 End");
++      }
+ #endif
+ 
+-    Thread->OpDispatcher->Finalize();
++      Thread->OpDispatcher->Finalize();
++      break;
++    }
+   }
+ 
+   Thread->FrontendDecoder->DelayedDisownBuffer();
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.cpp b/FEXCore/Source/Interface/Core/DiskCache.cpp
+index ea93dd1eb..8037d275c 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.cpp
++++ b/FEXCore/Source/Interface/Core/DiskCache.cpp
+@@ -977,7 +977,7 @@ namespace DiskCache {
+     if (!IsWritingDiskCache() || CompiledCode.SkipDiskCache) {
+       return false;
+     }
+-    if (!DecodedBlockInfo) {
++    if (!DecodedBlockInfo || DecodedBlockInfo->HasNonDiskCacheableInline) {
+       return false;
+     }
+     // check for any reloc targets outside of our jurisdiction
+@@ -1159,6 +1159,38 @@ namespace DiskCache {
+       ExactGuestCodeExtents.push_back(GuestCode.size());
+     }
+ 
++    if (!DecodedBlockInfo->InlinedLeaves.empty()) {
++      fextl::vector<std::pair<uint32_t, uint32_t>> Intervals;
++      Intervals.reserve(ExactGuestCodeExtents.size() / 2 + DecodedBlockInfo->InlinedLeaves.size());
++      for (uint32_t i = 0; i < ExactGuestCodeExtents.size(); i += 2) {
++        if (ExactGuestCodeExtents[i + 1] != 0) {
++          Intervals.emplace_back(ExactGuestCodeExtents[i], ExactGuestCodeExtents[i] + ExactGuestCodeExtents[i + 1]);
++        }
++      }
++      for (const auto& [CallPC, Leaf] : DecodedBlockInfo->InlinedLeaves) {
++        if (!Leaf.IsDiskCacheWindowed || Leaf.TargetRIP < GuestRIP || Leaf.TargetRIP + Leaf.Size > GuestRIP + GuestCode.size()) {
++          return false;
++        }
++        Intervals.emplace_back(static_cast<uint32_t>(Leaf.TargetRIP - GuestRIP),
++                               static_cast<uint32_t>(Leaf.TargetRIP + Leaf.Size - GuestRIP));
++      }
++      std::sort(Intervals.begin(), Intervals.end());
++      ExactGuestCodeExtents.clear();
++      for (const auto& [Begin, End] : Intervals) {
++        if (!ExactGuestCodeExtents.empty()) {
++          const uint32_t PrevEnd = ExactGuestCodeExtents[ExactGuestCodeExtents.size() - 2] + ExactGuestCodeExtents.back();
++          if (Begin <= PrevEnd) {
++            if (End > PrevEnd) {
++              ExactGuestCodeExtents.back() = End - ExactGuestCodeExtents[ExactGuestCodeExtents.size() - 2];
++            }
++            continue;
++          }
++        }
++        ExactGuestCodeExtents.push_back(Begin);
++        ExactGuestCodeExtents.push_back(End - Begin);
++      }
++    }
++
+     uint64_t GuestFootprint = XXH3_64bits(ExactGuestCodeExtents.data(), ExactGuestCodeExtents.size() * sizeof(uint32_t));
+ 
+     // if (ExactGuestCodeExtents.size()) {
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 820c2f221..0e9dcda4b 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1127,6 +1127,384 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
+   return DecodedBlockStatus::SUCCESS;
+ }
+ 
++bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t CallPC, uint64_t NextRIP, uint64_t TargetRIP,
++                                    bool WantsDataMasks, bool BlockForceFullSMC) {
++  if (!AllowTinyLeafInlining || !CTX->Config.Multiblock || !BlockInfo.Is64BitMode || MaxInst <= 1 || CTX->Config.SingleStepConfig) {
++    return false;
++  }
++  if (CTX->Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || BlockForceFullSMC || ExecutableRangeNeedsInlineSMCChecks) {
++    return false;
++  }
++  if (ExecutableRangeWritable && (WantsDataMasks || CTX->AreMonoHacksActive())) {
++    return false;
++  }
++  if (CTX->GetCodeCache().IsGeneratingCache || Relocations) {
++    return false;
++  }
++  if (TargetRIP == NextRIP || TargetRIP == CallPC) {
++    return false;
++  }
++#ifdef ARCHITECTURE_arm64ec
++  if (TargetRIP < (1ULL << 47) && RtlIsEcCode(TargetRIP)) {
++    return false;
++  }
++#endif
++  if (TargetRIP < ExecutableRangeBase || TargetRIP >= ExecutableRangeEnd || TargetRIP < SectionMinAddress || TargetRIP >= SectionMaxAddress) {
++    return false;
++  }
++  const bool HasBoundedExecRange = (ExecutableRangeEnd > ExecutableRangeBase) && ((ExecutableRangeEnd - ExecutableRangeBase) < (1ULL << 40));
++  const uint64_t CallPage = CallPC & FEXCore::Utils::FEX_PAGE_MASK;
++  if (!HasBoundedExecRange && (TargetRIP & FEXCore::Utils::FEX_PAGE_MASK) != CallPage) {
++    return false;
++  }
++  if (TotalInstructions + MAX_INLINED_LEAF_BODY_INSNS > MaxInst || DecodedSize >= DefaultDecodedBufferSize) {
++    return false;
++  }
++
++  auto IsMemOperand = [](const X86Tables::DecodedOperand& Op) -> bool {
++    return Op.IsGPRDirect() || Op.IsGPRIndirect() || Op.IsGPRIndirectRelocation() || Op.IsRIPRelative() || Op.IsRIPRelativeRelocation() ||
++           Op.IsSIB() || Op.IsSIBRelocation();
++  };
++
++  auto OperandUsesRSP = [](const X86Tables::DecodedOperand& Op) -> bool {
++    if (Op.IsGPR() || Op.IsGPRDirect()) {
++      return Op.Data.GPR.GPR == FEXCore::X86State::REG_RSP;
++    }
++    if (Op.IsGPRIndirect() || Op.IsGPRIndirectRelocation()) {
++      return Op.Data.GPRIndirect.GPR == FEXCore::X86State::REG_RSP;
++    }
++    if (Op.IsSIB() || Op.IsSIBRelocation()) {
++      return Op.Data.SIB.Base == FEXCore::X86State::REG_RSP || Op.Data.SIB.Index == FEXCore::X86State::REG_RSP;
++    }
++    return false;
++  };
++
++  auto InTable = [](const X86Tables::X86InstInfo* Info, const auto& Table) -> bool {
++    return Info >= Table.data() && Info < (Table.data() + Table.size());
++  };
++
++  auto IsAllowedLeafBodyOp = [&](const X86Tables::DecodedInst& Inst) -> bool {
++    const auto* Info = Inst.TableInfo;
++    if (!Info || Info->Type != X86Tables::TYPE_INST || !Info->OpcodeDispatcher.OpDispatch) {
++      return false;
++    }
++    constexpr auto ForbiddenFlags = X86Tables::InstFlags::FLAGS_BLOCK_END | X86Tables::InstFlags::FLAGS_SETS_RIP |
++                                    X86Tables::InstFlags::FLAGS_CALL | X86Tables::InstFlags::FLAGS_MEM_OFFSET |
++                                    X86Tables::InstFlags::FLAGS_POP;
++    if ((Info->Flags & ForbiddenFlags) != 0) {
++      return false;
++    }
++    if ((Info->Flags & X86Tables::InstFlags::FLAGS_DEBUG_MEM_ACCESS) != 0 && Info != &X86Tables::SecondBaseOps[0xA3]) {
++      return false;
++    }
++    constexpr auto ForbiddenDecodeFlags = X86Tables::DecodeFlags::FLAG_LOCK | X86Tables::DecodeFlags::FLAG_REP_PREFIX |
++                                          X86Tables::DecodeFlags::FLAG_REPNE_PREFIX;
++    if ((Inst.Flags & ForbiddenDecodeFlags) != 0) {
++      return false;
++    }
++    // Disallow all memory writes (guarantees [RSP] cannot be clobbered and no SMC can occur).
++    if (IsMemOperand(Inst.Dest)) {
++      return false;
++    }
++    if (OperandUsesRSP(Inst.Dest)) {
++      return false;
++    }
++    const bool InPrimaryGroup = InTable(Info, X86Tables::PrimaryInstGroupOps);
++    const bool InSecondGroup = InTable(Info, X86Tables::SecondInstGroupOps);
++    // Group instructions encode the opcode extension in ModRM.reg, which NormalOp places in
++    // Src[0] even though it is not a GPR operand (e.g. ModRM.reg == 4 for SHL/AND/BT is not REG_RSP).
++    const bool Src0IsGroupExt = (InPrimaryGroup || InSecondGroup) && (Info->Flags & X86Tables::InstFlags::FLAGS_SF_MOD_DST) != 0;
++    for (size_t s = 0; s < std::size(Inst.Src); ++s) {
++      if (s == 0 && Src0IsGroupExt) {
++        continue;
++      }
++      const auto& Src = Inst.Src[s];
++      if (OperandUsesRSP(Src) || Src.IsLiteralPatchable() || Src.IsLiteralRelocation() || Src.IsGPRIndirectRelocation() ||
++          Src.IsRIPRelativeRelocation() || Src.IsSIBRelocation()) {
++        return false;
++      }
++    }
++
++    // Strict allow-list of pure non-faulting / read-only ALU, LEA, GPR/scalar-FP MOV, bit/shift,
++    // CMOVcc/SETcc, non-div IMUL/MUL, and NOP instructions. Rejects segment-reg moves (0x8C/0x8E),
++    // CLI/STI (0xFA/0xFB), INS/OUTS (0x6C-0x6F), MASKMOVQ/MASKMOVDQU/VMASKMOVDQU (0F F7 / VEX),
++    // DIV/IDIV, string ops, traps, system ops, x87, and any instruction with implicit memory writes.
++    if (Info == &X86Tables::BaseOps[0x63].OpcodeDispatcher.Indirect[1]) {
++      return true; // 64-bit MOVSXD
++    }
++
++    if (InTable(Info, X86Tables::BaseOps)) {
++      switch (Inst.OPRaw) {
++      case 0x00 ... 0x05: // ADD
++      case 0x08 ... 0x0D: // OR
++      case 0x10 ... 0x15: // ADC
++      case 0x18 ... 0x1D: // SBB
++      case 0x20 ... 0x25: // AND
++      case 0x28 ... 0x2D: // SUB
++      case 0x30 ... 0x35: // XOR
++      case 0x38 ... 0x3D: // CMP
++      case 0x69:          // IMUL r, r/m, imm32
++      case 0x6B:          // IMUL r, r/m, imm8
++      case 0x84:          // TEST r/m8, r8
++      case 0x85:          // TEST r/m, r
++      case 0x88 ... 0x8B: // MOV GPR/mem-load (explicitly excludes 0x8C/0x8E segment moves)
++      case 0x8D:          // LEA
++      case 0x98:          // CBW/CWDE/CDQE
++      case 0x99:          // CWD/CDQ/CQO
++      case 0xA8:          // TEST AL, imm8
++      case 0xA9:          // TEST EAX/RAX, imm32
++      case 0xB0 ... 0xBF: // MOV reg, imm
++        return true;
++      case 0x90: // NOP (exclude REX.B XCHG r8, rax)
++        return (Inst.Flags & X86Tables::DecodeFlags::FLAG_REX_XGPR_B) == 0;
++      default:
++        return false;
++      }
++    }
++
++    if (InPrimaryGroup) {
++      X86Tables::ModRMDecoded ModRM {};
++      ModRM.Hex = Inst.ModRM;
++      switch (Inst.OPRaw) {
++      case 0x80:
++      case 0x81:
++      case 0x83: // ADD/OR/ADC/SBB/AND/SUB/XOR/CMP
++        return true;
++      case 0xC0:
++      case 0xC1:
++      case 0xD0:
++      case 0xD1:
++      case 0xD2:
++      case 0xD3: // ROL/ROR/SHL/SHR/SAR
++        return ModRM.reg == 0 || ModRM.reg == 1 || ModRM.reg >= 4;
++      case 0xC6:
++      case 0xC7: // MOV r, imm (rejects /7 XABORT/XBEGIN)
++        return ModRM.reg == 0;
++      case 0xF6:
++      case 0xF7: // TEST/NOT/NEG/MUL/IMUL (rejects /6 DIV and /7 IDIV)
++        return ModRM.reg <= 5;
++      case 0xFE:
++      case 0xFF: // INC/DEC (rejects CALL/JMP/PUSH)
++        return ModRM.reg <= 1;
++      default:
++        return false;
++      }
++    }
++
++    if (InTable(Info, X86Tables::SecondBaseOps)) {
++      switch (Inst.OPRaw) {
++      case 0x1F:          // Multi-byte NOP
++      case 0x40 ... 0x4F: // CMOVcc
++      case 0x90 ... 0x9F: // SETcc
++      case 0xA3:          // BT reg, reg (memory Dest already rejected above)
++      case 0xAF:          // IMUL r, r/m
++      case 0xB6:          // MOVZX r, r/m8
++      case 0xB7:          // MOVZX r, r/m16
++      case 0xBC:          // BSF
++      case 0xBD:          // BSR
++      case 0xBE:          // MOVSX r, r/m8
++      case 0xBF:          // MOVSX r, r/m16
++      case 0xC8 ... 0xCF: // BSWAP
++        return true;
++      default:
++        return false;
++      }
++    }
++
++    if (InSecondGroup) {
++      X86Tables::ModRMDecoded ModRM {};
++      ModRM.Hex = Inst.ModRM;
++      return Inst.OPRaw == 0xBA && ModRM.reg == 4; // BT reg, imm8
++    }
++
++    if (InTable(Info, X86Tables::RepModOps)) {
++      switch (Inst.OPRaw) {
++      case 0x10: // MOVSS xmm, xmm/m32
++      case 0x11: // MOVSS xmm, xmm (memory Dest already rejected above)
++      case 0x7E: // MOVQ xmm, xmm/m64
++      case 0xB8: // POPCNT
++      case 0xBC: // TZCNT
++      case 0xBD: // LZCNT
++        return true;
++      default:
++        return false;
++      }
++    }
++
++    if (InTable(Info, X86Tables::RepNEModOps)) {
++      switch (Inst.OPRaw) {
++      case 0x10: // MOVSD xmm, xmm/m64
++      case 0x11: // MOVSD xmm, xmm (memory Dest already rejected above)
++      case 0xBC: // BSF
++      case 0xBD: // BSR
++        return true;
++      default:
++        return false;
++      }
++    }
++
++    if (InTable(Info, X86Tables::OpSizeModOps)) {
++      switch (Inst.OPRaw) {
++      case 0x6E: // MOVD/MOVQ xmm, r/m32|64
++      case 0x7E: // MOVD/MOVQ r32|64, xmm (memory Dest already rejected above)
++        return true;
++      default:
++        return false;
++      }
++    }
++
++    return false;
++  };
++
++  // Save full decoder state; DecodeInstruction writes into DecodedBuffer[DecodedSize]
++  // without advancing DecodedSize so the caller's contiguous DecodedInstructions array stays intact.
++  const auto SavedInstStream = InstStream;
++  auto* const SavedDecodeInst = DecodeInst;
++  const auto SavedInstructionSize = InstructionSize;
++  const auto SavedInstruction = Instruction;
++  const auto SavedLastEscapePrefix = LastEscapePrefix;
++  const auto SavedLastFieldReadOffset = LastFieldReadOffset;
++  const auto SavedLastFieldReadSize = LastFieldReadSize;
++  const auto SavedCurrentCodePage = CurrentCodePage;
++  const auto SavedHitInlineSMC = HitInlineSMCCheckRange;
++  const auto SavedHitNonExec = HitNonExecutableRange;
++  const auto SavedHitBadReloc = HitBadRelocation;
++  const auto SavedHitBreakpoint = HitBreakpoint;
++  const auto SavedExecRangeBase = ExecutableRangeBase;
++  const auto SavedExecRangeEnd = ExecutableRangeEnd;
++  const auto SavedExecRangeWritable = ExecutableRangeWritable;
++  const auto SavedExecRangeInlineSMC = ExecutableRangeNeedsInlineSMCChecks;
++
++  InlinedLeafCall Leaf {};
++  Leaf.TargetRIP = TargetRIP;
++  std::array<uint64_t, (MAX_INLINED_LEAF_BODY_INSNS + 1) * 2> LeafPages {};
++  size_t LeafPageCount = 0;
++  auto PushLeafPage = [&](uint64_t Page) {
++    for (size_t i = 0; i < LeafPageCount; ++i) {
++      if (LeafPages[i] == Page) {
++        return;
++      }
++    }
++    if (LeafPageCount < LeafPages.size()) {
++      LeafPages[LeafPageCount++] = Page;
++    }
++  };
++
++  bool Matched = false;
++  uint64_t LeafPC = TargetRIP;
++  uint8_t BodyCount = 0;
++
++  for (size_t Step = 0; Step <= MAX_INLINED_LEAF_BODY_INSNS; ++Step) {
++    if (LeafPC < SavedExecRangeBase || LeafPC >= SavedExecRangeEnd || LeafPC < SectionMinAddress || LeafPC >= SectionMaxAddress) {
++      break;
++    }
++
++    const uint64_t LeafMinPage = LeafPC & FEXCore::Utils::FEX_PAGE_MASK;
++    const uint64_t LeafMaxPage = (LeafPC + MAX_INST_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK;
++    if (!HasBoundedExecRange && (LeafMinPage != CallPage || LeafMaxPage != CallPage)) {
++      break;
++    }
++    if (LeafMinPage != CurrentCodePage) {
++      ProtectCodePage(LeafMinPage);
++    }
++    if (LeafMaxPage != CurrentCodePage) {
++      ProtectCodePage(LeafMaxPage);
++    }
++
++    InstStream = AdjustAddrForSpecialRegion(BaseInstStream, EntryPoint, LeafPC);
++    const auto Status = DecodeInstruction(LeafPC);
++    if (Status != DecodedBlockStatus::SUCCESS || HitInlineSMCCheckRange || HitNonExecutableRange || HitBadRelocation ||
++        HitBreakpoint != ~0U || DecodeInst->InstSize == 0) {
++      break;
++    }
++
++    const uint64_t LeafEnd = LeafPC + DecodeInst->InstSize;
++    if (LeafEnd > SavedExecRangeEnd || LeafEnd > SectionMaxAddress) {
++      break;
++    }
++
++    PushLeafPage(LeafMinPage);
++    if (LeafMaxPage != LeafMinPage && LeafEnd > LeafMaxPage) {
++      PushLeafPage(LeafMaxPage);
++    }
++
++    const bool IsNearRet = DecodeInst->TableInfo == &X86Tables::BaseOps[0xC3] &&
++                           (DecodeInst->Flags &
++                            (X86Tables::DecodeFlags::FLAG_OPERAND_SIZE | X86Tables::DecodeFlags::FLAG_LOCK |
++                             X86Tables::DecodeFlags::FLAG_REP_PREFIX | X86Tables::DecodeFlags::FLAG_REPNE_PREFIX)) == 0;
++    if (IsNearRet) {
++      if (BodyCount >= 1 && BodyCount <= MAX_INLINED_LEAF_BODY_INSNS) {
++        Leaf.Size = LeafEnd - TargetRIP;
++        Leaf.NumBodyInstructions = BodyCount;
++        Matched = true;
++      }
++      break;
++    }
++
++    if (BodyCount >= MAX_INLINED_LEAF_BODY_INSNS) {
++      break;
++    }
++
++    if (!IsAllowedLeafBodyOp(*DecodeInst)) {
++      break;
++    }
++
++    const bool IsLEA = DecodeInst->TableInfo == &X86Tables::BaseOps[0x8D];
++    const bool IsMultiByteNOP = DecodeInst->TableInfo == &X86Tables::SecondBaseOps[0x1F];
++    if (!IsLEA && !IsMultiByteNOP) {
++      for (const auto& Src : DecodeInst->Src) {
++        if (IsMemOperand(Src)) {
++          Leaf.HasMemoryAccess = true;
++          break;
++        }
++      }
++    }
++
++    Leaf.BodyInstructions[BodyCount++] = *DecodeInst;
++    LeafPC = LeafEnd;
++  }
++
++  // Restore caller decoder state unconditionally.
++  InstStream = SavedInstStream;
++  DecodeInst = SavedDecodeInst;
++  InstructionSize = SavedInstructionSize;
++  Instruction = SavedInstruction;
++  LastEscapePrefix = SavedLastEscapePrefix;
++  LastFieldReadOffset = SavedLastFieldReadOffset;
++  LastFieldReadSize = SavedLastFieldReadSize;
++  CurrentCodePage = SavedCurrentCodePage;
++  HitInlineSMCCheckRange = SavedHitInlineSMC;
++  HitNonExecutableRange = SavedHitNonExec;
++  HitBadRelocation = SavedHitBadReloc;
++  HitBreakpoint = SavedHitBreakpoint;
++  ExecutableRangeBase = SavedExecRangeBase;
++  ExecutableRangeEnd = SavedExecRangeEnd;
++  ExecutableRangeWritable = SavedExecRangeWritable;
++  ExecutableRangeNeedsInlineSMCChecks = SavedExecRangeInlineSMC;
++
++  if (!Matched) {
++    return false;
++  }
++
++  // Commit callee code pages to BlockInfo.CodePages so SMC / mprotect / munmap invalidation
++  // on any page of the inlined leaf invalidates this caller multiblock.
++  for (size_t i = 0; i < LeafPageCount; ++i) {
++    RecordCodePage(LeafPages[i]);
++  }
++
++  constexpr uint64_t MAX_FORWARD_BRANCH_DIST = FEXCore::Utils::FEX_PAGE_SIZE * 4;
++  Leaf.IsDiskCacheWindowed = (TargetRIP >= EntryPoint && TargetRIP + Leaf.Size <= EntryPoint + MAX_FORWARD_BRANCH_DIST);
++  if (Leaf.IsDiskCacheWindowed) {
++    DecodedMaxAddress = std::max(DecodedMaxAddress, TargetRIP + Leaf.Size);
++  } else {
++    BlockInfo.HasNonDiskCacheableInline = true;
++  }
++
++  BlockInfo.InlinedLeaves.emplace(CallPC, Leaf);
++  TotalInstructions += Leaf.NumBodyInstructions;
++  return true;
++}
++
+ void Decoder::BranchTargetInMultiblockRange() {
+   if (!CTX->Config.Multiblock) {
+     return;
+@@ -1675,6 +2053,14 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+           // In multiblock configurations, we can early terminate any non-entrypoint blocks with the expectation that this won't get hit.
+           // Improves compile-times.
+           // Just need to undo additions that this block decoding has caused.
++          for (auto It = BlockInfo.InlinedLeaves.begin(); It != BlockInfo.InlinedLeaves.end();) {
++            if (It->first >= BlockIt->Entry && It->first < BlockIt->Entry + BlockIt->Size) {
++              TotalInstructions -= It->second.NumBodyInstructions;
++              It = BlockInfo.InlinedLeaves.erase(It);
++            } else {
++              ++It;
++            }
++          }
+           TotalInstructions -= BlockIt->NumInstructions;
+           DecodedSize = BlockStartOffset;
+           InstStream -= PCOffset;
+@@ -1694,6 +2080,17 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+         break;
+       }
+ 
++      RecordCodePage(OpMinPage);
++      if (OpMaxPage != OpMinPage && OpAddress + InstructionSize > OpMaxPage) {
++        RecordCodePage(OpMaxPage);
++      }
++
++      bool InlinedTinyLeafCall = false;
++      if (DecodeInst->TableInfo == &X86Tables::BaseOps[0xE8] && DecodeInst->Src[0].IsLiteral() && DecodeInst->Src[0].Literal() != 0) {
++        const uint64_t TargetRIP = OpEndAddress + DecodeInst->Src[0].Literal();
++        InlinedTinyLeafCall =
++          TryInlineTinyLeafCall(_InstStream, OpAddress, OpEndAddress, TargetRIP, WantsDataMasks, BlockIt->ForceFullSMCDetection);
++      }
+       if (GuestSizePause) {
+         if (GuestSizePause > DecodeInst->InstSize) {
+           GuestSizePause -= DecodeInst->InstSize;
+@@ -1709,7 +2106,11 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+         break;
+       }
+ 
+-      if (!InstCanContinue()) {
++      if (InlinedTinyLeafCall) {
++        if (OpEndAddress == NextBlockStartAddress) {
++          break;
++        }
++      } else if (!InstCanContinue()) {
+         if (DecodeInst->TableInfo->Flags & FEXCore::X86Tables::InstFlags::FLAGS_SETS_RIP) {
+           // If we have multiblock enabled
+           // If the branch target is within our multiblock range then we can keep going on
+@@ -1772,10 +2173,36 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+   }
+ }
+ 
+-void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst) {
++void Decoder::ProtectCodePage(uint64_t Page) {
++  CurrentCodePage = Page;
++  if (ProtectCodePages && ProtectedCodePages.insert(Page).second && !Thread->LookupCache->HasCodeInPage(Page)) {
++    // Protect the page before reading it, not after compiling: a write between the two would not fault, and the block would keep
++    // the old code. A write after this faults, and its invalidation waits for the compile to finish (CodeInvalidationMutex).
++    // If the decode produces no block, the page stays protected without code: the next compile protects it again, and a write
++    // takes one extra fault.
++    CTX->SyscallHandler->MarkGuestExecutableRange(Thread, Page, FEXCore::Utils::FEX_PAGE_SIZE);
++  }
++}
++
++void Decoder::RecordCodePage(uint64_t Page) {
++  if (Page != LastRecordedCodePage) {
++    BlockInfo.CodePages.insert(Page);
++    LastRecordedCodePage = Page;
++  }
++}
++
++
++void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst, bool Protect,
++                                             bool IsFileBacked) {
+   FEXCORE_PROFILE_SCOPED("DecodeInstructions");
++  this->IsFileBacked = IsFileBacked;
++  AllowTinyLeafInlining = true;
++  ProtectCodePages = Protect;
++  ProtectedCodePages.clear();
+   BlockInfo.TotalInstructionCount = 0;
++  BlockInfo.HasNonDiskCacheableInline = false;
+   BlockInfo.Blocks.clear();
++  BlockInfo.InlinedLeaves.clear();
+   VisitedBlocks.clear();
+   // Reset internal state management
+   Paused = false;
+@@ -1837,6 +2264,7 @@ void Decoder::ResetDecodeState(FEXCore::Core::InternalThreadState* Thread, uint6
+ 
+   CurrentCodePage = PC & FEXCore::Utils::FEX_PAGE_MASK;
+ 
++  LastRecordedCodePage = ~0ULL;
+   BlockInfo.CodePages = {CurrentCodePage};
+ 
+   EntryBlock = true;
+diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
+index 329519b4e..5a4f25777 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEXCore/Source/Interface/Core/Frontend.h
+@@ -23,6 +23,14 @@ class ContextImpl;
+ namespace FEXCore::Frontend {
+ class Decoder final {
+ public:
++  static constexpr size_t MAX_INLINED_LEAF_BODY_INSNS = 4;
++
++  // CRC of the bytes an SMC check validates for Inst, which starts at GuestCode: the decoder's CRC of its own copy, or for an
++  // instruction too long for that copy (a FEX thunk), whose InstCRC is 0, the CRC of the guest bytes.
++  static uint32_t InstructionCRC(const X86Tables::DecodedInst& Inst, const uint8_t* GuestCode) {
++    return Inst.ValidateSize <= MAX_INST_SIZE ? Inst.InstCRC : FEXCore::Utils::crc32(GuestCode, Inst.ValidateSize);
++  }
++
+   enum class DecodedBlockStatus {
+     SUCCESS,
+     INVALID_INST,
+@@ -52,18 +60,44 @@ public:
+     fextl::vector<DataMask> DataMasks;
+   };
+ 
++  struct InlinedLeafCall final {
++    uint64_t TargetRIP {};
++    uint64_t Size {};
++    uint8_t NumBodyInstructions {};
++    bool HasMemoryAccess {};
++    bool IsDiskCacheWindowed {};
++    std::array<FEXCore::X86Tables::DecodedInst, MAX_INLINED_LEAF_BODY_INSNS> BodyInstructions {};
++  };
++
+   struct DecodedBlockInformation final {
+     uint64_t TotalInstructionCount;
+     bool Is64BitMode {};
++    bool HasNonDiskCacheableInline {};
+     fextl::vector<DecodedBlocks> Blocks;
+     fextl::set<uint64_t> EntryPoints;
+     fextl::set<uint64_t> CodePages; // Start addresses of all pages touching the block
++    fextl::robin_map<uint64_t, InlinedLeafCall> InlinedLeaves;
+   };
+ 
+   Decoder(FEXCore::Core::InternalThreadState* Thread);
+   bool CheckIfCacheable(FEXCore::Core::InternalThreadState&, const uint8_t* InstStream, uint64_t PC, uint64_t MaxInst);
+ 
+-  void SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst);
++  // Protect: write-protect each page the block decodes from before reading it, for blocks whose pages get added to the
++  // lookup cache.
++  // IsFileBacked: true when the entry resides in a file-backed executable mapping rather than anonymous JIT memory.
++  bool IsCurrentBlockFileBacked() const {
++    return IsFileBacked;
++  }
++
++  bool IsProtectingCodePages() const {
++    return ProtectCodePages;
++  }
++
++  void SetAllowTinyLeafInlining(bool Allow) {
++    AllowTinyLeafInlining = Allow;
++  }
++  void SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst, bool Protect = false,
++                                      bool IsFileBacked = false);
+   // Decodes again from the same entry, into the buffer the setup claimed
+   void RestartDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC);
+   void DecodeLoop(const uint8_t* InstStream, uint64_t GuestPause = 0);
+@@ -110,6 +144,8 @@ private:
+   DecodedBlockStatus DecodeInstruction(uint64_t PC);
+ 
+   void BranchTargetInMultiblockRange();
++  bool TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t CallPC, uint64_t NextRIP, uint64_t TargetRIP,
++                             bool WantsDataMasks, bool BlockForceFullSMC);
+   bool IsBranchMonoTailcall(uint64_t NumInstructions) const;
+   bool InstCanContinue() const;
+ 
+@@ -132,13 +168,20 @@ private:
+   DecodedBlockStatus NormalOpHeader(const FEXCore::X86Tables::X86InstInfo* Info, uint16_t Op);
+ 
+   void DecodeREXIfValid(int8_t ExpectedOffset = -1);
++  void ProtectCodePage(uint64_t Page);
++  void RecordCodePage(uint64_t Page);
+ 
+   static constexpr size_t DefaultDecodedBufferSize = 0x10000;
+   FEXCore::X86Tables::DecodedInst* DecodedBuffer {};
+   Utils::PoolBufferWithTimedRetirement<FEXCore::X86Tables::DecodedInst*, 5000, 500> PoolObject;
+   size_t DecodedSize {};
+   uint64_t TotalInstructions {};
+-  uint64_t CurrentCodePage {};
++  uint64_t CurrentCodePage {~0ULL};
++  uint64_t LastRecordedCodePage {~0ULL};
++  bool ProtectCodePages {};
++  bool IsFileBacked {};
++  bool AllowTinyLeafInlining {true};
++  fextl::set<uint64_t> ProtectedCodePages;
+   bool EntryBlock {};
+   bool FinalInstruction {};
+   uint64_t MaxInst {};
+diff --git a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+index f59705d01..350bdf0bb 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -42,7 +42,7 @@ DEF_OP(WFET) {
+ DEF_OP(GuestOpcode) {
+   auto Op = IROp->C<IR::IROp_GuestOpcode>();
+   // metadata
+-  DebugData->GuestOpcodes.push_back({Op->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
++  DebugData->GuestOpcodes.push_back({static_cast<uint64_t>(Op->GuestEntryOffset), GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
+ }
+ 
+ DEF_OP(Fence) {
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index 67ddbf4cd..607a41c64 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -247,6 +247,24 @@ public:
+     return false;
+   }
+ 
++  void EmitInlinedLeafPushReturn(const FEXCore::X86Tables::DecodedOp& Op) {
++    const auto GPRSize = GetGPROpSize();
++    Push(GPRSize, GetRelocatedPC(Op));
++  }
++
++  void EmitInlinedLeafWriteReturn(const FEXCore::X86Tables::DecodedOp& Op) {
++    const auto GPRSize = GetGPROpSize();
++    auto SP = LoadGPRRegister(X86State::REG_RSP);
++    auto Offset = Constant(-static_cast<int64_t>(IR::OpSizeToSize(GPRSize)));
++    _StoreMem(RegClass::GPR, GPRSize, GetRelocatedPC(Op), SP, Offset, GPRSize, MemOffsetType::SXTX, 1);
++  }
++
++  void EmitInlinedLeafPopReturn() {
++    const auto GPRSize = GetGPROpSize();
++    auto SP = LoadGPRRegister(X86State::REG_RSP);
++    StoreGPRRegister(X86State::REG_RSP, Add(GPRSize, SP, Constant(IR::OpSizeToSize(GPRSize))));
++  }
++
+   static bool CanHaveSideEffects(const FEXCore::X86Tables::X86InstInfo* TableInfo, FEXCore::X86Tables::DecodedOp Op) {
+     if (TableInfo) {
+       if (TableInfo->Flags & X86Tables::InstFlags::FLAGS_DEBUG_MEM_ACCESS) {
+diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
+index cf14eab21..27dc278de 100644
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -190,7 +190,7 @@
+         "JITDispatchOverride": "NoOp"
+       },
+ 
+-      "GuestOpcode u32:$GuestEntryOffset": {
++      "GuestOpcode i64:$GuestEntryOffset": {
+         "Desc": ["Marks the beginning of a guest opcode"],
+         "HasSideEffects": true
+       },
+-- 
+2.56.1
+

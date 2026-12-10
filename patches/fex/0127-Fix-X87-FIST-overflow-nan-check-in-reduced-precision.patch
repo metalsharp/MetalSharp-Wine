@@ -1,0 +1,177 @@
+From e8204566080986125d38e48b3d5e98321b770413 Mon Sep 17 00:00:00 2001
+From: Catalin <catalinb13@gmail.com>
+Date: Fri, 11 Dec 2026 01:16:00 +0200
+Subject: [PATCH 29/34] Fix X87 FIST overflow/nan check in reduced precision
+ mode
+
+Previously neither invalid conditions were being flagged
+in the X87 status word in reduced precision mode. For 32/64-bit
+cases, we can check the invalid operation bit in ARM's FPSR
+register to set the X87 flag. For 16-bit cases, we have to
+manually check the conditions.
+
+The above part uses code from #4729 for reading/writing FPSR
+in order to keep it compatible.
+
+This commit also changes the result on an invalid op to write
+the appropriate integer indefinite value (in non-truncate
+mode).
+
+Fixes issue #5868
+
+(cherry picked from commit 8503bf036b94616248c324301258ad09b1933a33)
+---
+ CodeEmitter/CodeEmitter/Emitter.h             |  1 +
+ FEXCore/Source/Interface/Core/JIT/MiscOps.cpp | 13 ++++
+ .../Core/OpcodeDispatcher/X87F64.cpp          | 60 ++++++++++++++++++-
+ FEXCore/Source/Interface/IR/IR.json           | 15 +++++
+ 4 files changed, 87 insertions(+), 2 deletions(-)
+
+diff --git a/CodeEmitter/CodeEmitter/Emitter.h b/CodeEmitter/CodeEmitter/Emitter.h
+index 001adcbaf..207890dfd 100644
+--- a/CodeEmitter/CodeEmitter/Emitter.h
++++ b/CodeEmitter/CodeEmitter/Emitter.h
+@@ -361,6 +361,7 @@ enum class SystemRegister : uint32_t {
+   RNDRRS = GenSystemReg<0b11, 0b011, 0b0010, 0b0100, 0b001>,
+   NZCV = GenSystemReg<0b11, 0b011, 0b0100, 0b0010, 0b000>,
+   FPCR = GenSystemReg<0b11, 0b011, 0b0100, 0b0100, 0b000>,
++  FPSR = GenSystemReg<0b11, 0b011, 0b0100, 0b0100, 0b001>,
+   TPIDRRO_EL0 = GenSystemReg<0b11, 0b011, 0b1101, 0b0000, 0b011>,
+   CNTFRQ_EL0 = GenSystemReg<0b11, 0b011, 0b1110, 0b0000, 0b000>,
+   CNTVCT_EL0 = GenSystemReg<0b11, 0b011, 0b1110, 0b0000, 0b010>,
+diff --git a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+index 350bdf0bb..40521b7e4 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -197,6 +197,19 @@ DEF_OP(PopRoundingMode) {
+   }
+ }
+ 
++DEF_OP(ReadFPSR) {
++  auto Dst = GetReg(Node);
++  mrs(Dst, ARMEmitter::SystemRegister::FPSR);
++}
++
++DEF_OP(WriteFPSR) {
++  auto Op = IROp->C<IR::IROp_WriteFPSR>();
++  auto Val = GetReg(Op->FPSR);
++
++  // Write FPSR register
++  msr(ARMEmitter::SystemRegister::FPSR, Val.X());
++}
++
+ DEF_OP(Print) {
+   auto Op = IROp->C<IR::IROp_Print>();
+ 
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp
+index 964ff33f2..1df91ac4b 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp
+@@ -106,6 +106,12 @@ void OpDispatchBuilder::FISTF64(OpcodeArgs, bool Truncate) {
+   const auto Size = OpSizeFromSrc(Op);
+ 
+   Ref data = _ReadStackValue(0);
++
++  // Clear FPSR.IOC so that we can detect invalid op errors below.
++  Ref FPSR = _ReadFPSR();
++  FPSR = _Andn(OpSize::i32Bit, FPSR, Constant(0x1));
++  _WriteFPSR(OpSize::i32Bit, FPSR);
++
+   bool CanUseFloatReg = Size == OpSize::i64Bit;
+   if (CanUseFloatReg) {
+     // If possible, it's faster to keep the data in an FPR than doing a GPR transfer.
+@@ -114,13 +120,63 @@ void OpDispatchBuilder::FISTF64(OpcodeArgs, bool Truncate) {
+     } else {
+       data = _Vector_FToS(OpSize::i128Bit, OpSize::i64Bit, data);
+     }
++
++    // Check FPSR.IOC for NaN/overflow and set X87 invalid op flag from it.
++    FPSR = _ReadFPSR();
++    Ref InvalidFlag = _Bfe(OpSize::i32Bit, 1, 0, FPSR);
++    SetRFLAG<FEXCore::X86State::X87FLAG_IE_LOC>(InvalidFlag);
++
++    // On non-truncate invalid op, write the integer indefinite value.
++    if (!Truncate) {
++      Ref MaxI = LoadAndCacheNamedVectorConstant(OpSize::i128Bit, NAMED_VECTOR_CVTMAX_I64);
++
++      SaveNZCV();
++      _TestZ(OpSize::i64Bit, InvalidFlag, Constant(0x1));
++      data = _NZCVSelectV(OpSize::i64Bit, CondClass::EQ, data, MaxI);
++    }
++
+     StoreResultFPR_WithOpSize(Op, Op->Dest, data, OpSize::i64Bit, OpSize::i8Bit);
+   } else {
++    Ref InvalidFlag {};
++    if (Size == OpSize::i16Bit) {
++      // We need to manually check for overflow since Float_ToGPR_S doesn't
++      // signal overflow in 16-bit integer cases.
++      // This is the check from OpDispatchBuilder::FIST adapted for 64-bit floats.
++      Ref Gpr = _VExtractToGPR(OpSize::i64Bit, OpSize::i64Bit, data, 0);
++      Ref BiasedExp = _Bfe(OpSize::i64Bit, 11, 52, Gpr);
++
++      SaveNZCV();
++      SubWithFlags(OpSize::i64Bit, BiasedExp, 0x7ff);
++      Ref IsSpecial = _NZCVSelect01(CondClass::EQ);
++
++      // For overflow detection, check if exponent indicates a value >= 2^(n-1)
++      // Biased exponent for 2^15 is 0x3ff + 15 = 0x40e
++      SubWithFlags(OpSize::i64Bit, BiasedExp, 0x40e);
++      Ref IsOverflow = _NZCVSelect01(CondClass::UGE);
++
++      InvalidFlag = _Or(OpSize::i64Bit, IsSpecial, IsOverflow);
++      SetRFLAG<FEXCore::X86State::X87FLAG_IE_LOC>(InvalidFlag);
++    }
++
+     if (Truncate) {
+-      data = _Float_ToGPR_ZS(Size == OpSize::i32Bit ? OpSize::i32Bit : OpSize::i64Bit, OpSize::i64Bit, data);
++      data = _Float_ToGPR_ZS(Size == OpSize::i16Bit ? OpSize::i32Bit : Size, OpSize::i64Bit, data);
+     } else {
+-      data = _Float_ToGPR_S(Size == OpSize::i32Bit ? OpSize::i32Bit : OpSize::i64Bit, OpSize::i64Bit, data);
++      data = _Float_ToGPR_S(Size == OpSize::i16Bit ? OpSize::i32Bit : Size, OpSize::i64Bit, data);
++    }
++
++    if (Size == OpSize::i32Bit) {
++      // Check FPSR.IOC for NaN/overflow and set X87 invalid op flag from it.
++      FPSR = _ReadFPSR();
++      InvalidFlag = _Bfe(OpSize::i32Bit, 1, 0, FPSR);
++      SetRFLAG<FEXCore::X86State::X87FLAG_IE_LOC>(InvalidFlag);
+     }
++
++    // On non-truncate invalid op, write the integer indefinite value.
++    if (!Truncate) {
++      Ref MaxI = Size == OpSize::i16Bit ? Constant(0x8000) : Constant(0x80000000);
++      data = _Select(Size, OpSize::i32Bit, CondClass::EQ, Constant(0), InvalidFlag, data, MaxI);
++    }
++
+     StoreResultGPR_WithOpSize(Op, Op->Dest, data, Size, OpSize::i8Bit,
+                               CTX->IsVectorAtomicTSOEnabled() ? MemoryAccessType::DEFAULT : MemoryAccessType::NONTSO);
+   }
+diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
+index 27dc278de..330099334 100644
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -236,6 +236,21 @@
+                 ],
+         "HasSideEffects": true
+       },
++      "GPR = ReadFPSR": {
++        "Desc": ["Reads the ARM64 FPSR register for floating-point exception flags"
++                ],
++        "DestSize": "OpSize::i32Bit",
++        "HasSideEffects": false
++      },
++      "WriteFPSR OpSize:#Size, GPR:$FPSR": {
++        "Desc": [
++          "Writes to the ARM64 FPSR register for floating-point exception flags"
++        ],
++        "EmitValidation": [
++          "Size == OpSize::i32Bit"
++        ],
++        "HasSideEffects": true
++      },
+       "Print SSA:$Value": {
+         "HasSideEffects": true,
+         "Desc": ["Debug operation that prints an SSA value to the console",
+-- 
+2.56.1
+

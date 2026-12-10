@@ -1,0 +1,146 @@
+From 6fd1ab13010d8a918194eca3e6539a17fa158646 Mon Sep 17 00:00:00 2001
+From: Laine Taffin Altman <alexanderaltman@me.com>
+Date: Mon, 7 Dec 2026 22:50:42 -0800
+Subject: [PATCH 31/34] Support CMPCCXADD (unimplemented)
+
+(cherry picked from commit 377f6d6a3131d35c93d393a160923d883ea087ca)
+---
+ FEXCore/Source/Interface/Core/CPUID.cpp       |  7 +++--
+ .../Interface/Core/OpcodeDispatcher.cpp       |  4 +++
+ .../Source/Interface/Core/OpcodeDispatcher.h  |  3 ++
+ .../Core/OpcodeDispatcher/VEXTables.h         | 29 ++++++++++++++++---
+ .../Interface/Core/X86Tables/VEXTables.cpp    | 17 +++++++++++
+ 5 files changed, 54 insertions(+), 6 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/CPUID.cpp b/FEXCore/Source/Interface/Core/CPUID.cpp
+index 45941e759..9a98f766f 100644
+--- a/FEXCore/Source/Interface/Core/CPUID.cpp
++++ b/FEXCore/Source/Interface/Core/CPUID.cpp
+@@ -662,6 +662,9 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_07h(uint32_t Leaf) const {
+   // to harm performance.
+   const uint32_t SupportsAVXVNNI = SupportsAVX() && (CTX->HostFeatures.SupportsI8MM || CTX->HostFeatures.SupportsDotProd);
+ 
++  // CMPCCXADD is only enabled when we have suitable atomic operations (i.e., CAS).
++  const uint32_t SupportsCMPCCXADD = CTX->HostFeatures.SupportsAtomics;
++
+   if (Leaf == 0) {
+ #ifndef _WIN32
+     constexpr uint32_t SUPPORTS_RDPID = 1;
+@@ -683,7 +686,7 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_07h(uint32_t Leaf) const {
+     // Number of subfunctions
+     // TODO: For now, subfunction 1 only exposes AVX-VNNI so we make it conditional
+     // on AVX-VNNI support. We should revisit this if/when we add more to this leaf.
+-    Res.eax = SupportsAVXVNNI;
++    Res.eax = uint32_t(SupportsAVXVNNI || SupportsCMPCCXADD);
+     Res.ebx = (1 << 0) |                       // FS/GS support
+               (0 << 1) |                       // TSC adjust MSR
+               (0 << 2) |                       // SGX
+@@ -790,7 +793,7 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_07h(uint32_t Leaf) const {
+               (SupportsAVXVNNI << 4) | // AVX_VNNI
+               (0U << 5) |              // AVX512_BF16
+               (0U << 6) |              // LASS (Linear Address Space Separation)
+-              (0U << 7) |              // CMPCCXADD
++              (SupportsCMPCCXADD << 7) | // CMPCCXADD
+               (0U << 8) |              // ARCH_PERFMON_EXT
+               (0U << 9) |              // Reserved
+               (0U << 10) |             // FAST_REP_MOVSB
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 80bd68cf0..a369467fb 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -4245,6 +4245,10 @@ void OpDispatchBuilder::CMPXCHGPairOp(OpcodeArgs) {
+   UpdateIfNotZF(X86State::REG_RDX, Result_Upper);
+ }
+ 
++void OpDispatchBuilder::CMPccXADDOp(OpcodeArgs, uint8_t CCCode) {
++  UnimplementedOp(Op); // TODO
++}
++
+ void OpDispatchBuilder::CreateJumpBlocks(const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* Blocks) {
+   Ref PrevCodeBlock {};
+   for (auto& Target : *Blocks) {
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index 44d9a1f62..c3ea17089 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -592,6 +592,9 @@ public:
+   // ADX Ops
+   void ADXOp(OpcodeArgs);
+ 
++  // CMPCCXADD Ops
++  void CMPccXADDOp(OpcodeArgs, uint8_t CCCode);
++
+   // AVX Ops
+   void AVXVectorXOROp(OpcodeArgs);
+ 
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/VEXTables.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher/VEXTables.h
+index 4a0d792eb..3117555cd 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/VEXTables.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/VEXTables.h
+@@ -5,10 +5,31 @@
+ namespace FEXCore::IR {
+ #define OPD(map_select, pp, opcode) (((map_select - 1) << 10) | (pp << 8) | (opcode))
+ constexpr DispatchTableEntry OpDispatch_VEXTable[] = {
+-  {OPD(2, 0b00, 0xF2), 1, &OpDispatchBuilder::ANDNBMIOp}, {OPD(2, 0b00, 0xF5), 1, &OpDispatchBuilder::BZHI},
+-  {OPD(2, 0b10, 0xF5), 1, &OpDispatchBuilder::PEXT},      {OPD(2, 0b11, 0xF5), 1, &OpDispatchBuilder::PDEP},
+-  {OPD(2, 0b11, 0xF6), 1, &OpDispatchBuilder::MULX},      {OPD(2, 0b00, 0xF7), 1, &OpDispatchBuilder::BEXTRBMIOp},
+-  {OPD(2, 0b01, 0xF7), 1, &OpDispatchBuilder::BMI2Shift}, {OPD(2, 0b10, 0xF7), 1, &OpDispatchBuilder::BMI2Shift},
++  {OPD(2, 0b01, 0xE0), 1, &OpDispatchBuilder::Bind<&OpDispatchBuilder::CMPccXADDOp, 0x0>}, // CMPOXADD
++  {OPD(2, 0b01, 0xE1), 1, &OpDispatchBuilder::Bind<&OpDispatchBuilder::CMPccXADDOp, 0x1>}, // CMPNOXADD
++  {OPD(2, 0b01, 0xE2), 1, &OpDispatchBuilder::Bind<&OpDispatchBuilder::CMPccXADDOp, 0x2>}, // CMPBXADD (or CMPNAEXADD)
++  {OPD(2, 0b01, 0xE3), 1, &OpDispatchBuilder::Bind<&OpDispatchBuilder::CMPccXADDOp, 0x3>}, // CMPNBXADD (or CMPAEXADD)
++  {OPD(2, 0b01, 0xE4), 1, &OpDispatchBuilder::Bind<&OpDispatchBuilder::CMPccXADDOp, 0x4>}, // CMPZXADD
++  {OPD(2, 0b01, 0xE5), 1, &OpDispatchBuilder::Bind<&OpDispatchBuilder::CMPccXADDOp, 0x5>}, // CMPNZXADD
++  {OPD(2, 0b01, 0xE6), 1, &OpDispatchBuilder::Bind<&OpDispatchBuilder::CMPccXADDOp, 0x6>}, // CMPBEXADD (or CMPNAXADD)
++  {OPD(2, 0b01, 0xE7), 1, &OpDispatchBuilder::Bind<&OpDispatchBuilder::CMPccXADDOp, 0x7>}, // CMPNBEXADD (or CMPAXADD)
++  {OPD(2, 0b01, 0xE8), 1, &OpDispatchBuilder::Bind<&OpDispatchBuilder::CMPccXADDOp, 0x8>}, // CMPSXADD
++  {OPD(2, 0b01, 0xE9), 1, &OpDispatchBuilder::Bind<&OpDispatchBuilder::CMPccXADDOp, 0x9>}, // CMPNSXADD
++  {OPD(2, 0b01, 0xEA), 1, &OpDispatchBuilder::Bind<&OpDispatchBuilder::CMPccXADDOp, 0xA>}, // CMPPXADD
++  {OPD(2, 0b01, 0xEB), 1, &OpDispatchBuilder::Bind<&OpDispatchBuilder::CMPccXADDOp, 0xB>}, // CMPNPXADD
++  {OPD(2, 0b01, 0xEC), 1, &OpDispatchBuilder::Bind<&OpDispatchBuilder::CMPccXADDOp, 0xC>}, // CMPLXADD (or CMPNGEXADD)
++  {OPD(2, 0b01, 0xED), 1, &OpDispatchBuilder::Bind<&OpDispatchBuilder::CMPccXADDOp, 0xD>}, // CMPNLXADD (or CMPGEXADD)
++  {OPD(2, 0b01, 0xEE), 1, &OpDispatchBuilder::Bind<&OpDispatchBuilder::CMPccXADDOp, 0xE>}, // CMPLEXADD (or CMPNGXADD)
++  {OPD(2, 0b01, 0xEF), 1, &OpDispatchBuilder::Bind<&OpDispatchBuilder::CMPccXADDOp, 0xF>}, // CMPNLEXADD (or CMPGXADD)
++
++  {OPD(2, 0b00, 0xF2), 1, &OpDispatchBuilder::ANDNBMIOp},
++  {OPD(2, 0b00, 0xF5), 1, &OpDispatchBuilder::BZHI},
++  {OPD(2, 0b10, 0xF5), 1, &OpDispatchBuilder::PEXT},
++  {OPD(2, 0b11, 0xF5), 1, &OpDispatchBuilder::PDEP},
++  {OPD(2, 0b11, 0xF6), 1, &OpDispatchBuilder::MULX},
++  {OPD(2, 0b00, 0xF7), 1, &OpDispatchBuilder::BEXTRBMIOp},
++  {OPD(2, 0b01, 0xF7), 1, &OpDispatchBuilder::BMI2Shift},
++  {OPD(2, 0b10, 0xF7), 1, &OpDispatchBuilder::BMI2Shift},
+   {OPD(2, 0b11, 0xF7), 1, &OpDispatchBuilder::BMI2Shift},
+ 
+   {OPD(3, 0b11, 0xF0), 1, &OpDispatchBuilder::RORX},
+diff --git a/FEXCore/Source/Interface/Core/X86Tables/VEXTables.cpp b/FEXCore/Source/Interface/Core/X86Tables/VEXTables.cpp
+index 4aa60b440..c62f7d6ff 100644
+--- a/FEXCore/Source/Interface/Core/X86Tables/VEXTables.cpp
++++ b/FEXCore/Source/Interface/Core/X86Tables/VEXTables.cpp
+@@ -1279,6 +1279,23 @@ auto BaseTableLambda = [](const auto RuntimeTable) consteval {
+     {OPD(2, 0b01, 0xDE), 1, X86InstInfo{"VAESDEC", TYPE_INST, GenFlagsSameSize(SIZE_128BIT) | FLAGS_MODRM | FLAGS_VEX_1ST_SRC | FLAGS_XMM_FLAGS, 0}},
+     {OPD(2, 0b01, 0xDF), 1, X86InstInfo{"VAESDECLAST", TYPE_INST, GenFlagsSameSize(SIZE_128BIT) | FLAGS_MODRM | FLAGS_VEX_1ST_SRC | FLAGS_XMM_FLAGS, 0}},
+ 
++    {OPD(2, 0b01, 0xE0), 1, X86InstInfo{"CMPOXADD", TYPE_INST, FLAGS_MODRM | FLAGS_SF_MOD_DST | FLAGS_SF_MOD_MEM_ONLY | FLAGS_VEX_1ST_SRC, 0}},
++    {OPD(2, 0b01, 0xE1), 1, X86InstInfo{"CMPNOXADD", TYPE_INST, FLAGS_MODRM | FLAGS_SF_MOD_DST | FLAGS_SF_MOD_MEM_ONLY | FLAGS_VEX_1ST_SRC, 0}},
++    {OPD(2, 0b01, 0xE2), 1, X86InstInfo{"CMPBXADD", TYPE_INST, FLAGS_MODRM | FLAGS_SF_MOD_DST | FLAGS_SF_MOD_MEM_ONLY | FLAGS_VEX_1ST_SRC, 0}},
++    {OPD(2, 0b01, 0xE3), 1, X86InstInfo{"CMPNBXADD", TYPE_INST, FLAGS_MODRM | FLAGS_SF_MOD_DST | FLAGS_SF_MOD_MEM_ONLY | FLAGS_VEX_1ST_SRC, 0}},
++    {OPD(2, 0b01, 0xE4), 1, X86InstInfo{"CMPZXADD", TYPE_INST, FLAGS_MODRM | FLAGS_SF_MOD_DST | FLAGS_SF_MOD_MEM_ONLY | FLAGS_VEX_1ST_SRC, 0}},
++    {OPD(2, 0b01, 0xE5), 1, X86InstInfo{"CMPNZXADD", TYPE_INST, FLAGS_MODRM | FLAGS_SF_MOD_DST | FLAGS_SF_MOD_MEM_ONLY | FLAGS_VEX_1ST_SRC, 0}},
++    {OPD(2, 0b01, 0xE6), 1, X86InstInfo{"CMPBEXADD", TYPE_INST, FLAGS_MODRM | FLAGS_SF_MOD_DST | FLAGS_SF_MOD_MEM_ONLY | FLAGS_VEX_1ST_SRC, 0}},
++    {OPD(2, 0b01, 0xE7), 1, X86InstInfo{"CMPNBEXADD", TYPE_INST, FLAGS_MODRM | FLAGS_SF_MOD_DST | FLAGS_SF_MOD_MEM_ONLY | FLAGS_VEX_1ST_SRC, 0}},
++    {OPD(2, 0b01, 0xE8), 1, X86InstInfo{"CMPSXADD", TYPE_INST, FLAGS_MODRM | FLAGS_SF_MOD_DST | FLAGS_SF_MOD_MEM_ONLY | FLAGS_VEX_1ST_SRC, 0}},
++    {OPD(2, 0b01, 0xE9), 1, X86InstInfo{"CMPNSXADD", TYPE_INST, FLAGS_MODRM | FLAGS_SF_MOD_DST | FLAGS_SF_MOD_MEM_ONLY | FLAGS_VEX_1ST_SRC, 0}},
++    {OPD(2, 0b01, 0xEA), 1, X86InstInfo{"CMPPXADD", TYPE_INST, FLAGS_MODRM | FLAGS_SF_MOD_DST | FLAGS_SF_MOD_MEM_ONLY | FLAGS_VEX_1ST_SRC, 0}},
++    {OPD(2, 0b01, 0xEB), 1, X86InstInfo{"CMPNPXADD", TYPE_INST, FLAGS_MODRM | FLAGS_SF_MOD_DST | FLAGS_SF_MOD_MEM_ONLY | FLAGS_VEX_1ST_SRC, 0}},
++    {OPD(2, 0b01, 0xEC), 1, X86InstInfo{"CMPLXADD", TYPE_INST, FLAGS_MODRM | FLAGS_SF_MOD_DST | FLAGS_SF_MOD_MEM_ONLY | FLAGS_VEX_1ST_SRC, 0}},
++    {OPD(2, 0b01, 0xED), 1, X86InstInfo{"CMPNLXADD", TYPE_INST, FLAGS_MODRM | FLAGS_SF_MOD_DST | FLAGS_SF_MOD_MEM_ONLY | FLAGS_VEX_1ST_SRC, 0}},
++    {OPD(2, 0b01, 0xEE), 1, X86InstInfo{"CMPLEXADD", TYPE_INST, FLAGS_MODRM | FLAGS_SF_MOD_DST | FLAGS_SF_MOD_MEM_ONLY | FLAGS_VEX_1ST_SRC, 0}},
++    {OPD(2, 0b01, 0xEF), 1, X86InstInfo{"CMPNLEXADD", TYPE_INST, FLAGS_MODRM | FLAGS_SF_MOD_DST | FLAGS_SF_MOD_MEM_ONLY | FLAGS_VEX_1ST_SRC, 0}},
++
+     {OPD(2, 0b00, 0xF2), 1, X86InstInfo{"ANDN", TYPE_INST, FLAGS_MODRM | FLAGS_VEX_1ST_SRC, 0}},
+ 
+     {OPD(2, 0b00, 0xF3), 1, X86InstInfo{"", TYPE_VEX_GROUP_17, FLAGS_NONE, 0}}, // VEX Group 17
+-- 
+2.56.1
+

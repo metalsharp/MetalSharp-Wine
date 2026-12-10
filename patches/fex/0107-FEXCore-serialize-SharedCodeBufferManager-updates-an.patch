@@ -1,0 +1,146 @@
+From 1d9725af2dff0f4a57bddf6cfd3e3c9362949574 Mon Sep 17 00:00:00 2001
+From: Jonathan Goyvaerts <jonathan.goyvaerts@gmail.com>
+Date: Mon, 7 Dec 2026 15:21:51 -0300
+Subject: [PATCH 09/34] FEXCore: serialize SharedCodeBufferManager updates and
+ deduplicate growth
+
+SharedCodeBufferManager's Latest and Replaced were read and changed
+by several threads without a lock. GetLatest, StartLargerCodeBuffer,
+StartMaximalCodeBuffer and RetireOldCodeBuffers race on the shared_ptr
+and the vector when threads on different generations fill them at the
+same time. Two threads that found their generation full in ClearCache
+also each allocated a new generation, back to back.
+
+Guard Latest and Replaced with LatestMutex. AllocateNewLocked releases
+it before OnCodeBufferAllocated takes CodeBufferListLock, so the two
+locks are only ever taken in one order. RetireOldCodeBuffers takes
+the replaced generations through TakeReplaced. StartLargerCodeBuffer
+gets the caller's current buffer and, if another thread has replaced
+it already, returns the newer buffer instead of allocating another one.
+
+Signed-off-by: Jonathan Goyvaerts <jonathan.goyvaerts@gmail.com>
+(cherry picked from commit 2f1202a154275ec89e5d94794883142b1c66cd01)
+---
+ FEXCore/Source/Interface/Core/CPUBackend.cpp  |  5 ++--
+ .../Core/SharedCodeBufferManager.cpp          | 24 ++++++++++++-------
+ .../Interface/Core/SharedCodeBufferManager.h  |  9 ++++---
+ 3 files changed, 25 insertions(+), 13 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.cpp b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+index c8a0f12f6..715472ba1 100644
+--- a/FEXCore/Source/Interface/Core/CPUBackend.cpp
++++ b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+@@ -311,8 +311,9 @@ namespace CPU {
+   auto CPUBackend::AcquireNewSharedCodeBuffer() -> CodeBuffer* {
+     auto PrevCodeBuffer = CurrentCodeBuffer;
+ 
+-    // Resize the code buffer and reallocate our code size
+-    CurrentCodeBuffer = SharedCodeBuffers.StartLargerCodeBuffer();
++    // Resize the code buffer and reallocate our code size, or adopt the
++    // generation another thread already allocated to replace PrevCodeBuffer.
++    CurrentCodeBuffer = SharedCodeBuffers.StartLargerCodeBuffer(PrevCodeBuffer);
+ 
+     RegisterForSignalHandler(std::move(PrevCodeBuffer));
+     return CurrentCodeBuffer.get();
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+index ba1579862..3145c8c04 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -69,7 +69,7 @@ SharedCodeBufferManager::SharedCodeBufferManager() {
+   NameJITBuffers = !(GlobalJITNaming || LibraryJITNaming || BlockJITNaming);
+ }
+ 
+-fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size) {
++fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNewLocked(size_t Size, std::unique_lock<std::mutex>& lk) {
+ #ifndef _WIN32
+   // MDWE (Memory-Deny-Write-Execute) is a new Linux 6.3 feature.
+   // It's equivalent to systemd's `MemoryDenyWriteExecute` but implemented entirely in the kernel.
+@@ -103,30 +103,38 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size)
+     RetirePending.store(true, std::memory_order_release);
+   }
+ 
++  lk.unlock();
+   OnCodeBufferAllocated(Buffer);
+ 
+   return Buffer;
+ }
+ 
++
+ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest() {
++  std::unique_lock lk {LatestMutex};
+   if (!Latest) {
+-    AllocateNew(INITIAL_CODE_SIZE);
++    return AllocateNewLocked(INITIAL_CODE_SIZE, lk);
+   }
+   return Latest;
+ }
+ 
+-fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer() {
++fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer(const fextl::shared_ptr<CodeBuffer>& ExpectedCurrent) {
++  std::unique_lock lk {LatestMutex};
+   if (!Latest) {
+-    // Allocate initial CodeBuffer and return it
+-    return GetLatest();
++    return AllocateNewLocked(INITIAL_CODE_SIZE, lk);
++  }
++  if (Latest != ExpectedCurrent) {
++    return Latest;
+   }
+ 
+-  auto NewCodeBufferSize = GetLatest()->TotalAllocationSize();
++  auto NewCodeBufferSize = Latest->TotalAllocationSize();
+   NewCodeBufferSize = std::min<size_t>(NewCodeBufferSize * 2, MaxCodeSize());
+-  return AllocateNew(NewCodeBufferSize);
++  return AllocateNewLocked(NewCodeBufferSize, lk);
+ }
+ 
+ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartMaximalCodeBuffer() {
+-  return AllocateNew(MaxCodeSize());
++  std::unique_lock lk {LatestMutex};
++  return AllocateNewLocked(MaxCodeSize(), lk);
+ }
++
+ } // namespace FEXCore::CPU
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+index c03383429..33e788bc2 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+@@ -15,6 +15,7 @@ $end_info$
+ #include <atomic>
+ #include <cstddef>
+ #include <cstdint>
++#include <mutex>
+ 
+ namespace FEXCore {
+ struct GuestToHostMap;
+@@ -124,8 +125,8 @@ public:
+   fextl::shared_ptr<CodeBuffer> GetLatest();
+ 
+   // Allocate a new CodeBuffer with geometric growth up to an internal maximum.
+-  // Subsequent calls to GetLatest will point to the returned buffer.
+-  fextl::shared_ptr<CodeBuffer> StartLargerCodeBuffer();
++  // If another thread already replaced ExpectedCurrent, returns that newer buffer instead of allocating another one.
++  fextl::shared_ptr<CodeBuffer> StartLargerCodeBuffer(const fextl::shared_ptr<CodeBuffer>& ExpectedCurrent);
+ 
+   // Allocate a new CodeBuffer with maximum internal size.
+   // Subsequent calls to GetLatest will point to the returned buffer.
+@@ -139,13 +140,15 @@ public:
+ 
+   // Returns the latest CodeBuffer without allocating one. May be nullptr before the first allocation.
+   CodeBuffer* GetLatestIfAllocated() const {
++    std::scoped_lock lk {LatestMutex};
+     return Latest.get();
+   }
+ 
+ private:
++  mutable std::mutex LatestMutex;
+   fextl::shared_ptr<CodeBuffer> Latest;
+ 
+-  fextl::shared_ptr<CodeBuffer> AllocateNew(size_t Size);
++  fextl::shared_ptr<CodeBuffer> AllocateNewLocked(size_t Size, std::unique_lock<std::mutex>& lk);
+ 
+   bool NameJITBuffers {true};
+ };
+-- 
+2.56.1
+

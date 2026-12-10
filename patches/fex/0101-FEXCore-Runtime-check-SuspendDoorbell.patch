@@ -1,0 +1,250 @@
+From f38057f5998dfbbaf48ae81e46ee5978d9fb44e2 Mon Sep 17 00:00:00 2001
+From: Ryan Houdek <Sonicadvance1@gmail.com>
+Date: Wed, 9 Dec 2026 15:23:59 -0800
+Subject: [PATCH 03/34] FEXCore: Runtime check SuspendDoorbell
+
+We need all these build checks to be runtime and I noticed I missed this
+one.
+
+The interrupt fault page and the suspenddoorbell are mutually exclusive
+concepts, but they can occupy the same space. So because I'm changing
+the layout again anyway, move them together since they are doing roughly
+the same job.
+
+(cherry picked from commit bc097d22728728e61a1f8501d7951fd1f06a3e7f)
+---
+ FEXCore/Source/Interface/Core/DiskCache.h     |  2 +-
+ .../Interface/Core/Dispatcher/Dispatcher.cpp  |  6 ++---
+ .../Source/Interface/Core/JIT/BranchOps.cpp   |  2 +-
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp     | 24 ++++++++++---------
+ FEXCore/include/FEXCore/Core/CoreState.h      |  3 ---
+ .../FEXCore/Debug/InternalThreadState.h       | 17 ++++++++++++-
+ .../include/FEXCore/Utils/SignalScopeGuards.h |  4 ++--
+ Source/Windows/ARM64EC/Module.S               |  8 +++----
+ Source/Windows/ARM64EC/Module.cpp             |  6 ++---
+ Source/Windows/WOW64/Module.cpp               |  2 +-
+ 10 files changed, 44 insertions(+), 30 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index e39f4308e..9e789f15b 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -249,7 +249,7 @@ namespace DiskCache {
+   // The current version of the diskcache.
+   // This must be changed any time codegen changes occur!
+   // Be aware of the impact of changing this frequently!
+-  static constexpr uint16_t FormatVersion = 35;
++  static constexpr uint16_t FormatVersion = 36;
+ 
+   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
+ 
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index c06a92d40..13a043110 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -332,8 +332,8 @@ void Dispatcher::EmitDispatcher() {
+     str(TMP2, STATE, offsetof(FEXCore::Core::CPUState, DeferredSignalRefCount));
+ 
+     // Trigger segfault if any deferred signals are pending
+-    constexpr size_t InterruptPageOffset =
+-      offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
++    constexpr size_t InterruptPageOffset = offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage.InternalData.FaultAccess) -
++                                           offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+     if constexpr (InterruptPageOffset <= 32760) {
+       str(ARMEmitter::XReg::zr, STATE, InterruptPageOffset);
+     } else {
+@@ -732,7 +732,7 @@ void Dispatcher::EmitDispatcher() {
+ #ifdef ARCHITECTURE_arm64ec
+   {
+     const Arm64ECFastLeafOffsets Offsets {
+-      .SuspendDoorbell = offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell),
++      .SuspendDoorbell = offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage.InternalData.SuspendDoorbell) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState),
+       .CallRetSP = offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp),
+       .StateRIP = offsetof(FEXCore::Core::CpuStateFrame, State.rip),
+       .ExitFunctionEC = offsetof(FEXCore::Core::CpuStateFrame, Pointers.ExitFunctionEC),
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index 39bf713f2..a38997856 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -116,7 +116,7 @@ DEF_OP(ExitFunction) {
+         });
+         auto& QpcStub = PendingQPCFallbackStubs.back();
+         const Arm64ECFastLeafOffsets Offsets {
+-          .SuspendDoorbell = offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell),
++          .SuspendDoorbell = offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage.InternalData.SuspendDoorbell) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState),
+           .CallRetSP = offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp),
+           .StateRIP = offsetof(FEXCore::Core::CpuStateFrame, State.rip),
+           .ExitFunctionEC = offsetof(FEXCore::Core::CpuStateFrame, Pointers.ExitFunctionEC),
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index e6cadc170..53d42ade6 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -835,8 +835,8 @@ void Arm64JITCore::EmitSuspendInterruptCheck() {
+   if (CTX->Config.NeedsPendingInterruptFaultCheck) {
+     // Trigger a fault if there are any pending interrupts
+     // Used only for gdbserver at the moment
+-    constexpr size_t InterruptPageOffset =
+-      offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
++    constexpr size_t InterruptPageOffset = offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage.InternalData.FaultAccess) -
++                                           offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+     if constexpr (InterruptPageOffset <= 32760) {
+       str(ARMEmitter::XReg::zr, STATE, InterruptPageOffset);
+     } else {
+@@ -846,15 +846,17 @@ void Arm64JITCore::EmitSuspendInterruptCheck() {
+     }
+   }
+ 
+-#ifdef _WIN32
+-  static constexpr uint16_t SuspendMagic {0xCAFE};
+-
+-  ldr(TMP2.W(), STATE_PTR(CpuStateFrame, SuspendDoorbell));
+-  ARMEmitter::ForwardLabel l_NoSuspend;
+-  (void)cbz(ARMEmitter::Size::i32Bit, TMP2, &l_NoSuspend);
+-  brk(SuspendMagic);
+-  (void)Bind(&l_NoSuspend);
+-#endif
++  if (CTX->HostFeatures.ProcessFeatures.HostType != FEXCore::HostFeatures::HostTypeEnum::Linux) {
++    static constexpr uint16_t SuspendMagic {0xCAFE};
++    constexpr size_t SuspendDoorbellOffset = offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage.InternalData.SuspendDoorbell) -
++                                             offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
++    static_assert(SuspendDoorbellOffset <= 16380 && SuspendDoorbellOffset % 4 == 0);
++    ldr(TMP2.W(), STATE, SuspendDoorbellOffset);
++    ARMEmitter::ForwardLabel l_NoSuspend;
++    (void)cbz(ARMEmitter::Size::i32Bit, TMP2, &l_NoSuspend);
++    brk(SuspendMagic);
++    (void)Bind(&l_NoSuspend);
++  }
+ }
+ 
+ // What an op of each kind needs to know whether it needs the AFP bits: 0 never, AFP_ALWAYS always, else the number of
+diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+index 0f3943b74..ab6d8071c 100644
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -487,13 +487,10 @@ struct CpuStateFrame {
+   InternalThreadState* Thread;
+ 
+ #ifdef _WIN32
+-  // Set by the kernel on ARM64EC whenever the JIT should cooperatively suspend running guest code.
+-  uint32_t SuspendDoorbell {};
+   // Non-zero when ARM64EC lazy FEAT_AFP has enabled FPCR.NEP|AH in hardware.
+   // Always 0 when FPCR.NEP|AH are clear (including when AFP is unsupported/disabled).
+   uint8_t AFPActive {};
+ #endif
+-
+   // Pointers that the JIT needs to load to remove relocations
+   JITPointers Pointers;
+ 
+diff --git a/FEXCore/include/FEXCore/Debug/InternalThreadState.h b/FEXCore/include/FEXCore/Debug/InternalThreadState.h
+index 42feabb1c..80a18f5ad 100644
+--- a/FEXCore/include/FEXCore/Debug/InternalThreadState.h
++++ b/FEXCore/include/FEXCore/Debug/InternalThreadState.h
+@@ -122,7 +122,22 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
+   FEXCore::Core::CpuStateFrame BaseFrameState {};
+ 
+   // Can be reprotected as RO to trigger an interrupt at generated code block entrypoints
+-  alignas(FEXCore::Utils::FEX_PAGE_SIZE) uint8_t InterruptFaultPage[FEXCore::Utils::FEX_PAGE_SIZE];
++  struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InterruptFaultPageStruct {
++    struct InternalDataStruct {
++      // FEX will store up to 128-bits of data for fault checking.
++      uint8_t FaultAccess[16];
++      // Set by the kernel on ARM64EC whenever the JIT should cooperatively suspend running guest code.
++      uint32_t SuspendDoorbell;
++    };
++
++    InternalDataStruct InternalData;
++
++    // Explicit padding.
++    uint8_t _pad[FEXCore::Utils::FEX_PAGE_SIZE - sizeof(InternalDataStruct)];
++  };
++  static_assert(sizeof(InterruptFaultPageStruct) == FEXCore::Utils::FEX_PAGE_SIZE);
++
++  InterruptFaultPageStruct InterruptFaultPage;
+ };
+ static_assert(std::is_standard_layout_v<FEXCore::Core::InternalThreadState>);
+ // Maximum unsigned-offset store range for fault page.
+diff --git a/FEXCore/include/FEXCore/Utils/SignalScopeGuards.h b/FEXCore/include/FEXCore/Utils/SignalScopeGuards.h
+index 9616a6ed0..df3372b63 100644
+--- a/FEXCore/include/FEXCore/Utils/SignalScopeGuards.h
++++ b/FEXCore/include/FEXCore/Utils/SignalScopeGuards.h
+@@ -138,12 +138,12 @@ public:
+       // X86-64 must do an additional check around the store.
+       if ((Result - 1) == 0) {
+         // Must happen after the refcount store
+-        auto InterruptFaultPage = reinterpret_cast<Core::NonAtomicRefCounter<uint64_t>*>(&Thread->InterruptFaultPage);
++        auto InterruptFaultPage = reinterpret_cast<Core::NonAtomicRefCounter<uint64_t>*>(&Thread->InterruptFaultPage.InternalData.FaultAccess);
+         InterruptFaultPage->Store(0);
+       }
+ #else
+       Thread->CurrentFrame->State.DeferredSignalRefCount.Decrement(1);
+-      auto InterruptFaultPage = reinterpret_cast<Core::NonAtomicRefCounter<uint64_t>*>(&Thread->InterruptFaultPage);
++      auto InterruptFaultPage = reinterpret_cast<Core::NonAtomicRefCounter<uint64_t>*>(&Thread->InterruptFaultPage.InternalData.FaultAccess);
+       InterruptFaultPage->Store(0);
+ #endif
+     }
+diff --git a/Source/Windows/ARM64EC/Module.S b/Source/Windows/ARM64EC/Module.S
+index cf551b19c..9e16af7ca 100644
+--- a/Source/Windows/ARM64EC/Module.S
++++ b/Source/Windows/ARM64EC/Module.S
+@@ -57,17 +57,17 @@ BeginSimulation:
+ ExitFunctionEC:
+   // Lazy FEAT_AFP: only clear FPCR.NEP|AH when JIT actually enabled them.
+   // Avoids both mrs fpcr and msr fpcr on the fast path (and whenever AFP is disabled).
+-  // Shares the same cache line as SuspendDoorbell (0x668).
+-  ldrb w17, [x28, #0x66C] // CpuStateFrame::AFPActive (verified by static_assert in Module.cpp)
++  // (SuspendDoorbell now lives in the interrupt fault page, loaded below.)
++  ldrb w17, [x28, #0x668] // CpuStateFrame::AFPActive (verified by static_assert in Module.cpp)
+   cbz w17, 1f
+   mrs x17, fpcr
+   and x17, x17, #~6 // NEP + AH (preserve FIZ = MXCSR.DAZ)
+   msr fpcr, x17
+-  strb wzr, [x28, #0x66C] // CpuStateFrame::AFPActive = 0
++  strb wzr, [x28, #0x668] // CpuStateFrame::AFPActive = 0
+ 1:
+   ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+   strb wzr, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
+-  ldr w17, [x28, #0x668] // CpuStateFrame::SuspendDoorbell (verified by static_assert in Module.cpp)
++  ldr w17, [x28, #0x1F50] // InternalThreadState::InterruptFaultPage.InternalData.SuspendDoorbell relative to BaseFrameState (verified by static_assert in Module.cpp)
+   cbnz w17, ExitFunctionSuspendPoint
+ 
+ .global ExitFunctionSuspendResumePoint
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 714a2732c..4ae4fedcf 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -85,8 +85,8 @@ extern void* ExitFunctionSuspendResumePoint;
+ extern uint64_t SyscallTable[];
+ extern uint64_t SyscallTableEnd[];
+ 
+-static_assert(offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell) == 0x668, "Module.S ExitFunctionEC SuspendDoorbell offset mismatch");
+-static_assert(offsetof(FEXCore::Core::CpuStateFrame, AFPActive) == 0x66C, "Module.S ExitFunctionEC AFPActive offset mismatch");
++static_assert((offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage.InternalData.SuspendDoorbell) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState)) == 0x1F50, "Module.S ExitFunctionEC SuspendDoorbell offset mismatch");
++static_assert(offsetof(FEXCore::Core::CpuStateFrame, AFPActive) == 0x668, "Module.S ExitFunctionEC AFPActive offset mismatch");
+ 
+ void* X64ReturnInstr; // See Module.S
+ uintptr_t NtDllBase;
+@@ -1508,7 +1508,7 @@ NTSTATUS ThreadInit() {
+   }
+ 
+   CPUArea.ThreadState() = Thread;
+-  CPUArea.Area->SuspendDoorbell = reinterpret_cast<ULONG*>(&Thread->CurrentFrame->SuspendDoorbell);
++  CPUArea.Area->SuspendDoorbell = reinterpret_cast<ULONG*>(&Thread->InterruptFaultPage.InternalData.SuspendDoorbell);
+   return STATUS_SUCCESS;
+ }
+ 
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 3360db758..029145042 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -120,7 +120,7 @@ struct FrontendThreadData {
+   EXCEPTION_RECORD TmpRecord {};
+ 
+   FrontendThreadData(const TLS& TLS) {
+-    CpuArea.SuspendDoorbell = reinterpret_cast<ULONG*>(&TLS.ThreadState()->CurrentFrame->SuspendDoorbell);
++    CpuArea.SuspendDoorbell = reinterpret_cast<ULONG*>(&TLS.ThreadState()->InterruptFaultPage.InternalData.SuspendDoorbell);
+     TLS.CpuArea() = &CpuArea;
+   }
+ };
+-- 
+2.56.1
+
