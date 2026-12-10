@@ -1,0 +1,650 @@
+From 9f12f846ec1432aef73bac2cabc882ec3b19642b Mon Sep 17 00:00:00 2001
+From: Erik Bourget <erik@ebourget.net>
+Date: Mon, 23 Nov 2026 20:07:20 -0500
+Subject: [PATCH 17/33] Windows: gate APFLG on UnixLib capability query and
+ Wine CPSR preservation
+
+Wine's __wine_unix_call_dispatcher indexes the Unix library function table
+without bounds checking, so calling a new ordinal on an older companion
+.so (such as an 8-entry GE-Proton11-9 table or a 9-entry origin/main
+table) jumps out of bounds. Negotiate the companion Unix library's
+function table size through GetPID using FEX_UNIXLIB_QUERY_MAGIC, gate
+both SupportsTPIDRRO_CPU (ordinal 8) and SetAPFLGControl (ordinal 10) on
+SupportsFunction, preserve ordinal 9 (EnableAPFLG) as nullptr-safe for
+earlier companion compatibility, and fail closed if disabling hardware
+APFLG on rollback fails.
+
+In addition, ReconstructThreadState in ARM64EC and WOW64 reconstructs AF
+from Wine's saved CONTEXT::Cpsr, while unpatched GE-Proton11-9
+(cpsr_user_mask = 0xf620fc30) masks out bit 27 and upstream Wine
+(0xf0200000) masks out bits 26 and 27. Probe both direct context restore
+(NtContinueNative/NtContinue with ABI-complete volatile clobbers and a
+distinct normal-return failure path) and an in-process SIGILL capture and
+restore round trip through ResetToConsistentState/BTCpuResetToConsistentState
+before enabling SupportsAPFLG, and enable hardware APFLG on each JIT
+thread in ThreadInit/BTCpuThreadInit when active. Store the active probe
+state in a per-thread TEB->TlsSlots entry via TlsAlloc/TlsGetValue/TlsSetValue
+(rejecting re-entry if already armed on the current thread) instead of a
+process-wide pointer or implicit .tls (which is uninitialized in these
+-nostdlib/-nostartfiles DLLs), and if NtContinue returns an error with the
+probe bits set in Cpsr, clear those bits and retry at the probe failure
+label so the probe returns false cleanly instead of letting SIGILL escape.
+
+Signed-off-by: Erik Bourget <erik@ebourget.net>
+---
+ Source/Windows/ARM64EC/Module.cpp     |  19 +++-
+ Source/Windows/Common/CPUFeatures.cpp | 145 ++++++++++++++++++++++++--
+ Source/Windows/Common/CPUFeatures.h   |  66 +++++++++++-
+ Source/Windows/Common/FEXUnixLib.cpp  |  38 ++++++-
+ Source/Windows/Common/FEXUnixLib.h    |   7 +-
+ Source/Windows/UnixLib/FEXUnixLib.cpp |  31 ++++++
+ Source/Windows/UnixLib/FEXUnixLib.h   |  17 +++
+ Source/Windows/WOW64/Module.cpp       |  21 +++-
+ 8 files changed, 327 insertions(+), 17 deletions(-)
+
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 08aaf49a0..7bfac39cc 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -714,6 +714,8 @@ extern "C" void SyncThreadContext(CONTEXT* Context) {
+   State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = X87Flags[5];
+ }
+ 
++FEX_DEFINE_WINE_APFLG_CPSR_PROBE(ProbeWineAPFLGCPSR, "\"#NtContinueNative\"")
++
+ NTSTATUS ProcessInit() {
+   if (!InitSyscalls()) {
+     return STATUS_NOT_SUPPORTED;
+@@ -756,9 +758,11 @@ NTSTATUS ProcessInit() {
+     FEXCore::DiskCache::SetFileMapper(FEX::Windows::UnixLib::MapFile);
+   }
+ 
++  bool SupportsAPFLG = false;
+   {
+-    auto HostFeatures =
+-      FEX::Windows::CPUFeatures::FetchHostFeatures(IsWine, FEXCore::HostFeatures::HostTypeEnum::Arm64ec, FEX::Windows::UnixLib::GetPID());
++    auto HostFeatures = FEX::Windows::CPUFeatures::FetchHostFeatures(IsWine, FEXCore::HostFeatures::HostTypeEnum::Arm64ec,
++                                                                     FEX::Windows::UnixLib::GetPID(), ProbeWineAPFLGCPSR);
++    SupportsAPFLG = HostFeatures.SupportsAPFLG;
+     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
+   }
+ 
+@@ -774,7 +778,7 @@ NTSTATUS ProcessInit() {
+ 
+   HandleImageMap(NtDllBase);
+ 
+-  CPUFeatures.emplace(*CTX);
++  CPUFeatures.emplace(*CTX, SupportsAPFLG);
+ 
+   X64ReturnInstr = ::VirtualAlloc(nullptr, FEXCore::Utils::FEX_PAGE_SIZE, MEM_COMMIT | MEM_TOP_DOWN, PAGE_EXECUTE_READWRITE);
+   InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(X64ReturnInstr), FEXCore::Utils::FEX_PAGE_SIZE,
+@@ -902,6 +906,11 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+ }
+ 
+ NTSTATUS ResetToConsistentState(EXCEPTION_RECORD* Exception, CONTEXT* GuestContext, ARM64_NT_CONTEXT* NativeContext) {
++  if (FEX::Windows::CPUFeatures::HandleAPFLGProbeException(
++        Exception, NativeContext, [](ARM64_NT_CONTEXT* Context, BOOLEAN Alert) { return NtContinueNative(Context, Alert); })) {
++    return STATUS_SUCCESS;
++  }
++
+   bool Cont {};
+   if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+     const auto FaultAddress = static_cast<uint64_t>(Exception->ExceptionInformation[1]);
+@@ -1134,6 +1143,10 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
+ }
+ 
+ NTSTATUS ThreadInit() {
++  if (CPUFeatures) {
++    CPUFeatures->EnableAPFLGForCurrentThread();
++  }
++
+   std::scoped_lock Lock(ThreadCreationMutex);
+   FEX::Windows::InitCRTThread();
+   const auto CPUArea = GetCPUArea();
+diff --git a/Source/Windows/Common/CPUFeatures.cpp b/Source/Windows/Common/CPUFeatures.cpp
+index 93001f9f5..fc4e43b0b 100644
+--- a/Source/Windows/Common/CPUFeatures.cpp
++++ b/Source/Windows/Common/CPUFeatures.cpp
+@@ -7,6 +7,7 @@
+ #include <FEXCore/Core/HostFeatures.h>
+ #include <FEXCore/fextl/fmt.h>
+ #include <FEXCore/Utils/LogManager.h>
++#include <atomic>
+ 
+ #include <windows.h>
+ 
+@@ -15,6 +16,47 @@
+ 
+ namespace {
+ 
++struct WineAPFLGExceptionProbeState {
++  uintptr_t FaultPc {};
++  uintptr_t ResumePc {};
++  uintptr_t FailPc {};
++  uint32_t ExpectedBits {};
++  bool Handled {};
++  uint32_t CapturedCpsr {};
++};
++
++// Use a Win32 TLS slot backed directly by TEB->TlsSlots rather than C++ thread_local:
++// FEX's Windows DLLs link with -nostdlib/-nostartfiles and no IMAGE_TLS_DIRECTORY (_tls_used),
++// so implicit .tls accesses through TEB->ThreadLocalStoragePointer are uninitialized.
++std::atomic<DWORD> ActiveAPFLGProbeTlsSlot {TLS_OUT_OF_INDEXES};
++
++DWORD GetOrAllocAPFLGProbeTlsSlot() {
++  DWORD Slot = ActiveAPFLGProbeTlsSlot.load(std::memory_order_acquire);
++  if (Slot != TLS_OUT_OF_INDEXES) {
++    return Slot;
++  }
++
++  const DWORD NewSlot = TlsAlloc();
++  if (NewSlot == TLS_OUT_OF_INDEXES) {
++    return TLS_OUT_OF_INDEXES;
++  }
++
++  DWORD Expected = TLS_OUT_OF_INDEXES;
++  if (!ActiveAPFLGProbeTlsSlot.compare_exchange_strong(Expected, NewSlot, std::memory_order_acq_rel, std::memory_order_acquire)) {
++    TlsFree(NewSlot);
++    return Expected;
++  }
++
++  return NewSlot;
++}
++
++struct ScopedAPFLGProbeSlot {
++  DWORD Slot;
++  ~ScopedAPFLGProbeSlot() {
++    TlsSetValue(Slot, nullptr);
++  }
++};
++
+ HKEY OpenProcessorKey(uint32_t Idx) {
+   HKEY Out;
+   auto Path = fextl::fmt::format("Hardware\\Description\\System\\CentralProcessor\\{}", Idx);
+@@ -85,7 +127,8 @@ public:
+   }
+ };
+ 
+-FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostFeatures::HostTypeEnum HostType, uint32_t ProcessPID) {
++FEXCore::HostFeatures
++CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostFeatures::HostTypeEnum HostType, uint32_t ProcessPID, bool (*CheckWineAPFLGCPSR)()) {
+   HKEY Key = OpenProcessorKey(0);
+   if (!Key) {
+     ERROR_AND_DIE_FMT("Couldn't detect CPU features");
+@@ -131,10 +174,16 @@ FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostF
+   HostFeatures.HostType = HostType;
+   FEX_CONFIG_OPT(HostFeaturesOpt, HOSTFEATURES);
+   const bool DisableAPFLG = (HostFeaturesOpt() & FEXCore::Config::HostFeatures::DISABLEAPFLG) != 0;
+-  if (IsWine && !DisableAPFLG && HostFeatures.SupportsFlagM && FEX::Windows::UnixLib::TryEnableAPFLG()) {
+-    HostFeatures.SupportsAPFLG = true;
+-  } else {
+-    HostFeatures.SupportsAPFLG = false;
++  HostFeatures.SupportsAPFLG = false;
++  if (IsWine && !DisableAPFLG && HostFeatures.SupportsFlagM && CheckWineAPFLGCPSR && FEX::Windows::UnixLib::TryEnableAPFLG()) {
++    if (CheckWineAPFLGCPSR()) {
++      HostFeatures.SupportsAPFLG = true;
++    } else {
++      LogMan::Msg::IFmt("FEX: Wine does not preserve APFLG NZCV bits across context recovery; disabling APFLG");
++      if (!FEX::Windows::UnixLib::DisableAPFLG()) {
++        ERROR_AND_DIE_FMT("FEX: Failed to disable hardware APFLG after Wine CPSR probe failure");
++      }
++    }
+   }
+   HostFeatures.ProcessPID = ProcessPID;
+ 
+@@ -149,7 +198,85 @@ FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostF
+   return HostFeatures;
+ }
+ 
+-CPUFeatures::CPUFeatures(FEXCore::Context::Context& CTX) {
++bool CPUFeatures::HandleAPFLGProbeException(const EXCEPTION_RECORD* Exception, ARM64_NT_CONTEXT* NativeContext,
++                                            NTSTATUS (*ContinueFn)(ARM64_NT_CONTEXT*, BOOLEAN)) {
++  const DWORD Slot = ActiveAPFLGProbeTlsSlot.load(std::memory_order_acquire);
++  if (Slot == TLS_OUT_OF_INDEXES || !Exception || !NativeContext || !ContinueFn) {
++    return false;
++  }
++
++  auto* Probe = static_cast<WineAPFLGExceptionProbeState*>(TlsGetValue(Slot));
++  if (!Probe) {
++    return false;
++  }
++
++  if (Exception->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION || Probe->FaultPc == 0 || Probe->ResumePc == 0 || Probe->FailPc == 0 ||
++      NativeContext->Pc != Probe->FaultPc) {
++    return false;
++  }
++
++  Probe->CapturedCpsr = NativeContext->Cpsr;
++  Probe->Handled = true;
++  NativeContext->Cpsr |= Probe->ExpectedBits;
++  NativeContext->Pc = Probe->ResumePc;
++
++  __asm volatile("msr nzcv, xzr" ::: "cc");
++  ContinueFn(NativeContext, FALSE);
++
++  // If ContinueFn returned an error instead of transferring control with the probe bits
++  // set in Cpsr, clear the probe bits and redirect to the probe failure label so the
++  // probe returns false cleanly rather than letting the synthetic SIGILL escape.
++  Probe->Handled = false;
++  NativeContext->Cpsr &= ~Probe->ExpectedBits;
++  NativeContext->Pc = Probe->FailPc;
++  ContinueFn(NativeContext, FALSE);
++  return true;
++}
++
++__attribute__((noinline)) bool CPUFeatures::ProbeWineAPFLGExceptionRoundTrip() {
++  const DWORD Slot = GetOrAllocAPFLGProbeTlsSlot();
++  if (Slot == TLS_OUT_OF_INDEXES || TlsGetValue(Slot) != nullptr) {
++    return false;
++  }
++
++  static constexpr uint32_t APFLGBits = (1U << 26) | (1U << 27);
++  WineAPFLGExceptionProbeState Probe {
++    .ExpectedBits = APFLGBits,
++  };
++  if (!TlsSetValue(Slot, &Probe)) {
++    return false;
++  }
++  ScopedAPFLGProbeSlot Guard {Slot};
++
++  uint64_t OutNZCV = 0;
++  uint64_t Resumed = 0;
++  asm volatile(
++    "adr x9, 1f\n\t"
++    "str x9, %[FaultPc]\n\t"
++    "adr x9, 2f\n\t"
++    "str x9, %[ResumePc]\n\t"
++    "adr x9, 4f\n\t"
++    "str x9, %[FailPc]\n\t"
++    "msr nzcv, %x[Bits]\n\t"
++    "1:\n\t"
++    "udf #0\n\t"
++    "4:\n\t"
++    "mov %x[Resumed], #0\n\t"
++    "mov %x[Out], #0\n\t"
++    "b 3f\n\t"
++    "2:\n\t"
++    "mrs %x[Out], nzcv\n\t"
++    "mov %x[Resumed], #1\n\t"
++    "3:\n\t"
++    : [FaultPc] "=m"(Probe.FaultPc), [ResumePc] "=m"(Probe.ResumePc), [FailPc] "=m"(Probe.FailPc), [Out] "=&r"(OutNZCV), [Resumed] "=&r"(Resumed)
++    : [Bits] "r"(static_cast<uint64_t>(APFLGBits))
++    : "x9", "cc", "memory");
++
++  return Probe.Handled && Resumed == 1 && (Probe.CapturedCpsr & APFLGBits) == APFLGBits && (OutNZCV & APFLGBits) == APFLGBits;
++}
++
++CPUFeatures::CPUFeatures(FEXCore::Context::Context& CTX, bool SupportsAPFLG)
++  : SupportsAPFLG {SupportsAPFLG} {
+ #ifdef ARCHITECTURE_arm64ec
+   // Report as a 64-bit host for ARM64EC.
+   CpuInfo.ProcessorArchitecture = PROCESSOR_ARCHITECTURE_AMD64;
+@@ -188,6 +315,12 @@ CPUFeatures::CPUFeatures(FEXCore::Context::Context& CTX) {
+   CpuInfo.ProcessorRevision |= FamilyIdentifier & 0xf;                                          // Stepping
+ }
+ 
++void CPUFeatures::EnableAPFLGForCurrentThread() const {
++  if (SupportsAPFLG && !FEX::Windows::UnixLib::TryEnableAPFLG()) {
++    ERROR_AND_DIE_FMT("FEX: Failed to enable hardware APFLG on JIT thread");
++  }
++}
++
+ bool CPUFeatures::IsFeaturePresent(uint32_t Feature) {
+   switch (Feature) {
+   case PF_FLOATING_POINT_PRECISION_ERRATA: return FALSE;
+diff --git a/Source/Windows/Common/CPUFeatures.h b/Source/Windows/Common/CPUFeatures.h
+index 405be0d45..f361dde8f 100644
+--- a/Source/Windows/Common/CPUFeatures.h
++++ b/Source/Windows/Common/CPUFeatures.h
+@@ -16,9 +16,19 @@ class Context;
+ namespace FEX::Windows {
+ class CPUFeatures {
+ public:
+-  static FEXCore::HostFeatures FetchHostFeatures(bool IsWine, FEXCore::HostFeatures::HostTypeEnum HostType, uint32_t ProcessPID);
++  static FEXCore::HostFeatures
++  FetchHostFeatures(bool IsWine, FEXCore::HostFeatures::HostTypeEnum HostType, uint32_t ProcessPID, bool (*CheckWineAPFLGCPSR)() = nullptr);
+ 
+-  CPUFeatures(FEXCore::Context::Context& CTX);
++  static bool HandleAPFLGProbeException(const EXCEPTION_RECORD* Exception, ARM64_NT_CONTEXT* NativeContext,
++                                        NTSTATUS (*ContinueFn)(ARM64_NT_CONTEXT*, BOOLEAN));
++  static bool ProbeWineAPFLGExceptionRoundTrip();
++
++  CPUFeatures(FEXCore::Context::Context& CTX, bool SupportsAPFLG = false);
++
++  /**
++   * @brief Enables hardware APFLG on the calling thread when negotiated for the process
++   */
++  void EnableAPFLGForCurrentThread() const;
+ 
+   /**
+    * @brief If the given PF_* feature is supported
+@@ -32,5 +42,57 @@ public:
+ 
+ private:
+   SYSTEM_CPU_INFORMATION CpuInfo {};
++  bool SupportsAPFLG {};
+ };
+ } // namespace FEX::Windows
++
++#ifdef ARCHITECTURE_arm64ec
++#define FEX_WINE_APFLG_PROBE_CLOBBERS                                                                                                  \
++  "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x15", "x16", "x17", "x30", "v0", "v1", "v2", "v3", "v4", "v5", \
++    "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "cc", "memory"
++#else
++#define FEX_WINE_APFLG_PROBE_CLOBBERS                                                                                                     \
++  "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x30", "v0", "v1", "v2", "v3",  \
++    "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", \
++    "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "cc", "memory"
++#endif
++
++// Probes whether Wine preserves Apple APFLG NZCV bits (26 = PF, 27 = AF) across
++// both direct ARM64 context restore (NtContinue / NtContinueNative -> NtSetContextThread)
++// and an in-process signal/exception capture + restore round trip (cpsr_user_mask).
++// Both ARM64EC (#NtContinueNative) and WOW64 (NtContinue) pass an ARM64_NT_CONTEXT
++// directly to Wine's unix NtContinue syscall.
++#define FEX_DEFINE_WINE_APFLG_CPSR_PROBE(FnName, ContinueAsmTarget)                                                                            \
++  __attribute__((noinline)) static bool FnName##_NtContinueRestore() {                                                                         \
++    static constexpr uint32_t APFLGBits = (1U << 26) | (1U << 27);                                                                             \
++    ARM64_NT_CONTEXT Ctx {};                                                                                                                   \
++    Ctx.ContextFlags = CONTEXT_ARM64_CONTROL;                                                                                                  \
++    Ctx.Cpsr = APFLGBits;                                                                                                                      \
++    uint64_t OutNZCV = 0;                                                                                                                      \
++    uint64_t Resumed = 0;                                                                                                                      \
++    register ARM64_NT_CONTEXT* RegCtx asm("x0") = &Ctx;                                                                                        \
++    register uint32_t RegAlert asm("x1") = 0;                                                                                                  \
++    asm volatile("str x29, %[Fp]\n\t"                                                                                                          \
++                 "str x30, %[Lr]\n\t"                                                                                                          \
++                 "mov x9, sp\n\t"                                                                                                              \
++                 "str x9, %[Sp]\n\t"                                                                                                           \
++                 "adr x9, 1f\n\t"                                                                                                              \
++                 "str x9, %[Pc]\n\t"                                                                                                           \
++                 "msr nzcv, xzr\n\t"                                                                                                           \
++                 "bl " ContinueAsmTarget "\n\t"                                                                                                \
++                 "mov %x[Resumed], #0\n\t"                                                                                                     \
++                 "mov %x[Out], #0\n\t"                                                                                                         \
++                 "b 2f\n\t"                                                                                                                    \
++                 "1:\n\t"                                                                                                                      \
++                 "mrs %x[Out], nzcv\n\t"                                                                                                       \
++                 "mov %x[Resumed], #1\n\t"                                                                                                     \
++                 "2:\n\t"                                                                                                                      \
++                 : [Fp] "=m"(Ctx.Fp), [Lr] "=m"(Ctx.Lr), [Sp] "=m"(Ctx.Sp), [Pc] "=m"(Ctx.Pc), [Out] "=&r"(OutNZCV), [Resumed] "=&r"(Resumed), \
++                   "+r"(RegCtx), "+r"(RegAlert)                                                                                                \
++                 :                                                                                                                             \
++                 : FEX_WINE_APFLG_PROBE_CLOBBERS);                                                                                             \
++    return Resumed == 1 && (OutNZCV & APFLGBits) == APFLGBits;                                                                                 \
++  }                                                                                                                                            \
++  static bool FnName() {                                                                                                                       \
++    return FnName##_NtContinueRestore() && FEX::Windows::CPUFeatures::ProbeWineAPFLGExceptionRoundTrip();                                      \
++  }
+diff --git a/Source/Windows/Common/FEXUnixLib.cpp b/Source/Windows/Common/FEXUnixLib.cpp
+index a4c7dd29a..119797b4a 100644
+--- a/Source/Windows/Common/FEXUnixLib.cpp
++++ b/Source/Windows/Common/FEXUnixLib.cpp
+@@ -21,6 +21,7 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;
+ 
+ namespace FEX::Windows::UnixLib {
+ static bool SupportsVirtualName {true};
++static uint32_t MaxFunctionCount {};
+ unixlib_handle_t UnixLibHandle {};
+ 
+ decltype(__wine_unix_call_dispatcher) UnixCallDispatcher {};
+@@ -44,6 +45,9 @@ static NTSTATUS __attribute__((naked)) TrampolineCall(unixlib_handle_t, unsigned
+ }
+ #endif
+ bool Init(HMODULE NtDll) {
++  UnixLibHandle = 0;
++  MaxFunctionCount = 0;
++
+   const auto Sym = GetProcAddress(NtDll, "__wine_unix_call_dispatcher");
+   // MetalSharp Wine's ntdll can hide wine_* exports (HideWineExports); the metalsharp_* alias always resolves.
+   auto HandleToFd = GetProcAddress(NtDll, "metalsharp_server_handle_to_fd");
+@@ -92,6 +96,17 @@ bool Init(HMODULE NtDll) {
+   UnixCallDispatcher = *reinterpret_cast<decltype(__wine_unix_call_dispatcher)*>(Sym);
+ #endif
+ 
++  FEXUnixLib_GetPIDQuery Query {
++    .Result = FEX_UNIXLIB_QUERY_MAGIC,
++    .MaxFunction = 0,
++  };
++  if (Call(FEXUnixLibFunctions::GetPID, &Query) == STATUS_SUCCESS && Query.MaxFunction > FEXCore::ToUnderlying(FEXUnixLibFunctions::GetPID)) {
++    MaxFunctionCount = Query.MaxFunction;
++  } else {
++    // Older companion .so libraries without capability negotiation only guarantee ordinals up to GetPID.
++    MaxFunctionCount = FEXCore::ToUnderlying(FEXUnixLibFunctions::GetPID) + 1;
++  }
++
+   // Give a log saying that the unix lib was loaded.
+   LogMan::Msg::IFmt("FEX: Loaded FEXUnixLib");
+   return true;
+@@ -101,6 +116,10 @@ bool Available() {
+   return UnixLibHandle != 0;
+ }
+ 
++static bool SupportsFunction(FEXUnixLibFunctions Func) {
++  return Available() && FEXCore::ToUnderlying(Func) < MaxFunctionCount;
++}
++
+ bool TryEnableHardwareTSO() {
+   if (!Available()) {
+     return false;
+@@ -233,12 +252,27 @@ bool ProbeCPUIndexInTPIDR(uint32_t NumCPUs) {
+   return Available() && Call(FEXUnixLibFunctions::ProbeCPUIndexInTPIDR, &Args) == STATUS_SUCCESS;
+ }
+ 
++
+ bool TryEnableAPFLG() {
+-  if (!Available()) {
++  if (!SupportsFunction(FEXUnixLibFunctions::SetAPFLGControl)) {
+     return false;
+   }
+ 
+-  return Call(FEXUnixLibFunctions::EnableAPFLG, nullptr) == STATUS_SUCCESS;
++  FEXUnixLib_SetAPFLGControlArgs Args {
++    .Enable = true,
++  };
++  return Call(FEXUnixLibFunctions::SetAPFLGControl, &Args) == STATUS_SUCCESS;
++}
++
++bool DisableAPFLG() {
++  if (!SupportsFunction(FEXUnixLibFunctions::SetAPFLGControl)) {
++    return false;
++  }
++
++  FEXUnixLib_SetAPFLGControlArgs Args {
++    .Enable = false,
++  };
++  return Call(FEXUnixLibFunctions::SetAPFLGControl, &Args) == STATUS_SUCCESS;
+ }
+ 
+ } // namespace FEX::Windows::UnixLib
+diff --git a/Source/Windows/Common/FEXUnixLib.h b/Source/Windows/Common/FEXUnixLib.h
+index 0d8c95cde..839ecc528 100644
+--- a/Source/Windows/Common/FEXUnixLib.h
++++ b/Source/Windows/Common/FEXUnixLib.h
+@@ -60,7 +60,12 @@ void JITWriteProtect(bool Enable);
+ // Whether the unix side confirmed, for NumCPUs processors, that TPIDR_EL0's low 12 bits hold the processor number.
+ bool ProbeCPUIndexInTPIDR(uint32_t NumCPUs);
+ 
+-// Probes HWCAP3_APPLE_APFLG and enables PR_AURORA_SET_X86_FLAGS on the current thread.
++// Probes HWCAP3_APPLE_APFLG and enables PR_AURORA_SET_X86_FLAGS on the current thread
++// if supported by the loaded companion Unix library.
+ bool TryEnableAPFLG();
+ 
++// Disables PR_AURORA_SET_X86_FLAGS on the current thread if supported by the loaded
++// companion Unix library.
++bool DisableAPFLG();
++
+ } // namespace FEX::Windows::UnixLib
+diff --git a/Source/Windows/UnixLib/FEXUnixLib.cpp b/Source/Windows/UnixLib/FEXUnixLib.cpp
+index 0a98b480e..1b5b3d1a9 100644
+--- a/Source/Windows/UnixLib/FEXUnixLib.cpp
++++ b/Source/Windows/UnixLib/FEXUnixLib.cpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ #include <cstdint>
++#include <cstring>
+ #include <type_traits>
+ #include <fcntl.h>
+ #include <string>
+@@ -211,6 +212,15 @@ static NTSTATUS FEXUnixLib_MapFileHandler(void* _Args) {
+ }
+ 
+ static NTSTATUS FEXUnixLib_GetPIDHandler(void* _Args) {
++  uint32_t Magic {};
++  std::memcpy(&Magic, _Args, sizeof(Magic));
++  if (Magic == FEX_UNIXLIB_QUERY_MAGIC) {
++    auto Query = reinterpret_cast<FEXUnixLib_GetPIDQuery*>(_Args);
++    Query->Result = ::getpid();
++    Query->MaxFunction = ToUnderlying(FEXUnixLibFunctions::MAX);
++    return STATUS_SUCCESS;
++  }
++
+   auto Args = reinterpret_cast<FEXUnixLib_GetPID*>(_Args);
+   Args->Result = ::getpid();
+   return STATUS_SUCCESS;
+@@ -259,6 +269,26 @@ static NTSTATUS FEXUnixLib_JITWriteProtectHandler(void* _Args) {
+ #endif
+ }
+ 
++static NTSTATUS FEXUnixLib_SetAPFLGControlHandler(void* _Args) {
++#ifdef __aarch64__
++  if (!_Args) {
++    return STATUS_NOT_SUPPORTED;
++  }
++  auto Args = reinterpret_cast<const FEXUnixLib_SetAPFLGControlArgs*>(_Args);
++  if (Args->Enable) {
++    if (!(getauxval(AT_HWCAP3) & HWCAP3_APPLE_APFLG)) {
++      return STATUS_NOT_SUPPORTED;
++    }
++    return prctl(PR_AURORA_SET_X86_FLAGS, 1, 0, 0, 0) == 0 ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
++  }
++
++  return prctl(PR_AURORA_SET_X86_FLAGS, 0, 0, 0, 0) == 0 ? STATUS_SUCCESS : STATUS_INTERNAL_ERROR;
++#else
++  (void)_Args;
++  return STATUS_NOT_SUPPORTED;
++#endif
++}
++
+ #if defined(__APPLE__) && defined(__aarch64__)
+ namespace {
+ struct CPUIndexProbeThread {
+@@ -403,6 +433,7 @@ extern "C" const unixlib_entry_t __wine_unix_call_funcs[] = {
+   FEXUnixLib_JITWriteProtectHandler,
+   FEXUnixLib_ProbeCPUIndexInTPIDRHandler,
+   FEXUnixLib_EnableAPFLGHandler,
++  FEXUnixLib_SetAPFLGControlHandler,
+ };
+ 
+ static_assert(sizeof(__wine_unix_call_funcs) / sizeof(__wine_unix_call_funcs[0]) == ToUnderlying(FEXUnixLibFunctions::MAX));
+diff --git a/Source/Windows/UnixLib/FEXUnixLib.h b/Source/Windows/UnixLib/FEXUnixLib.h
+index 83d63b4c3..a0bdd8a27 100644
+--- a/Source/Windows/UnixLib/FEXUnixLib.h
++++ b/Source/Windows/UnixLib/FEXUnixLib.h
+@@ -16,6 +16,7 @@ enum class FEXUnixLibFunctions : uint32_t {
+   JITWriteProtect,
+   ProbeCPUIndexInTPIDR,
+   EnableAPFLG,
++  SetAPFLGControl,
+   MAX,
+ };
+ 
+@@ -26,6 +27,11 @@ struct FEXUnixLib_SetHardwareTSOControlArgs {
+ };
+ static_assert(sizeof(FEXUnixLib_SetHardwareTSOControlArgs) == 1);
+ 
++struct FEXUnixLib_SetAPFLGControlArgs {
++  bool Enable;
++};
++static_assert(sizeof(FEXUnixLib_SetAPFLGControlArgs) == 1);
++
+ // These match the prctl flag values for PR_ARM64_SET_UNALIGN_ATOMIC
+ static constexpr uint64_t FEX_UNALIGN_ATOMIC_EMULATE = 1ULL << 0;
+ static constexpr uint64_t FEX_UNALIGN_ATOMIC_BACKPATCH = 1ULL << 1;
+@@ -65,11 +71,22 @@ struct FEXUnixLib_MapFile {
+ };
+ static_assert(sizeof(FEXUnixLib_MapFile) == 24);
+ 
++static constexpr uint32_t FEX_UNIXLIB_QUERY_MAGIC = 0x46455851U; // "FEXQ"
++
+ struct FEXUnixLib_GetPID {
+   uint32_t Result;
+ };
+ static_assert(sizeof(FEXUnixLib_GetPID) == 4);
+ 
++// Backwards-compatible capability query passed through GetPID: older companion
++// .so libraries only write the 4-byte Result (PID) and leave MaxFunction == 0.
++struct FEXUnixLib_GetPIDQuery {
++  uint32_t Result;
++  uint32_t MaxFunction;
++};
++static_assert(sizeof(FEXUnixLib_GetPIDQuery) == 8);
++static_assert(offsetof(FEXUnixLib_GetPIDQuery, Result) == offsetof(FEXUnixLib_GetPID, Result));
++
+ struct FEXUnixLib_JITWriteProtect {
+   bool Enable;
+ };
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 4852e34a2..48e808b88 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -559,6 +559,9 @@ public:
+   }
+ };
+ 
++FEX_DEFINE_WINE_APFLG_CPSR_PROBE(ProbeWineAPFLGCPSR, "NtContinue")
++
++
+ void BTCpuProcessInit() {
+   FEX::Windows::InitCRTProcess();
+   FEX::Windows::SetupThreadHandlers();
+@@ -603,9 +606,11 @@ void BTCpuProcessInit() {
+     FEXCore::DiskCache::SetFileMapper(FEX::Windows::UnixLib::MapFile);
+   }
+ 
++  bool SupportsAPFLG = false;
+   {
+-    auto HostFeatures =
+-      FEX::Windows::CPUFeatures::FetchHostFeatures(IsWine, FEXCore::HostFeatures::HostTypeEnum::Wow64, FEX::Windows::UnixLib::GetPID());
++    auto HostFeatures = FEX::Windows::CPUFeatures::FetchHostFeatures(IsWine, FEXCore::HostFeatures::HostTypeEnum::Wow64,
++                                                                     FEX::Windows::UnixLib::GetPID(), ProbeWineAPFLGCPSR);
++    SupportsAPFLG = HostFeatures.SupportsAPFLG;
+     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
+   }
+ 
+@@ -622,7 +627,7 @@ void BTCpuProcessInit() {
+   auto NtDllX86 = reinterpret_cast<SYSTEM_DLL_INIT_BLOCK*>(GetProcAddress(NtDll, "LdrSystemDllInitBlock"))->ntdll_handle;
+   HandleImageMap(NtDllX86);
+ 
+-  CPUFeatures.emplace(*CTX);
++  CPUFeatures.emplace(*CTX, SupportsAPFLG);
+ 
+   // Allocate the syscall/unixcall trampolines in the lower 2GB of the address space
+   SIZE_T Size = 4;
+@@ -660,6 +665,10 @@ void BTCpuProcessInit() {
+ void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {}
+ 
+ void BTCpuThreadInit() {
++  if (CPUFeatures) {
++    CPUFeatures->EnableAPFLGForCurrentThread();
++  }
++
+   static constexpr size_t DefaultWow64CS {4};
+   std::scoped_lock Lock(ThreadCreationMutex);
+   FEX::Windows::InitCRTThread();
+@@ -903,6 +912,12 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+ }
+ 
+ NTSTATUS BTCpuResetToConsistentState(EXCEPTION_POINTERS* Ptrs) {
++  if (Ptrs &&
++      FEX::Windows::CPUFeatures::HandleAPFLGProbeException(
++        Ptrs->ExceptionRecord, Ptrs->ContextRecord, [](ARM64_NT_CONTEXT* Context, BOOLEAN Alert) { return NtContinue(Context, Alert); })) {
++    return STATUS_SUCCESS;
++  }
++
+   if (BTCpuResetToConsistentStateImpl(Ptrs)) {
+     NtContinue(Ptrs->ContextRecord, FALSE);
+   }
+-- 
+2.56.1
+

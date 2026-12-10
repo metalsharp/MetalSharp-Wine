@@ -1,0 +1,515 @@
+From d6141fe27ebe23124d1e17b5ce489e5ebdaf0105 Mon Sep 17 00:00:00 2001
+From: Jonathan Goyvaerts <jonathan.goyvaerts@gmail.com>
+Date: Tue, 3 Nov 2026 21:45:21 -0300
+Subject: [PATCH 15/33] Windows: treat executable views of non-image sections
+ as executable
+
+Mapping a view of a non-image section raises no memory protection
+notification: NotifyMapViewOfSection only handles images. Code that
+writes through one view of an anonymous section and runs it through a
+second, executable view (Diablo IV's protected loader maps its import
+trampolines this way) then hits a NoExec stub and an execute access
+violation, though the page is r-x.
+
+When an address is outside the known executable intervals, ask
+VirtualQuery: a committed MEM_MAPPED region that is executable, or
+readable with DEP disabled, is added to the intervals the same way a
+protection change notification adds it. A guard page is not learnt, so
+the decoder never trips the guard itself.
+The query runs under IntervalsLock, which protection change notifications
+also take after changing the pages, so a concurrent change can't be
+overwritten with the old protection. Writes through another,
+non-executable view of the section are still only seen after a flush.
+Wine notifies only image views, so code that ran at an address before a
+view was mapped there keeps its NoExec block until the range is
+invalidated.
+
+An unmap is notified before the kernel removes the view, and the view
+stays visible to VirtualQuery until it is gone. So the section being
+unmapped is refused by the query until the notification after the unmap,
+which then invalidates the range again to drop the NoExec blocks
+compiled meanwhile. Otherwise a racing compile learnt the view again and
+its intervals and code outlived it, into the next view mapped there.
+Removing intervals and invalidating now also happen under one hold of
+CodeInvalidationMutex, so no compile can cache code from a range between
+the two.
+
+Signed-off-by: Jonathan Goyvaerts <jonathan.goyvaerts@gmail.com>
+---
+ Source/Windows/ARM64EC/Module.cpp             |   2 +
+ Source/Windows/Common/InvalidationTracker.cpp | 106 ++++++++++---
+ Source/Windows/Common/InvalidationTracker.h   |  11 ++
+ Source/Windows/WOW64/Module.cpp               |   1 +
+ .../tests/include/placeholder_views.h         |  41 +++++
+ .../FEXMingwTests/tests/smc/section_views.cpp | 148 ++++++++++++++++++
+ .../tests/smc/section_views_dep.32.cpp        |  31 ++++
+ 7 files changed, 317 insertions(+), 23 deletions(-)
+ create mode 100644 unittests/FEXMingwTests/tests/include/placeholder_views.h
+ create mode 100644 unittests/FEXMingwTests/tests/smc/section_views.cpp
+ create mode 100644 unittests/FEXMingwTests/tests/smc/section_views_dep.32.cpp
+
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index ea1de6f80..08aaf49a0 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1042,6 +1042,8 @@ void NotifyUnmapViewOfSection(void* Address, BOOL After, NTSTATUS Status) {
+       HandleImageUnmap(Start, Size);
+     }
+     InvalidationTracker->HandleDataSectionUnmap(reinterpret_cast<uint64_t>(Address));
++  } else {
++    InvalidationTracker->EndSectionUnmap();
+   }
+ }
+ 
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 3070dad94..1630addbb 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -57,6 +57,32 @@ static bool IsInlineSMCCheckSection(const IMAGE_SECTION_HEADER& Section) {
+   return Name == ".themida";
+ }
+ 
++bool InvalidationTracker::InsertIfExecutableLocked(FEXCore::IntervalList<uint64_t>::Interval ProtInterval, ULONG Prot) {
++  const bool HasExec = ProtHasExec(Prot);
++  const bool EffectiveExec = HasExec || (DEPDisabled && ProtIsReadable(Prot));
++  const bool EffectiveRWX = EffectiveExec && ProtIsWritable(Prot);
++
++  if (!EffectiveExec) {
++    return false;
++  }
++
++  XIntervals.Insert(ProtInterval);
++  if (EffectiveRWX) {
++    LogMan::Msg::DFmt("Add SMC interval: {:X} - {:X}", ProtInterval.Offset, ProtInterval.End);
++    RWXIntervals.Insert(ProtInterval);
++  } else {
++    RWXIntervals.Remove(ProtInterval);
++  }
++  if (DEPDisabled && !HasExec) {
++    DEPPromotedIntervals.Insert(ProtInterval);
++  }
++  else {
++    // Asked for execute outright: trapping it for writes has to keep execute.
++    DEPPromotedIntervals.Remove(ProtInterval);
++  }
++  return true;
++}
++
+ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, uint64_t Size, ULONG Prot) {
+   const auto AlignedBase = Address & FEXCore::Utils::FEX_PAGE_MASK;
+   const auto AlignedSize = (Address - AlignedBase + Size + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK;
+@@ -66,24 +92,7 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
+ 
+     FEXCore::IntervalList<uint64_t>::Interval ProtInterval {AlignedBase, AlignedBase + AlignedSize};
+ 
+-    const bool HasExec = ProtHasExec(Prot);
+-    const bool EffectiveExec = HasExec || (DEPDisabled && ProtIsReadable(Prot));
+-    const bool EffectiveRWX = EffectiveExec && ProtIsWritable(Prot);
+-
+-    if (EffectiveExec) {
+-      XIntervals.Insert(ProtInterval);
+-      if (EffectiveRWX) {
+-        LogMan::Msg::DFmt("Add SMC interval: {:X} - {:X}", AlignedBase, AlignedBase + AlignedSize);
+-        RWXIntervals.Insert(ProtInterval);
+-      } else {
+-        RWXIntervals.Remove(ProtInterval);
+-      }
+-      if (DEPDisabled && !HasExec) {
+-        DEPPromotedIntervals.Insert(ProtInterval);
+-      } else {
+-        // Asked for execute outright: trapping it for writes has to keep execute.
+-        DEPPromotedIntervals.Remove(ProtInterval);
+-      }
++    if (InsertIfExecutableLocked(ProtInterval, Prot)) {
+       return true;
+     } else if (XIntervals.Intersect(ProtInterval)) {
+       XIntervals.Remove(ProtInterval);
+@@ -208,18 +217,35 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
+     SectionSize += Info.RegionSize;
+   }
+ 
+-  InvalidateIntervalInternal(SectionBase, SectionSize);
+-
++  // Drop the intervals before invalidating and under the same lock, so a racing compile can't cache code from the range
++  // once it has been invalidated. Until EndSectionUnmap, QueryExecutableRange must not learn the view again either.
++  std::scoped_lock CodeLock(CTX.GetCodeInvalidationMutex());
+   if (Free) {
+     std::unique_lock Lock(IntervalsLock);
+     XIntervals.Remove({SectionBase, SectionBase + SectionSize});
+     RWXIntervals.Remove({SectionBase, SectionBase + SectionSize});
+     InlineSMCIntervals.Remove({SectionBase, SectionBase + SectionSize});
++    UnmappingSection = {SectionBase, SectionBase + SectionSize};
+   }
++  InvalidateIntervalInternalLocked(SectionBase, SectionSize);
+ 
+   return {SectionBase, SectionSize};
+ }
+ 
++void InvalidationTracker::EndSectionUnmap() {
++  std::scoped_lock CodeLock(CTX.GetCodeInvalidationMutex());
++  FEXCore::IntervalList<uint64_t>::Interval Section;
++  {
++    std::unique_lock Lock(IntervalsLock);
++    Section = std::exchange(UnmappingSection, {});
++  }
++  // Drop the NoExec blocks compiled while the view was refused: they are wrong for whatever is mapped here next,
++  // and for the view itself if the unmap failed.
++  if (Section.End != Section.Offset) {
++    InvalidateIntervalInternalLocked(Section.Offset, Section.End - Section.Offset);
++  }
++}
++
+ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t Size, bool Free) {
+   if (!Address) {
+     // Match the Windows behaviour when passed a NULL base address.
+@@ -239,8 +265,8 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
+     }
+   }
+ 
+-  InvalidateIntervalInternal(AlignedBase, AlignedSize);
+-
++  // Drop the intervals before invalidating and under the same lock, so a racing compile can't cache code from the range.
++  std::scoped_lock CodeLock(CTX.GetCodeInvalidationMutex());
+   if (Free) {
+     std::unique_lock Lock(IntervalsLock);
+     XIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+@@ -250,6 +276,7 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
+     DEPPromotedIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+     InlineSMCIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+   }
++  InvalidateIntervalInternalLocked(AlignedBase, AlignedSize);
+ }
+ 
+ void InvalidationTracker::ReprotectRWXIntervals(uint64_t Address, uint64_t Size) {
+@@ -295,7 +322,40 @@ uint64_t InvalidationTracker::ExecuteFaultAddress(uint64_t Rip) {
+ }
+ 
+ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint64_t Address) {
+-  std::shared_lock Lock(IntervalsLock);
++  {
++    std::shared_lock Lock(IntervalsLock);
++    if (XIntervals.Query(Address).Enclosed) {
++      return QueryExecutableRangeLocked(Address);
++    }
++  }
++
++  // Mapping a view of a non-image section raises no protection notification, so an executable view (for example
++  // code written through a second, writable view of the same section) is learnt from its page protection here.
++  // Query under the lock: a protection change notifies under it after changing the pages, so it can't be lost in between.
++  // A view that is being unmapped is still visible here, so it is refused until EndSectionUnmap.
++  // A guard page is refused so the decoder never trips the guard itself; the guest's fetch faults instead.
++  // Writes through another, non-executable view of the section are not seen by SMC detection.
++  std::unique_lock Lock(IntervalsLock);
++  if (XIntervals.Query(Address).Enclosed) {
++    return QueryExecutableRangeLocked(Address);
++  }
++  if (Address >= UnmappingSection.Offset && Address < UnmappingSection.End) {
++    return {};
++  }
++  MEMORY_BASIC_INFORMATION Info;
++  if (!VirtualQuery(reinterpret_cast<LPCVOID>(Address), &Info, sizeof(Info)) || Info.State != MEM_COMMIT || Info.Type != MEM_MAPPED ||
++      (Info.Protect & PAGE_GUARD)) {
++    return {};
++  }
++
++  const auto Base = reinterpret_cast<uint64_t>(Info.BaseAddress);
++  if (!InsertIfExecutableLocked({Base, Base + Info.RegionSize}, Info.Protect)) {
++    return {};
++  }
++  return QueryExecutableRangeLocked(Address);
++}
++
++FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRangeLocked(uint64_t Address) {
+   const auto XResult = XIntervals.Query(Address);
+   if (!XResult.Enclosed) {
+     return {};
+diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
+index 67fcad243..01f498c8b 100644
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -35,7 +35,9 @@ public:
+     uint64_t SectionStart;
+     uint64_t SectionSize;
+   };
++  // With Free set, the section is being unmapped: call EndSectionUnmap once the unmap has returned.
+   InvalidateContainingSectionResult InvalidateContainingSection(uint64_t Address, bool Free);
++  void EndSectionUnmap();
+   void InvalidateAlignedInterval(uint64_t Address, uint64_t Size, bool Free);
+   void ReprotectRWXIntervals(uint64_t Address, uint64_t Size);
+   bool HandleRWXAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t FaultAddress);
+@@ -56,6 +58,13 @@ public:
+   void HandleDataSectionUnmap(uint64_t Address);
+ 
+ private:
++  // QueryExecutableRange with IntervalsLock held.
++  FEXCore::HLE::ExecutableRangeInfo QueryExecutableRangeLocked(uint64_t Address);
++
++  // Inserts Interval with the protection Prot if that makes it executable, returns false otherwise.
++  // NOTE: Must be called with IntervalsLock held.
++  bool InsertIfExecutableLocked(FEXCore::IntervalList<uint64_t>::Interval ProtInterval, ULONG Prot);
++
+   void DetectMonoBackpatcherBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC);
+   void DisableSMCDetection();
+   void InvalidateIntervalInternal(uint64_t Address, uint64_t Size);
+@@ -86,6 +95,8 @@ private:
+   bool SMCDetectionDisabled {false};                    // Protected by IntervalsLock
+   bool DEPDisabled {false};                             // Protected by IntervalsLock
+   FEXCore::IntervalList<uint64_t> DEPPromotedIntervals; // Protected by IntervalsLock
++  // The section an in-flight NtUnmapViewOfSection removes; callers serialise unmaps. Protected by IntervalsLock
++  FEXCore::IntervalList<uint64_t>::Interval UnmappingSection {};
+ 
+   struct SectionView {
+     uint64_t Base;
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 5b5acd768..4852e34a2 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -1003,6 +1003,7 @@ void BTCpuNotifyUnmapViewOfSection(void* Address, BOOL After, ULONG Status) {
+       HandleImageUnmap(Start, Size);
+     }
+   } else {
++    InvalidationTracker->EndSectionUnmap();
+     ThreadCreationMutex.unlock();
+     Context::UnlockJITContext();
+   }
+diff --git a/unittests/FEXMingwTests/tests/include/placeholder_views.h b/unittests/FEXMingwTests/tests/include/placeholder_views.h
+new file mode 100644
+index 000000000..770ab3fcb
+--- /dev/null
++++ b/unittests/FEXMingwTests/tests/include/placeholder_views.h
+@@ -0,0 +1,41 @@
++#pragma once
++
++#include <windows.h>
++
++// Views mapped into a placeholder: no other allocation (FEX's code buffers among them) can take the address while no
++// view is mapped there, so a test can map views at the same address again and again.
++// Looked up at run time: the mingw headers and import libraries used here only declare them for Windows 10 RS4+.
++namespace PlaceholderViews {
++using VirtualAlloc2Fn = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, void*, ULONG);
++using MapViewOfFile3Fn = PVOID(WINAPI*)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, void*, ULONG);
++using UnmapViewOfFile2Fn = BOOL(WINAPI*)(HANDLE, PVOID, ULONG);
++
++inline MapViewOfFile3Fn pMapViewOfFile3;
++inline UnmapViewOfFile2Fn pUnmapViewOfFile2;
++
++// Returns nullptr if the placeholder functions are missing.
++inline void* Reserve(SIZE_T Size) {
++  auto* KernelBase = GetModuleHandleW(L"kernelbase.dll");
++  auto pVirtualAlloc2 = reinterpret_cast<VirtualAlloc2Fn>(GetProcAddress(KernelBase, "VirtualAlloc2"));
++  pMapViewOfFile3 = reinterpret_cast<MapViewOfFile3Fn>(GetProcAddress(KernelBase, "MapViewOfFile3"));
++  pUnmapViewOfFile2 = reinterpret_cast<UnmapViewOfFile2Fn>(GetProcAddress(KernelBase, "UnmapViewOfFile2"));
++  if (!pVirtualAlloc2 || !pMapViewOfFile3 || !pUnmapViewOfFile2) {
++    return nullptr;
++  }
++  return pVirtualAlloc2(GetCurrentProcess(), nullptr, Size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0);
++}
++
++inline bool Map(HANDLE Section, void* Placeholder, SIZE_T Size, ULONG Prot) {
++  return pMapViewOfFile3(Section, GetCurrentProcess(), Placeholder, 0, Size, MEM_REPLACE_PLACEHOLDER, Prot, nullptr, 0) == Placeholder;
++}
++
++// Unmaps the view and keeps the placeholder.
++inline void Unmap(void* View) {
++  pUnmapViewOfFile2(GetCurrentProcess(), View, MEM_PRESERVE_PLACEHOLDER);
++}
++
++// Unmaps the view and releases the address.
++inline void Release(void* View) {
++  pUnmapViewOfFile2(GetCurrentProcess(), View, 0);
++}
++} // namespace PlaceholderViews
+diff --git a/unittests/FEXMingwTests/tests/smc/section_views.cpp b/unittests/FEXMingwTests/tests/smc/section_views.cpp
+new file mode 100644
+index 000000000..4aab143f0
+--- /dev/null
++++ b/unittests/FEXMingwTests/tests/smc/section_views.cpp
+@@ -0,0 +1,148 @@
++#include <catch2/catch_test_macros.hpp>
++
++#include <atomic>
++#include <cstdint>
++#include <cstring>
++#include <thread>
++#include <windows.h>
++
++#include "placeholder_views.h"
++
++// Views of a non-image section raise no protection notification, so FEX learns executable ones from their protection.
++
++using Fn = uint32_t (*)();
++static constexpr uint32_t Faulted = UINT32_MAX;
++static constexpr SIZE_T ViewSize = 0x10000;
++static void* FaultAddress;
++
++// Returns Faulted from a call to FaultAddress that raised an execute fault.
++__attribute__((stdcall)) static long ReturnOnExecuteFault(EXCEPTION_POINTERS* Info) {
++  auto* Rec = Info->ExceptionRecord;
++  if (Rec->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || Rec->ExceptionInformation[0] != EXCEPTION_EXECUTE_FAULT ||
++      Rec->ExceptionInformation[1] != reinterpret_cast<ULONG_PTR>(FaultAddress)) {
++    return EXCEPTION_CONTINUE_SEARCH;
++  }
++  auto* Ctx = Info->ContextRecord;
++#ifdef _WIN64
++  Ctx->Rip = *reinterpret_cast<DWORD64*>(Ctx->Rsp);
++  Ctx->Rsp += 8;
++  Ctx->Rax = Faulted;
++#else
++  Ctx->Eip = *reinterpret_cast<DWORD*>(Ctx->Esp);
++  Ctx->Esp += 4;
++  Ctx->Eax = Faulted;
++#endif
++  return EXCEPTION_CONTINUE_EXECUTION;
++}
++
++static void WriteReturn(void* Dst, uint32_t Value) {
++  uint8_t Code[] = {0xb8, 0, 0, 0, 0, 0xc3}; // mov eax, Value; ret
++  memcpy(Code + 1, &Value, sizeof(Value));
++  memcpy(Dst, Code, sizeof(Code));
++}
++
++static HANDLE NewSection() {
++  return CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, ViewSize, nullptr);
++}
++
++TEST_CASE("Code written through a writable view runs from an executable view") {
++  HANDLE Section = NewSection();
++  REQUIRE(Section);
++  auto* RW = MapViewOfFile(Section, FILE_MAP_WRITE, 0, 0, 0);
++  auto* RX = MapViewOfFile(Section, FILE_MAP_READ | FILE_MAP_EXECUTE, 0, 0, 0);
++  REQUIRE(RW);
++  REQUIRE(RX);
++
++  WriteReturn(RW, 1);
++  CHECK(reinterpret_cast<Fn>(RX)() == 1);
++
++  // Writes through the other view are only seen after a flush. Proton's x86 FlushInstructionCache returns without
++  // calling ntdll, so call it directly.
++  using FlushFn = LONG(WINAPI*)(HANDLE, const void*, SIZE_T);
++  auto NtFlushInstructionCache = reinterpret_cast<FlushFn>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtFlushInstructionCache"));
++  REQUIRE(NtFlushInstructionCache);
++  WriteReturn(RW, 2);
++  REQUIRE(NtFlushInstructionCache(GetCurrentProcess(), RX, 6) == 0);
++  CHECK(reinterpret_cast<Fn>(RX)() == 2);
++
++  UnmapViewOfFile(RX);
++  UnmapViewOfFile(RW);
++  CloseHandle(Section);
++}
++
++TEST_CASE("An unmapped executable view leaves nothing behind at its address") {
++  auto* Handler = AddVectoredExceptionHandler(1, ReturnOnExecuteFault);
++  HANDLE Section = NewSection();
++  REQUIRE(Section);
++  auto* RW = MapViewOfFile(Section, FILE_MAP_WRITE, 0, 0, 0);
++  REQUIRE(RW);
++
++  auto* X = PlaceholderViews::Reserve(ViewSize);
++  REQUIRE(X);
++  FaultAddress = X;
++
++  WriteReturn(RW, 1);
++  REQUIRE(PlaceholderViews::Map(Section, X, ViewSize, PAGE_EXECUTE_READ));
++  CHECK(reinterpret_cast<Fn>(X)() == 1);
++  PlaceholderViews::Unmap(X);
++
++  // A non-executable view at the same address must fault, not run the old view's code.
++  WriteReturn(RW, 2);
++  REQUIRE(PlaceholderViews::Map(Section, X, ViewSize, PAGE_READWRITE));
++  CHECK(reinterpret_cast<Fn>(X)() == Faulted);
++  PlaceholderViews::Unmap(X);
++
++  // An executable view there again runs, although the address faulted before.
++  REQUIRE(PlaceholderViews::Map(Section, X, ViewSize, PAGE_EXECUTE_READ));
++  CHECK(reinterpret_cast<Fn>(X)() == 2);
++  PlaceholderViews::Release(X);
++
++  UnmapViewOfFile(RW);
++  CloseHandle(Section);
++  RemoveVectoredExceptionHandler(Handler);
++}
++
++TEST_CASE("Unmapping an executable view while another thread runs it") {
++  auto* Handler = AddVectoredExceptionHandler(1, ReturnOnExecuteFault);
++  HANDLE Section = NewSection();
++  REQUIRE(Section);
++  auto* RW = MapViewOfFile(Section, FILE_MAP_WRITE, 0, 0, 0);
++  REQUIRE(RW);
++  auto* X = PlaceholderViews::Reserve(ViewSize);
++  REQUIRE(X);
++  FaultAddress = X;
++
++  // The runner compiles the view again after each unmap starts, racing the unmap.
++  std::atomic<bool> Stop {};
++  std::atomic<uint32_t> Calls {};
++  std::thread Runner([&] {
++    while (!Stop.load(std::memory_order_relaxed)) {
++      reinterpret_cast<Fn>(X)();
++      Calls.fetch_add(1, std::memory_order_relaxed);
++    }
++  });
++
++  uint32_t Maps = 0;
++  for (uint32_t i = 1; i <= 20000; i++) {
++    WriteReturn(RW, i);
++    if (PlaceholderViews::Map(Section, X, ViewSize, PAGE_EXECUTE_READ)) {
++      Maps++;
++      PlaceholderViews::Unmap(X);
++    }
++  }
++
++  // Code or executable tracking that survived an unmap would run here instead of faulting.
++  WriteReturn(RW, 0);
++  const bool Mapped = PlaceholderViews::Map(Section, X, ViewSize, PAGE_READWRITE);
++  Stop = true;
++  Runner.join();
++  INFO("maps " << Maps << ", runner calls " << Calls.load());
++  CHECK(Maps == 20000);
++  REQUIRE(Mapped);
++  CHECK(reinterpret_cast<Fn>(X)() == Faulted);
++  PlaceholderViews::Release(X);
++
++  UnmapViewOfFile(RW);
++  CloseHandle(Section);
++  RemoveVectoredExceptionHandler(Handler);
++}
+diff --git a/unittests/FEXMingwTests/tests/smc/section_views_dep.32.cpp b/unittests/FEXMingwTests/tests/smc/section_views_dep.32.cpp
+new file mode 100644
+index 000000000..f59377d6a
+--- /dev/null
++++ b/unittests/FEXMingwTests/tests/smc/section_views_dep.32.cpp
+@@ -0,0 +1,31 @@
++#include <catch2/catch_test_macros.hpp>
++
++#include <cstdint>
++#include <cstring>
++#include <windows.h>
++
++// With DEP off, readable memory is executable, including views of non-image sections mapped afterwards.
++TEST_CASE("A readable view runs with DEP disabled") {
++  // Wine's SetProcessDEPPolicy(0) passes no flags, which its NtSetInformationProcess refuses, so set them directly.
++  using SetInfoFn = LONG(WINAPI*)(HANDLE, ULONG, void*, ULONG);
++  auto NtSetInformationProcess = reinterpret_cast<SetInfoFn>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetInformationProcess"));
++  REQUIRE(NtSetInformationProcess);
++  ULONG Flags = 2; // MEM_EXECUTE_OPTION_ENABLE
++  if (NtSetInformationProcess(GetCurrentProcess(), 34 /* ProcessExecuteFlags */, &Flags, sizeof(Flags))) {
++    SKIP("DEP can't be disabled in this process");
++  }
++  HANDLE Section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, 0x10000, nullptr);
++  REQUIRE(Section);
++  auto* RW = MapViewOfFile(Section, FILE_MAP_WRITE, 0, 0, 0);
++  auto* R = MapViewOfFile(Section, FILE_MAP_READ, 0, 0, 0);
++  REQUIRE(RW);
++  REQUIRE(R);
++
++  const uint8_t Code[] = {0xb8, 0x7b, 0, 0, 0, 0xc3}; // mov eax, 123; ret
++  memcpy(RW, Code, sizeof(Code));
++  CHECK(reinterpret_cast<uint32_t (*)()>(R)() == 123);
++
++  UnmapViewOfFile(R);
++  UnmapViewOfFile(RW);
++  CloseHandle(Section);
++}
+-- 
+2.56.1
+

@@ -1,0 +1,529 @@
+From 118bd0dad1a7cfc703e84ede0efa6365c5ad7408 Mon Sep 17 00:00:00 2001
+From: DjDeveloperr <hey@djdev.me>
+Date: Tue, 3 Nov 2026 05:28:43 -0500
+Subject: [PATCH 08/33] FEXCore: Keep inserted APFLG PF/AF out of NZCV until
+ needed
+
+With APFLG, PF/AF values the host does not compute (COMIS/UCOMIS, x87
+compares, shifts, BCD, SAHF/POPF) went into NZCV right away with
+LoadNZCV/BFI/StoreNZCV, the per-instruction flush stored them again, and
+ADCX/ADOX and 8/16-bit compares restored PF/AF with MRS/MSR or an extra
+compare every time. On an M2 Pro that made ucomisd+setnp loops 1.8x and
+OpenSSL RSA 2x slower than without APFLG.
+
+Keep such values as known 0/1 SSA values instead:
+- PF/AF readers (SETcc/CMOVcc/Jcc on parity, PUSHF/LAHF) use them, and
+  COMIS also keeps !PF so setnp needs no inversion.
+- Flushes write them with the new StoreAPFLG op, which the dead-flag pass
+  treats as writing only PF/AF, so it goes when a later flag write
+  overwrites them. The per-instruction flush skips them before an
+  instruction that cannot fault or leave the block.
+- ADCX/ADOX use ADCS again and carry the old PF/AF over; with PF/AF known
+  they read NZCV through LoadNZCVOnly, which does not count as a PF/AF
+  read.
+- 8/16-bit ADD/SUB/CMP compare the shifted operands as 32-bit and get
+  PF/AF from APFLGFromCompare (MRS, CMP, RMIF), which the pass also drops
+  when PF/AF are dead.
+
+Codegen without APFLG is unchanged.
+
+M2 Pro, 5 runs, change against hardware TSO without APFLG (before ->
+after this commit): ucomisd/setnp loop -44.8% -> -0.3%, RSA-2048 sign
+-48.4% -> -4.6%, gzip -6 -2.1% -> +6.0%, Lua -4.1% -> -2.7%; the APFLG
+gains on lahf (+40%), pushf (+14%), parity (+12.5%) and calls (+20%) are
+unchanged. The ASM suite has the same 7551 tests and 3 known failures.
+
+Assisted-by: Claude Opus 5.5
+---
+ FEXCore/Source/Interface/Core/Core.cpp        |  7 +-
+ .../Source/Interface/Core/JIT/MemoryOps.cpp   | 23 ++++++
+ .../Interface/Core/OpcodeDispatcher.cpp       | 31 +++++--
+ .../Source/Interface/Core/OpcodeDispatcher.h  | 80 ++++++++++++++++---
+ .../Interface/Core/OpcodeDispatcher/Flags.cpp | 38 +++++++--
+ FEXCore/Source/Interface/IR/IR.json           | 20 +++++
+ .../RedundantFlagCalculationElimination.cpp   | 20 ++++-
+ 7 files changed, 191 insertions(+), 28 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 1708bc350..ab9000041 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -698,9 +698,12 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+         // It is potentially correctness bearing in that sense, but that is a
+         // side effect here and (if that behaviour is required) we should handle
+         // that more explicitly later.
+-        Thread->OpDispatcher->FlushRegisterCache(true);
++        // Pending APFLG PF/AF may stay out of NZCV across an instruction that
++        // cannot fault or leave the block; anything else sees them in NZCV.
++        const bool SideEffects = Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo);
++        Thread->OpDispatcher->FlushRegisterCache(true, false, !SideEffects);
+ 
+-        if (ExtendedDebugInfo || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo)) {
++        if (ExtendedDebugInfo || SideEffects) {
+           Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP);
+         }
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+index 20b700629..1629da775 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -552,12 +552,35 @@ DEF_OP(LoadNZCV) {
+   mrs(Dst, ARMEmitter::SystemRegister::NZCV);
+ }
+ 
++DEF_OP(APFLGFromCompare) {
++  auto Op = IROp->C<IR::IROp_APFLGFromCompare>();
++
++  APFLGFixNarrowCompare(Op->IsAdd, GetZeroableReg(Op->Src1), GetReg(Op->Src2));
++}
++
++DEF_OP(LoadNZCVOnly) {
++  mrs(GetReg(Node), ARMEmitter::SystemRegister::NZCV);
++}
++
+ DEF_OP(StoreNZCV) {
+   auto Op = IROp->C<IR::IROp_StoreNZCV>();
+ 
+   msr(ARMEmitter::SystemRegister::NZCV, GetReg(Op->Value));
+ }
+ 
++DEF_OP(StoreAPFLG) {
++  auto Op = IROp->C<IR::IROp_StoreAPFLG>();
++
++  mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
++  if (Op->Mask & 1) {
++    bfi(ARMEmitter::Size::i32Bit, TMP1, GetReg(Op->PF), 26, 1);
++  }
++  if (Op->Mask & 2) {
++    bfi(ARMEmitter::Size::i32Bit, TMP1, GetReg(Op->AF), 27, 1);
++  }
++  msr(ARMEmitter::SystemRegister::NZCV, TMP1);
++}
++
+ DEF_OP(LoadDF) {
+   auto Dst = GetReg(Node);
+   auto Flag = X86State::RFLAG_DF_RAW_LOC;
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 7fc6c2d8d..216f38135 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -308,7 +308,7 @@ void OpDispatchBuilder::SBBOp(OpcodeArgs, uint32_t SrcIndex, bool DestRAX) {
+ }
+ 
+ void OpDispatchBuilder::SALCOp(OpcodeArgs) {
+-  CalculateDeferredFlags();
++  CalculateDeferredFlags(true);
+ 
+   auto Result = NZCVSelect(OpSize::i32Bit, CondClass::UGE /* CF = 1 */, _InlineConstant(0xffffffff), _InlineConstant(0));
+ 
+@@ -622,7 +622,7 @@ Ref OpDispatchBuilder::SelectCC0All1(uint8_t OP) {
+ }
+ 
+ void OpDispatchBuilder::SETccOp(OpcodeArgs) {
+-  CalculateDeferredFlags();
++  CalculateDeferredFlags(true);
+ 
+   Ref SrcCond;
+   if (auto Cond = DecodeNZCVCondition(Op->OP & 0xf); Cond) {
+@@ -640,7 +640,7 @@ void OpDispatchBuilder::CMOVOp(OpcodeArgs) {
+   const auto OP = Op->OP & 0xF;
+   const auto ResultSize = std::max(OpSize::i32Bit, OpSizeFromSrc(Op));
+ 
+-  CalculateDeferredFlags();
++  CalculateDeferredFlags(true);
+ 
+   // Destination is always a GPR.
+   Ref Dest = LoadSourceGPR_WithOpSize(Op, Op->Dest, GPRSize, Op->Flags);
+@@ -1992,8 +1992,25 @@ void OpDispatchBuilder::ADXOp(OpcodeArgs) {
+   const bool IsADCX = Op->OP == 0x1F6;
+   auto Zero = Constant(0);
+ 
+-  // Before we go trashing NZCV, save the current NZCV state.
+-  Ref OldNZCV = GetNZCV();
++  // Before we go trashing NZCV, save the current NZCV state. ADCX/ADOX keep
++  // PF/AF: under APFLG take them from the known values or from NZCV, without
++  // merging pending ones into a copy that would then have to be stored.
++  Ref OldPF {}, OldAF {}, OldPFInv {}, OldNZCV {};
++  if (APFLG()) {
++    OldPF = LazyPF;
++    OldAF = LazyAF;
++    OldPFInv = LazyPFInv;
++    // Only bits 28-31 are needed when PF/AF are known.
++    OldNZCV = CachedNZCV ? CachedNZCV : (OldPF && OldAF) ? _LoadNZCVOnly() : _LoadNZCV();
++    if (!OldPF) {
++      OldPF = _Bfe(OpSize::i32Bit, 1, APFLG_PF_BIT, OldNZCV);
++    }
++    if (!OldAF) {
++      OldAF = _Bfe(OpSize::i32Bit, 1, APFLG_AF_BIT, OldNZCV);
++    }
++  } else {
++    OldNZCV = GetNZCV();
++  }
+ 
+   // We want to use arm64 adc. For ADOX, copy the overflow flag into CF.  For
+   // ADCX, we just rectify the carry.
+@@ -2020,8 +2037,8 @@ void OpDispatchBuilder::ADXOp(OpcodeArgs) {
+     _RmifNZCV(OldNZCV, 28, IsADCX ? 0xd /* NzcV */ : 0xe /* NZCv */);
+ 
+     if (APFLG()) {
+-      // RMIF restores NZCV only; put back the PF/AF that ADCS clobbered.
+-      SetNZCV(_Bfi(OpSize::i32Bit, 2, APFLG_PF_BIT, GetNZCV(), _Lshr(OpSize::i32Bit, OldNZCV, Constant(APFLG_PF_BIT))));
++      // RMIF restores NZCV only; ADCS clobbered PF/AF, which stay pending.
++      SetAPFLGBits(OldPF, OldAF, OldPFInv);
+     }
+   } else {
+     // For either operation, insert the new flag into the old NZCV.
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index 1ef83c744..67ddbf4cd 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -148,6 +148,7 @@ public:
+   void StartNewBlock() {
+     // If we loaded flags but didn't change them, invalidate the cached copy and move on.
+     // Changes get stored out by CalculateDeferredFlags.
++    DropLazyPFAF();
+     CachedNZCV = nullptr;
+     CFInverted = CFInvertedABI;
+ 
+@@ -1188,7 +1189,8 @@ public:
+     _StoreContext(Size, Class, Value, Offset);
+   }
+ 
+-  void FlushRegisterCache(bool SRAOnly = false, bool MMXOnly = false) {
++  // KeepLazyPFAF: see CalculateDeferredFlags.
++  void FlushRegisterCache(bool SRAOnly = false, bool MMXOnly = false, bool KeepLazyPFAF = false) {
+     // At block boundaries, fix up the carry flag.
+     if (!SRAOnly) {
+       RectifyCarryInvert(CFInvertedABI);
+@@ -1200,7 +1202,7 @@ public:
+     }
+ 
+     if (!MMXOnly) {
+-      CalculateDeferredFlags();
++      CalculateDeferredFlags(KeepLazyPFAF);
+     }
+ 
+     const auto GPRSize = GetGPROpSize();
+@@ -1695,6 +1697,7 @@ private:
+ 
+   // Set flag tracking to prepare for an operation that directly writes NZCV.
+   void HandleNZCVWrite() {
++    DropLazyPFAF();
+     CachedNZCV = nullptr;
+     NZCVDirty = false;
+   }
+@@ -1724,15 +1727,33 @@ private:
+       CachedNZCV = _LoadNZCV();
+     }
+ 
++    if (LazyPFDirty || LazyAFDirty) {
++      // Whole NZCV wanted: put the pending PF/AF in the cached copy, which is
++      // stored as usual. They stay known for later readers.
++      Ref NZCV = CachedNZCV;
++      if (LazyPFDirty) {
++        NZCV = _Bfi(OpSize::i32Bit, 1, APFLG_PF_BIT, NZCV, LazyPF);
++      }
++      if (LazyAFDirty) {
++        NZCV = _Bfi(OpSize::i32Bit, 1, APFLG_AF_BIT, NZCV, LazyAF);
++      }
++      LazyPFDirty = false;
++      LazyAFDirty = false;
++      CachedNZCV = NZCV;
++      NZCVDirty = true;
++    }
++
+     return CachedNZCV;
+   }
+ 
+   void SetNZCV(Ref Value) {
++    DropLazyPFAF();
+     CachedNZCV = Value;
+     NZCVDirty = true;
+   }
+ 
+   void ZeroNZCV() {
++    DropLazyPFAF();
+     CachedNZCV = Constant(0);
+     NZCVDirty = true;
+   }
+@@ -1746,19 +1767,53 @@ private:
+     Ref Src1, Src2;
+   } PendingAF {};
+ 
+-  // APFLG: insert 0/1 values of PF and/or AF (nullptr keeps the flag).
+-  void SetAPFLGBits(Ref PF, Ref AF) {
+-    Ref NZCV = GetNZCV();
++  // APFLG: known 0/1 values of PF/AF, used by readers instead of NZCV. A
++  // dirty one is not in NZCV yet: flushes store it with StoreAPFLG, which the
++  // dead-flag pass drops when a later flag write overwrites it.
++  Ref LazyPF {};
++  Ref LazyAF {};
++  // !LazyPF when the producer has it for free, else nullptr.
++  Ref LazyPFInv {};
++  bool LazyPFDirty {};
++  bool LazyAFDirty {};
++
++  void DropLazyPFAF() {
++    LazyPF = nullptr;
++    LazyAF = nullptr;
++    LazyPFInv = nullptr;
++    LazyPFDirty = false;
++    LazyAFDirty = false;
++  }
++
++  // APFLG: set 0/1 values of PF and/or AF (nullptr keeps the flag).
++  void SetAPFLGBits(Ref PF, Ref AF, Ref PFInv = nullptr) {
+     if (PF) {
+-      NZCV = _Bfi(OpSize::i32Bit, 1, APFLG_PF_BIT, NZCV, PF);
++      LazyPF = PF;
++      LazyPFInv = PFInv;
++      LazyPFDirty = true;
+     }
+     if (AF) {
+-      NZCV = _Bfi(OpSize::i32Bit, 1, APFLG_AF_BIT, NZCV, AF);
++      LazyAF = AF;
++      LazyAFDirty = true;
++    }
++  }
++
++  // Put dirty PF/AF into host NZCV; the host copy of NZCV is current.
++  void StoreLazyPFAF() {
++    if (LazyPFDirty || LazyAFDirty) {
++      _StoreAPFLG(LazyPFDirty ? LazyPF : Invalid(), LazyAFDirty ? LazyAF : Invalid(), (LazyPFDirty ? 1 : 0) | (LazyAFDirty ? 2 : 0));
++      LazyPFDirty = false;
++      LazyAFDirty = false;
+     }
+-    SetNZCV(NZCV);
+   }
+ 
+   Ref GetAPFLGBit(unsigned Bit) {
++    if (Bit == APFLG_PF_BIT && LazyPF) {
++      return LazyPF;
++    }
++    if (Bit == APFLG_AF_BIT && LazyAF) {
++      return LazyAF;
++    }
+     return _Bfe(OpSize::i32Bit, 1, Bit, GetNZCV());
+   }
+ 
+@@ -1947,11 +2002,14 @@ private:
+   }
+ 
+   void InvalidateAF() {
++    LazyAF = nullptr;
++    LazyAFDirty = false;
+     _InvalidateFlags((1u << X86State::RFLAG_AF_RAW_LOC));
+     InvalidateReg(Core::CPUState::AF_AS_GREG);
+   }
+ 
+   void InvalidatePF_AF() {
++    DropLazyPFAF();
+     _InvalidateFlags((1u << X86State::RFLAG_PF_RAW_LOC) | (1u << X86State::RFLAG_AF_RAW_LOC));
+     InvalidateReg(Core::CPUState::PF_AS_GREG);
+     InvalidateReg(Core::CPUState::AF_AS_GREG);
+@@ -2272,7 +2330,7 @@ private:
+       Ref Unordered = GetRFLAG(FEXCore::X86State::RFLAG_OF_RAW_LOC);
+       _AXFlag(CTX->HostFeatures.SupportsFlagM2 ? Invalid() : V_inv);
+       CFInverted = true;
+-      SetAPFLGBits(Unordered, Constant(0));
++      SetAPFLGBits(Unordered, Constant(0), V_inv);
+       return;
+     }
+     SetRFLAG<FEXCore::X86State::RFLAG_PF_RAW_LOC>(V_inv);
+@@ -2432,7 +2490,9 @@ private:
+   /**
+    * @brief Flushes NZCV. Mostly vestigial.
+    */
+-  void CalculateDeferredFlags();
++  // KeepLazyPFAF: the caller only needs host N/Z/C/V, so pending APFLG PF/AF
++  // may stay out of NZCV.
++  void CalculateDeferredFlags(bool KeepLazyPFAF = false);
+ 
+   void ZeroShiftResult(FEXCore::X86Tables::DecodedOp Op) {
+     // In the case of zero-rotate, we need to store the destination still to deal with 32-bit semantics.
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp
+index 42773e3da..264b37f6f 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp
+@@ -28,7 +28,7 @@ constexpr std::array<uint32_t, 17> FlagOffsets = {
+ 
+ void OpDispatchBuilder::ZeroPF_AF() {
+   if (APFLG()) {
+-    SetNZCV(_Bfi(OpSize::i32Bit, 2, APFLG_PF_BIT, GetNZCV(), Constant(0)));
++    SetAPFLGBits(Constant(0), Constant(0));
+     return;
+   }
+ 
+@@ -194,6 +194,9 @@ Ref OpDispatchBuilder::LoadPFRaw(bool Mask, bool Invert) {
+ 
+   if (APFLG()) {
+     // Bottom bit is PF if Invert, else !PF, as for the raw parity below.
++    if (!Invert && LazyPFInv) {
++      return LazyPFInv;
++    }
+     Ref PF = GetAPFLGBit(APFLG_PF_BIT);
+     return Invert ? PF : _Xor(OpSize::i32Bit, PF, Constant(1));
+   }
+@@ -275,6 +278,7 @@ void OpDispatchBuilder::CalculatePFAFFromHost(Ref Res) {
+   if (APFLG()) {
+     // The flag operation left x86 PF and AF in NZCV.
+     PendingAF = {};
++    DropLazyPFAF();
+     return;
+   }
+ 
+@@ -314,13 +318,17 @@ void OpDispatchBuilder::CalculateAF(Ref Src1, Ref Src2) {
+   SetRFLAG<FEXCore::X86State::RFLAG_AF_RAW_LOC>(XorRes);
+ }
+ 
+-void OpDispatchBuilder::CalculateDeferredFlags() {
++void OpDispatchBuilder::CalculateDeferredFlags(bool KeepLazyPFAF) {
+   if (NZCVDirty && CachedNZCV) {
+     _StoreNZCV(CachedNZCV);
+   }
+ 
+   CachedNZCV = nullptr;
+   NZCVDirty = false;
++
++  if (!KeepLazyPFAF) {
++    StoreLazyPFAF();
++  }
+ }
+ 
+ Ref OpDispatchBuilder::IncrementByCarry(OpSize OpSize, Ref Src) {
+@@ -424,14 +432,22 @@ Ref OpDispatchBuilder::CalculateFlags_SUB(IR::OpSize SrcSize, Ref Src1, Ref Src2
+     // and V are unchanged by that), but the host then computes AF from the
+     // negated operand. Under APFLG keep the subtract so AF is x86's.
+     Res = APFLG() ? _SubWithFlags(SrcSize, Src1, Src2) : SubWithFlags(SrcSize, Src1, Src2);
++    CalculatePFAFFromHost(Res);
++  } else if (APFLG()) {
++    // 8/16-bit: a 32-bit compare of the operands shifted to the top gives the
++    // narrow NZCV. PF/AF come from a compare of the unshifted operands, which
++    // the dead-flag pass drops when they are not needed.
++    auto Shift = _InlineConstant(32 - IR::OpSizeAsBits(SrcSize));
++    _SubNZCV(OpSize::i32Bit, _Lshl(OpSize::i32Bit, Src1, Shift), _Lshl(OpSize::i32Bit, Src2, Shift));
++    _APFLGFromCompare(Src1, Src2, false);
++    Res = Sub(OpSize::i32Bit, Src1, Src2);
++    CalculatePFAFFromHost(Res);
+   } else {
+     _SubNZCV(SrcSize, Src1, Src2);
+     Res = Sub(OpSize::i32Bit, Src1, Src2);
++    CalculatePF(Res);
+   }
+ 
+-  // 8/16-bit AddNZCV/SubNZCV compute x86 PF/AF too under APFLG.
+-  CalculatePFAFFromHost(Res);
+-
+   // If we're updating CF, we need it to be inverted because SubNZCV is inverted
+   // from x86. If we're not updating CF, we need to restore the CF since we
+   // stomped over it.
+@@ -456,14 +472,20 @@ Ref OpDispatchBuilder::CalculateFlags_ADD(IR::OpSize SrcSize, Ref Src1, Ref Src2
+   if (SrcSize >= OpSize::i32Bit) {
+     // As in CalculateFlags_SUB: the add-to-subtract rewrite changes AF.
+     Res = APFLG() ? _AddWithFlags(SrcSize, Src1, Src2) : AddWithFlags(SrcSize, Src1, Src2);
++    CalculatePFAFFromHost(Res);
++  } else if (APFLG()) {
++    // As in CalculateFlags_SUB.
++    auto Shift = _InlineConstant(32 - IR::OpSizeAsBits(SrcSize));
++    _AddNZCV(OpSize::i32Bit, _Lshl(OpSize::i32Bit, Src1, Shift), _Lshl(OpSize::i32Bit, Src2, Shift));
++    _APFLGFromCompare(Src1, Src2, true);
++    Res = Add(OpSize::i32Bit, Src1, Src2);
++    CalculatePFAFFromHost(Res);
+   } else {
+     _AddNZCV(SrcSize, Src1, Src2);
+     Res = Add(OpSize::i32Bit, Src1, Src2);
++    CalculatePF(Res);
+   }
+ 
+-  // 8/16-bit AddNZCV/SubNZCV compute x86 PF/AF too under APFLG.
+-  CalculatePFAFFromHost(Res);
+-
+   // We stomped over CF while calculation flags, restore it.
+   if (UpdateCF) {
+     // Adds match between x86 and arm64.
+diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
+index 1fd9130bc..cf14eab21 100644
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -516,12 +516,32 @@
+         "DestSize": "OpSize::i32Bit"
+       },
+ 
++      "APFLGFromCompare GPR:$Src1, GPR:$Src2, i1:$IsAdd": {
++        "HasSideEffects": true,
++        "Desc": ["Apple APFLG: sets NZCV bits 26/27 to the x86 PF/AF of a 32-bit compare (or cmn) of the",
++                 "sources and keeps NZCV bits 28-31"],
++        "DestSize": "OpSize::i32Bit"
++      },
++
++      "GPR = LoadNZCVOnly": {
++        "Desc": ["Loads NZCV as LoadNZCV does, for users of bits 28-31 only: with APFLG,",
++                 "bits 26/27 (PF/AF) do not count as read"],
++        "DestSize": "OpSize::i32Bit"
++      },
++
+       "StoreNZCV GPR:$Value": {
+         "HasSideEffects": true,
+         "Desc": ["Stores value to NZCV register"],
+         "DestSize": "OpSize::i32Bit"
+       },
+ 
++      "StoreAPFLG GPR:$PF, GPR:$AF, u8:$Mask": {
++        "HasSideEffects": true,
++        "Desc": ["Apple APFLG: inserts 0/1 values into NZCV bit 26 (PF, Mask bit 0) and bit 27 (AF, Mask bit 1)",
++                 "and keeps the other bits. A source whose Mask bit is clear is ignored and may be Invalid."],
++        "DestSize": "OpSize::i32Bit"
++      },
++
+       "GPR = LoadDF": {
+         "Desc": ["Loads the decimal flag from the context object in -1/1",
+                   "representation for easy consumption"
+diff --git a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+index a34063845..40b2bf12b 100644
+--- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+@@ -310,7 +310,8 @@ static constexpr FlagInfo ClassifyConst(IROps Op) {
+       .CanEliminate = true,
+     });
+ 
+-  case OP_LOADNZCV: return FlagInfo::Pack({.Read = FLAG_NZCV});
++  case OP_LOADNZCV:
++  case OP_LOADNZCVONLY: return FlagInfo::Pack({.Read = FLAG_NZCV});
+ 
+   case OP_ADC:
+   case OP_ADCZERO:
+@@ -337,7 +338,15 @@ static constexpr FlagInfo ClassifyConst(IROps Op) {
+   case OP_CONDSUBNZCV:
+   case OP_CONDADDNZCV:
+   case OP_RMIFNZCV:
++  case OP_STOREAPFLG:
+   case OP_INVALIDATEFLAGS: return FlagInfo::Pack({.Special = true});
++
++  case OP_APFLGFROMCOMPARE:
++    // Writes only PF/AF and keeps NZCV, so it goes when they are dead.
++    return FlagInfo::Pack({
++      .Write = FLAG_P | FLAG_A,
++      .CanEliminate = true,
++    });
+   default: return FlagInfo::Pack({});
+   }
+ }
+@@ -493,6 +502,15 @@ FlagInfo DeadFlagCalculationEliminination::ClassifySpecial(IROp_Header* IROp) {
+     });
+   }
+ 
++  case OP_STOREAPFLG: {
++    // Writes only PF/AF and keeps NZCV, so it goes when they are dead.
++    auto Op = IROp->C<IR::IROp_StoreAPFLG>();
++    return FlagInfo::Pack({
++      .Write = ((Op->Mask & 1) ? FLAG_P : 0u) | ((Op->Mask & 2) ? FLAG_A : 0u),
++      .CanEliminate = true,
++    });
++  }
++
+   default: LOGMAN_THROW_A_FMT(false, "invalid special op"); FEX_UNREACHABLE;
+   }
+ 
+-- 
+2.56.1
+

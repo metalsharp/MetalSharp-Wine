@@ -1,0 +1,250 @@
+From c89dacbfcbd1676856d7a2d5e531a4fb648abf58 Mon Sep 17 00:00:00 2001
+From: AxxzyWasTaken <axxzytte@gmail.com>
+Date: Sat, 28 Nov 2026 17:39:31 +0000
+Subject: [PATCH 26/33] ARM64EC: skip redundant FPCR writes and streamline
+ dispatcher transitions
+
+Reduce overhead on ARM64EC JIT<->native transitions and avoid leaking
+FEX's internal AFP bits (FPCR.NEP/AH) into native exception contexts:
+
+- Source/Windows/ARM64EC/Module.S:
+  * In check_target_ec, branch directly to ExitFunctionSuspendResumePoint
+    on native->native calls instead of ExitFunctionEC (InSimulation and
+    FPCR.NEP/AH are already clear, and x28 does not hold CpuStateFrame*).
+  * In ExitFunctionEC (now only entered from FEX JIT/Dispatcher with x28
+    pointing to CpuStateFrame), load SuspendDoorbell directly from
+    [x28, #0x530] instead of double-dereferencing ChpeV2CpuAreaInfo,
+    retaining the guarded FPCR clear.
+- Source/Windows/ARM64EC/Module.cpp:
+  * static_assert CpuStateFrame::SuspendDoorbell offset == 0x530.
+  * Mask off NEP/AH (FPCR & ~6U) in StoreStateToPackedECContext.
+- FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp:
+  * Guard msr FPCR writes in FillSpecialRegs and SpillStaticRegs with
+    NZCV-preserving checks so unchanged FPCR writes are skipped.
+- FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp & BranchOps.cpp:
+  * On DispatcherLoopTopEnterEC CallRetStack miss, move EC_CALL_CHECKER_PC_REG
+    directly into RipReg and branch to LoopTopECCheck (skipping the redundant
+    State.rip reload while preserving the PEB->EcCodeBitMap check for
+    ExitToX64 callers that do not pass through check_target_ec).
+  * Push (CallReturnAddress, l_CallReturn) onto the CallRetStack on
+    direct ARM64EC calls with a known return block before saving
+    callret_sp, switching sp to guest RSP, or writing
+    EC_CALL_CHECKER_PC_REG, allowing DispatcherLoopTopEnterEC to return
+    directly to JIT code on the fast path.
+
+Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
+---
+ .../Core/ArchHelpers/Arm64Emitter.cpp         | 50 +++++++++++++------
+ .../Interface/Core/Dispatcher/Dispatcher.cpp  |  9 +++-
+ .../Source/Interface/Core/JIT/BranchOps.cpp   | 14 ++++++
+ Source/Windows/ARM64EC/Module.S               |  5 +-
+ Source/Windows/ARM64EC/Module.cpp             |  6 ++-
+ 5 files changed, 64 insertions(+), 20 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+index ad7d57679..aa860482e 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+@@ -659,26 +659,42 @@ void Arm64Emitter::PopCalleeSavedRegisters() {
+ void Arm64Emitter::FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Register TmpReg2, const FillSpecialRegsOptions& Options) {
+ #ifndef VIXL_SIMULATOR
+   if (EmitterCTX->HostFeatures.SupportsAFP && EmitAFPState) {
+-    // Enable AFP features when filling JIT state.
+-    mrs(TmpReg, ARMEmitter::SystemRegister::FPCR);
++    LOGMAN_THROW_A_FMT(TmpReg != TmpReg2, "FillSpecialRegs requires distinct temporary registers");
+ 
+-    // Enable FPCR.NEP and FPCR.AH
++    // Enable AFP features when filling JIT state.
+     // NEP(2): Changes ASIMD scalar instructions to insert in to the lower bits of the destination.
+     // AH(1):  Changes NaN behaviour in some instructions. Specifically fmin, fmax.
+     //
+     // Additional interesting AFP bits:
+     // FIZ(0): Flush Inputs to Zero
+-    orr(ARMEmitter::Size::i64Bit, TmpReg, TmpReg,
+-        (1U << 2) |   // NEP
+-          (1U << 1)); // AH
++    //
++    // Writing FPCR is expensive even when unchanged, so skip the msr if the target bits already match.
++    // NZCV may be live here, so avoid flag-setting instructions.
++    ARMEmitter::ForwardLabel SkipFPCR;
++    mrs(TmpReg, ARMEmitter::SystemRegister::FPCR);
+ 
+     if (Options.SetFIZ) {
+-      // Insert MXCSR.DAZ in to FIZ
++      // Insert MXCSR.DAZ in to FIZ while enabling NEP and AH.
++      // Diff = (OldFPCR ^ DesiredLow3Bits) & 7; OldFPCR ^ Diff updates only bits [2:0].
+       ldr(TmpReg2.W(), STATE.R(), offsetof(FEXCore::Core::CPUState, mxcsr));
+-      bfxil(ARMEmitter::Size::i64Bit, TmpReg, TmpReg2, 6, 1);
++      ubfx(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2, 6, 1);
++      orr(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2,
++          (1U << 2) |   // NEP
++            (1U << 1)); // AH
++      eor(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2, TmpReg);
++      and_(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2, 7);
++      (void)cbz(ARMEmitter::Size::i64Bit, TmpReg2, &SkipFPCR);
++      eor(ARMEmitter::Size::i64Bit, TmpReg, TmpReg, TmpReg2);
++      msr(ARMEmitter::SystemRegister::FPCR, TmpReg);
++    } else {
++      orr(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg,
++          (1U << 2) |   // NEP
++            (1U << 1)); // AH
++      eor(ARMEmitter::Size::i64Bit, TmpReg, TmpReg, TmpReg2);
++      (void)cbz(ARMEmitter::Size::i64Bit, TmpReg, &SkipFPCR);
++      msr(ARMEmitter::SystemRegister::FPCR, TmpReg2);
+     }
+-
+-    msr(ARMEmitter::SystemRegister::FPCR, TmpReg);
++    (void)Bind(&SkipFPCR);
+   }
+ #endif
+ 
+@@ -712,17 +728,21 @@ void Arm64Emitter::SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOp
+     //
+     // Additional interesting AFP bits:
+     // FIZ(0): Flush Inputs to Zero
+-    // Only write FPCR when they are set: code without FPRs leaves them clear, and NEP is always set with the others.
+-    // Test with tbz, which leaves NZCV (the guest flags) alone.
+-    ARMEmitter::ForwardLabel l_AFPClear;
++    // Writing FPCR is expensive even when unchanged; skip the msr if all three bits are already clear.
++    // NZCV is live here (spilled immediately below), so avoid flag-setting instructions.
++    ARMEmitter::ForwardLabel DoWriteFPCR;
++    ARMEmitter::ForwardLabel SkipFPCR;
+     mrs(TmpReg, ARMEmitter::SystemRegister::FPCR);
+-    (void)tbz(TmpReg, 2, &l_AFPClear);
++    (void)tbnz(TmpReg, 2, &DoWriteFPCR); // NEP
++    (void)tbnz(TmpReg, 1, &DoWriteFPCR); // AH
++    (void)tbz(TmpReg, 0, &SkipFPCR);     // FIZ
++    (void)Bind(&DoWriteFPCR);
+     bic(ARMEmitter::Size::i64Bit, TmpReg, TmpReg,
+         (1U << 2) |   // NEP
+           (1U << 1) | // AH
+           (1U << 0)); // FIZ
+     msr(ARMEmitter::SystemRegister::FPCR, TmpReg);
+-    (void)Bind(&l_AFPClear);
++    (void)Bind(&SkipFPCR);
+   }
+ #endif
+ 
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 5f04f29bf..1933b9c0b 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -130,6 +130,7 @@ void Dispatcher::EmitDispatcher() {
+   // using the call-ret stack to avoid unbalancing it.
+   ARMEmitter::ForwardLabel l_NotReturn;
+   ARMEmitter::ForwardLabel l_ReturnToNative;
++  ARMEmitter::ForwardLabel l_CallRetMiss;
+   ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, REG_CALLRET_SP);
+   // EC_CALL_CHECKER_PC_REG is REG_PF which isn't touched by any of the above
+   sub(ARMEmitter::Size::i64Bit, TMP1, EC_CALL_CHECKER_PC_REG, TMP1);
+@@ -148,7 +149,7 @@ void Dispatcher::EmitDispatcher() {
+   (void)Bind(&l_NotReturn);
+   ldr(TMP1, StaticRegisters[X86State::REG_RSP], 0);
+   sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, ARMEmitter::XReg::x30);
+-  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
++  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &l_CallRetMiss);
+   (void)adr(TMP2, &l_ReturnToNative);
+   stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::x30, TMP2, REG_CALLRET_SP, -0x10);
+   // bl, not b: the guest's ret returns through the entry with a host ret, which predicts from the return stack, so
+@@ -161,6 +162,11 @@ void Dispatcher::EmitDispatcher() {
+   ldur(TMP1, REG_CALLRET_SP, -0x10);
+   str(TMP1, STATE_PTR(CpuStateFrame, State.rip));
+   (void)b(&LoopTop);
++  (void)Bind(&l_CallRetMiss);
++  // State.rip was just stored from EC_CALL_CHECKER_PC_REG; move directly into RipReg while
++  // keeping the PEB->EcCodeBitMap check because ExitToX64 enters without check_target_ec.
++  mov(RipReg, EC_CALL_CHECKER_PC_REG);
++  (void)b(&LoopTopECCheck);
+ 
+   // Enter JIT
+ #endif
+@@ -175,6 +181,7 @@ void Dispatcher::EmitDispatcher() {
+   ldr(RipReg, STATE_PTR(CpuStateFrame, State.rip));
+ 
+ #ifdef ARCHITECTURE_arm64ec
++  (void)Bind(&LoopTopECCheck);
+   // Clobbers TMP1/2
+   // Check the EC code bitmap incase we need to exit the JIT to call into native code.
+   ARMEmitter::ForwardLabel l_NotECCode;
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index cd8b3f6ef..4c76e4d6d 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -94,6 +94,17 @@ DEF_OP(ExitFunction) {
+   if (IsInlineConstant(Op->NewRIP, &NewRIP) || IsInlineEntrypointOffset(Op->NewRIP, &NewRIP)) {
+ #ifdef ARCHITECTURE_arm64ec
+     if (NewRIP < EC_CODE_BITMAP_MAX_ADDRESS && RtlIsEcCode(NewRIP)) {
++      ARMEmitter::ForwardLabel l_CallReturn;
++      const bool PushCallRet = Op->Hint == IR::BranchHint::Call && !Op->CallReturnBlock.IsInvalid();
++      if (PushCallRet) {
++        // Push before saving REG_CALLRET_SP, switching sp to guest RSP, and writing EC_CALL_CHECKER_PC_REG
++        // (x9 can hold CallReturnAddressReg when SupportsAPFLG reclaims REG_PF). Only push when the return
++        // block is known because DispatcherLoopTopEnterEC does not pop on a miss.
++        auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
++        PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
++        (void)adr(TMP1, &l_CallReturn);
++        stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
++      }
+       str(REG_CALLRET_SP, STATE_PTR(CpuStateFrame, State.callret_sp));
+       add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, StaticRegisters[X86State::REG_RSP], 0);
+       if (Op->PatchSiteAddress) {
+@@ -104,6 +115,9 @@ DEF_OP(ExitFunction) {
+       }
+       ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.ExitFunctionEC));
+       br(TMP2);
++      if (PushCallRet) {
++        (void)Bind(&l_CallReturn);
++      }
+     } else {
+ #endif
+       // In order to support direct branches without constantly hitting the L1 cache, we emit a call to a block linker,
+diff --git a/Source/Windows/ARM64EC/Module.S b/Source/Windows/ARM64EC/Module.S
+index 1ea2c8bfe..0d6805261 100644
+--- a/Source/Windows/ARM64EC/Module.S
++++ b/Source/Windows/ARM64EC/Module.S
+@@ -22,7 +22,7 @@ check_target_ec:
+   ldr x16, [x16, x17, lsl #3]
+   lsr x17, x9, #12
+   lsr x16, x16, x17
+-  tbnz x16, #0, ExitFunctionEC
++  tbnz x16, #0, ExitFunctionSuspendResumePoint
+   b enter_jit
+ 
+   // __os_arm64x_dispatch_call_no_redirect in ARM64EC docs
+@@ -64,8 +64,7 @@ ExitFunctionEC:
+ 1:
+   ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+   strb wzr, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
+-  ldr x17, [x17, #0x20] // ChpeV2CpuAreaInfo->SuspendDoorbell
+-  ldr w17, [x17]
++  ldr w17, [x28, #0x530] // CpuStateFrame::SuspendDoorbell (verified by static_assert in Module.cpp)
+   cbnz w17, ExitFunctionSuspendPoint
+ 
+ .global ExitFunctionSuspendResumePoint
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 7bfac39cc..28a81fae2 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -81,6 +81,8 @@ extern void* ExitFunctionSuspendResumePoint;
+ extern uint64_t SyscallTable[];
+ extern uint64_t SyscallTableEnd[];
+ 
++static_assert(offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell) == 0x530, "Module.S ExitFunctionEC SuspendDoorbell offset mismatch");
++
+ void* X64ReturnInstr; // See Module.S
+ uintptr_t NtDllBase;
+ 
+@@ -565,7 +567,9 @@ static ARM64_NT_CONTEXT StoreStateToPackedECContext(FEXCore::Core::InternalThrea
+   ECContext.Cpsr |= (EFlags & (1U << FEXCore::X86State::RFLAG_PF_RAW_LOC)) ? (1U << 18) : 0;
+   ECContext.Cpsr |= 1U << 19;
+ 
+-  ECContext.Fpcr = FPCR;
++  // Clear FEX's internal AFP bits (NEP/AH) so native ARM64EC handlers and exception
++  // dispatchers never observe FEX's modified scalar/NaN semantics.
++  ECContext.Fpcr = FPCR & ~6U;
+   ECContext.Fpsr = FPSR;
+ 
+   return ECContext;
+-- 
+2.56.1
+

@@ -1,0 +1,242 @@
+From 30b767c5dc8fa4e14aea542987181d73364218ec Mon Sep 17 00:00:00 2001
+From: AxxzyWasTaken <axxzytte@gmail.com>
+Date: Wed, 25 Nov 2026 13:05:11 +0000
+Subject: [PATCH 21/33] RegisterAllocationPass: expand 32-bit KillMove ALU
+ opcodes and guard post-RA spills
+
+Expand KillMove() to merge immediately-consumed 32-bit zero-extending
+moves (OP_BFE lsb=0, Width=32) into ten additional 32-bit ALU IR ops
+whose ARM64 codegen reads only the 32-bit W source operands and writes a
+32-bit W destination (implicitly zero-extending the upper 32 bits):
+OP_ADD, OP_ADDWITHFLAGS, OP_SUBWITHFLAGS, OP_ANDWITHFLAGS, OP_ANDN,
+OP_MUL, OP_UMUL, OP_ADDSHIFT, OP_SUBSHIFT, and OP_ROR.
+
+Also have ConstrainedRAPass::AssignReg() report when SpillReg() inserted
+a spill before CodeNode and clear LastNode in that case, matching the
+existing InsertFill() guard so TryPostRAMerge()/KillMove() can never
+delete a live LastNode whose physical register was just spilled and
+reassigned to CodeNode.
+
+Bump DiskCache::FormatVersion from 45 to 46 for the codegen change and
+add an ASM regression test exercising dirty upper 32-bit inputs and
+flags across the newly merged 32-bit ALU opcodes.
+
+Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
+---
+ FEXCore/Source/Interface/Core/DiskCache.h     |  2 +-
+ .../IR/Passes/RegisterAllocationPass.cpp      | 22 ++++--
+ unittests/ASM/FEX_bugs/killmove_alu32.asm     | 75 +++++++++++++++++++
+ .../InstructionCountCI/FlagM/HotBlocks.json   |  5 +-
+ 4 files changed, 93 insertions(+), 11 deletions(-)
+ create mode 100644 unittests/ASM/FEX_bugs/killmove_alu32.asm
+
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index 40dcfcc61..1b6847611 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -249,7 +249,7 @@ namespace DiskCache {
+   // The current version of the diskcache.
+   // This must be changed any time codegen changes occur!
+   // Be aware of the impact of changing this frequently!
+-  static constexpr uint16_t FormatVersion = 32;
++  static constexpr uint16_t FormatVersion = 33;
+ 
+   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
+ 
+diff --git a/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp b/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
+index c47998aec..d461bda77 100644
+--- a/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
+@@ -374,7 +374,8 @@ private:
+   }
+ 
+   // Assign a register for a given Node, spilling if necessary.
+-  void AssignReg(IROp_Header* IROp, IROp_CodeBlock* Block, Ref CodeNode, IROp_Header* Pivot) {
++  // Returns true if a spill instruction was inserted before CodeNode.
++  bool AssignReg(IROp_Header* IROp, IROp_CodeBlock* Block, Ref CodeNode, IROp_Header* Pivot) {
+     const uint32_t Node = IR->GetID(CodeNode).Value;
+ 
+     // Prioritize preferred registers.
+@@ -385,7 +386,7 @@ private:
+ 
+         if ((Class->Available & RegBits) == RegBits) {
+           SetReg(CodeNode, Reg);
+-          return;
++          return false;
+         }
+       }
+     }
+@@ -398,7 +399,7 @@ private:
+ 
+       if (Reg.AsRegClass() != RegClass::GPRFixed && Reg.AsRegClass() != RegClass::FPRFixed && (Class->Available & RegBits) == RegBits) {
+         SetReg(CodeNode, Reg);
+-        return;
++        return false;
+       }
+     }
+ 
+@@ -416,14 +417,14 @@ private:
+       if (Available) {
+         unsigned Reg = std::countr_zero(Available);
+         SetReg(CodeNode, PhysicalRegister(RegClass::GPR, Reg));
+-        return;
++        return false;
+       }
+     } else if (IROp->Op == OP_ALLOCATEGPRAFTER) {
+       uint32_t Available = Classes[FEXCore::ToUnderlying(RegClass::GPR)].Available;
+       auto After = PhysicalRegister(IROp->Args[0]);
+       if ((After.Reg & 1) == 0 && Available & (1ull << (After.Reg + 1))) {
+         SetReg(CodeNode, PhysicalRegister(RegClass::GPR, After.Reg + 1));
+-        return;
++        return false;
+       }
+     }
+ 
+@@ -431,15 +432,18 @@ private:
+     RegisterClassData* Class = &Classes[FEXCore::ToUnderlying(ClassType)];
+ 
+     // Spill to make room in the register file.
++    bool Spilled = false;
+     if (!Class->Available) {
+       IREmit->SetWriteCursorBefore(CodeNode);
+       SpillReg(Class, Block, Pivot);
++      Spilled = true;
+     }
+ 
+     // Assign a free register in the appropriate class.
+     LOGMAN_THROW_A_FMT(Class->Available != 0, "Post-condition of spilling");
+     unsigned Reg = std::countr_zero(Class->Available);
+     SetReg(CodeNode, PhysicalRegister(ClassType, Reg));
++    return Spilled;
+   }
+ };
+ 
+@@ -460,7 +464,9 @@ static bool KillMove(const IROp_Header* LastOp, IROp_Header* IROp, Ref LastNode,
+       IROp->Size = OpSize::i32Bit;
+       return true;
+     } else if (IROp->Size == OpSize::i32Bit) {
+-      return Op == OP_OR || Op == OP_XOR || Op == OP_AND || Op == OP_SUB || Op == OP_LSHL || Op == OP_LSHR || Op == OP_ASHR;
++      return Op == OP_ADD || Op == OP_ADDWITHFLAGS || Op == OP_SUB || Op == OP_SUBWITHFLAGS || Op == OP_OR || Op == OP_XOR ||
++             Op == OP_AND || Op == OP_ANDWITHFLAGS || Op == OP_ANDN || Op == OP_MUL || Op == OP_UMUL || Op == OP_ADDSHIFT ||
++             Op == OP_SUBSHIFT || Op == OP_LSHL || Op == OP_LSHR || Op == OP_ASHR || Op == OP_ROR;
+     }
+   }
+ 
+@@ -760,7 +766,9 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
+ 
+       // Assign destinations.
+       if (GetHasDest(IROp->Op) && PhysicalRegister(CodeNode).IsInvalid()) {
+-        AssignReg(IROp, BlockIROp, CodeNode, IROp);
++        if (AssignReg(IROp, BlockIROp, CodeNode, IROp)) {
++          LastNode = nullptr;
++        }
+       }
+ 
+       if (IsTrivial(CodeNode, IROp)) {
+diff --git a/unittests/ASM/FEX_bugs/killmove_alu32.asm b/unittests/ASM/FEX_bugs/killmove_alu32.asm
+new file mode 100644
+index 000000000..c58571524
+--- /dev/null
++++ b/unittests/ASM/FEX_bugs/killmove_alu32.asm
+@@ -0,0 +1,75 @@
++%ifdef CONFIG
++{
++  "RegData": {
++    "RAX": "0x0",
++    "RBX": "0x45",
++    "RBP": "0xfffffffe",
++    "RDX": "0x881",
++    "RSI": "0xa0a0a0a0",
++    "RDI": "0x84",
++    "R8":  "0x25a5a5a5",
++    "R9":  "0x3000000",
++    "R10": "0x16969695",
++    "R11": "0x2d2d2d2d"
++  }
++}
++%endif
++
++; Verify 32-bit KillMove() post-RA move merging across expanded ALU opcodes
++; (OP_ADD, OP_ADDWITHFLAGS, OP_SUBWITHFLAGS, OP_ANDWITHFLAGS, OP_MUL,
++; OP_ADDSHIFT, OP_ROR) with dirty upper 32 bits in all source and destination
++; registers prior to each 32-bit mov + 32-bit ALU pair.
++
++mov rsp, 0xe0001000
++
++mov r12, 0xdeadbeef80000001
++mov r13, 0xcafebabe7fffffff
++mov r14, 0xfeedfacef0f0f0f0
++mov r15, 0x12345678a5a5a5a5
++
++; OP_ADD / OP_ADDWITHFLAGS: 0x80000001 + 0x7fffffff = 0, CF=1, PF=1, ZF=1
++mov rax, -1
++mov eax, r12d
++add eax, r13d
++pushfq
++pop rbx
++and rbx, 0x8c5
++
++; OP_SUB / OP_SUBWITHFLAGS: 0x7fffffff - 0x80000001 = 0xfffffffe, CF=1, SF=1, OF=1
++mov rbp, -1
++mov ebp, r13d
++sub ebp, r12d
++pushfq
++pop rdx
++and rdx, 0x8c5
++
++; OP_AND / OP_ANDWITHFLAGS: 0xf0f0f0f0 & 0xa5a5a5a5 = 0xa0a0a0a0, PF=1, SF=1
++mov rsi, -1
++mov esi, r14d
++and esi, r15d
++pushfq
++pop rdi
++and rdi, 0x8c5
++
++; OP_MUL: (uint32_t)(0x80000001 * 0xa5a5a5a5) = 0x25a5a5a5
++mov r8, -1
++mov r8d, r12d
++imul r8d, r15d
++
++; OP_ROR (imm): ror32(0x80000001, 7) = 0x03000000
++mov r9, -1
++mov r9d, r12d
++ror r9d, 7
++
++; OP_ADDSHIFT (scaled 32-bit lea): (uint32_t)(0x80000001 + (0xa5a5a5a5 << 2)) = 0x16969695
++mov r10, -1
++mov r10d, r12d
++lea r10d, [r10 + r15*4]
++
++; OP_ROR (cl with dirty upper bits): ror32(0xa5a5a5a5, 0x2d & 31 = 13) = 0x2d2d2d2d
++mov rcx, 0xdeadbeef0000002d
++mov r11, -1
++mov r11d, r15d
++ror r11d, cl
++
++hlt
+diff --git a/unittests/InstructionCountCI/FlagM/HotBlocks.json b/unittests/InstructionCountCI/FlagM/HotBlocks.json
+index ffa2060b2..400af4eab 100644
+--- a/unittests/InstructionCountCI/FlagM/HotBlocks.json
++++ b/unittests/InstructionCountCI/FlagM/HotBlocks.json
+@@ -475,7 +475,7 @@
+     },
+     "000000000020e9bd <DoNNetIteration+0x21d>:": {
+       "x86InstructionCount": 35,
+-      "ExpectedInstructionCount": 53,
++      "ExpectedInstructionCount": 52,
+       "x86Insts": [
+         "mov    rsi,0xfffffffffffffee8",
+         "xchg   ax,ax",
+@@ -547,8 +547,7 @@
+         "movk w20, #0x1, lsl #16",
+         "mul w11, w11, w20",
+         "sub w5, w5, w11",
+-        "mov w11, w5",
+-        "negs w11, w11",
++        "negs w11, w5",
+         "csel w11, w5, w11, mi",
+         "movi v16.2d, #0x0",
+         "scvtf d0, x11",
+-- 
+2.56.1
+

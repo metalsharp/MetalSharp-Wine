@@ -1,0 +1,557 @@
+From 8dd66bcf82cb6f10f86202369f8da41e2d28e3ee Mon Sep 17 00:00:00 2001
+From: DjDeveloperr <hey@djdev.me>
+Date: Tue, 3 Nov 2026 16:09:46 -0500
+Subject: [PATCH 10/33] FEXCore: Drop APFLG PF/AF write-backs that only go
+ around loops
+
+ADCX/ADOX keep PF/AF, so with APFLG a block of them reads PF/AF from
+NZCV at its start and writes them back with StoreAPFLG at its end. The
+dead-flag pass kept those write-backs in two cases where nothing reads
+the values:
+
+- A LoadNZCV counted as reading PF/AF even when only RMIF #28 used it,
+  once the PF/AF extracts were gone. A loop whose head starts with ADCX
+  therefore kept the StoreAPFLG in the block before it.
+- Liveness starts from "all flags live", so in a loop whose blocks only
+  pass PF/AF on to each other every write-back stays, even when the
+  code after the loop overwrites PF/AF.
+
+When a block writes back the PF/AF its own LoadNZCV read and then
+branches inside the unit, solve liveness again from "nothing live"
+without changing the IR, and apply that result. This solve counts a
+LoadNZCV as reading PF/AF only for RMIF/BFE users of bits 26/27. Unit
+exits still read every flag. Other units, and codegen without APFLG,
+are unchanged, and JIT time on gcc stays the same.
+
+Flags/APFLG_loop_passthrough.asm sets PF/AF with POPF, CMP and an 8-bit
+CMP, carries them through ADCX/ADOX loops, and reads them inside the
+loop, after JRCXZ and LOOP exits, and after leaving the unit. It fails
+if the solve drops the PF/AF of the 8-bit CMP.
+
+Assisted-by: Claude Opus 5.5
+---
+ .../RedundantFlagCalculationElimination.cpp   | 242 ++++++++++++++++--
+ .../ASM/Flags/APFLG_loop_passthrough.asm      | 131 ++++++++++
+ 2 files changed, 353 insertions(+), 20 deletions(-)
+ create mode 100644 unittests/ASM/Flags/APFLG_loop_passthrough.asm
+
+diff --git a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+index 050dc92c3..999604c56 100644
+--- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+@@ -148,6 +148,19 @@ struct ControlFlowGraph {
+   }
+ };
+ 
++// Per-node state of one ProcessBlock call in SolveFromNothingLive, valid where
++// Gen == Run (values are block local). Seen/NeedPA collect the RMIF/BFE users
++// of each LoadNZCV. A dry run tracks removals in Uses instead of the IR.
++struct APFLGScratch {
++  fextl::vector<uint32_t> Gen;
++  fextl::vector<uint32_t> Uses;
++  fextl::vector<uint32_t> Seen;
++  fextl::vector<uint8_t> NeedPA;
++  uint32_t Run = 0;
++  // A kept StoreAPFLG writes back PF/AF its block read, before an in-unit branch.
++  bool WriteBack = false;
++};
++
+ class DeadFlagCalculationEliminination final : public FEXCore::IR::Pass {
+ public:
+   explicit DeadFlagCalculationEliminination(bool APFLG)
+@@ -156,19 +169,34 @@ public:
+   void Run(IREmitter* IREmit) override;
+ 
+ private:
+-  FlagInfo Classify(IROp_Header* Node);
++  template<bool kAPFLG>
++  [[gnu::always_inline]] FlagInfo Classify(IROp_Header* Node);
+   unsigned FlagsForCondClassType(CondClass Cond);
+-  bool EliminateDeadCode(IREmitter* IREmit, Ref CodeNode, IROp_Header* IROp);
++  template<bool kDryRun>
++  [[gnu::always_inline]] bool EliminateDeadCode(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp);
+   void FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode);
+   CondClass X86ToArmFloatCond(CondClass X86);
++  // kSolve: SolveFromNothingLive, which also narrows LoadNZCV reads and, with
++  // kDryRun, computes the result without changing the IR (APFLG only).
++  template<bool kAPFLG, bool kSolve, bool kDryRun>
+   bool ProcessBlock(IREmitter* IREmit, IRListView& CurrentIR, Ref Block, ControlFlowGraph& CFG);
++  void SolveFromNothingLive(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
++  bool IsPFAFWriteBack(IRListView& CurrentIR, IROp_Header* IROp);
+   void OptimizeParity(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
+ 
+   // Apple APFLG: x86 PF/AF are host NZCV bits 26/27, which every host flag
+   // write also writes (computing or clobbering them).
+   const bool APFLG;
+-  FlagInfo ClassifyAPFLG(IROp_Header* IROp, FlagInfo Info);
++  [[gnu::always_inline]] FlagInfo ClassifyAPFLG(IROp_Header* IROp, FlagInfo Info);
+   FlagInfo ClassifySpecial(IROp_Header* IROp);
++
++  APFLGScratch Scratch;
++  [[gnu::always_inline]] void Touch(uint32_t ID, Ref Node);
++  template<bool kDryRun>
++  [[gnu::always_inline]] uint32_t Uses(IRListView& CurrentIR, Ref Node);
++  template<bool kDryRun>
++  [[gnu::always_inline]] void RemoveNode(IREmitter* IREmit, IRListView& CurrentIR, Ref Node, IROp_Header* IROp);
++  void NoteLoadNZCVUses(IRListView& CurrentIR, IROp_Header* IROp);
+ };
+ 
+ unsigned DeadFlagCalculationEliminination::FlagsForCondClassType(CondClass Cond) {
+@@ -403,14 +431,15 @@ FlagInfo DeadFlagCalculationEliminination::ClassifyAPFLG(IROp_Header* IROp, Flag
+   });
+ }
+ 
++template<bool kAPFLG>
+ FlagInfo DeadFlagCalculationEliminination::Classify(IROp_Header* IROp) {
+   FlagInfo Info = FlagInfos[IROp->Op];
+   if (!Info.Special()) {
+-    return APFLG ? ClassifyAPFLG(IROp, Info) : Info;
++    return kAPFLG ? ClassifyAPFLG(IROp, Info) : Info;
+   }
+ 
+   Info = ClassifySpecial(IROp);
+-  return APFLG ? ClassifyAPFLG(IROp, Info) : Info;
++  return kAPFLG ? ClassifyAPFLG(IROp, Info) : Info;
+ }
+ 
+ FlagInfo DeadFlagCalculationEliminination::ClassifySpecial(IROp_Header* IROp) {
+@@ -519,16 +548,103 @@ FlagInfo DeadFlagCalculationEliminination::ClassifySpecial(IROp_Header* IROp) {
+ 
+ // General purpose dead code elimination. Returns whether flag handling should
+ // be skipped (because it was removed or could not possibly affect flags).
+-bool DeadFlagCalculationEliminination::EliminateDeadCode(IREmitter* IREmit, Ref CodeNode, IROp_Header* IROp) {
++template<bool kDryRun>
++bool DeadFlagCalculationEliminination::EliminateDeadCode(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp) {
+   // Can't remove anything used or with side effects.
+-  if (CodeNode->GetUses() > 0 || IR::HasSideEffects(IROp->Op)) {
++  if (Uses<kDryRun>(CurrentIR, CodeNode) > 0 || IR::HasSideEffects(IROp->Op)) {
+     return false;
+   }
+ 
+-  IREmit->Remove(CodeNode);
++  RemoveNode<kDryRun>(IREmit, CurrentIR, CodeNode, IROp);
+   return true;
+ }
+ 
++void DeadFlagCalculationEliminination::Touch(uint32_t ID, Ref Node) {
++  if (Scratch.Gen[ID] != Scratch.Run) {
++    Scratch.Gen[ID] = Scratch.Run;
++    Scratch.Uses[ID] = Node->GetUses();
++    Scratch.Seen[ID] = 0;
++    Scratch.NeedPA[ID] = 0;
++  }
++}
++
++template<bool kDryRun>
++uint32_t DeadFlagCalculationEliminination::Uses(IRListView& CurrentIR, Ref Node) {
++  if constexpr (kDryRun) {
++    const auto ID = CurrentIR.GetID(Node).Value;
++    Touch(ID, Node);
++    return Scratch.Uses[ID];
++  }
++
++  return Node->GetUses();
++}
++
++template<bool kDryRun>
++void DeadFlagCalculationEliminination::RemoveNode(IREmitter* IREmit, IRListView& CurrentIR, Ref Node, IROp_Header* IROp) {
++  if constexpr (!kDryRun) {
++    IREmit->Remove(Node);
++    return;
++  }
++
++  // Dry run: drop the uses of the arguments, as Remove would.
++  const uint8_t NumArgs = IR::GetArgs(IROp->Op);
++  for (uint8_t i = 0; i < NumArgs; ++i) {
++    if (IROp->Args[i].IsInvalid() || IROp->Args[i].IsImmediate()) {
++      continue;
++    }
++    const auto ID = IROp->Args[i].ID().Value;
++    Touch(ID, CurrentIR.GetNode(IROp->Args[i]));
++    if (Scratch.Uses[ID] > 0) {
++      --Scratch.Uses[ID];
++    }
++  }
++}
++
++// PF/AF bits (FLAG_P/FLAG_A) of its source that an RMIF/BFE/SBFE reads.
++static unsigned APFLGBitsUsed(IROp_Header* User) {
++  constexpr unsigned PFBit = 26;
++  constexpr unsigned AFBit = 27;
++  auto Covers = [](unsigned Lo, unsigned Hi, unsigned Bit) {
++    return Lo <= Bit && Bit < Hi;
++  };
++
++  switch (User->Op) {
++  case OP_RMIFNZCV: {
++    auto Op = User->C<IR::IROp_RmifNZCV>();
++    unsigned Bits = 0;
++    for (unsigned i = 0; i < 4; ++i) {
++      if (Op->Mask & (1u << i)) {
++        const unsigned SrcBit = (i + Op->Rotate) & 63;
++        Bits |= SrcBit == PFBit ? FLAG_P : SrcBit == AFBit ? FLAG_A : 0;
++      }
++    }
++    return Bits;
++  }
++  case OP_BFE:
++  case OP_SBFE: {
++    // Same field layout for both.
++    auto Op = User->C<IR::IROp_Bfe>();
++    const unsigned Lo = Op->lsb, Hi = Op->lsb + Op->Width;
++    return (Covers(Lo, Hi, PFBit) ? FLAG_P : 0u) | (Covers(Lo, Hi, AFBit) ? FLAG_A : 0u);
++  }
++  default: return FLAG_P | FLAG_A;
++  }
++}
++
++void DeadFlagCalculationEliminination::NoteLoadNZCVUses(IRListView& CurrentIR, IROp_Header* IROp) {
++  // Called for RMIF/BFE/SBFE only. Any other user of a LoadNZCV leaves its use
++  // count above Seen, which keeps the PF/AF read.
++  auto Src = IROp->Args[0];
++  if (CurrentIR.GetOp<IROp_Header>(Src)->Op != OP_LOADNZCV) {
++    return;
++  }
++
++  const auto ID = Src.ID().Value;
++  Touch(ID, CurrentIR.GetNode(Src));
++  ++Scratch.Seen[ID];
++  Scratch.NeedPA[ID] |= APFLGBitsUsed(IROp);
++}
++
+ CondClass DeadFlagCalculationEliminination::X86ToArmFloatCond(CondClass X86) {
+   // Table of x86 condition codes that map to arm64 condition codes, in the
+   // sense that fcmp+axflag+branch(x86) is equivalent to fcmp+branch(arm).
+@@ -595,6 +711,7 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
+ /**
+  * @brief This pass removes dead code locally.
+  */
++template<bool kAPFLG, bool kSolve, bool kDryRun>
+ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListView& CurrentIR, Ref Block, ControlFlowGraph& CFG) {
+   uint32_t FlagsRead = FLAG_ALL;
+ 
+@@ -608,6 +725,11 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
+   // Advance past EndBlock to get at the exit.
+   --CodeLast;
+ 
++  if (kSolve && ++Scratch.Run == 0) {
++    std::fill(Scratch.Gen.begin(), Scratch.Gen.end(), 0);
++    Scratch.Run = 1;
++  }
++
+   // Initialize the FlagsRead mask according to the exit instruction.
+   auto [ExitNode, ExitOp] = CodeLast();
+   if (ExitOp->Op == IR::OP_CONDJUMP) {
+@@ -624,7 +746,7 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
+     // Optimizing flags can cause earlier flag reads to become dead but dead
+     // flag reads should not impede optimiation of earlier dead flag writes.
+     // We must DCE as we go to ensure we converge in a single iteration.
+-    if (!EliminateDeadCode(IREmit, CodeNode, IROp)) {
++    if (!EliminateDeadCode<kDryRun>(IREmit, CurrentIR, CodeNode, IROp)) {
+       // Optimiation algorithm: For each flag written...
+       //
+       //  If the flag has a later read (per FlagsRead), remove the flag from
+@@ -638,12 +760,11 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
+       // This order is important: instructions that read-modify-write flags
+       // (like adcs) first read flags, then write flags. Since we're iterating
+       // the block backwards, that means we handle the write first.
+-      struct FlagInfo Info = Classify(IROp);
++      struct FlagInfo Info = Classify<kAPFLG>(IROp);
+ 
+       // APFLG: these keep PF/AF when their condition fails, and PF/AF feed
+       // only their own PF/AF, so they read PF/AF only if those are needed later.
+-      if (APFLG && !(FlagsRead & (FLAG_P | FLAG_A)) &&
+-          (IROp->Op == OP_CONDADDNZCV || IROp->Op == OP_CONDSUBNZCV || IROp->Op == OP_SHIFTFLAGS)) {
++      if (kAPFLG && !(FlagsRead & (FLAG_P | FLAG_A)) && (IROp->Op == OP_CONDADDNZCV || IROp->Op == OP_CONDSUBNZCV || IROp->Op == OP_SHIFTFLAGS)) {
+         Info = FlagInfo::Pack({
+           .Read = Info.Read() & ~(FLAG_P | FLAG_A),
+           .Write = Info.Write(),
+@@ -653,17 +774,29 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
+         });
+       }
+ 
+-      if (!Info.Trivial()) {
+-        bool Eliminated = false;
++      // APFLG: a LoadNZCV reads PF/AF only for users of bits 26/27, such as
++      // the PF/AF a following ADCX/ADOX keeps. RMIF #28 reads bits 28-31.
++      if (kSolve && IROp->Op == OP_LOADNZCV) {
++        const auto ID = CurrentIR.GetID(CodeNode).Value;
++        Touch(ID, CodeNode);
++        if (Scratch.Seen[ID] == Uses<kDryRun>(CurrentIR, CodeNode)) {
++          Info = FlagInfo::Pack({.Read = FLAG_NZCV | Scratch.NeedPA[ID]});
++          if (!kDryRun && !Scratch.NeedPA[ID]) {
++            IROp->Op = OP_LOADNZCVONLY;
++          }
++        }
++      }
+ 
++      bool Eliminated = false;
++      if (!Info.Trivial()) {
+         if ((FlagsRead & Info.Write()) == 0) {
+-          if ((Info.CanEliminate() || Info.Replacement()) && CodeNode->GetUses() == 0) {
+-            IREmit->Remove(CodeNode);
++          if ((Info.CanEliminate() || Info.Replacement()) && Uses<kDryRun>(CurrentIR, CodeNode) == 0) {
++            RemoveNode<kDryRun>(IREmit, CurrentIR, CodeNode, IROp);
+             Eliminated = true;
+-          } else if (Info.Replacement()) {
++          } else if (Info.Replacement() && !kDryRun) {
+             IROp->Op = Info.Replacement();
+           }
+-        } else if (Info.ReplacementNoWrite() && CodeNode->GetUses() == 0) {
++        } else if (Info.ReplacementNoWrite() && CodeNode->GetUses() == 0 && !kDryRun) {
+           IROp->Op = Info.ReplacementNoWrite();
+         }
+ 
+@@ -672,7 +805,7 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
+         // this flag is outside of the if, since the TestNZ might result from
+         // optimizing AndWithFlags, and we need to converge locally in a single
+         // iteration.
+-        if (IROp->Op == OP_TESTNZ && IROp->Size < OpSize::i32Bit && !(FlagsRead & (FLAG_N | FLAG_C))) {
++        if (IROp->Op == OP_TESTNZ && IROp->Size < OpSize::i32Bit && !(FlagsRead & (FLAG_N | FLAG_C)) && !kDryRun) {
+           IROp->Op = OP_TESTZ;
+         }
+ 
+@@ -685,6 +818,12 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
+           FlagsRead |= Info.Read();
+         }
+       }
++
++      if (kSolve && !Eliminated && (IROp->Op == OP_RMIFNZCV || IROp->Op == OP_BFE || IROp->Op == OP_SBFE)) {
++        NoteLoadNZCVUses(CurrentIR, IROp);
++      } else if (kAPFLG && !kSolve && !Eliminated && IROp->Op == OP_STOREAPFLG && (ExitOp->Op == OP_JUMP || ExitOp->Op == OP_CONDJUMP)) {
++        Scratch.WriteBack |= IsPFAFWriteBack(CurrentIR, IROp);
++      }
+     }
+ 
+     // Iterate in reverse
+@@ -767,12 +906,70 @@ void DeadFlagCalculationEliminination::OptimizeParity(IREmitter* IREmit, IRListV
+   }
+ }
+ 
++// Whether a StoreAPFLG writes back the PF/AF that a LoadNZCV of its block
++// read, the pattern SolveFromNothingLive can remove from loops.
++bool DeadFlagCalculationEliminination::IsPFAFWriteBack(IRListView& CurrentIR, IROp_Header* IROp) {
++  auto IsLoadedBit = [&](OrderedNodeWrapper Arg, unsigned Bit) {
++    auto Op = CurrentIR.GetOp<IROp_Header>(Arg);
++    if (Op->Op != OP_BFE) {
++      return false;
++    }
++    auto Bfe = Op->C<IR::IROp_Bfe>();
++    return Bfe->Width == 1 && Bfe->lsb == Bit && CurrentIR.GetOp<IROp_Header>(Bfe->Src)->Op == OP_LOADNZCV;
++  };
++
++  auto Op = IROp->C<IR::IROp_StoreAPFLG>();
++  return (!(Op->Mask & 1) || IsLoadedBit(Op->PF, 26)) && (!(Op->Mask & 2) || IsLoadedBit(Op->AF, 27));
++}
++
++void DeadFlagCalculationEliminination::SolveFromNothingLive(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG) {
++  // The worklist above starts from "all flags live", so flags that only go
++  // around a loop stay live: ADCX/ADOX keep PF/AF, and each block then writes
++  // back the PF/AF the next one reads. Solve again starting from "nothing
++  // live", without changing the IR, then apply the result. Unit exits still
++  // read every flag. This also counts a LoadNZCV as reading PF/AF only for
++  // RMIF/BFE users of bits 26/27, so the PF/AF that ADCX/ADOX keep do not
++  // count as read when they are dead afterwards.
++  const auto Count = CurrentIR.GetSSACount();
++  if (Scratch.Gen.size() < Count) {
++    Scratch.Gen.resize(Count);
++    Scratch.Uses.resize(Count);
++    Scratch.Seen.resize(Count);
++    Scratch.NeedPA.resize(Count);
++  }
++
++  fextl::deque<uint32_t> Worklist;
++  for (uint32_t ID = 0; ID < CFG.BlockMap.size(); ++ID) {
++    CFG.BlockMap[ID].Flags = 0;
++    CFG.BlockMap[ID].InWorklist = true;
++    Worklist.push_back(ID);
++  }
++
++  for (; !Worklist.empty(); Worklist.pop_back()) {
++    auto Block = Worklist.back();
++    auto Info = CFG.Get(Block);
++    Info->InWorklist = false;
++
++    if (ProcessBlock<true, true, true>(IREmit, CurrentIR, Info->Node, CFG)) {
++      for (auto Pred : Info->Predecessors) {
++        CFG.AddWorklist(Worklist, Pred);
++      }
++    }
++  }
++
++  for (uint32_t ID = 0; ID < CFG.BlockMap.size(); ++ID) {
++    ProcessBlock<true, true, false>(IREmit, CurrentIR, CFG.BlockMap[ID].Node, CFG);
++  }
++}
++
+ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
+   FEXCORE_PROFILE_SCOPED("PassManager::DFE");
+ 
+   auto CurrentIR = IREmit->ViewIR();
+   fextl::deque<uint32_t> Worklist;
+ 
++  Scratch.WriteBack = false;
++
+   // Initialize CFG
+   ControlFlowGraph CFG {.IR = CurrentIR};
+   CFG.Init(Worklist, CurrentIR.GetHeader()->BlockCount);
+@@ -803,13 +1000,18 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
+     auto Info = CFG.Get(Block);
+     Info->InWorklist = false;
+ 
+-    if (ProcessBlock(IREmit, CurrentIR, Info->Node, CFG)) {
++    if (APFLG ? ProcessBlock<true, false, false>(IREmit, CurrentIR, Info->Node, CFG) :
++                ProcessBlock<false, false, false>(IREmit, CurrentIR, Info->Node, CFG)) {
+       for (auto Pred : Info->Predecessors) {
+         CFG.AddWorklist(Worklist, Pred);
+       }
+     }
+   }
+ 
++  if (APFLG && Scratch.WriteBack && CFG.BlockMap.size() > 1) {
++    SolveFromNothingLive(IREmit, CurrentIR, CFG);
++  }
++
+   // Fold compares into branches now that we're otherwise optimized. This needs
+   // to run after eliminating carries etc and it needs the global flag metadata.
+   // But it only needs to run once, we don't do it in the loop.
+diff --git a/unittests/ASM/Flags/APFLG_loop_passthrough.asm b/unittests/ASM/Flags/APFLG_loop_passthrough.asm
+new file mode 100644
+index 000000000..918597b9d
+--- /dev/null
++++ b/unittests/ASM/Flags/APFLG_loop_passthrough.asm
+@@ -0,0 +1,131 @@
++%ifdef CONFIG
++{
++  "RegData": {
++    "RBX": "0x815",
++    "RDX": "0xfffffffffffffffd",
++    "RDI": "0xd0",
++    "RSI": "0x30",
++    "R10": "0x3",
++    "R14": "0x815",
++    "R15": "0xfffffffffffffffd",
++    "R12": "0x815",
++    "R13": "0xfffffffffffffffd",
++    "R11": "0x815",
++    "R9": "0xfffffffffffffffd"
++  }
++}
++%endif
++
++; ADCX/ADOX keep PF/AF, so loops of them carry PF/AF around their back-edge
++; and out of their LOOP/JRCXZ exits. The values must survive both.
++; Arithmetic flags: CF 0x1, PF 0x4, AF 0x10, ZF 0x40, SF 0x80, OF 0x800.
++
++mov rsp, 0xe0000010
++
++; PF=1 AF=1 from POPF, JRCXZ exit, flags read after the loop.
++mov rax, 0x16
++push rax
++popfq
++mov rcx, -4
++mov rdx, 0
++mov r8, -1
++.loop1:
++adcx rdx, r8
++adox rdx, r8
++lea rcx, [rcx + 1]
++jrcxz .done1
++jmp .loop1
++.done1:
++pushfq
++pop rbx
++and rbx, 0x8d5
++
++; PF=0 AF=1 ZF=1 SF=1 CF=1 from POPF, LOOP exit.
++mov rax, 0xd3
++push rax
++popfq
++mov rcx, 3
++mov rsi, 5
++mov r9, 7
++.loop2:
++adox rsi, r9
++adcx rsi, r9
++loop .loop2
++pushfq
++pop rdi
++and rdi, 0x8d5
++
++; PF read inside the loop, PF=1 AF=0 from POPF.
++mov rax, 0x6
++push rax
++popfq
++mov rcx, -3
++mov r10, 0
++mov r11, 1
++mov r12, 2
++.loop3:
++adcx r11, r12
++setp al
++movzx eax, al
++lea r10, [r10 + rax]
++lea rcx, [rcx + 1]
++jrcxz .done3
++jmp .loop3
++.done3:
++
++; PF=1 AF=1 computed by a compare (0x10 - 1 = 0x0f), JRCXZ exit.
++mov eax, 0x10
++cmp eax, 1
++mov rcx, -4
++mov r15, 0
++mov r8, -1
++.loop4:
++adcx r15, r8
++adox r15, r8
++lea rcx, [rcx + 1]
++jrcxz .done4
++jmp .loop4
++.done4:
++pushfq
++pop r14
++and r14, 0x8d5
++
++; Same, with PF/AF from an 8-bit compare (0x10 - 1), which computes them
++; apart from NZCV.
++mov eax, 0x10
++cmp al, 1
++mov rcx, -4
++mov r13, 0
++mov r8, -1
++.loop5:
++adcx r13, r8
++adox r13, r8
++lea rcx, [rcx + 1]
++jrcxz .done5
++jmp .loop5
++.done5:
++pushfq
++pop r12
++and r12, 0x8d5
++
++; Same, leaving the compiled unit through an indirect jump after the loop.
++mov eax, 0x10
++cmp al, 1
++mov rcx, -4
++mov r9, 0
++mov r8, -1
++.loop6:
++adcx r9, r8
++adox r9, r8
++lea rcx, [rcx + 1]
++jrcxz .done6
++jmp .loop6
++.done6:
++lea rax, [rel .after6]
++jmp rax
++.after6:
++pushfq
++pop r11
++and r11, 0x8d5
++
++hlt
+-- 
+2.56.1
+

@@ -1,0 +1,222 @@
+From 0e5a0a7cabb12b41cfa5499d46156bff69e52221 Mon Sep 17 00:00:00 2001
+From: AxxzyWasTaken <axxzytte@gmail.com>
+Date: Wed, 25 Nov 2026 03:13:29 +0000
+Subject: [PATCH 20/33] FEXCore, Linux: don't spill or fill SRA while
+ IN_THUNK_CALL is set
+
+In DEF_OP(Thunk), FEX spills all static registers to Frame->State, marks
+InSyscallInfo with IN_THUNK_CALL (1 << 16), calls the host thunk, and
+only clears InSyscallInfo after PopDynamicRegs and FillStaticRegs.
+
+If an async signal lands in JIT code while IN_THUNK_CALL is set (such as
+at EmitPendingInterruptFaultCheck before the call or between blr return
+and FillStaticRegs completion), HandleDispatcherGuestSignal saw
+WasInJIT == true with IgnoreMask = (InSyscallInfo & 0xFFFF) == 0 and
+executed SpillSRA(), overwriting Frame->State (including guest RSP = host
+x8) with caller-saved host garbage left behind by the host thunk. With
+rt_sigreturn applying the guest signal frame back to Frame->State,
+FillStaticRegs then reloaded the corrupted RSP and crashed the guest.
+
+Fix all sides of the IN_THUNK_CALL protocol:
+- In HandleDispatcherGuestSignal, treat IN_THUNK_CALL like non-JIT host
+  code: do not call SpillSRA() and do not set CONTEXT_FLAG_INJIT or
+  CONTEXT_FLAG_INDISPATCHER (so RestoreThreadState will not call
+  FillSRA() over live host registers either). When WasInJIT &&
+  InThunkCall, still reconstruct Frame->State.rip from HostPC.
+- Guard HandleSignalPause (Pause/Stop) and GdbServer against spilling
+  SRA while IN_THUNK_CALL is set.
+- In CallbackPtr, save the enclosing thunk's InSyscallInfo on the
+  16-byte aligned host stack and clear it to 0 before mutating guest
+  state or filling static registers (which also enables BetweenChecks
+  deferral while in the dispatcher until the callback enters JIT code).
+  In DEF_OP(CallbackReturn), pop and restore InSyscallInfo before
+  returning to the host thunk, and flush any pending deferred signal via
+  EmitPendingInterruptFaultCheck() when returning into a marked thunk so
+  a nested callback cannot leave IN_THUNK_CALL cleared or strand a
+  deferred signal across a blocking host thunk.
+- In DEF_OP(Thunk), guard FillStaticRegs() + clearing InSyscallInfo with
+  DeferredSignalRefCount and an EmitPendingInterruptFaultCheck() so an
+  async signal cannot land after static registers are partially filled
+  while IN_THUNK_CALL still suppresses FillSRA().
+- Bump DiskCache::FormatVersion from 44 to 45 (and update
+  InstructionCountCI BinaryCacheVersion expectations) since
+  CallbackPtr / CallbackReturn changes the host stack frame by 16 bytes
+  for cached blocks.
+
+Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
+---
+ FEXCore/Source/Interface/Core/DiskCache.h     |  2 +-
+ .../Interface/Core/Dispatcher/Dispatcher.cpp  |  8 ++++++
+ .../Source/Interface/Core/JIT/BranchOps.cpp   | 28 +++++++++++++++++++
+ .../LinuxSyscalls/GdbServer.cpp               |  4 ++-
+ .../LinuxSyscalls/SignalDelegator.cpp         | 26 ++++++++++++-----
+ 5 files changed, 59 insertions(+), 9 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index 0b433655e..40dcfcc61 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -249,7 +249,7 @@ namespace DiskCache {
+   // The current version of the diskcache.
+   // This must be changed any time codegen changes occur!
+   // Be aware of the impact of changing this frequently!
+-  static constexpr uint16_t FormatVersion = 31;
++  static constexpr uint16_t FormatVersion = 32;
+ 
+   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
+ 
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 31782423e..e1351d55b 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -533,6 +533,14 @@ void Dispatcher::EmitDispatcher() {
+     // First thing we need to move the thread state pointer back in to our register
+     mov(STATE, ARMEmitter::XReg::x0);
+ 
++    // Save the enclosing thunk's InSyscallInfo on the 16-byte aligned host stack and clear it before
++    // mutating guest state or filling static registers. Because CallbackPtr executes in the dispatcher,
++    // clearing InSyscallInfo enables BetweenChecks deferral for async signals until the callback enters
++    // JIT code, while CallbackReturn restores the saved value before returning to the host thunk.
++    ldr(ARMEmitter::XReg::x2, STATE_PTR(CpuStateFrame, InSyscallInfo));
++    stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::x2, ARMEmitter::XReg::zr, ARMEmitter::Reg::rsp, -16);
++    str(ARMEmitter::XReg::zr, STATE_PTR(CpuStateFrame, InSyscallInfo));
++
+     // Make sure to adjust the refcounter so we don't clear the cache now
+     ldr(ARMEmitter::WReg::w2, STATE_PTR(CpuStateFrame, SignalHandlerRefCounter));
+     add(ARMEmitter::Size::i32Bit, ARMEmitter::Reg::r2, ARMEmitter::Reg::r2, 1);
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index 9a66c2090..cd8b3f6ef 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -37,6 +37,19 @@ DEF_OP(CallbackReturn) {
+   add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r2, ARMEmitter::Reg::r2, 8);
+   str(ARMEmitter::XReg::x2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.gregs[X86State::REG_RSP]));
+ 
++  // Restore the enclosing thunk's InSyscallInfo saved by CallbackPtr before returning to the host thunk.
++  ldp<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::x2, ARMEmitter::XReg::x3, ARMEmitter::Reg::rsp, 16);
++  str(ARMEmitter::XReg::x2, STATE, offsetof(FEXCore::Core::CpuStateFrame, InSyscallInfo));
++  if (CTX->Config.NeedsPendingInterruptFaultCheck) {
++    // Flush any async signal deferred during the callback or CallbackReturn before returning into
++    // a potentially blocking host thunk. Only check when InSyscallInfo is non-zero so HandleDispatcherGuestSignal
++    // keeps the frame copy instead of spilling over the already-adjusted guest RSP.
++    ARMEmitter::ForwardLabel SkipPendingCheck;
++    cbz_OrRestart(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r2, &SkipPendingCheck);
++    EmitPendingInterruptFaultCheck();
++    BindOrRestart(&SkipPendingCheck);
++  }
++
+   PopCalleeSavedRegisters();
+ 
+   // Return to the thunk
+@@ -332,10 +345,25 @@ DEF_OP(Thunk) {
+ 
+   PopDynamicRegs();
+ 
++  if (CTX->Config.NeedsPendingInterruptFaultCheck) {
++    // Defer async signals across FillStaticRegs and clearing IN_THUNK_CALL so a signal cannot arrive
++    // after static registers are partially or fully filled while IN_THUNK_CALL is still set (which
++    // suppresses FillSRA on sigreturn).
++    ldr(TMP1, STATE, offsetof(FEXCore::Core::CPUState, DeferredSignalRefCount));
++    add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1);
++    str(TMP1, STATE, offsetof(FEXCore::Core::CPUState, DeferredSignalRefCount));
++  }
++
+   // load from ctx after ra64 refill
+   FillStaticRegs({
+     .NZCV = false,
+   });
++  if (CTX->Config.NeedsPendingInterruptFaultCheck) {
++    ldr(TMP1, STATE, offsetof(FEXCore::Core::CPUState, DeferredSignalRefCount));
++    sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1);
++    str(TMP1, STATE, offsetof(FEXCore::Core::CPUState, DeferredSignalRefCount));
++    EmitPendingInterruptFaultCheck();
++  }
+ }
+ 
+ DEF_OP(ValidateCode) {
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/GdbServer.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/GdbServer.cpp
+index db7a11a6c..50f46b875 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/GdbServer.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/GdbServer.cpp
+@@ -111,7 +111,9 @@ GdbServer::GdbServer(FEXCore::Context::Context* ctx, FEX::HLE::SignalDelegator*
+         ThreadObject->GdbInfo = {};
+         ThreadObject->GdbInfo->Signal = Signal;
+ 
+-        this->SignalDelegation->SpillSRA(Thread, ucontext, Thread->CurrentFrame->InSyscallInfo);
++        if ((Thread->CurrentFrame->InSyscallInfo & FEXCore::Core::CpuStateFrame::IN_THUNK_CALL) == 0) {
++          this->SignalDelegation->SpillSRA(Thread, ucontext, Thread->CurrentFrame->InSyscallInfo);
++        }
+ 
+         // Let GDB know that we have a signal
+         this->Break(Thread, Signal);
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+index 6d6c899f7..72f422047 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+@@ -297,7 +297,14 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
+   // Spill the SRA regardless of signal handler type
+   // We are going to be returning to the top of the dispatcher which will fill again
+   // Otherwise we might load garbage
+-  if (WasInJIT) {
++  // A thunk call sets IN_THUNK_CALL only once every static register is spilled to the frame, and clears it
++  // only once they are filled again. JIT or dispatcher code executing while IN_THUNK_CALL is set (DEF_OP(Thunk),
++  // CallbackPtr prologue, CallbackReturn epilogue) may hold clobbered host values in static host registers
++  // (notably x8 = guest RSP, which host thunks clobber with Linux syscall numbers). The frame holds the
++  // authoritative guest state, so neither spill nor refill SRA here.
++  const bool InThunkCall = (Frame->InSyscallInfo & FEXCore::Core::CpuStateFrame::IN_THUNK_CALL) != 0;
++
++  if (WasInJIT && !InThunkCall) {
+     uint32_t IgnoreMask {};
+ #ifdef ARCHITECTURE_arm64
+     if (Frame->InSyscallInfo != 0) {
+@@ -320,6 +327,9 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
+     // We are leaving the syscall information behind. Make sure to store the previous state.
+     ContextBackup->InSyscallInfo = Thread->CurrentFrame->InSyscallInfo;
+     Thread->CurrentFrame->InSyscallInfo = 0;
++  } else if (WasInJIT && InThunkCall) {
++    // Reconstruct the thunk instruction RIP without touching the already-spilled static registers.
++    Frame->State.rip = CTX->RestoreRIPFromHostPC(Thread, OldPC);
+   } else {
+     if (!IsAddressInDispatcher(OldPC)) {
+       // This is likely to cause issues but in some cases it isn't fatal
+@@ -445,14 +455,15 @@ bool SignalDelegator::HandleSignalPause(FEXCore::Core::InternalThreadState* Thre
+     // Store our thread state so we can come back to this
+     StoreThreadState(Thread, Signal, ucontext);
+ 
+-    if (CTX->IsAddressInCodeBuffer(Thread, ArchHelpers::Context::GetPc(ucontext))) {
++    const bool InThunkCall = (Frame->InSyscallInfo & FEXCore::Core::CpuStateFrame::IN_THUNK_CALL) != 0;
++    if (CTX->IsAddressInCodeBuffer(Thread, ArchHelpers::Context::GetPc(ucontext)) && !InThunkCall) {
+       // We are in jit, SRA must be spilled
+       ArchHelpers::Context::SetPc(ucontext, Config.ThreadPauseHandlerAddressSpillSRA);
+     } else {
+       // We are in non-jit, SRA is already spilled
+ #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+-      LOGMAN_THROW_A_FMT(!IsAddressInDispatcher(ArchHelpers::Context::GetPc(ucontext)), "Signals in dispatcher have unsynchronized "
+-                                                                                        "context");
++      LOGMAN_THROW_A_FMT(!IsAddressInDispatcher(ArchHelpers::Context::GetPc(ucontext)) || InThunkCall, "Signals in dispatcher have "
++                                                                                                       "unsynchronized context");
+ #endif
+       ArchHelpers::Context::SetPc(ucontext, Config.ThreadPauseHandlerAddress);
+     }
+@@ -478,14 +489,15 @@ bool SignalDelegator::HandleSignalPause(FEXCore::Core::InternalThreadState* Thre
+     Thread->CurrentFrame->SignalHandlerRefCounter = 0;
+ 
+     // Set the new PC
+-    if (CTX->IsAddressInCodeBuffer(Thread, ArchHelpers::Context::GetPc(ucontext))) {
++    const bool InThunkCall = (Frame->InSyscallInfo & FEXCore::Core::CpuStateFrame::IN_THUNK_CALL) != 0;
++    if (CTX->IsAddressInCodeBuffer(Thread, ArchHelpers::Context::GetPc(ucontext)) && !InThunkCall) {
+       // We are in jit, SRA must be spilled
+       ArchHelpers::Context::SetPc(ucontext, Config.ThreadStopHandlerAddressSpillSRA);
+     } else {
+       // We are in non-jit, SRA is already spilled
+ #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+-      LOGMAN_THROW_A_FMT(!IsAddressInDispatcher(ArchHelpers::Context::GetPc(ucontext)), "Signals in dispatcher have unsynchronized "
+-                                                                                        "context");
++      LOGMAN_THROW_A_FMT(!IsAddressInDispatcher(ArchHelpers::Context::GetPc(ucontext)) || InThunkCall, "Signals in dispatcher have "
++                                                                                                       "unsynchronized context");
+ #endif
+       ArchHelpers::Context::SetPc(ucontext, Config.ThreadStopHandlerAddress);
+     }
+-- 
+2.56.1
+

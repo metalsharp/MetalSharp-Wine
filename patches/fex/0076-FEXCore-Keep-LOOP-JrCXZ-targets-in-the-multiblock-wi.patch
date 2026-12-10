@@ -1,0 +1,49 @@
+From aa1311c4c8ee556fe42a0846b81799c87384a073 Mon Sep 17 00:00:00 2001
+From: DjDeveloperr <hey@djdev.me>
+Date: Tue, 3 Nov 2026 16:09:46 -0500
+Subject: [PATCH 11/33] FEXCore: Keep LOOP/JrCXZ targets in the multiblock with
+ APFLG
+
+The frontend follows Jcc and JMP targets inside a multiblock but not
+LOOP/LOOPE/LOOPNE/JrCXZ, although their dispatcher already branches to
+targets inside the unit. A loop closed by JRCXZ therefore spans two
+units, and with APFLG each unit exit writes PF/AF back into NZCV. In
+OpenSSL's mulx/adcx/adox squaring code (bn_sqrx8x_internal) that was two
+write-backs per iteration of its shift-and-add loop.
+
+Follow these targets when APFLG is on; without APFLG codegen stays the
+same.
+
+On an M2 Pro, 400 RSA-2048 signs take 928.5-929.1 ms with APFLG, against
+933.7-933.9 ms before this and the previous commit and 928.5-928.8 ms
+without APFLG (3 runs each); 8000 verifies stay at 553-555 ms. The hot
+OpenSSL units keep no StoreAPFLG. The ASM suite has 7554 tests and the
+same 3 known failures with APFLG on and off.
+
+Assisted-by: Claude Opus 5.5
+---
+ FEXCore/Source/Interface/Core/Frontend.cpp | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 131661408..2251035ec 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1174,6 +1174,14 @@ void Decoder::BranchTargetInMultiblockRange() {
+     TargetRIP = InstEnd + DecodeInst->Src[0].Literal();
+     break;
+   }
++  case 0xE0 ... 0xE3: // LOOPNE, LOOPE, LOOP, JrCXZ
++    // With APFLG, every unit exit writes PF/AF back into NZCV, so a loop split
++    // into units at its LOOP/JrCXZ pays that on each iteration.
++    if (!CTX->HostFeatures.SupportsAPFLG) {
++      return;
++    }
++    TargetRIP = InstEnd + DecodeInst->Src[0].Literal();
++    break;
+   case 0xE9:
+   case 0xEB: // Both are unconditional JMP instructions
+     TargetRIP = InstEnd + DecodeInst->Src[0].Literal();
+-- 
+2.56.1
+

@@ -1,0 +1,30 @@
+From 82083f194698a0db98ce8b1cd87b1b2b68c69a9d Mon Sep 17 00:00:00 2001
+From: DjDeveloperr <hey@djdev.me>
+Date: Wed, 2 Dec 2026 05:06:02 -0500
+Subject: [PATCH 24/33] InstcountCI: set FlagOpts_APFLG BinaryCacheVersion to
+ 48
+
+main moved DiskCache::FormatVersion to 48 after this branch was cut,
+so the new fixture's version check fails against main. Match it.
+
+Signed-off-by: DjDeveloperr <hey@djdev.me>
+---
+ unittests/InstructionCountCI/FlagM/FlagOpts_APFLG.json | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/unittests/InstructionCountCI/FlagM/FlagOpts_APFLG.json b/unittests/InstructionCountCI/FlagM/FlagOpts_APFLG.json
+index d5695a12e..48927ee23 100644
+--- a/unittests/InstructionCountCI/FlagM/FlagOpts_APFLG.json
++++ b/unittests/InstructionCountCI/FlagM/FlagOpts_APFLG.json
+@@ -11,7 +11,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 47
++    "BinaryCacheVersion": 48
+   },
+   "Instructions": {
+     "APFLG cmp -1; je": {
+-- 
+2.56.1
+
