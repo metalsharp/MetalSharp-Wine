@@ -1,0 +1,30 @@
+From 08716eb43bcab1701d9e3dad9b5aeb2a2f884968 Mon Sep 17 00:00:00 2001
+From: Tarik Caramanico <tarikcaramanico@gmail.com>
+Date: Thu, 8 Oct 2026 09:35:05 -0300
+Subject: [PATCH 04/12] ARM64EC: Don't read past the end of NtDllRedirectionLUT
+ in CheckCall
+
+NtDllRedirectionLUT has NtDllRedirectionLUTSize entries, so valid
+offsets are 0 to NtDllRedirectionLUTSize - 1. The bounds check used
+b.hi, which let an offset equal to the size through and read one entry
+past the end of the allocation.
+---
+ Source/Windows/ARM64EC/Module.S | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/Source/Windows/ARM64EC/Module.S b/Source/Windows/ARM64EC/Module.S
+index e8314c1d0..edcd82c07 100644
+--- a/Source/Windows/ARM64EC/Module.S
++++ b/Source/Windows/ARM64EC/Module.S
+@@ -169,7 +169,7 @@ DIRECT_SYSCALL_WRAPPER("#NtProtectVirtualMemoryNative", WineNtProtectVirtualMemo
+   adrp x17, NtDllRedirectionLUTSize
+   ldr x17, [x17, #:lo12:NtDllRedirectionLUTSize]
+   cmp x16, x17
+-  b.hi end
++  b.hs end
+   adrp x17, NtDllRedirectionLUT
+   ldr x17, [x17, #:lo12:NtDllRedirectionLUT]
+   ldr w11, [x17, x16, lsl #2]
+-- 
+2.56.1
+

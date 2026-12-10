@@ -1,0 +1,44 @@
+From ffd77244822a2a1c98412ee7c8a37a8a89519d4f Mon Sep 17 00:00:00 2001
+From: Ryan Houdek <Sonicadvance1@gmail.com>
+Date: Wed, 11 Nov 2026 11:02:53 -0800
+Subject: [PATCH 02/12] Merge pull request #6123 from cjacek/ymmstate
+
+ARM64EC: Remove no longer needed CONTEXT_ARM64_FEX_YMMSTATE flag
+---
+ Source/Windows/ARM64EC/Module.cpp | 5 -----
+ Source/Windows/include/winnt.h    | 3 ---
+ 2 files changed, 8 deletions(-)
+
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index ba579c88a..c9e22bc21 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -505,11 +505,6 @@ static ARM64_NT_CONTEXT StoreStateToPackedECContext(FEXCore::Core::InternalThrea
+   ARM64_NT_CONTEXT ECContext {};
+ 
+   ECContext.ContextFlags = CONTEXT_ARM64_FULL;
+-  if (CPUFeatures->IsFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE)) {
+-    // This is a FEX extension and requires corresponding wine-side patches to be of use, however it is harmless to set
+-    // even if those patches are not used.
+-    ECContext.ContextFlags |= CONTEXT_ARM64_FEX_YMMSTATE;
+-  }
+ 
+   auto& State = Thread->CurrentFrame->State;
+ 
+diff --git a/Source/Windows/include/winnt.h b/Source/Windows/include/winnt.h
+index d7b185f3f..33bee6fe0 100644
+--- a/Source/Windows/include/winnt.h
++++ b/Source/Windows/include/winnt.h
+@@ -209,9 +209,6 @@ typedef struct _IMAGE_VOLATILE_RANGE_METADATA {
+ 
+ NTSYSAPI DWORD WINAPI RtlRunOnceExecuteOnce(PRTL_RUN_ONCE, PRTL_RUN_ONCE_INIT_FN, PVOID, PVOID*);
+ 
+-// This is a FEX extension, and requires corresponding wine patches
+-#define CONTEXT_ARM64_FEX_YMMSTATE (CONTEXT_ARM64 | 0x00000040)
+-
+ #ifdef __cplusplus
+ }
+ #endif
+-- 
+2.56.1
+

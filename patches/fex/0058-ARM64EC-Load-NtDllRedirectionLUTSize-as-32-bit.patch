@@ -1,0 +1,33 @@
+From 3159691e4e7ef70c520b18d17ebb91b1b701766a Mon Sep 17 00:00:00 2001
+From: Tarik Caramanico <tarikcaramanico@gmail.com>
+Date: Thu, 8 Oct 2026 09:24:45 -0300
+Subject: [PATCH 05/12] ARM64EC: Load NtDllRedirectionLUTSize as 32-bit in
+ CheckCall
+
+NtDllRedirectionLUTSize is a uint32_t, but CheckCall loaded it with a
+64-bit ldr. The upper half of the bound then comes from whatever follows
+the variable in memory, and the :lo12: offset of a 64-bit ldr needs an
+8-byte aligned symbol, so the link fails with "misaligned ldr/str offset"
+when the variable ends up on a 4-byte boundary.
+
+Load it with a 32-bit ldr, which zero-extends into x17 for the compare.
+---
+ Source/Windows/ARM64EC/Module.S | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/Source/Windows/ARM64EC/Module.S b/Source/Windows/ARM64EC/Module.S
+index edcd82c07..1ea2c8bfe 100644
+--- a/Source/Windows/ARM64EC/Module.S
++++ b/Source/Windows/ARM64EC/Module.S
+@@ -167,7 +167,7 @@ DIRECT_SYSCALL_WRAPPER("#NtProtectVirtualMemoryNative", WineNtProtectVirtualMemo
+   subs x16, x11, x9
+   b.lo end
+   adrp x17, NtDllRedirectionLUTSize
+-  ldr x17, [x17, #:lo12:NtDllRedirectionLUTSize]
++  ldr w17, [x17, #:lo12:NtDllRedirectionLUTSize]
+   cmp x16, x17
+   b.hs end
+   adrp x17, NtDllRedirectionLUT
+-- 
+2.56.1
+
