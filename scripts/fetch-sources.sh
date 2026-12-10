@@ -4,7 +4,8 @@
 #   src/wine         Wine 12.0-rc1 + MetalSharp (branch source/wine of this repository)
 #   src/FEX          FEX-2610 + MetalSharp (branch source/fex), with its own submodules
 #   src/winemetalgl  WineMetalGL, arm64 Wine module (branch source/winemetalgl)
-#   src/mullion      Mullion (DXMT fork, aaf2tbz/mullion); its work goes upstream as pull requests
+#   src/mullion      Mullion (DXMT fork, catalinb13/mullion branch metalsharp-best: the
+#                    aaf2tbz metalsharp-2.1-main lineage merged with dttdrv-line best); upstream work goes as pull requests
 #   src/wfdxcompat   WFDXCompat + the ARM64EC launcher companion (branch source/wfdxcompat)
 #   src/lkd          the Linux engine, voile-lkd (branch source/lkd, from Zagrios/voile-lkd), with its FEX
 #                    (src/lkd/fex, branch source/fex-darwin, from Zagrios/FEX); build-lkd.sh builds it
@@ -40,7 +41,7 @@ else
   clone wfdxcompat $REPO source/wfdxcompat
   clone lkd $REPO source/lkd
   clone neptune $REPO source/neptune
-  clone mullion https://github.com/aaf2tbz/mullion.git metalsharp-2.1-main
+  clone mullion https://github.com/catalinb13/mullion.git metalsharp-best
   clone metalvulkan https://github.com/metalsharp/MetalVulkan.git main
   clone metalvr https://github.com/metalsharp/MetalVR.git main
   [[ ${1:-} = x86_64 ]] && clone wine-x86_64 $REPO source/wine-x86_64
