@@ -1,0 +1,323 @@
+From 1fbb4f68d09b4b64de18fa2fa538d01b70cc67f6 Mon Sep 17 00:00:00 2001
+From: Ryan Houdek <Sonicadvance1@gmail.com>
+Date: Mon, 12 Oct 2026 12:49:14 -0700
+Subject: [PATCH 01/12] Merge pull request #6024 from
+ javelina-pkwy/fix/stat-nullptr
+
+Linux: Return EFAULT for stat() of a null path
+---
+ .../LinuxEmulation/LinuxSyscalls/Syscalls.h   |  4 ++
+ .../LinuxEmulation/LinuxSyscalls/x32/FD.cpp   | 14 ++++++
+ .../LinuxEmulation/LinuxSyscalls/x64/FD.cpp   | 17 +++++--
+ .../tests/syscalls/stat_efault.32.cpp         | 49 +++++++++++++++++++
+ .../tests/syscalls/stat_efault.64.cpp         | 41 ++++++++++++++++
+ 5 files changed, 120 insertions(+), 5 deletions(-)
+ create mode 100644 unittests/FEXLinuxTests/tests/syscalls/stat_efault.32.cpp
+ create mode 100644 unittests/FEXLinuxTests/tests/syscalls/stat_efault.64.cpp
+
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h
+index 4721fc3b208..d720866674c 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h
+@@ -408,6 +408,10 @@ private:
+     if (Result == 0) return -errno; \
+     return Result;                  \
+   } while (0)
++#define SYSCALL_EFAULT_IF_NULL(Ptr)       \
++  do {                                    \
++    if ((Ptr) == nullptr) return -EFAULT; \
++  } while (0)
+ 
+ extern FEX::HLE::SyscallHandler* _SyscallHandler;
+ 
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/x32/FD.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/x32/FD.cpp
+index c5dad94e5b3..361bfbec164 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/x32/FD.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/x32/FD.cpp
+@@ -315,6 +315,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
+       if (host_stat.st_nlink > std::numeric_limits<decltype(buf->st_nlink)>::max()) {
+         return -EOVERFLOW;
+       }
++      SYSCALL_EFAULT_IF_NULL(buf);
+       FaultSafeUserMemAccess::VerifyIsWritable(buf, sizeof(*buf));
+ 
+       *buf = host_stat;
+@@ -332,6 +333,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
+       if (host_stat.st_nlink > std::numeric_limits<decltype(buf->st_nlink)>::max()) {
+         return -EOVERFLOW;
+       }
++      SYSCALL_EFAULT_IF_NULL(buf);
+       FaultSafeUserMemAccess::VerifyIsWritable(buf, sizeof(*buf));
+ 
+       *buf = host_stat;
+@@ -349,6 +351,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
+       if (host_stat.st_nlink > std::numeric_limits<decltype(buf->st_nlink)>::max()) {
+         return -EOVERFLOW;
+       }
++      SYSCALL_EFAULT_IF_NULL(buf);
+       FaultSafeUserMemAccess::VerifyIsWritable(buf, sizeof(*buf));
+ 
+       *buf = host_stat;
+@@ -360,6 +363,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
+     struct stat host_stat;
+     uint64_t Result = FEX::HLE::_SyscallHandler->FM.Stat(pathname, &host_stat);
+     if (Result != -1) {
++      SYSCALL_EFAULT_IF_NULL(buf);
+       FaultSafeUserMemAccess::VerifyIsWritable(buf, sizeof(*buf));
+       *buf = host_stat;
+     }
+@@ -370,6 +374,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
+     struct stat host_stat;
+     uint64_t Result = ::fstat(fd, &host_stat);
+     if (Result != -1) {
++      SYSCALL_EFAULT_IF_NULL(buf);
+       FaultSafeUserMemAccess::VerifyIsWritable(buf, sizeof(*buf));
+       *buf = host_stat;
+     }
+@@ -380,6 +385,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
+     struct stat host_stat;
+     uint64_t Result = FEX::HLE::_SyscallHandler->FM.Lstat(path, &host_stat);
+     if (Result != -1) {
++      SYSCALL_EFAULT_IF_NULL(buf);
+       FaultSafeUserMemAccess::VerifyIsWritable(buf, sizeof(*buf));
+       *buf = host_stat;
+     }
+@@ -390,6 +396,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
+     struct stat host_stat;
+     uint64_t Result = FEX::HLE::_SyscallHandler->FM.Stat(pathname, &host_stat);
+     if (Result != -1) {
++      SYSCALL_EFAULT_IF_NULL(buf);
+       FaultSafeUserMemAccess::VerifyIsWritable(buf, sizeof(*buf));
+       *buf = host_stat;
+     }
+@@ -401,6 +408,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
+     uint64_t Result = FEX::HLE::_SyscallHandler->FM.Lstat(path, &host_stat);
+ 
+     if (Result != -1) {
++      SYSCALL_EFAULT_IF_NULL(buf);
+       FaultSafeUserMemAccess::VerifyIsWritable(buf, sizeof(*buf));
+       *buf = host_stat;
+     }
+@@ -411,6 +419,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
+     struct stat64 host_stat;
+     uint64_t Result = ::fstat64(fd, &host_stat);
+     if (Result != -1) {
++      SYSCALL_EFAULT_IF_NULL(buf);
+       FaultSafeUserMemAccess::VerifyIsWritable(buf, sizeof(*buf));
+       *buf = host_stat;
+     }
+@@ -421,6 +430,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
+     struct statfs host_stat;
+     uint64_t Result = FEX::HLE::_SyscallHandler->FM.Statfs(path, &host_stat);
+     if (Result != -1) {
++      SYSCALL_EFAULT_IF_NULL(buf);
+       FaultSafeUserMemAccess::VerifyIsWritable(buf, sizeof(*buf));
+       *buf = host_stat;
+     }
+@@ -431,6 +441,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
+     struct statfs host_stat;
+     uint64_t Result = ::fstatfs(fd, &host_stat);
+     if (Result != -1) {
++      SYSCALL_EFAULT_IF_NULL(buf);
+       FaultSafeUserMemAccess::VerifyIsWritable(buf, sizeof(*buf));
+       *buf = host_stat;
+     }
+@@ -443,6 +454,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
+     struct statfs64 host_stat;
+     uint64_t Result = ::fstatfs64(fd, &host_stat);
+     if (Result != -1) {
++      SYSCALL_EFAULT_IF_NULL(buf);
+       FaultSafeUserMemAccess::VerifyIsWritable(buf, sizeof(*buf));
+       *buf = host_stat;
+     }
+@@ -455,6 +467,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
+     struct statfs host_stat;
+     uint64_t Result = FEX::HLE::_SyscallHandler->FM.Statfs(path, &host_stat);
+     if (Result != -1) {
++      SYSCALL_EFAULT_IF_NULL(buf);
+       FaultSafeUserMemAccess::VerifyIsWritable(buf, sizeof(*buf));
+       *buf = host_stat;
+     }
+@@ -564,6 +577,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
+     struct stat64 host_stat;
+     uint64_t Result = FEX::HLE::_SyscallHandler->FM.NewFSStatAt64(dirfd, pathname, &host_stat, flag);
+     if (Result != -1) {
++      SYSCALL_EFAULT_IF_NULL(buf);
+       FaultSafeUserMemAccess::VerifyIsWritable(buf, sizeof(*buf));
+       *buf = host_stat;
+     }
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/x64/FD.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/x64/FD.cpp
+index 703c875f70b..91b5a103d62 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/x64/FD.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/x64/FD.cpp
+@@ -63,32 +63,37 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
+     });
+ 
+   REGISTER_SYSCALL_IMPL_X64(stat, [](FEXCore::Core::CpuStateFrame* Frame, const char* pathname, FEX::HLE::x64::guest_stat* buf) -> uint64_t {
++    SYSCALL_EFAULT_IF_NULL(pathname);
+     FaultSafeUserMemAccess::VerifyIsStringReadableMaxSize(pathname, PATH_MAX);
+-    FaultSafeUserMemAccess::VerifyIsWritable(buf, sizeof(*buf));
+     struct stat host_stat;
+     uint64_t Result = FEX::HLE::_SyscallHandler->FM.Stat(pathname, &host_stat);
+     if (Result != -1) {
++      SYSCALL_EFAULT_IF_NULL(buf);
++      FaultSafeUserMemAccess::VerifyIsWritable(buf, sizeof(*buf));
+       *buf = host_stat;
+     }
+     SYSCALL_ERRNO();
+   });
+ 
+   REGISTER_SYSCALL_IMPL_X64(fstat, [](FEXCore::Core::CpuStateFrame* Frame, int fd, FEX::HLE::x64::guest_stat* buf) -> uint64_t {
+-    FaultSafeUserMemAccess::VerifyIsWritable(buf, sizeof(*buf));
+     struct stat host_stat;
+     uint64_t Result = ::fstat(fd, &host_stat);
+     if (Result != -1) {
++      SYSCALL_EFAULT_IF_NULL(buf);
++      FaultSafeUserMemAccess::VerifyIsWritable(buf, sizeof(*buf));
+       *buf = host_stat;
+     }
+     SYSCALL_ERRNO();
+   });
+ 
+   REGISTER_SYSCALL_IMPL_X64(lstat, [](FEXCore::Core::CpuStateFrame* Frame, const char* path, FEX::HLE::x64::guest_stat* buf) -> uint64_t {
++    SYSCALL_EFAULT_IF_NULL(path);
+     FaultSafeUserMemAccess::VerifyIsStringReadableMaxSize(path, PATH_MAX);
+-    FaultSafeUserMemAccess::VerifyIsWritable(buf, sizeof(*buf));
+     struct stat host_stat;
+     uint64_t Result = FEX::HLE::_SyscallHandler->FM.Lstat(path, &host_stat);
+     if (Result != -1) {
++      SYSCALL_EFAULT_IF_NULL(buf);
++      FaultSafeUserMemAccess::VerifyIsWritable(buf, sizeof(*buf));
+       *buf = host_stat;
+     }
+     SYSCALL_ERRNO();
+@@ -96,11 +101,13 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
+ 
+   REGISTER_SYSCALL_IMPL_X64(
+     newfstatat, [](FEXCore::Core::CpuStateFrame* Frame, int dirfd, const char* pathname, FEX::HLE::x64::guest_stat* buf, int flag) -> uint64_t {
++      SYSCALL_EFAULT_IF_NULL(pathname);
+       FaultSafeUserMemAccess::VerifyIsStringReadableMaxSize(pathname, PATH_MAX);
+-      FaultSafeUserMemAccess::VerifyIsWritable(buf, sizeof(*buf));
+       struct stat host_stat;
+       uint64_t Result = FEX::HLE::_SyscallHandler->FM.NewFSStatAt(dirfd, pathname, &host_stat, flag);
+       if (Result != -1) {
++        SYSCALL_EFAULT_IF_NULL(buf);
++        FaultSafeUserMemAccess::VerifyIsWritable(buf, sizeof(*buf));
+         *buf = host_stat;
+       }
+       SYSCALL_ERRNO();
+@@ -133,8 +140,8 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
+   });
+ 
+   REGISTER_SYSCALL_IMPL_X64(statfs, [](FEXCore::Core::CpuStateFrame* Frame, const char* path, struct statfs* buf) -> uint64_t {
++    SYSCALL_EFAULT_IF_NULL(path);
+     FaultSafeUserMemAccess::VerifyIsStringReadableMaxSize(path, PATH_MAX);
+-    FaultSafeUserMemAccess::VerifyIsWritable(buf, sizeof(*buf));
+     uint64_t Result = FEX::HLE::_SyscallHandler->FM.Statfs(path, buf);
+     SYSCALL_ERRNO();
+   });
+diff --git a/unittests/FEXLinuxTests/tests/syscalls/stat_efault.32.cpp b/unittests/FEXLinuxTests/tests/syscalls/stat_efault.32.cpp
+new file mode 100644
+index 00000000000..d475b17e237
+--- /dev/null
++++ b/unittests/FEXLinuxTests/tests/syscalls/stat_efault.32.cpp
+@@ -0,0 +1,49 @@
++#include <catch2/catch_test_macros.hpp>
++
++#include <cerrno>
++#include <fcntl.h>
++#include <sys/statfs.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++#define CHECK_EFAULT(Expr)  \
++  do {                      \
++    REQUIRE((Expr) == -1);  \
++    CHECK(errno == EFAULT); \
++  } while (0)
++
++#define CHECK_ENOENT(Expr)  \
++  do {                      \
++    REQUIRE((Expr) == -1);  \
++    CHECK(errno == ENOENT); \
++  } while (0)
++
++TEST_CASE("stat et al. returns EFAULT for null pointers") {
++  int FD = ::open("/", O_RDONLY);
++  CHECK_EFAULT(::syscall(SYS_oldstat, "/", nullptr));
++  CHECK_EFAULT(::syscall(SYS_oldfstat, FD, nullptr));
++  CHECK_EFAULT(::syscall(SYS_oldlstat, "/", nullptr));
++  CHECK_EFAULT(::syscall(SYS_stat, "/", nullptr));
++  CHECK_EFAULT(::syscall(SYS_fstat, FD, nullptr));
++  CHECK_EFAULT(::syscall(SYS_lstat, "/", nullptr));
++  CHECK_EFAULT(::syscall(SYS_stat64, "/", nullptr));
++  CHECK_EFAULT(::syscall(SYS_lstat64, "/", nullptr));
++  CHECK_EFAULT(::syscall(SYS_fstat64, FD, nullptr));
++  CHECK_EFAULT(::syscall(SYS_statfs, "/", nullptr));
++  CHECK_EFAULT(::syscall(SYS_fstatfs, FD, nullptr));
++  CHECK_EFAULT(::syscall(SYS_fstatfs64, FD, sizeof(struct statfs64), nullptr));
++  CHECK_EFAULT(::syscall(SYS_statfs64, "/", sizeof(struct statfs64), nullptr));
++  CHECK_EFAULT(::syscall(SYS_fstatat64, AT_FDCWD, "/", nullptr, 0));
++}
++
++TEST_CASE("stat et al. returns ENOENT for missing paths with null buffers") {
++  CHECK_ENOENT(::syscall(SYS_oldstat, "/does/not/exist", nullptr));
++  CHECK_ENOENT(::syscall(SYS_oldlstat, "/does/not/exist", nullptr));
++  CHECK_ENOENT(::syscall(SYS_stat, "/does/not/exist", nullptr));
++  CHECK_ENOENT(::syscall(SYS_lstat, "/does/not/exist", nullptr));
++  CHECK_ENOENT(::syscall(SYS_stat64, "/does/not/exist", nullptr));
++  CHECK_ENOENT(::syscall(SYS_lstat64, "/does/not/exist", nullptr));
++  CHECK_ENOENT(::syscall(SYS_statfs, "/does/not/exist", nullptr));
++  CHECK_ENOENT(::syscall(SYS_statfs64, "/does/not/exist", sizeof(struct statfs64), nullptr));
++  CHECK_ENOENT(::syscall(SYS_fstatat64, AT_FDCWD, "/does/not/exist", nullptr, 0));
++}
+diff --git a/unittests/FEXLinuxTests/tests/syscalls/stat_efault.64.cpp b/unittests/FEXLinuxTests/tests/syscalls/stat_efault.64.cpp
+new file mode 100644
+index 00000000000..25127997cd7
+--- /dev/null
++++ b/unittests/FEXLinuxTests/tests/syscalls/stat_efault.64.cpp
+@@ -0,0 +1,41 @@
++#include <catch2/catch_test_macros.hpp>
++
++#include <cerrno>
++#include <fcntl.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++#define CHECK_EFAULT(Expr)  \
++  do {                      \
++    REQUIRE((Expr) == -1);  \
++    CHECK(errno == EFAULT); \
++  } while (0)
++
++#define CHECK_ENOENT(Expr)  \
++  do {                      \
++    REQUIRE((Expr) == -1);  \
++    CHECK(errno == ENOENT); \
++  } while (0)
++
++// This should be more than big enough
++static char Buffer[2048];
++
++TEST_CASE("stat et al. returns EFAULT for null pointers") {
++  int FD = ::open("/", O_RDONLY);
++  CHECK_EFAULT(::syscall(SYS_stat, nullptr, Buffer));
++  CHECK_EFAULT(::syscall(SYS_stat, "/", nullptr));
++  CHECK_EFAULT(::syscall(SYS_fstat, FD, nullptr));
++  CHECK_EFAULT(::syscall(SYS_lstat, nullptr, Buffer));
++  CHECK_EFAULT(::syscall(SYS_lstat, "/", nullptr));
++  CHECK_EFAULT(::syscall(SYS_newfstatat, AT_FDCWD, nullptr, Buffer, 0));
++  CHECK_EFAULT(::syscall(SYS_newfstatat, AT_FDCWD, "/", nullptr, 0));
++  CHECK_EFAULT(::syscall(SYS_statfs, nullptr, Buffer));
++  CHECK_EFAULT(::syscall(SYS_statfs, "/", nullptr));
++}
++
++TEST_CASE("stat et al. returns ENOENT for missing paths with null buffers") {
++  CHECK_ENOENT(::syscall(SYS_stat, "/does/not/exist", nullptr));
++  CHECK_ENOENT(::syscall(SYS_lstat, "/does/not/exist", nullptr));
++  CHECK_ENOENT(::syscall(SYS_newfstatat, AT_FDCWD, "/does/not/exist", nullptr, 0));
++  CHECK_ENOENT(::syscall(SYS_statfs, "/does/not/exist", nullptr));
++}
+-- 
+2.56.1
+
