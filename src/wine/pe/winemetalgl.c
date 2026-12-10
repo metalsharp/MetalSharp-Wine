@@ -954,6 +954,29 @@ static const char *extensions_string(void)
     return wgl_extensions;
 }
 
+static UINT WINAPI wglExportTextureIOSurfaceWMGL( UINT texture, UINT internalformat, INT width, INT height )
+{
+    struct wmgl_export_iosurface_params params = { texture, internalformat, width, height, 0 };
+    if (wmgl_unix_call( unix_wmgl_export_iosurface, &params )) return 0;
+    return params.iosurface_id;
+}
+
+static UINT64 WINAPI wglMarkFrameWMGL( void )
+{
+    struct wmgl_mark_frame_params params = { 0 };
+    if (wmgl_unix_call( unix_wmgl_mark_frame, &params )) return 0;
+    return params.mark;
+}
+
+static BOOL WINAPI wglWaitFrameMarkWMGL( UINT64 mark, UINT timeout_ms )
+{
+    struct wmgl_wait_frame_mark_params params = { mark, timeout_ms, 0 };
+    if (!mark) return TRUE;
+    if (!unixlib || !unix_call_dispatcher) return FALSE;
+    if (unix_call_dispatcher( unixlib, unix_wmgl_wait_frame_mark, &params )) return FALSE;
+    return params.completed != 0;
+}
+
 const char *WINAPI wglGetExtensionsStringARB( HDC hdc )
 {
     return extensions_string();
@@ -978,6 +1001,7 @@ static const struct
     {"wglCreateContextAttribsARB", (PROC)wglCreateContextAttribsARB, "WGL_ARB_create_context"},
     {"wglCreatePbufferARB", (PROC)wglCreatePbufferARB, "WGL_ARB_pbuffer"},
     {"wglDestroyPbufferARB", (PROC)wglDestroyPbufferARB, "WGL_ARB_pbuffer"},
+    {"wglExportTextureIOSurfaceWMGL", (PROC)wglExportTextureIOSurfaceWMGL, "WGL_WMGL_metalvr_interop"},
     {"wglGetCurrentReadDCARB", (PROC)wglGetCurrentReadDCARB, "WGL_ARB_make_current_read"},
     {"wglGetExtensionsStringARB", (PROC)wglGetExtensionsStringARB, "WGL_ARB_extensions_string"},
     {"wglGetExtensionsStringEXT", (PROC)wglGetExtensionsStringEXT, "WGL_EXT_extensions_string"},
@@ -986,6 +1010,7 @@ static const struct
     {"wglGetPixelFormatAttribivARB", (PROC)wglGetPixelFormatAttribivARB, "WGL_ARB_pixel_format"},
     {"wglGetSwapIntervalEXT", (PROC)wglGetSwapIntervalEXT, "WGL_EXT_swap_control"},
     {"wglMakeContextCurrentARB", (PROC)wglMakeContextCurrentARB, "WGL_ARB_make_current_read"},
+    {"wglMarkFrameWMGL", (PROC)wglMarkFrameWMGL, "WGL_WMGL_metalvr_interop"},
     {"wglQueryCurrentRendererIntegerWINE", (PROC)wglQueryCurrentRendererIntegerWINE, "WGL_WINE_query_renderer"},
     {"wglQueryCurrentRendererStringWINE", (PROC)wglQueryCurrentRendererStringWINE, "WGL_WINE_query_renderer"},
     {"wglQueryPbufferARB", (PROC)wglQueryPbufferARB, "WGL_ARB_pbuffer"},
@@ -996,6 +1021,7 @@ static const struct
     {"wglSetPbufferAttribARB", (PROC)wglSetPbufferAttribARB, "WGL_ARB_render_texture"},
     {"wglSetPixelFormatWINE", (PROC)wglSetPixelFormatWINE, "WGL_WINE_pixel_format_passthrough"},
     {"wglSwapIntervalEXT", (PROC)wglSwapIntervalEXT, "WGL_EXT_swap_control"},
+    {"wglWaitFrameMarkWMGL", (PROC)wglWaitFrameMarkWMGL, "WGL_WMGL_metalvr_interop"},
 };
 
 static BOOL has_extension( const char *list, const char *name )

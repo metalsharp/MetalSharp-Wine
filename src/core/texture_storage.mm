@@ -1,5 +1,7 @@
 #include "core/texture_storage.h"
 
+#import <IOSurface/IOSurface.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -225,6 +227,10 @@ Storage keptStorage(const Texture& tex, Storage storage) {
 
 bool ensureTextureStorage(Context& ctx, Texture& tex) {
     if (tex.viewOf) return ensureViewStorage(ctx, tex);
+    if (tex.externalIOSurface && tex.mtl) {
+        tex.storageDirty = false;
+        return true;
+    }
     if (tex.mtl && !tex.storageDirty) return true;
     GLsizei w0 = 0, h0 = 0, d0 = 0, samples = 0;
     const FormatInfo* format = nullptr;
@@ -335,6 +341,105 @@ bool ensureTextureStorage(Context& ctx, Texture& tex) {
     if (!tex.label.empty()) texture.label = [NSString stringWithUTF8String:tex.label.c_str()];
     writePendingImages(ctx, tex);
     return true;
+}
+
+uint32_t allocateIOSurfaceTexture(Context& ctx, GLuint name, GLenum internalformat, GLsizei width, GLsizei height) {
+    if (!name || width <= 0 || height <= 0) return 0;
+
+    MTLPixelFormat pixelFormat = MTLPixelFormatInvalid;
+    OSType surfaceFormat = 0;
+    uint32_t bpp = 0;
+    switch (internalformat) {
+    case GL_SRGB8_ALPHA8:
+        pixelFormat = MTLPixelFormatRGBA8Unorm_sRGB;
+        surfaceFormat = 'RGBA';
+        bpp = 4;
+        break;
+    case GL_RGBA8:
+        pixelFormat = MTLPixelFormatRGBA8Unorm;
+        surfaceFormat = 'RGBA';
+        bpp = 4;
+        break;
+    case GL_RGBA16F:
+        pixelFormat = MTLPixelFormatRGBA16Float;
+        surfaceFormat = 'RGhA';
+        bpp = 8;
+        break;
+    default:
+        return 0;
+    }
+
+    const FormatInfo* format = formatInfo(internalformat);
+    if (!format) return 0;
+
+    ShareLock lock(ctx);
+    RefPtr<Texture> ref = ctx.share().textures.getRef(name);
+    if (!ref) {
+        if (!ctx.share().textures.isGenerated(name)) ctx.share().textures.reserve(name);
+        ref = makeRef<Texture>(name, GL_TEXTURE_2D);
+        ctx.share().textures.set(name, ref);
+    } else if (ref->target == 0) {
+        ref->target = GL_TEXTURE_2D;
+    } else if (ref->target != GL_TEXTURE_2D) {
+        return 0;
+    }
+
+    if (ref->externalIOSurface && ref->iosurfaceId && ref->mtl && ref->mtlWidth == width &&
+        ref->mtlHeight == height && ref->mtl.pixelFormat == pixelFormat) {
+        return ref->iosurfaceId;
+    }
+
+    NSDictionary* properties = @{
+        (id)kIOSurfaceWidth : @(width),
+        (id)kIOSurfaceHeight : @(height),
+        (id)kIOSurfaceBytesPerElement : @(bpp),
+        (id)kIOSurfacePixelFormat : @(surfaceFormat),
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        (id)kIOSurfaceIsGlobal : @YES,
+#pragma clang diagnostic pop
+    };
+    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
+    if (!surface) return 0;
+
+    MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pixelFormat
+                                                                                    width:static_cast<NSUInteger>(width)
+                                                                                   height:static_cast<NSUInteger>(height)
+                                                                                mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
+    id<MTLTexture> texture = [Device::get().mtl() newTextureWithDescriptor:desc iosurface:surface plane:0];
+    const uint32_t surfaceId = IOSurfaceGetID(surface);
+    CFRelease(surface);
+    if (!texture || !surfaceId) return 0;
+
+    ref->views.clear();
+    TextureImage& img = ref->image(0, 0);
+    img.format = format;
+    img.width = width;
+    img.height = height;
+    img.depth = 1;
+    img.samples = 1;
+    img.fixedSampleLocations = true;
+    img.pending.clear();
+
+    ref->immutable = true;
+    ref->immutableLevels = 1;
+    ref->externalIOSurface = true;
+    ref->iosurfaceId = surfaceId;
+    ref->mtl = texture;
+    ref->storage = format->storage;
+    ref->mtlLevels = 1;
+    ref->mtlWidth = width;
+    ref->mtlHeight = height;
+    ref->mtlDepth = 1;
+    ref->mtlSamples = 1;
+    ref->storageDirty = false;
+    ref->zeroStorage = false;
+    ++ref->version;
+
+    initStorage(ctx, texture, MTLClearColorMake(0, 0, 0, 0));
+    return surfaceId;
 }
 
 void storageLevelSize(const Texture& tex, int level, GLsizei& w, GLsizei& h, GLsizei& d) {

@@ -147,6 +147,14 @@ void wmgl_log_set_host(const char *program, const char *host_version);
 int wmgl_log_level(const char *category);
 void wmgl_log_write(int level, const char *category, const char *text);
 
+/* MetalVR interop: back a 2D GL texture with a global IOSurface (returns its
+ * IOSurfaceID, or 0 on failure) and flush/mark/wait on GPU work without
+ * requiring a current GL context on the waiting thread. Optional: cores
+ * before 4.6.0-metalvr do not export them. */
+unsigned int wmgl_export_texture_iosurface(unsigned int texture, unsigned int internalformat, int width, int height);
+unsigned long long wmgl_mark_frame(void);
+int wmgl_wait_frame_mark(unsigned long long mark, unsigned int timeout_ms);
+
 #ifdef __cplusplus
 }
 #endif

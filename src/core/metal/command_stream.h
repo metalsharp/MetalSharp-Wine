@@ -251,6 +251,10 @@ public:
     void finish();
     // Waits for a serial, flushing first if it belongs to this stream.
     void waitFor(uint64_t serial);
+    // Commits recorded work (or a fence if previous work is still in flight)
+    // and returns a frame mark waitable from any thread via waitFrameMark().
+    uint64_t markAndFlush();
+    static bool waitFrameMark(uint64_t mark, uint32_t timeoutMs);
 
     // Called when the recorded work presents a drawable. `minimumDuration`
     // (seconds; 0: none): how long the previous drawable stays on screen at

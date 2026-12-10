@@ -58,6 +58,7 @@ add_subdirectory(vendor/SPIRV-Cross)
 add_subdirectory(vendor/glslang)
 
 find_library(FOUNDATION_FRAMEWORK Foundation REQUIRED)
+find_library(IOSURFACE_FRAMEWORK IOSurface REQUIRED)
 find_library(METAL_FRAMEWORK Metal REQUIRED)
 find_library(QUARTZCORE_FRAMEWORK QuartzCore REQUIRED)
 # The iOS Simulator's SDK has no MetalFX; the core then stretches back buffers
@@ -165,7 +166,7 @@ set_source_files_properties(
     TARGET_DIRECTORY winemetalgl_core PROPERTIES LANGUAGE OBJCXX)
 target_link_libraries(winemetalgl_core PRIVATE
     wmgl_portable
-    "${FOUNDATION_FRAMEWORK}" "${METAL_FRAMEWORK}" "${QUARTZCORE_FRAMEWORK}")
+    "${FOUNDATION_FRAMEWORK}" "${IOSURFACE_FRAMEWORK}" "${METAL_FRAMEWORK}" "${QUARTZCORE_FRAMEWORK}")
 if(METALFX_FRAMEWORK)
     target_link_libraries(winemetalgl_core PRIVATE "${METALFX_FRAMEWORK}")
 endif()
