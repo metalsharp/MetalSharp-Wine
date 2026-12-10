@@ -67,7 +67,7 @@ ExitFunctionEC:
 1:
   ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
   strb wzr, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
-  ldr w17, [x28, #0x1F50] // InternalThreadState::InterruptFaultPage.InternalData.SuspendDoorbell relative to BaseFrameState (verified by static_assert in Module.cpp)
+  ldr w17, [x28, #0x1ED0] // InternalThreadState::InterruptFaultPage.InternalData.SuspendDoorbell relative to BaseFrameState (verified by static_assert in Module.cpp)
   cbnz w17, ExitFunctionSuspendPoint
 
 .global ExitFunctionSuspendResumePoint

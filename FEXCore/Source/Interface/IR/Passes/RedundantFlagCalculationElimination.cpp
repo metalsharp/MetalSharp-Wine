@@ -711,8 +711,6 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
   IREmit->Remove(CurrentIR.GetNode(PrevWrap));
 }
 
-template<bool kAPFLG>
-
 void DeadFlagCalculationEliminination::SinkCarryInvert(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG) {
   // When an uninverted flag producer (e.g. ADD, TEST, 8/16-bit logical) feeds a CondJump
   // where FLAG_C is live on ONLY ONE successor edge (commonly the cold exit of a loop or
@@ -780,6 +778,7 @@ void DeadFlagCalculationEliminination::SinkCarryInvert(IREmitter* IREmit, IRList
     IREmit->_CarryInvert();
   }
 }
+template<bool kAPFLG>
 void DeadFlagCalculationEliminination::FoldNegImmAddSub(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp,
                                                         uint32_t LiveFlags) {
   if (IROp->Size < OpSize::i32Bit) {

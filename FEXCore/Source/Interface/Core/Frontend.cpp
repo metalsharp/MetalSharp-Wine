@@ -1369,7 +1369,6 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
   const auto SavedHitInlineSMC = HitInlineSMCCheckRange;
   const auto SavedHitNonExec = HitNonExecutableRange;
   const auto SavedHitBadReloc = HitBadRelocation;
-  const auto SavedHitBreakpoint = HitBreakpoint;
   const auto SavedExecRangeBase = ExecutableRangeBase;
   const auto SavedExecRangeEnd = ExecutableRangeEnd;
   const auto SavedExecRangeWritable = ExecutableRangeWritable;
@@ -1414,7 +1413,7 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
     InstStream = AdjustAddrForSpecialRegion(BaseInstStream, EntryPoint, LeafPC);
     const auto Status = DecodeInstruction(LeafPC);
     if (Status != DecodedBlockStatus::SUCCESS || HitInlineSMCCheckRange || HitNonExecutableRange || HitBadRelocation ||
-        HitBreakpoint != ~0U || DecodeInst->InstSize == 0) {
+        DecodeInst->InstSize == 0) {
       break;
     }
 
@@ -1476,7 +1475,6 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
   HitInlineSMCCheckRange = SavedHitInlineSMC;
   HitNonExecutableRange = SavedHitNonExec;
   HitBadRelocation = SavedHitBadReloc;
-  HitBreakpoint = SavedHitBreakpoint;
   ExecutableRangeBase = SavedExecRangeBase;
   ExecutableRangeEnd = SavedExecRangeEnd;
   ExecutableRangeWritable = SavedExecRangeWritable;

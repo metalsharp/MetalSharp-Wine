@@ -856,7 +856,7 @@ void Arm64JITCore::EmitSuspendInterruptCheck() {
     }
   }
 
-  if (CTX->HostFeatures.ProcessFeatures.HostType != FEXCore::HostFeatures::HostTypeEnum::Linux) {
+  if (CTX->HostFeatures.HostType != FEXCore::HostFeatures::HostTypeEnum::Linux) {
     static constexpr uint16_t SuspendMagic {0xCAFE};
     constexpr size_t SuspendDoorbellOffset = offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage.InternalData.SuspendDoorbell) -
                                              offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);

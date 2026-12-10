@@ -3864,8 +3864,7 @@ void OpDispatchBuilder::EmitDivideErrorBranch(FEXCore::X86Tables::DecodedOp Op, 
       .Signal = Core::FAULT_SIGFPE,
       .TrapNumber = X86State::X86_TRAPNO_DE,
       .si_code = 1, // FPE_INTDIV
-    },
-    FaultRIP);
+    });
 
   SetCurrentCodeBlock(ContinueBlock);
   StartNewBlock();

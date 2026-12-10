@@ -179,6 +179,15 @@ public:
   static_assert(sizeof(L1Set) == L1_WAYS * sizeof(LookupCacheEntry));
   static_assert(sizeof(L1Set) == 32);
 
+  static constexpr uint32_t L1_HASH_SHIFT = 4;
+
+  // Mix bits [k+3:4] into [k-1:0] so 16-byte-aligned x86-64 function entrypoints
+  // utilize all L1 slots instead of only every 16th slot, while remaining collision-free
+  // within any naturally aligned 2^k-byte window and mask-independent for DynamicL1Cache.
+  static constexpr uint64_t HashL1Index(uint64_t Address) {
+    return Address ^ (Address >> L1_HASH_SHIFT);
+  }
+
   LookupCache(FEXCore::Context::ContextImpl* CTX);
   ~LookupCache();
 
@@ -191,7 +200,7 @@ public:
 
   uintptr_t FindBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
     // Try 2-way L1, no lock needed
-    auto& L1Bucket = reinterpret_cast<L1Set*>(L1Pointer)[Address & L1PointerMask];
+    auto& L1Bucket = reinterpret_cast<L1Set*>(L1Pointer)[HashL1Index(Address) & L1PointerMask];
     if (L1Bucket.Ways[0].GuestCode == Address) {
       return L1Bucket.Ways[0].HostCode;
     }
@@ -256,7 +265,7 @@ public:
 #endif
   uintptr_t TryFindBlockNoFP(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
     // Try 2-way L1, no lock needed (rare here since NoBlock is entered after an L1 miss).
-    auto& L1Bucket = reinterpret_cast<L1Set*>(L1Pointer)[Address & L1PointerMask];
+    auto& L1Bucket = reinterpret_cast<L1Set*>(L1Pointer)[HashL1Index(Address) & L1PointerMask];
     if (L1Bucket.Ways[0].GuestCode == Address) [[unlikely]] {
       return L1Bucket.Ways[0].HostCode;
     }
@@ -394,7 +403,7 @@ public:
   // Invalidates L1/L2 for a given guest block
   void InvalidateCache(uint64_t Address, const LookupCacheWriteLockToken& lk) {
     // Do 2-way L1
-    auto& L1Bucket = reinterpret_cast<L1Set*>(L1Pointer)[Address & L1PointerMask];
+    auto& L1Bucket = reinterpret_cast<L1Set*>(L1Pointer)[HashL1Index(Address) & L1PointerMask];
     for (auto& Way : L1Bucket.Ways) {
       if (Way.GuestCode == Address) {
         Way.GuestCode = 0;
@@ -403,8 +412,6 @@ public:
         // and it hasn't been thoroughly tested
       }
     }
-    }
-
     if (!DisableL2Cache()) {
       // Do full map
       Address = Address & (VirtualMemSize - 1);
@@ -492,7 +499,7 @@ public:
 private:
   void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
 // refused_by: container_member · collision: none (2 contested hunk(s), neither side deleted the other's lines)
-    auto& L1Bucket = reinterpret_cast<L1Set*>(L1Pointer)[GuestAddress & L1PointerMask];
+    auto& L1Bucket = reinterpret_cast<L1Set*>(L1Pointer)[HashL1Index(GuestAddress) & L1PointerMask];
     if (L1Bucket.Ways[0].GuestCode == GuestAddress) {
       L1Bucket.Ways[0].HostCode = HostCode;
       return;

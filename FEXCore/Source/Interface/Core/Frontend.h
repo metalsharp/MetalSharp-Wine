@@ -25,11 +25,6 @@ class Decoder final {
 public:
   static constexpr size_t MAX_INLINED_LEAF_BODY_INSNS = 4;
 
-  // CRC of the bytes an SMC check validates for Inst, which starts at GuestCode: the decoder's CRC of its own copy, or for an
-  // instruction too long for that copy (a FEX thunk), whose InstCRC is 0, the CRC of the guest bytes.
-  static uint32_t InstructionCRC(const X86Tables::DecodedInst& Inst, const uint8_t* GuestCode) {
-    return Inst.ValidateSize <= MAX_INST_SIZE ? Inst.InstCRC : FEXCore::Utils::crc32(GuestCode, Inst.ValidateSize);
-  }
 
   enum class DecodedBlockStatus {
     SUCCESS,
