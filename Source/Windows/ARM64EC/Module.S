@@ -57,17 +57,17 @@ BeginSimulation:
 ExitFunctionEC:
   // Lazy FEAT_AFP: only clear FPCR.NEP|AH when JIT actually enabled them.
   // Avoids both mrs fpcr and msr fpcr on the fast path (and whenever AFP is disabled).
-  // Shares the same cache line as SuspendDoorbell (0x530).
-  ldrb w17, [x28, #0x534] // CpuStateFrame::AFPActive (verified by static_assert in Module.cpp)
+  // Shares the same cache line as SuspendDoorbell (0x668).
+  ldrb w17, [x28, #0x66C] // CpuStateFrame::AFPActive (verified by static_assert in Module.cpp)
   cbz w17, 1f
   mrs x17, fpcr
   and x17, x17, #~6 // NEP + AH (preserve FIZ = MXCSR.DAZ)
   msr fpcr, x17
-  strb wzr, [x28, #0x534] // CpuStateFrame::AFPActive = 0
+  strb wzr, [x28, #0x66C] // CpuStateFrame::AFPActive = 0
 1:
   ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
   strb wzr, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
-  ldr w17, [x28, #0x530] // CpuStateFrame::SuspendDoorbell (verified by static_assert in Module.cpp)
+  ldr w17, [x28, #0x668] // CpuStateFrame::SuspendDoorbell (verified by static_assert in Module.cpp)
   cbnz w17, ExitFunctionSuspendPoint
 
 .global ExitFunctionSuspendResumePoint

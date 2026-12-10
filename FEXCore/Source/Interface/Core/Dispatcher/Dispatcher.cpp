@@ -133,6 +133,7 @@ void Dispatcher::EmitDispatcher() {
   ARMEmitter::ForwardLabel l_ReturnToNative;
   ARMEmitter::ForwardLabel l_CallRetMiss;
   ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, REG_CALLRET_SP);
+  ARMEmitter::ForwardLabel LoopTopECCheck;
   // EC_CALL_CHECKER_PC_REG is REG_PF which isn't touched by any of the above
   sub(ARMEmitter::Size::i64Bit, TMP1, EC_CALL_CHECKER_PC_REG, TMP1);
   (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &l_NotReturn);

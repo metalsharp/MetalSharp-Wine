@@ -85,8 +85,8 @@ extern void* ExitFunctionSuspendResumePoint;
 extern uint64_t SyscallTable[];
 extern uint64_t SyscallTableEnd[];
 
-static_assert(offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell) == 0x530, "Module.S ExitFunctionEC SuspendDoorbell offset mismatch");
-static_assert(offsetof(FEXCore::Core::CpuStateFrame, AFPActive) == 0x534, "Module.S ExitFunctionEC AFPActive offset mismatch");
+static_assert(offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell) == 0x668, "Module.S ExitFunctionEC SuspendDoorbell offset mismatch");
+static_assert(offsetof(FEXCore::Core::CpuStateFrame, AFPActive) == 0x66C, "Module.S ExitFunctionEC AFPActive offset mismatch");
 
 void* X64ReturnInstr; // See Module.S
 uintptr_t NtDllBase;

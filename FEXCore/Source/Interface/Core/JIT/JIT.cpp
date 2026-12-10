@@ -960,6 +960,19 @@ void Arm64JITCore::EnsureAFPActive() {
   BindOrRestart(&Stub.ResumeLabel);
 }
 
+void Arm64JITCore::EmitPendingInterruptFaultCheck() {
+  // Trigger a fault if there are any pending interrupts
+  constexpr size_t InterruptPageOffset =
+    offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+  if constexpr (InterruptPageOffset <= 32760) {
+    str(ARMEmitter::XReg::zr, STATE, InterruptPageOffset);
+  } else {
+    // Need to use vector 128-bit store for this range.
+    // Doesn't matter which register we use to store.
+    str(ARMEmitter::QReg::q0, STATE, InterruptPageOffset);
+  }
+}
+
 void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF, bool CheckSuspend) {
   // Get the address of the JITCodeHeader and store in to the core state.
   // Two instruction cost, each 1 cycle.

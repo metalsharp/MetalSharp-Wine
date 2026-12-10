@@ -398,6 +398,7 @@ struct JITPointers {
   uint64_t RDRANDFallback {};
   uint64_t ProcessorIDFallback {};
   uint64_t ThunkCallbackRet {};
+  uint64_t SynchronousExceptionHandler {};
 
   // Handles returning/calling ARM64EC code from the JIT, expects the target PC in TMP3
   uint64_t ExitFunctionEC {};

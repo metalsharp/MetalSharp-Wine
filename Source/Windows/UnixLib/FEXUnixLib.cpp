@@ -227,7 +227,7 @@ static NTSTATUS FEXUnixLib_GetPIDHandler(void* _Args) {
 }
 
 static NTSTATUS FEXUnixLib_EnableAPFLGHandler(void*) {
-#ifdef __aarch64__
+#if defined(__aarch64__) && !defined(__APPLE__)
   if (!(getauxval(AT_HWCAP3) & HWCAP3_APPLE_APFLG)) {
     return STATUS_NOT_SUPPORTED;
   }
@@ -270,7 +270,7 @@ static NTSTATUS FEXUnixLib_JITWriteProtectHandler(void* _Args) {
 }
 
 static NTSTATUS FEXUnixLib_SetAPFLGControlHandler(void* _Args) {
-#ifdef __aarch64__
+#if defined(__aarch64__) && !defined(__APPLE__)
   if (!_Args) {
     return STATUS_NOT_SUPPORTED;
   }
