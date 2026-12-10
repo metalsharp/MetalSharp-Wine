@@ -1,0 +1,30 @@
+From 74919241477813f5d7397bbc1d59693986227022 Mon Sep 17 00:00:00 2001
+From: Catalin <catalinb13@gmail.com>
+Date: Thu, 10 Dec 2026 16:24:54 +0200
+Subject: [PATCH] kk: rewrite cloned texel-fetch coord src instead of
+ overwriting it
+
+lower_rgb32_texel_fetch cloned the tex instruction and assigned copy->src[] directly, leaving the original coord def's use-list pointing at an instruction that no longer references it. nir_validate_shader asserts (def use-list corruption) and release builds silently miscompiled RGB32 texel fetches. Use nir_src_rewrite. Found via debug-build validate bisect in kk_nir_lower_descriptors.
+---
+ src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+index 86fbac6..73bb9bf 100644
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+@@ -664,8 +664,9 @@ lower_rgb32_texel_fetch(nir_builder *b, nir_tex_instr *tex, nir_def *rgb32,
+       nir_tex_instr *copy =
+          nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+       nir_builder_instr_insert(b, &copy->instr);
+-      copy->src[nir_tex_instr_src_index(copy, nir_tex_src_coord)].src =
+-         nir_src_for_ssa(texel);
++      nir_src_rewrite(&copy->src[nir_tex_instr_src_index(copy,
++                                                       nir_tex_src_coord)].src,
++                      texel);
+       comps[c] = nir_channel(b, &copy->def, 0);
+    }
+    if (colors > 3u) {
+-- 
+2.56.1
+
