@@ -1,18 +1,18 @@
-From 9fce6f6352b13c709c8c7ba067b809c5b7717307 Mon Sep 17 00:00:00 2001
+From 7474b70fe07623d88af19fc93d8d1f9a05815f5e Mon Sep 17 00:00:00 2001
 From: LC <mai.iam2048@gmail.com>
 Date: Tue, 8 Dec 2026 20:38:27 -0500
 Subject: [PATCH 12/12] Merge pull request #6220 from Sonicadvance1/346
 
 wow64: Lock the JIT context when holding the ThreadCreationMutex
 ---
- Source/Windows/WOW64/Module.cpp | 103 ++++++++++++++++++++++----------
- 1 file changed, 72 insertions(+), 31 deletions(-)
+ Source/Windows/WOW64/Module.cpp | 101 ++++++++++++++++++++++----------
+ 1 file changed, 71 insertions(+), 30 deletions(-)
 
 diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
-index bcdd3f54d..5b5acd768 100644
+index 2280af88ca3..86c6517e305 100644
 --- a/Source/Windows/WOW64/Module.cpp
 +++ b/Source/Windows/WOW64/Module.cpp
-@@ -196,6 +196,33 @@ void HandleImageUnmap(uint64_t Address, uint64_t Size) {
+@@ -197,6 +197,33 @@ void HandleImageUnmap(uint64_t Address, uint64_t Size) {
  } // namespace
  
  namespace Context {
@@ -46,7 +46,7 @@ index bcdd3f54d..5b5acd768 100644
  void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
    auto& State = Thread->CurrentFrame->State;
    WOW64_CONTEXT* Context = GetWow64Context();
-@@ -369,24 +396,6 @@ bool HandleUnalignedAccess(CONTEXT* Context) {
+@@ -370,24 +397,6 @@ bool HandleUnalignedAccess(CONTEXT* Context) {
    return Result.has_value();
  }
  
@@ -71,7 +71,7 @@ index bcdd3f54d..5b5acd768 100644
  bool HandleSuspendInterrupt(CONTEXT* Context) {
    static constexpr uint32_t SuspendTrapMagic {0xD4395FC0}; // brk #0xCAFE
    if (*reinterpret_cast<uint32_t*>(Context->Pc) != SuspendTrapMagic) {
-@@ -902,22 +911,35 @@ NTSTATUS BTCpuResetToConsistentState(EXCEPTION_POINTERS* Ptrs) {
+@@ -903,22 +912,35 @@ NTSTATUS BTCpuResetToConsistentState(EXCEPTION_POINTERS* Ptrs) {
  }
  
  void BTCpuFlushInstructionCache2(const void* Address, SIZE_T Size) {
@@ -113,7 +113,7 @@ index bcdd3f54d..5b5acd768 100644
      ThreadCreationMutex.lock();
    } else {
      // MEM_RESET(_UNDO) ignores the passed permissions.
-@@ -932,39 +954,49 @@ void BTCpuNotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot,
+@@ -933,39 +955,49 @@ void BTCpuNotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot,
        InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Prot);
      }
      ThreadCreationMutex.unlock();
@@ -165,7 +165,7 @@ index bcdd3f54d..5b5acd768 100644
      ThreadCreationMutex.lock();
      auto [Start, Size] = InvalidationTracker->InvalidateContainingSection(reinterpret_cast<uint64_t>(Address), true);
      if (Size) {
-@@ -972,6 +1004,7 @@ void BTCpuNotifyUnmapViewOfSection(void* Address, BOOL After, ULONG Status) {
+@@ -973,6 +1005,7 @@ void BTCpuNotifyUnmapViewOfSection(void* Address, BOOL After, ULONG Status) {
      }
    } else {
      ThreadCreationMutex.unlock();
@@ -173,19 +173,16 @@ index bcdd3f54d..5b5acd768 100644
    }
  }
  
-@@ -985,16 +1018,24 @@ void BTCpuNotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After,
-   if (!After) {
-     std::scoped_lock Lock(ThreadCreationMutex);
+@@ -988,14 +1021,22 @@ void BTCpuNotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After,
      std::scoped_lock CodeLock(CTX->GetCodeInvalidationMutex());
--    InvalidationTracker->BeginUntrackedWriteLocked(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
-+    InvalidationTracker->BeginUntrackedWriteLocked(reinterpret_cast&lt;uint64_t&gt;(Address), static_cast&lt;uint64_t&gt;(Size));
+     InvalidationTracker->BeginUntrackedWriteLocked(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
    } else if (Status == STATUS_SUCCESS) {
 -    std::scoped_lock Lock(ThreadCreationMutex);
 -    InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
 +    Context::LockJITContext(Context::NeedStateSave::False);
 +    {
 +      std::scoped_lock Lock(ThreadCreationMutex);
-+      InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast&lt;uint64_t&gt;(Address), static_cast&lt;uint64_t&gt;(Size), false);
++      InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
 +    }
 +    Context::UnlockJITContext();
    }

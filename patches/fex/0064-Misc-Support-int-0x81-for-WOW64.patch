@@ -1,4 +1,4 @@
-From 56718b1b8dac6df19bfef7bceb3c97dadfc95e55 Mon Sep 17 00:00:00 2001
+From a0e89ce665b039c0d0697a8d22bb931b9a82231e Mon Sep 17 00:00:00 2001
 From: Ryan Houdek <Sonicadvance1@gmail.com>
 Date: Tue, 1 Dec 2026 11:58:45 -0800
 Subject: [PATCH 11/12] Merge pull request #6191 from
@@ -10,7 +10,7 @@ Misc: Support int 0x81 for WOW64
  1 file changed, 13 insertions(+), 6 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
-index ee4052685..267939551 100644
+index ee405268584..2679395516f 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 @@ -4905,13 +4905,20 @@ void OpDispatchBuilder::INTOp(OpcodeArgs) {

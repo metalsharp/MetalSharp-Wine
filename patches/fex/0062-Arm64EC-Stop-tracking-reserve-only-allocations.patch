@@ -1,4 +1,4 @@
-From e3b8cddfb6ca82a2d95543c5a9015c2c451c2958 Mon Sep 17 00:00:00 2001
+From a4a1a939d350974567f4215c1c8cdde80a905678 Mon Sep 17 00:00:00 2001
 From: LC <mai.iam2048@gmail.com>
 Date: Mon, 16 Nov 2026 23:28:07 -0500
 Subject: [PATCH 09/12] Merge pull request #6139 from Sonicadvance1/324
@@ -10,7 +10,7 @@ wow64/arm64ec: Stop tracking reserve only allocations
  2 files changed, 18 insertions(+), 4 deletions(-)
 
 diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
-index c9e22bc21..ea1de6f80 100644
+index c9e22bc21be..ea1de6f80c1 100644
 --- a/Source/Windows/ARM64EC/Module.cpp
 +++ b/Source/Windows/ARM64EC/Module.cpp
 @@ -961,8 +961,15 @@ void NotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL
@@ -32,7 +32,7 @@ index c9e22bc21..ea1de6f80 100644
    }
  }
 diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
-index ad9ffcca0..23fe2d58d 100644
+index ad9ffcca00d..23fe2d58d9f 100644
 --- a/Source/Windows/WOW64/Module.cpp
 +++ b/Source/Windows/WOW64/Module.cpp
 @@ -881,8 +881,15 @@ void BTCpuNotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot,

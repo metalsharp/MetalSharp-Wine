@@ -1,27 +1,20 @@
-From 7ad599f7a82687a648c54c71e9214fa5ab2f1c41 Mon Sep 17 00:00:00 2001
+From bc2c0fa918a8c7b4dce932d1d66e90e5935253aa Mon Sep 17 00:00:00 2001
 From: Jacek Caban <jacek@codeweavers.com>
 Date: Fri, 13 Nov 2026 23:27:32 +0100
 Subject: [PATCH 07/12] WOW64: Enable AVX support
 
 ---
- Source/Windows/Common/CPUFeatures.cpp |  9 ++-------
+ Source/Windows/Common/CPUFeatures.cpp |  5 -----
  Source/Windows/WOW64/Module.cpp       | 18 +++++++++++++++--
  Source/Windows/include/winnt.h        | 28 +++++++++++++++++++++++++++
- 3 files changed, 46 insertions(+), 9 deletions(-)
+ 3 files changed, 44 insertions(+), 7 deletions(-)
 
 diff --git a/Source/Windows/Common/CPUFeatures.cpp b/Source/Windows/Common/CPUFeatures.cpp
-index 521278b71..53b1a3508 100644
+index 521278b7106..010dde50fc9 100644
 --- a/Source/Windows/Common/CPUFeatures.cpp
 +++ b/Source/Windows/Common/CPUFeatures.cpp
-@@ -134,16 +134,11 @@ FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostF
-   if (IsWine) {
-     // Wine exports the actual address of the shared user data page, see HostFeatures::KUSERSharedDataDelta.
-     const auto* SharedData =
--      reinterpret_cast<void* const*>(GetProcAddress(GetModuleHandleA("ntdll.dll"), "__wine_user_shared_data"));
-+      reinterpret_cast&lt;void* const*&gt;(GetProcAddress(GetModuleHandleA("ntdll.dll"), "__wine_user_shared_data"));
-     if (SharedData) {
--      HostFeatures.KUSERSharedDataDelta = reinterpret_cast<uint64_t>(*SharedData) - 0x7ffe0000;
-+      HostFeatures.KUSERSharedDataDelta = reinterpret_cast&lt;uint64_t&gt;(*SharedData) - 0x7ffe0000;
+@@ -139,11 +139,6 @@ FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostF
+       HostFeatures.KUSERSharedDataDelta = reinterpret_cast<uint64_t>(*SharedData) - 0x7ffe0000;
      }
    }
 -
@@ -33,7 +26,7 @@ index 521278b71..53b1a3508 100644
  }
  
 diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
-index c3d504d43..ad9ffcca0 100644
+index c3d504d4375..ad9ffcca00d 100644
 --- a/Source/Windows/WOW64/Module.cpp
 +++ b/Source/Windows/WOW64/Module.cpp
 @@ -235,7 +235,14 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
@@ -69,7 +62,7 @@ index c3d504d43..ad9ffcca0 100644
  
    XSave->ControlWord = State.FCW;
 diff --git a/Source/Windows/include/winnt.h b/Source/Windows/include/winnt.h
-index 33bee6fe0..5d57d3dd1 100644
+index 33bee6fe0e2..5d57d3dd1f7 100644
 --- a/Source/Windows/include/winnt.h
 +++ b/Source/Windows/include/winnt.h
 @@ -9,6 +9,8 @@

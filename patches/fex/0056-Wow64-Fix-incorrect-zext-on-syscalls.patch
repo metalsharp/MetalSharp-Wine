@@ -1,4 +1,4 @@
-From a3163e3c5ac8dceecf8aa09d0f69a1cb34a3b40e Mon Sep 17 00:00:00 2001
+From fb66d11354a2a2009d0615304c40352245e7a149 Mon Sep 17 00:00:00 2001
 From: LC <mai.iam2048@gmail.com>
 Date: Fri, 20 Nov 2026 15:31:50 -0500
 Subject: [PATCH 03/12] Merge pull request #6146 from Sonicadvance1/326
@@ -9,7 +9,7 @@ Wow64: Fixes incorrect zext on syscalls
  1 file changed, 8 insertions(+), 8 deletions(-)
 
 diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
-index cbfa61535..c3d504d43 100644
+index cbfa61535d2..c3d504d4375 100644
 --- a/Source/Windows/WOW64/Module.cpp
 +++ b/Source/Windows/WOW64/Module.cpp
 @@ -428,11 +428,11 @@ public:

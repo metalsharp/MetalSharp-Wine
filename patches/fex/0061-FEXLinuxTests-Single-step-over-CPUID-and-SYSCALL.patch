@@ -1,4 +1,4 @@
-From 8028597ea0b22aa596fcba37492f282d0022b44f Mon Sep 17 00:00:00 2001
+From f592aab89f2610edf09218b049a13e8e49bc9793 Mon Sep 17 00:00:00 2001
 From: Ryan Houdek <Sonicadvance1@gmail.com>
 Date: Mon, 9 Nov 2026 17:13:10 -0800
 Subject: [PATCH 08/12] Merge pull request #6112 from k33bs/upstream-tf-l1
@@ -11,7 +11,7 @@ Dispatcher: honour TF on the L1 fast path after SYSCALL and CPUID
 
 diff --git a/unittests/FEXLinuxTests/tests/signal/trap_flag_cpuid_syscall.64.cpp b/unittests/FEXLinuxTests/tests/signal/trap_flag_cpuid_syscall.64.cpp
 new file mode 100644
-index 000000000..80d363b67
+index 00000000000..80d363b672c
 --- /dev/null
 +++ b/unittests/FEXLinuxTests/tests/signal/trap_flag_cpuid_syscall.64.cpp
 @@ -0,0 +1,167 @@

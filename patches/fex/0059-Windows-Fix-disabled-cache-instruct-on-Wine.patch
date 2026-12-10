@@ -1,4 +1,4 @@
-From 26c9d4eeaadc25807feb403a8112179241ff28cd Mon Sep 17 00:00:00 2001
+From 0fe319c61252fefaa12471e1a6689152813189ba Mon Sep 17 00:00:00 2001
 From: Ryan Houdek <Sonicadvance1@gmail.com>
 Date: Tue, 3 Nov 2026 09:24:27 -0800
 Subject: [PATCH 06/12] Windows/CPUFeatures: Fixes disabled cache instruct
@@ -11,7 +11,7 @@ on Wine, but enabling on Windows when it should be the opposite.
  1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/Source/Windows/Common/CPUFeatures.cpp b/Source/Windows/Common/CPUFeatures.cpp
-index 6c0a2abd4..521278b71 100644
+index 6c0a2abd44c..521278b7106 100644
 --- a/Source/Windows/Common/CPUFeatures.cpp
 +++ b/Source/Windows/Common/CPUFeatures.cpp
 @@ -104,7 +104,7 @@ FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostF

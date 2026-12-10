@@ -1,4 +1,4 @@
-From 08716eb43bcab1701d9e3dad9b5aeb2a2f884968 Mon Sep 17 00:00:00 2001
+From f3bafeedfdbcb137a4bd81191dd6e29a667fd9bb Mon Sep 17 00:00:00 2001
 From: Tarik Caramanico <tarikcaramanico@gmail.com>
 Date: Thu, 8 Oct 2026 09:35:05 -0300
 Subject: [PATCH 04/12] ARM64EC: Don't read past the end of NtDllRedirectionLUT
@@ -13,7 +13,7 @@ past the end of the allocation.
  1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/Source/Windows/ARM64EC/Module.S b/Source/Windows/ARM64EC/Module.S
-index e8314c1d0..edcd82c07 100644
+index e8314c1d04a..edcd82c079a 100644
 --- a/Source/Windows/ARM64EC/Module.S
 +++ b/Source/Windows/ARM64EC/Module.S
 @@ -169,7 +169,7 @@ DIRECT_SYSCALL_WRAPPER("#NtProtectVirtualMemoryNative", WineNtProtectVirtualMemo

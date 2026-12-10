@@ -1,4 +1,4 @@
-From ffd77244822a2a1c98412ee7c8a37a8a89519d4f Mon Sep 17 00:00:00 2001
+From 6f39b3692165e88f5256bc4e8cd1c660bb00ce2a Mon Sep 17 00:00:00 2001
 From: Ryan Houdek <Sonicadvance1@gmail.com>
 Date: Wed, 11 Nov 2026 11:02:53 -0800
 Subject: [PATCH 02/12] Merge pull request #6123 from cjacek/ymmstate
@@ -10,7 +10,7 @@ ARM64EC: Remove no longer needed CONTEXT_ARM64_FEX_YMMSTATE flag
  2 files changed, 8 deletions(-)
 
 diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
-index ba579c88a..c9e22bc21 100644
+index ba579c88a2b..c9e22bc21be 100644
 --- a/Source/Windows/ARM64EC/Module.cpp
 +++ b/Source/Windows/ARM64EC/Module.cpp
 @@ -505,11 +505,6 @@ static ARM64_NT_CONTEXT StoreStateToPackedECContext(FEXCore::Core::InternalThrea
@@ -26,7 +26,7 @@ index ba579c88a..c9e22bc21 100644
    auto& State = Thread->CurrentFrame->State;
  
 diff --git a/Source/Windows/include/winnt.h b/Source/Windows/include/winnt.h
-index d7b185f3f..33bee6fe0 100644
+index d7b185f3f78..33bee6fe0e2 100644
 --- a/Source/Windows/include/winnt.h
 +++ b/Source/Windows/include/winnt.h
 @@ -209,9 +209,6 @@ typedef struct _IMAGE_VOLATILE_RANGE_METADATA {

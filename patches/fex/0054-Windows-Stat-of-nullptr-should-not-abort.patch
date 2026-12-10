@@ -1,4 +1,4 @@
-From 3506a5298ffb028a61cd6734f21e7cbc9b6cbb10 Mon Sep 17 00:00:00 2001
+From 1fbb4f68d09b4b64de18fa2fa538d01b70cc67f6 Mon Sep 17 00:00:00 2001
 From: Ryan Houdek <Sonicadvance1@gmail.com>
 Date: Mon, 12 Oct 2026 12:49:14 -0700
 Subject: [PATCH 01/12] Merge pull request #6024 from
@@ -16,7 +16,7 @@ Linux: Return EFAULT for stat() of a null path
  create mode 100644 unittests/FEXLinuxTests/tests/syscalls/stat_efault.64.cpp
 
 diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h
-index 4721fc3b2..d72086667 100644
+index 4721fc3b208..d720866674c 100644
 --- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h
 +++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h
 @@ -408,6 +408,10 @@ private:
@@ -31,7 +31,7 @@ index 4721fc3b2..d72086667 100644
  extern FEX::HLE::SyscallHandler* _SyscallHandler;
  
 diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/x32/FD.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/x32/FD.cpp
-index c5dad94e5..361bfbec1 100644
+index c5dad94e5b3..361bfbec164 100644
 --- a/Source/Tools/LinuxEmulation/LinuxSyscalls/x32/FD.cpp
 +++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/x32/FD.cpp
 @@ -315,6 +315,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
@@ -147,7 +147,7 @@ index c5dad94e5..361bfbec1 100644
        *buf = host_stat;
      }
 diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/x64/FD.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/x64/FD.cpp
-index 703c875f7..91b5a103d 100644
+index 703c875f70b..91b5a103d62 100644
 --- a/Source/Tools/LinuxEmulation/LinuxSyscalls/x64/FD.cpp
 +++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/x64/FD.cpp
 @@ -63,32 +63,37 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
@@ -218,7 +218,7 @@ index 703c875f7..91b5a103d 100644
    });
 diff --git a/unittests/FEXLinuxTests/tests/syscalls/stat_efault.32.cpp b/unittests/FEXLinuxTests/tests/syscalls/stat_efault.32.cpp
 new file mode 100644
-index 000000000..d475b17e2
+index 00000000000..d475b17e237
 --- /dev/null
 +++ b/unittests/FEXLinuxTests/tests/syscalls/stat_efault.32.cpp
 @@ -0,0 +1,49 @@
@@ -273,7 +273,7 @@ index 000000000..d475b17e2
 +}
 diff --git a/unittests/FEXLinuxTests/tests/syscalls/stat_efault.64.cpp b/unittests/FEXLinuxTests/tests/syscalls/stat_efault.64.cpp
 new file mode 100644
-index 000000000..25127997c
+index 00000000000..25127997cd7
 --- /dev/null
 +++ b/unittests/FEXLinuxTests/tests/syscalls/stat_efault.64.cpp
 @@ -0,0 +1,41 @@

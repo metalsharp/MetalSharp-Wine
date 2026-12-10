@@ -1,18 +1,31 @@
-From a573ef69fcae93210d07c3be1dfffb4869afe9a1 Mon Sep 17 00:00:00 2001
+From 251c287fb6b27ce72acb6565844e15834ee35ca1 Mon Sep 17 00:00:00 2001
 From: LC <mai.iam2048@gmail.com>
 Date: Sun, 22 Nov 2026 23:34:07 -0500
 Subject: [PATCH 10/12] Merge pull request #6154 from Sonicadvance1/328
 
 Wow64: Implement fault-free synchronous signals
 ---
+ FEXCore/include/FEXCore/Core/CoreState.h      |   1 +
  Source/Windows/Common/Exception.h             |  22 ++
- Source/Windows/WOW64/Module.cpp               |  39 +++
+ Source/Windows/WOW64/Module.cpp               |  40 ++++
  .../tests/signal/test_synchronous_fault.cpp   | 222 ++++++++++++++++++
- 3 files changed, 283 insertions(+)
+ 4 files changed, 285 insertions(+)
  create mode 100644 unittests/FEXMingwTests/tests/signal/test_synchronous_fault.cpp
 
+diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+index c105fa1efd8..53b5d13dcc3 100644
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -393,6 +393,7 @@ struct JITPointers {
+   uint64_t GuestSignal_SIGILL {};
+   uint64_t GuestSignal_SIGTRAP {};
+   uint64_t GuestSignal_SIGSEGV {};
++  uint64_t SynchronousExceptionHandler {};
+   uint64_t SignalReturnHandler {};
+   uint64_t SignalReturnHandlerRT {};
+   uint64_t L2Pointer {};
 diff --git a/Source/Windows/Common/Exception.h b/Source/Windows/Common/Exception.h
-index 12162233c..2002dfeda 100644
+index 12162233cf0..2002dfeda6a 100644
 --- a/Source/Windows/Common/Exception.h
 +++ b/Source/Windows/Common/Exception.h
 @@ -9,6 +9,28 @@
@@ -45,10 +58,18 @@ index 12162233c..2002dfeda 100644
  static inline EXCEPTION_RECORD HandleGuestException(FEXCore::Core::CpuStateFrame::SynchronousFaultDataStruct& Fault,
                                                      const EXCEPTION_RECORD& Src, TReg& Rip, TReg Rax, TReg Cx, BOOL& FirstChance) {
 diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
-index 23fe2d58d..bcdd3f54d 100644
+index 23fe2d58d9f..2280af88ca3 100644
 --- a/Source/Windows/WOW64/Module.cpp
 +++ b/Source/Windows/WOW64/Module.cpp
-@@ -409,6 +409,42 @@ bool HandleSuspendInterrupt(CONTEXT* Context) {
+@@ -117,6 +117,7 @@ WOW64_CONTEXT* GetWow64Context() {
+ struct FrontendThreadData {
+   bool InLockedRWXRead {};
+   CHPE_V2_CPU_AREA_INFO CpuArea {};
++  EXCEPTION_RECORD TmpRecord {};
+ 
+   FrontendThreadData(const TLS& TLS) {
+     CpuArea.SuspendDoorbell = reinterpret_cast<ULONG*>(&TLS.ThreadState()->CurrentFrame->SuspendDoorbell);
+@@ -409,6 +410,42 @@ bool HandleSuspendInterrupt(CONTEXT* Context) {
  }
  } // namespace Context
  
@@ -91,7 +112,7 @@ index 23fe2d58d..bcdd3f54d 100644
  // Calls a 1-argument function `Func` setting the parent unwind frame information to the given SP and PC
  __attribute__((naked)) extern "C" uint64_t SEHFrameTrampoline1Args(void* Arg0, void* Func, uint64_t Sp, uint64_t Pc) {
    asm(".seh_proc SEHFrameTrampoline1Args;"
-@@ -640,6 +676,8 @@ void BTCpuThreadInit() {
+@@ -640,6 +677,8 @@ void BTCpuThreadInit() {
  
    FEX::Windows::CallRetStack::InitializeThread(Thread);
  
@@ -100,7 +121,7 @@ index 23fe2d58d..bcdd3f54d 100644
    const auto TLS = GetTLS();
    TLS.ThreadState() = Thread;
  
-@@ -833,6 +871,7 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+@@ -833,6 +872,7 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
    LogMan::Msg::DFmt("Reconstructing context");
  
    WOW64_CONTEXT* WowContext = Context::ReconstructWowContext(Context);
@@ -110,7 +131,7 @@ index 23fe2d58d..bcdd3f54d 100644
    auto& Fault = Thread->CurrentFrame->SynchronousFaultData;
 diff --git a/unittests/FEXMingwTests/tests/signal/test_synchronous_fault.cpp b/unittests/FEXMingwTests/tests/signal/test_synchronous_fault.cpp
 new file mode 100644
-index 000000000..034b998ea
+index 00000000000..034b998ea16
 --- /dev/null
 +++ b/unittests/FEXMingwTests/tests/signal/test_synchronous_fault.cpp
 @@ -0,0 +1,222 @@
