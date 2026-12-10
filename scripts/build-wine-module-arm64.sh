@@ -48,17 +48,17 @@ for arch in aarch64 i386; do
         $cc -shared -o "$OUT/$arch-windows/opengl32.dll" "$OBJ/$arch/forwarder.o" "$OBJ/$arch/opengl32.res" "$GEN/opengl32.def" \
             -Wl,--entry,DllMain -lkernel32
     fi
-    # Wine loads winemetalgl.so for a builtin winemetalgl.dll only (winebuild --builtin).
-    python3 - "$OUT/$arch-windows/winemetalgl.dll" <<'PY'
+    # Wine loads winemetalgl.so / builtin opengl32 for a builtin DLL only (winebuild --builtin).
+    python3 - "$OUT/$arch-windows/winemetalgl.dll" "$OUT/$arch-windows/opengl32.dll" <<'PY'
 import struct, sys
-path = sys.argv[1]
-with open(path, "r+b") as f:
-    header = f.read(64)
-    assert header[:2] == b"MZ"
-    e_lfanew = struct.unpack_from("<I", header, 60)[0]
-    assert e_lfanew >= 64 + 32, "no room for the Wine builtin signature"
-    f.seek(64)
-    f.write(b"Wine builtin DLL".ljust(32, b"\0"))
+for path in sys.argv[1:]:
+    with open(path, "r+b") as f:
+        header = f.read(64)
+        assert header[:2] == b"MZ"
+        e_lfanew = struct.unpack_from("<I", header, 60)[0]
+        assert e_lfanew >= 64 + 32, f"no room for the Wine builtin signature in {path}"
+        f.seek(64)
+        f.write(b"Wine builtin DLL".ljust(32, b"\0"))
 PY
 done
 

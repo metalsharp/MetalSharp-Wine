@@ -1061,7 +1061,7 @@ uint64_t CommandStream::markAndFlush() {
     resolvePendingClear();
     endEncoder(PassEnd::Commit);
     commitPrelude();
-    if (!buffer_ && queue_.isComplete(lastCommitted_)) return 0;
+    if (!buffer_ && queue_.idle()) return 0;
     if (!buffer_) commandBuffer();
     if (!buffer_) return 0;
 

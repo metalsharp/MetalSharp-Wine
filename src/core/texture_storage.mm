@@ -408,6 +408,7 @@ uint32_t allocateIOSurfaceTexture(Context& ctx, GLuint name, GLenum internalform
                                                                                 mipmapped:NO];
     desc.storageMode = MTLStorageModeShared;
     desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
+    if (pixelFormat != MTLPixelFormatRGBA8Unorm_sRGB) desc.usage |= MTLTextureUsageShaderWrite;
     id<MTLTexture> texture = [Device::get().mtl() newTextureWithDescriptor:desc iosurface:surface plane:0];
     const uint32_t surfaceId = IOSurfaceGetID(surface);
     CFRelease(surface);

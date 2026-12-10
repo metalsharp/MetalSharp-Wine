@@ -211,4 +211,4 @@ add_executable(wmgl_gpu_tests ${WMGL_GPU_TEST_SOURCES})
 add_dependencies(wmgl_gpu_tests wmgl_generated)
 target_include_directories(wmgl_gpu_tests PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/include" "${WMGL_GEN_DIR}")
-target_link_libraries(wmgl_gpu_tests PRIVATE winemetalgl_core)
+target_link_libraries(wmgl_gpu_tests PRIVATE winemetalgl_core "${IOSURFACE_FRAMEWORK}" "${FOUNDATION_FRAMEWORK}")
