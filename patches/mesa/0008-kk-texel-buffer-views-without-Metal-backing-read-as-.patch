@@ -1,0 +1,170 @@
+From e94baca5f833a329b925cb3486e1c1ab24f4f9be Mon Sep 17 00:00:00 2001
+From: Catalin <catalinb13@gmail.com>
+Date: Thu, 10 Dec 2026 13:02:49 +0200
+Subject: [PATCH 5/5] kk: texel buffer views without Metal backing read as null
+ descriptors
+
+Views of formats no texture buffer can back (no Metal format or no texel read support) dereferenced a missing format in kk_CreateBufferView (steamac STEAMAC-2Z crash class). They are now created without a texture, warn once per format, and their descriptors are null descriptors; R32G32B32 views take the same path until the NIR fetch rewrite (steamac 0042 second half) lands in this tree.
+
+Ported from steamac host/kosmickrisp 0042 (first half) onto Mesa 3c253c7f; descriptor struct here is 16-byte (no residency fields), so the residency parts of the original do not apply. KK_TEXEL_BUFFER_RGB32 define reserved for the NIR follow-up.
+---
+ src/kosmickrisp/vulkan/kk_buffer_view.c      | 55 +++++++++++++++++++-
+ src/kosmickrisp/vulkan/kk_descriptor_set.c   | 11 ++--
+ src/kosmickrisp/vulkan/kk_descriptor_types.h |  5 ++
+ src/kosmickrisp/vulkan/kk_physical_device.c  |  2 +-
+ src/kosmickrisp/vulkan/kk_private.h          |  1 +
+ 5 files changed, 67 insertions(+), 7 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_buffer_view.c b/src/kosmickrisp/vulkan/kk_buffer_view.c
+index afe8c62..93faaff 100644
+--- a/src/kosmickrisp/vulkan/kk_buffer_view.c
++++ b/src/kosmickrisp/vulkan/kk_buffer_view.c
+@@ -19,6 +19,8 @@
+ #include "kosmickrisp/bridge/mtl_format.h"
+ 
+ #include "vk_format.h"
++#include "util/log.h"
++#include "vk_enum_to_str.h"
+ 
+ VkFormatFeatureFlags2
+ kk_get_buffer_format_features(struct kk_physical_device *pdev,
+@@ -52,6 +54,49 @@ kk_get_buffer_format_features(struct kk_physical_device *pdev,
+    return features;
+ }
+ 
++/* Metal has no 3-component pixel formats. R32G32B32 texel buffers are not
++ * backed by a texture in this tree yet (the NIR fetch rewrite is a
++ * follow-up): they take the unsupported path in kk_CreateBufferView and
++ * read as null descriptors. Returns the R32 component format for the
++ * R32G32B32 formats, PIPE_FORMAT_NONE otherwise. */
++static enum pipe_format
++kk_texel_buffer_rgb32_component(enum pipe_format format)
++{
++   switch (format) {
++   case PIPE_FORMAT_R32G32B32_UINT:
++      return PIPE_FORMAT_R32_UINT;
++   case PIPE_FORMAT_R32G32B32_SINT:
++      return PIPE_FORMAT_R32_SINT;
++   case PIPE_FORMAT_R32G32B32_FLOAT:
++      return PIPE_FORMAT_R32_FLOAT;
++   default:
++      return PIPE_FORMAT_NONE;
++   }
++}
++
++/* A view no Metal texture buffer can back: vkd3d-proton creates typed views
++ * without checking the format's features, so one reaching us dereferenced
++ * the missing format. The view gets no texture; its descriptors read as
++ * null descriptors (zero). */
++static void
++kk_buffer_view_warn_unsupported(VkFormat format)
++{
++   if ((format >> 8) != 0) {
++      mesa_logw("kk: texel buffer views of %s are not supported; they read "
++                "as null descriptors",
++                vk_Format_to_str(format));
++      return;
++   }
++   static uint32_t warned[8];
++   const unsigned bit = 1u << (format & 31);
++   if (warned[format >> 5] & bit)
++      return;
++   warned[format >> 5] |= bit;
++   mesa_logw("kk: texel buffer views of %s are not supported; they read "
++             "as null descriptors",
++             vk_Format_to_str(format));
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ kk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
+                     const VkAllocationCallbacks *pAllocator,
+@@ -66,6 +111,13 @@ kk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
+    enum pipe_format p_format = vk_format_to_pipe_format(view->vk.format);
+    const struct kk_va_format *supported_format = kk_get_va_format(p_format);
+ 
++   if (!supported_format || !supported_format->texel_buffer.read ||
++       kk_texel_buffer_rgb32_component(p_format) != PIPE_FORMAT_NONE) {
++      kk_buffer_view_warn_unsupported(view->vk.format);
++      *pBufferView = kk_buffer_view_to_handle(view);
++      return VK_SUCCESS;
++   }
++
+    /* If we reached here, we support reading at least */
+    enum mtl_texture_usage usage = MTL_TEXTURE_USAGE_SHADER_READ;
+    if (supported_format->texel_buffer.write)
+@@ -135,7 +187,8 @@ kk_DestroyBufferView(VkDevice _device, VkBufferView bufferView,
+    if (!view)
+       return;
+ 
+-   mtl_release(view->mtl_texel_buffer_handle);
++   if (view->mtl_texel_buffer_handle)
++      mtl_release(view->mtl_texel_buffer_handle);
+    vk_buffer_view_destroy(&dev->vk, pAllocator, &view->vk);
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set.c b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+index 65c158b..f69f7a2 100644
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set.c
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+@@ -233,11 +233,12 @@ write_buffer_view_desc(struct kk_descriptor_set *set,
+    if (bufferView != VK_NULL_HANDLE) {
+       VK_FROM_HANDLE(kk_buffer_view, view, bufferView);
+ 
+-      assert(view->mtl_texel_buffer_handle);
+-      assert(view->texel_buffer_gpu_id);
+-
+-      desc.image_gpu_resource_id = view->texel_buffer_gpu_id;
+-      desc.texel_offset = view->texel_offset;
++      /* Views of formats no texture buffer backs have no texture
++       * (kk_CreateBufferView): null descriptors */
++      if (view->mtl_texel_buffer_handle) {
++         desc.image_gpu_resource_id = view->texel_buffer_gpu_id;
++         desc.texel_offset = view->texel_offset;
++      }
+    }
+    write_desc(set, binding, elem, &desc, sizeof(desc));
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_types.h b/src/kosmickrisp/vulkan/kk_descriptor_types.h
+index 5e39117..5527b51 100644
+--- a/src/kosmickrisp/vulkan/kk_descriptor_types.h
++++ b/src/kosmickrisp/vulkan/kk_descriptor_types.h
+@@ -57,6 +57,11 @@ struct kk_texel_buffer_descriptor {
+ static_assert(sizeof(struct kk_texel_buffer_descriptor) == 16,
+               "kk_texel_buffer_descriptor has no holes");
+ 
++/* Reserved for R32G32B32 texel views (R32 texture of three texels per
++ * element) once the NIR fetch rewrite lands; until then such views are
++ * null descriptors (kk_CreateBufferView). */
++#define KK_TEXEL_BUFFER_RGB32 (1u << 31)
++
+ /* This has to match nir_address_format_64bit_bounded_global */
+ struct kk_buffer_address {
+    uint64_t base_addr;
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 39d2e33..9f8813c 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -563,7 +563,7 @@ kk_get_device_properties(
+       .maxImageDimension3D = kk_image_max_dimension(pdev, VK_IMAGE_TYPE_3D),
+       .maxImageDimensionCube = kk_image_max_dimension(pdev, VK_IMAGE_TYPE_2D),
+       .maxImageArrayLayers = 2048,
+-      .maxTexelBufferElements = 16384 * 16384,
++      .maxTexelBufferElements = KK_MAX_TEXEL_BUFFER_ELEMENTS,
+       .maxUniformBufferRange = 65536,
+       .maxStorageBufferRange = UINT32_MAX,
+       .maxPushConstantsSize = KK_MAX_PUSH_SIZE,
+diff --git a/src/kosmickrisp/vulkan/kk_private.h b/src/kosmickrisp/vulkan/kk_private.h
+index b58bd21..22c2c5b 100644
+--- a/src/kosmickrisp/vulkan/kk_private.h
++++ b/src/kosmickrisp/vulkan/kk_private.h
+@@ -22,6 +22,7 @@
+ #define KK_MAX_SAMPLES                   8
+ #define KK_MIN_SSBO_ALIGNMENT            16
+ #define KK_MIN_TEXEL_BUFFER_ALIGNMENT    16
++#define KK_MAX_TEXEL_BUFFER_ELEMENTS     (16384u * 16384u)
+ #define KK_MIN_UBO_ALIGNMENT             64
+ #define KK_MAX_VIEWPORTS                 16
+ #define KK_MAX_DESCRIPTOR_SIZE           64
+-- 
+2.56.1
+
