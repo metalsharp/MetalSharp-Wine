@@ -1,0 +1,122 @@
+From 984257928ab1934e1b7cabe236f80a0046460819 Mon Sep 17 00:00:00 2001
+From: Catalin <catalinb13@gmail.com>
+Date: Thu, 10 Dec 2026 14:57:18 +0200
+Subject: [PATCH] kk: do not wait for background compiles when destroying a
+ shader (steamac 0053)
+
+Hand-ported onto 3c253c7f: destroy marks orphaned (device allocator only) and the compiling thread frees via kk_shader_free split; workers skip orphans at shutdown. kk_shader_free takes dev directly (Nov destroy had vk_dev param only).
+---
+ src/kosmickrisp/vulkan/kk_shader.c | 43 +++++++++++++++++++++++++++---
+ src/kosmickrisp/vulkan/kk_shader.h |  3 +++
+ 2 files changed, 43 insertions(+), 3 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index a959b23..db805c9 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -888,20 +888,45 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
+ 
+ static const struct vk_shader_ops kk_shader_ops;
+ 
++static void kk_shader_free(struct kk_device *dev, struct kk_shader *shader,
++                           const VkAllocationCallbacks *pAllocator);
++
+ static void
+ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
+                   const VkAllocationCallbacks *pAllocator)
+ {
+    struct kk_device *dev = container_of(vk_dev, struct kk_device, vk);
+ 
+-   /* Both pool jobs and never-queued first-use compiles write the handles. */
++   /* A pool job or a never-queued first-use compile may still be writing the
++    * shader's pipeline handles (kk_compile_pool_init, kk_compile_wait).
++    * Waiting for it here blocks the destroying thread on Metal, and a title
++    * destroys pipelines right after creating them, so the compiling thread
++    * frees an orphaned shader instead (kk_compile_worker, kk_compile_wait).
++    * The compile still finishes: an equal pipeline created later gets its
++    * Metal pipeline state from the device's tables. The runtime destroys
++    * pipeline shaders with the device's allocator; an application allocator
++    * may not outlive this call, so with one the destroy still waits. */
++   const bool device_alloc = pAllocator == NULL || pAllocator == &dev->vk.alloc;
+    mtx_lock(&dev->compile_mtx);
+    const bool compiling =
+       (shader->compile_queued || shader->compile_running) && !shader->compile_done;
++   if (compiling && device_alloc) {
++      shader->compile_orphaned = true;
++      mtx_unlock(&dev->compile_mtx);
++      return;
++   }
+    mtx_unlock(&dev->compile_mtx);
+    if (compiling)
+       (void) kk_compile_wait(dev, shader);
+ 
++   kk_shader_free(dev, shader, pAllocator);
++}
++
++static void
++kk_shader_free(struct kk_device *dev, struct kk_shader *shader,
++               const VkAllocationCallbacks *pAllocator)
++{
++   struct vk_device *vk_dev = &dev->vk;
+    struct kk_pipeline_handles *pipe = &shader->pipeline;
+ 
+    if (shader->info.stage == MESA_SHADER_COMPUTE) {
+@@ -2279,12 +2304,15 @@ kk_compile_worker(void *data)
+       s->compile_next = NULL;
+       s->compile_queued = false;
+       s->compile_running = true;
++      /* Nothing will use a destroyed program once the device goes away */
++      const bool skip = s->compile_orphaned && dev->compile_shutdown;
+       mtx_unlock(&dev->compile_mtx);
+ 
+       /* The device's compiler: one MTL4Compiler compiles its compiles one at a
+        * time, so there is nothing to gain from one per worker. */
+-      VkResult result =
+-         kk_compile_program(dev, s, dev->mtl_compiler_handle);
++      VkResult result = skip ? VK_INCOMPLETE
++                             : kk_compile_program(dev, s,
++                                                  dev->mtl_compiler_handle);
+ 
+       mtx_lock(&dev->compile_mtx);
+       s->compile_result = result;
+@@ -2292,6 +2320,12 @@ kk_compile_worker(void *data)
+       s->compile_done = true;
+       dev->compile_pending--;
+       cnd_broadcast(&dev->compile_cnd);
++      if (s->compile_orphaned) {
++         /* Destroyed while it was queued or compiling (kk_shader_destroy) */
++         mtx_unlock(&dev->compile_mtx);
++         kk_shader_free(dev, s, &dev->vk.alloc);
++         mtx_lock(&dev->compile_mtx);
++      }
+    }
+    mtx_unlock(&dev->compile_mtx);
+    return 0;
+@@ -2390,7 +2424,10 @@ kk_compile_wait(struct kk_device *dev, struct kk_shader *s)
+    s->compile_running = false;
+    s->compile_done = true;
+    cnd_broadcast(&dev->compile_cnd);
++   const bool orphaned = s->compile_orphaned;
+    mtx_unlock(&dev->compile_mtx);
++   if (orphaned)
++      kk_shader_free(dev, s, &dev->vk.alloc);
+    return result;
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+index 3632635..486935f 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -168,6 +168,9 @@ struct kk_shader {
+    bool compile_running;
+    bool compile_done;
+    VkResult compile_result;
++   /* Destroyed while queued or compiling: the worker that compiles it frees
++    * it afterwards */
++   bool compile_orphaned;
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(kk_shader, vk.base, VkShaderEXT,
+-- 
+2.56.1
+
