@@ -78,22 +78,25 @@ Device::Device() {
     limits::nativeAtomic64MinMax().store([device_ supportsFamily:MTLGPUFamilyApple8]);
     caps_.samplerBorderColor = true;
     {
-        // macOS 15 has the setter, but its samplers ignore the bias (measured
-        // on GitHub's macOS 15 runners). macOS 26 reports itself as 16 to
-        // binaries built with older SDKs.
+        // Metal feature set tables: sampler LOD bias (setLodBias:), sampler
+        // reduction mode (setReductionMode:) and depth bounds testing
+        // (setDepthTestMinBound:maxBound:) need macOS 26 and an Apple10 GPU.
+        // Earlier Apple GPUs on macOS 26+ expose the selectors, but ignore
+        // LOD bias and reduction mode and trap (SIGTRAP) on depth bounds.
+        // macOS 26 reports itself as 16 to binaries built with older SDKs.
+        const bool macos26Apple10 = [NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){16, 0, 0}] &&
+                                    [device_ supportsFamily:static_cast<MTLGPUFamily>(1010)];
         MTLSamplerDescriptor* sampler = [MTLSamplerDescriptor new];
         const char* env = std::getenv("WINEMETALGL_SAMPLER_LOD_BIAS");
-        caps_.samplerLodBias = [NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){16, 0, 0}] &&
+        caps_.samplerLodBias = macos26Apple10 &&
                                [sampler respondsToSelector:NSSelectorFromString(@"setLodBias:")] &&
                                !(env && std::strcmp(env, "0") == 0);
 #if TARGET_OS_SIMULATOR
         caps_.samplerLodBias = false;  // the simulator's samplers ignore the bias
 #endif
-        caps_.samplerReduction = [NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){16, 0, 0}] &&
+        caps_.samplerReduction = macos26Apple10 &&
                                  [sampler respondsToSelector:NSSelectorFromString(@"setReductionMode:")];
-        // Depth bounds (GL_EXT_depth_bounds_test): render command encoders have
-        // setDepthTestMinBound:maxBound: from macOS 26.
-        caps_.depthBounds = [NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){16, 0, 0}];
+        caps_.depthBounds = macos26Apple10;
         const char* offsets = std::getenv("WINEMETALGL_VERTEX_OFFSETS16");
         caps_.drawOffsets16 = std::strstr(name_, "Paravirtual") != nullptr || (offsets && std::strcmp(offsets, "1") == 0);
     }
