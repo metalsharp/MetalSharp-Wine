@@ -1,7 +1,7 @@
-From 410210ecc2f4c80d4fb67aa74e0d8de93962c8ff Mon Sep 17 00:00:00 2001
+From 3a01919b236c2c7f0ef30197d4dbca18f3ad9498 Mon Sep 17 00:00:00 2001
 From: DjDeveloperr <hey@djdev.me>
 Date: Wed, 21 Oct 2026 21:28:58 -0400
-Subject: [PATCH 06/33] FEXCore: retire old code buffer generations promptly
+Subject: [PATCH 071/142] FEXCore: retire old code buffer generations promptly
 
 When the active code buffer fills, SharedCodeBufferManager starts a new
 generation, but a thread only moves to it from CheckCodeBufferUpdate()
@@ -54,7 +54,7 @@ Signed-off-by: Diljit Singh <hey@djdev.me>
  9 files changed, 198 insertions(+), 6 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
-index 6a204d951..ffc2aa91e 100644
+index 6a204d95197..ffc2aa91ea1 100644
 --- a/FEXCore/Source/Interface/Context/Context.h
 +++ b/FEXCore/Source/Interface/Context/Context.h
 @@ -432,6 +432,12 @@ public:
@@ -84,7 +84,7 @@ index 6a204d951..ffc2aa91e 100644
  };
  } // namespace FEXCore::Context
 diff --git a/FEXCore/Source/Interface/Core/CPUBackend.cpp b/FEXCore/Source/Interface/Core/CPUBackend.cpp
-index ac39051ed..c8a0f12f6 100644
+index ac39051ed03..c8a0f12f685 100644
 --- a/FEXCore/Source/Interface/Core/CPUBackend.cpp
 +++ b/FEXCore/Source/Interface/Core/CPUBackend.cpp
 @@ -338,13 +338,17 @@ namespace CPU {
@@ -112,7 +112,7 @@ index ac39051ed..c8a0f12f6 100644
        return true;
      }
 diff --git a/FEXCore/Source/Interface/Core/CPUBackend.h b/FEXCore/Source/Interface/Core/CPUBackend.h
-index 0183694cd..cbe99a4c8 100644
+index 0183694cdf1..cbe99a4c84a 100644
 --- a/FEXCore/Source/Interface/Core/CPUBackend.h
 +++ b/FEXCore/Source/Interface/Core/CPUBackend.h
 @@ -133,6 +133,10 @@ namespace CPU {
@@ -127,7 +127,7 @@ index 0183694cd..cbe99a4c8 100644
      // The returned reference should be kept alive carefully to avoid early deletion of resources.
      [[nodiscard]]
 diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
-index 44e02d509..b1541cf2b 100644
+index 44e02d509d8..b1541cf2b88 100644
 --- a/FEXCore/Source/Interface/Core/Core.cpp
 +++ b/FEXCore/Source/Interface/Core/Core.cpp
 @@ -34,6 +34,10 @@ $end_info$
@@ -286,7 +286,7 @@ index 44e02d509..b1541cf2b 100644
    FEXCORE_PROFILE_SCOPED("InvalidateCodeBuffersCodeRange");
  
 diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-index 3183e7913..116190a00 100644
+index 3183e7913fc..116190a0097 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 @@ -604,6 +604,15 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
@@ -306,7 +306,7 @@ index 3183e7913..116190a00 100644
    uintptr_t JumpThunkStartAddress = reinterpret_cast<uintptr_t>(Record) - 0x10;
    uintptr_t CallerAddress = JumpThunkStartAddress + Record->CallerOffset;
 diff --git a/FEXCore/Source/Interface/Core/LookupCache.cpp b/FEXCore/Source/Interface/Core/LookupCache.cpp
-index 0b230306f..bd05edcf6 100644
+index 0b230306f03..bd05edcf697 100644
 --- a/FEXCore/Source/Interface/Core/LookupCache.cpp
 +++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
 @@ -108,4 +108,21 @@ void GuestToHostMap::ClearCache(const LookupCacheWriteLockToken&) {
@@ -332,7 +332,7 @@ index 0b230306f..bd05edcf6 100644
 +
  } // namespace FEXCore
 diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
-index fab44c7e2..8c5df2b12 100644
+index fab44c7e27a..8c5df2b1249 100644
 --- a/FEXCore/Source/Interface/Core/LookupCache.h
 +++ b/FEXCore/Source/Interface/Core/LookupCache.h
 @@ -157,6 +157,11 @@ struct GuestToHostMap {
@@ -369,7 +369,7 @@ index fab44c7e2..8c5df2b12 100644
    void ClearL2Cache(const LookupCacheBaseLockToken&);
    void ClearThreadLocalCaches(const LookupCacheWriteLockToken&);
 diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
-index f6afa8a5f..ba1579862 100644
+index f6afa8a5ff1..ba1579862df 100644
 --- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
 +++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
 @@ -94,8 +94,15 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size)
@@ -389,7 +389,7 @@ index f6afa8a5f..ba1579862 100644
  
    return Buffer;
 diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
-index be7de210b..c03383429 100644
+index be7de210bcd..c03383429dc 100644
 --- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
 +++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
 @@ -12,6 +12,7 @@ $end_info$
@@ -428,5 +428,5 @@ index be7de210b..c03383429 100644
    fextl::shared_ptr<CodeBuffer> Latest;
  
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

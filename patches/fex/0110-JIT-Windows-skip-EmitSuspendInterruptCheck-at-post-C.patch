@@ -1,7 +1,7 @@
-From c4aa900f561edd9cfe007939536c2a1151388d82 Mon Sep 17 00:00:00 2001
+From 3cdb050b6cc56e94a80c28b37b53ad482999efc8 Mon Sep 17 00:00:00 2001
 From: AxxzyWasTaken <axxzytte@gmail.com>
 Date: Sat, 5 Dec 2026 21:37:20 +0000
-Subject: [PATCH 12/34] JIT/Windows: skip EmitSuspendInterruptCheck at
+Subject: [PATCH 110/142] JIT/Windows: skip EmitSuspendInterruptCheck at
  post-CALL return points via cold external-entry stub
 
 On Windows (ARM64EC and WOW64), every post-CALL return entry point previously ran EmitSuspendInterruptCheck() (ldr + cbz + brk #0xCAFE) inline, redundantly checking SuspendDoorbell immediately after the callee already checked it.
@@ -20,7 +20,7 @@ Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
  2 files changed, 71 insertions(+), 1 deletion(-)
 
 diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-index e14850f81..67c2e5aba 100644
+index e14850f818f..67c2e5aba63 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 @@ -1050,6 +1050,33 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
@@ -124,7 +124,7 @@ index e14850f81..67c2e5aba 100644
    // we stored it aligned, better still be?
    LOGMAN_THROW_A_FMT(HostBytes.size() % 16 == 0, "Needs to be 16B aligned!");
 diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
-index 3488916d1..b723213be 100644
+index 3488916d1fa..b723213be96 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
 +++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
 @@ -165,6 +165,16 @@ private:
@@ -145,5 +145,5 @@ index 3488916d1..b723213be 100644
  
    static uint64_t ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record);
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

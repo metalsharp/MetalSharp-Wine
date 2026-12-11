@@ -1,7 +1,7 @@
-From fc315e8c5f6a14534e57313830866ebc0d28a029 Mon Sep 17 00:00:00 2001
+From 5385814b522f007d59c09215bf620e82df9d3605 Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 14:15:48 +0200
-Subject: [PATCH 20/41] kk: residency of sparse loads through texel buffer
+Subject: [PATCH 20/52] kk: residency of sparse loads through texel buffer
  views (steamac 0034)
 
 Hand-ported onto 3c253c7f: descriptor expanded 16->32B with residency fields (offsets stable for existing fields), descriptor_set fills them, NIR texel fetch applies residency. Also restores steamac 0042's sparse-RGB32 exclusion in kk_buffer_view (sparse buffers now exist via 0028/0031; their interaction with the RGB32 fetch rewrite is intentionally avoided upstream).
@@ -743,5 +743,5 @@ index d3888e6..54fed37 100644
 +   util_dynarray_fini(&released);
  }
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

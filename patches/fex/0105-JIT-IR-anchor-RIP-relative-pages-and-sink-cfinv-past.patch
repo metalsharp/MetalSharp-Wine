@@ -1,7 +1,7 @@
-From 0cd85f599c50534112791ef690fc550effeee229 Mon Sep 17 00:00:00 2001
+From c49f2341bfccf43c835d1cf5ff12411653c95011 Mon Sep 17 00:00:00 2001
 From: AxxzyWasTaken <axxzytte@gmail.com>
 Date: Sun, 6 Dec 2026 19:46:16 +0000
-Subject: [PATCH 07/34] JIT/IR: anchor RIP-relative pages and sink cfinv past
+Subject: [PATCH 105/142] JIT/IR: anchor RIP-relative pages and sink cfinv past
  conditional branches
 
 Two general ARM64 JIT hot-block improvements:
@@ -25,7 +25,7 @@ Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
  2 files changed, 73 insertions(+), 1 deletion(-)
 
 diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
-index 5763320f9..e4acc0595 100644
+index 5763320f9d9..e4acc0595fb 100644
 --- a/FEXCore/Source/Interface/Core/DiskCache.h
 +++ b/FEXCore/Source/Interface/Core/DiskCache.h
 @@ -254,7 +254,7 @@ namespace DiskCache {
@@ -38,7 +38,7 @@ index 5763320f9..e4acc0595 100644
    static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
  
 diff --git a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
-index d3abfd2b9..17c7fdafe 100644
+index d3abfd2b939..17c7fdafe11 100644
 --- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
 +++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
 @@ -177,6 +177,7 @@ private:
@@ -135,5 +135,5 @@ index d3abfd2b9..17c7fdafe 100644
    // to run after eliminating carries etc and it needs the global flag metadata.
    // But it only needs to run once, we don't do it in the loop.
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

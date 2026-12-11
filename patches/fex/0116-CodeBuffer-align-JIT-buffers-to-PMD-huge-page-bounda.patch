@@ -1,7 +1,7 @@
-From 691e8f04a158ed7a9ae98cdaac7b4d97d52980ec Mon Sep 17 00:00:00 2001
+From 6667b813be9b2e149b869bc4cb02f7d5c42087de Mon Sep 17 00:00:00 2001
 From: AxxzyWasTaken <axxzytte@gmail.com>
 Date: Sun, 6 Dec 2026 15:08:27 +0000
-Subject: [PATCH 18/34] CodeBuffer: align JIT buffers to PMD huge-page
+Subject: [PATCH 116/142] CodeBuffer: align JIT buffers to PMD huge-page
  boundaries with trailing guard
 
 CodeBuffer allocations previously had no PMD alignment requirement and
@@ -38,7 +38,7 @@ Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
  8 files changed, 163 insertions(+), 27 deletions(-)
 
 diff --git a/FEXCore/Source/CMakeLists.txt b/FEXCore/Source/CMakeLists.txt
-index 0f369b912..b983ff2c8 100644
+index 0f369b912f1..b983ff2c885 100644
 --- a/FEXCore/Source/CMakeLists.txt
 +++ b/FEXCore/Source/CMakeLists.txt
 @@ -127,10 +127,7 @@ endif()
@@ -54,7 +54,7 @@ index 0f369b912..b983ff2c8 100644
  
  if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
 diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
-index 59457c874..f52b6e32a 100644
+index 59457c87437..f52b6e32aea 100644
 --- a/FEXCore/Source/Interface/Core/CodeCache.cpp
 +++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
 @@ -765,11 +765,16 @@ CodeCache::LoadCache(std::span<std::byte> CacheFile, const ExecutableFileInfo& F
@@ -76,7 +76,7 @@ index 59457c874..f52b6e32a 100644
  #else // WoW64
    // TODO: Implement lazy mapping on Windows
 diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
-index d38f33568..003ffa4da 100644
+index d38f33568a8..003ffa4da2e 100644
 --- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
 +++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
 @@ -15,7 +15,6 @@
@@ -190,7 +190,7 @@ index d38f33568..003ffa4da 100644
    return AllocateNewLocked(NewCodeBufferSize, lk);
  }
 diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
-index e096909c6..d3e21c98a 100644
+index e096909c639..d3e21c98a10 100644
 --- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
 +++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
 @@ -165,10 +165,10 @@ struct CodeBuffer {
@@ -217,7 +217,7 @@ index e096909c6..d3e21c98a 100644
    // Code buffer allocation information.
    std::atomic<uint8_t*> CodeBufferOffset {};
 diff --git a/FEXCore/Source/Utils/Allocator.cpp b/FEXCore/Source/Utils/Allocator.cpp
-index 5b1694d3d..01862841c 100644
+index 5b1694d3d1e..01862841cae 100644
 --- a/FEXCore/Source/Utils/Allocator.cpp
 +++ b/FEXCore/Source/Utils/Allocator.cpp
 @@ -34,6 +34,22 @@ std::pmr::memory_resource* get_default_resource() {
@@ -260,7 +260,7 @@ index 5b1694d3d..01862841c 100644
    VirtualTHPControl = Ptrs.VirtualTHPControl;
    SetupAllocatorHooks(VirtualName);
 diff --git a/FEXCore/include/FEXCore/Utils/AllocatorHooks.h b/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
-index f91a10719..1c8fc0efc 100644
+index f91a10719a3..1c8fc0efc8e 100644
 --- a/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
 +++ b/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
 @@ -3,6 +3,7 @@
@@ -348,7 +348,7 @@ index f91a10719..1c8fc0efc 100644
  public:
    ScopedJITWrite() = default;
 diff --git a/Source/Windows/Common/WinAPI/Alloc.cpp b/Source/Windows/Common/WinAPI/Alloc.cpp
-index 44813bc4c..9949b5bf2 100644
+index 44813bc4c98..9949b5bf2be 100644
 --- a/Source/Windows/Common/WinAPI/Alloc.cpp
 +++ b/Source/Windows/Common/WinAPI/Alloc.cpp
 @@ -83,12 +83,30 @@ DLLEXPORT_FUNC(void*, VirtualAlloc2,
@@ -387,7 +387,7 @@ index 44813bc4c..9949b5bf2 100644
  #endif
      Status = NtAllocateVirtualMemoryEx(Process ? Process : NtCurrentProcess(), &BaseAddress, &Size, AllocationType, PageProtection,
 diff --git a/unittests/APITests/CMakeLists.txt b/unittests/APITests/CMakeLists.txt
-index e965bcebf..b571dee40 100644
+index e965bcebf57..b571dee4096 100644
 --- a/unittests/APITests/CMakeLists.txt
 +++ b/unittests/APITests/CMakeLists.txt
 @@ -2,6 +2,7 @@ set(TESTS
@@ -407,5 +407,5 @@ index e965bcebf..b571dee40 100644
    target_link_libraries(Arm64ECFastLeaves PRIVATE vixl::vixl)
  endif()
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

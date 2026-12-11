@@ -1,7 +1,7 @@
-From eae9ffdd08c8146bea43b993ffc81917e51a57e1 Mon Sep 17 00:00:00 2001
+From ec463fcb21d1c6f268f399fa0d865e0db78817e4 Mon Sep 17 00:00:00 2001
 From: AxxzyWasTaken <axxzytte@gmail.com>
 Date: Sun, 6 Dec 2026 18:42:07 +0000
-Subject: [PATCH 06/34] Frontend/Core: inline tiny non-branching read-only
+Subject: [PATCH 104/142] Frontend/Core: inline tiny non-branching read-only
  direct-call leaves in multiblock
 
 Eliminate CallRetStack push/pop/verify, direct bl/ret branches, callee
@@ -44,7 +44,7 @@ Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
  7 files changed, 675 insertions(+), 70 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
-index bb84d4fcf..10cb80566 100644
+index bb84d4fcfac..10cb805663e 100644
 --- a/FEXCore/Source/Interface/Core/Core.cpp
 +++ b/FEXCore/Source/Interface/Core/Core.cpp
 @@ -593,53 +593,57 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
@@ -300,7 +300,7 @@ index bb84d4fcf..10cb80566 100644
  
    Thread->FrontendDecoder->DelayedDisownBuffer();
 diff --git a/FEXCore/Source/Interface/Core/DiskCache.cpp b/FEXCore/Source/Interface/Core/DiskCache.cpp
-index ea93dd1eb..8037d275c 100644
+index ea93dd1eb4e..8037d275cfc 100644
 --- a/FEXCore/Source/Interface/Core/DiskCache.cpp
 +++ b/FEXCore/Source/Interface/Core/DiskCache.cpp
 @@ -977,7 +977,7 @@ namespace DiskCache {
@@ -352,7 +352,7 @@ index ea93dd1eb..8037d275c 100644
  
      // if (ExactGuestCodeExtents.size()) {
 diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
-index 820c2f221..0e9dcda4b 100644
+index 820c2f221bf..0e9dcda4b1b 100644
 --- a/FEXCore/Source/Interface/Core/Frontend.cpp
 +++ b/FEXCore/Source/Interface/Core/Frontend.cpp
 @@ -1127,6 +1127,384 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
@@ -833,7 +833,7 @@ index 820c2f221..0e9dcda4b 100644
  
    EntryBlock = true;
 diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
-index 329519b4e..5a4f25777 100644
+index 329519b4e68..5a4f2577757 100644
 --- a/FEXCore/Source/Interface/Core/Frontend.h
 +++ b/FEXCore/Source/Interface/Core/Frontend.h
 @@ -23,6 +23,14 @@ class ContextImpl;
@@ -929,7 +929,7 @@ index 329519b4e..5a4f25777 100644
    bool FinalInstruction {};
    uint64_t MaxInst {};
 diff --git a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
-index f59705d01..350bdf0bb 100644
+index f59705d01fe..350bdf0bbfe 100644
 --- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
 @@ -42,7 +42,7 @@ DEF_OP(WFET) {
@@ -942,7 +942,7 @@ index f59705d01..350bdf0bb 100644
  
  DEF_OP(Fence) {
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
-index 67ddbf4cd..607a41c64 100644
+index 67ddbf4cd06..607a41c64f6 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
 @@ -247,6 +247,24 @@ public:
@@ -971,7 +971,7 @@ index 67ddbf4cd..607a41c64 100644
      if (TableInfo) {
        if (TableInfo->Flags & X86Tables::InstFlags::FLAGS_DEBUG_MEM_ACCESS) {
 diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
-index cf14eab21..27dc278de 100644
+index cf14eab2170..27dc278de2b 100644
 --- a/FEXCore/Source/Interface/IR/IR.json
 +++ b/FEXCore/Source/Interface/IR/IR.json
 @@ -190,7 +190,7 @@
@@ -984,5 +984,5 @@ index cf14eab21..27dc278de 100644
          "HasSideEffects": true
        },
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

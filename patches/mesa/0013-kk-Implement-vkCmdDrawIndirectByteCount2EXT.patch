@@ -1,7 +1,7 @@
-From 2390c044ffb40bccfba9a30072be5f1d9e8455b0 Mon Sep 17 00:00:00 2001
+From 00c22f98d8ad0744edb1b9d38af6fd314e9e22d4 Mon Sep 17 00:00:00 2001
 From: Willie Abrams <willie@pobox.com>
 Date: Thu, 1 Oct 2026 14:07:10 -0500
-Subject: [PATCH 13/41] kk: Implement vkCmdDrawIndirectByteCount2EXT
+Subject: [PATCH 13/52] kk: Implement vkCmdDrawIndirectByteCount2EXT
 
 Use a small kernel to turn the XFB byte counter into an indirect draw.
 Subtract counterOffset, clamp to zero and divide by vertexStride. The
@@ -90,5 +90,5 @@ index 392f057..dc2597a 100644
 +   kk_draw(cmd, &data);
 +}
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

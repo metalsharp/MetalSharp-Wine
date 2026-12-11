@@ -1,7 +1,7 @@
-From 21186e04b3be58d763722f31bb2b5871a95183d8 Mon Sep 17 00:00:00 2001
+From a8f15c61f091efa2420d9a33529e68e317bcab97 Mon Sep 17 00:00:00 2001
 From: Laine Taffin Altman <alexanderaltman@me.com>
 Date: Tue, 8 Dec 2026 21:22:34 -0800
-Subject: [PATCH 32/34] Implement CMPCCXADD instructions
+Subject: [PATCH 130/142] Implement CMPCCXADD instructions
 
 ---
  .../Source/Interface/Core/JIT/AtomicOps.cpp   | 66 +++++++++++++++++++
@@ -11,7 +11,7 @@ Subject: [PATCH 32/34] Implement CMPCCXADD instructions
  4 files changed, 109 insertions(+), 3 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp b/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
-index 014a8c690..b3c995014 100644
+index 014a8c69059..b3c99501438 100644
 --- a/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
 @@ -324,6 +324,72 @@ DEF_OP(AtomicFetchNeg) {
@@ -88,7 +88,7 @@ index 014a8c690..b3c995014 100644
  #ifndef FEX_DISABLE_TELEMETRY
    auto Op = IROp->C<IR::IROp_TelemetrySetValue>();
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
-index a369467fb..fc6b77dd6 100644
+index a369467fb64..fc6b77dd684 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 @@ -4245,8 +4245,22 @@ void OpDispatchBuilder::CMPXCHGPairOp(OpcodeArgs) {
@@ -117,7 +117,7 @@ index a369467fb..fc6b77dd6 100644
  
  void OpDispatchBuilder::CreateJumpBlocks(const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* Blocks) {
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
-index c3ea17089..32d072bb4 100644
+index c3ea17089c6..32d072bb4e9 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
 @@ -593,7 +593,7 @@ public:
@@ -130,7 +130,7 @@ index c3ea17089..32d072bb4 100644
    // AVX Ops
    void AVXVectorXOROp(OpcodeArgs);
 diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
-index 330099334..5acbc2556 100644
+index 330099334db..5acbc2556be 100644
 --- a/FEXCore/Source/Interface/IR/IR.json
 +++ b/FEXCore/Source/Interface/IR/IR.json
 @@ -966,6 +966,32 @@
@@ -167,5 +167,5 @@ index 330099334..5acbc2556 100644
          "HasSideEffects": true,
          "Desc": ["Set Telemetry value if the passed in 32-bit value isn't zero.",
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

@@ -1,7 +1,7 @@
-From 257da2714ebe527199ccda3249c906b6dcb4d051 Mon Sep 17 00:00:00 2001
-From: steamac <steamac@local>
+From f5c3ef2b623fd8c3339e358d99c7807a935355d4 Mon Sep 17 00:00:00 2001
+From: steamac <steamac@fxgam.es>
 Date: Wed, 7 Oct 2026 13:04:03 +0300
-Subject: [PATCH 19/41] kk: sparse sample residency for LODs past the last
+Subject: [PATCH 19/52] kk: sparse sample residency for LODs past the last
  level
 
 Metal samples the last level when the LOD is past it, but sparse_sample
@@ -169,5 +169,5 @@ index f0499fa..7ab363c 100644
     }
  
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

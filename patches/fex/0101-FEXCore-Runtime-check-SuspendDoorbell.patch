@@ -1,7 +1,7 @@
-From f38057f5998dfbbaf48ae81e46ee5978d9fb44e2 Mon Sep 17 00:00:00 2001
+From cd99f4e42c68cd18a2776b6395899a475626f719 Mon Sep 17 00:00:00 2001
 From: Ryan Houdek <Sonicadvance1@gmail.com>
 Date: Wed, 9 Dec 2026 15:23:59 -0800
-Subject: [PATCH 03/34] FEXCore: Runtime check SuspendDoorbell
+Subject: [PATCH 101/142] FEXCore: Runtime check SuspendDoorbell
 
 We need all these build checks to be runtime and I noticed I missed this
 one.
@@ -26,7 +26,7 @@ the same job.
  10 files changed, 44 insertions(+), 30 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
-index e39f4308e..9e789f15b 100644
+index e39f4308e8c..9e789f15b01 100644
 --- a/FEXCore/Source/Interface/Core/DiskCache.h
 +++ b/FEXCore/Source/Interface/Core/DiskCache.h
 @@ -249,7 +249,7 @@ namespace DiskCache {
@@ -39,7 +39,7 @@ index e39f4308e..9e789f15b 100644
    static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
  
 diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
-index c06a92d40..13a043110 100644
+index c06a92d40ef..13a043110b5 100644
 --- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 @@ -332,8 +332,8 @@ void Dispatcher::EmitDispatcher() {
@@ -63,7 +63,7 @@ index c06a92d40..13a043110 100644
        .StateRIP = offsetof(FEXCore::Core::CpuStateFrame, State.rip),
        .ExitFunctionEC = offsetof(FEXCore::Core::CpuStateFrame, Pointers.ExitFunctionEC),
 diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
-index 39bf713f2..a38997856 100644
+index 39bf713f2f1..a389978566f 100644
 --- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
 @@ -116,7 +116,7 @@ DEF_OP(ExitFunction) {
@@ -76,7 +76,7 @@ index 39bf713f2..a38997856 100644
            .StateRIP = offsetof(FEXCore::Core::CpuStateFrame, State.rip),
            .ExitFunctionEC = offsetof(FEXCore::Core::CpuStateFrame, Pointers.ExitFunctionEC),
 diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-index e6cadc170..53d42ade6 100644
+index e6cadc17093..53d42ade61a 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 @@ -835,8 +835,8 @@ void Arm64JITCore::EmitSuspendInterruptCheck() {
@@ -118,10 +118,10 @@ index e6cadc170..53d42ade6 100644
  
  // What an op of each kind needs to know whether it needs the AFP bits: 0 never, AFP_ALWAYS always, else the number of
 diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
-index 0f3943b74..ab6d8071c 100644
+index b6bd9568a3d..477ba1b492b 100644
 --- a/FEXCore/include/FEXCore/Core/CoreState.h
 +++ b/FEXCore/include/FEXCore/Core/CoreState.h
-@@ -487,13 +487,10 @@ struct CpuStateFrame {
+@@ -488,13 +488,10 @@ struct CpuStateFrame {
    InternalThreadState* Thread;
  
  #ifdef _WIN32
@@ -136,7 +136,7 @@ index 0f3943b74..ab6d8071c 100644
    JITPointers Pointers;
  
 diff --git a/FEXCore/include/FEXCore/Debug/InternalThreadState.h b/FEXCore/include/FEXCore/Debug/InternalThreadState.h
-index 42feabb1c..80a18f5ad 100644
+index 42feabb1cdd..80a18f5adab 100644
 --- a/FEXCore/include/FEXCore/Debug/InternalThreadState.h
 +++ b/FEXCore/include/FEXCore/Debug/InternalThreadState.h
 @@ -122,7 +122,22 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
@@ -164,7 +164,7 @@ index 42feabb1c..80a18f5ad 100644
  static_assert(std::is_standard_layout_v<FEXCore::Core::InternalThreadState>);
  // Maximum unsigned-offset store range for fault page.
 diff --git a/FEXCore/include/FEXCore/Utils/SignalScopeGuards.h b/FEXCore/include/FEXCore/Utils/SignalScopeGuards.h
-index 9616a6ed0..df3372b63 100644
+index 9616a6ed07f..df3372b63f6 100644
 --- a/FEXCore/include/FEXCore/Utils/SignalScopeGuards.h
 +++ b/FEXCore/include/FEXCore/Utils/SignalScopeGuards.h
 @@ -138,12 +138,12 @@ public:
@@ -183,7 +183,7 @@ index 9616a6ed0..df3372b63 100644
  #endif
      }
 diff --git a/Source/Windows/ARM64EC/Module.S b/Source/Windows/ARM64EC/Module.S
-index cf551b19c..9e16af7ca 100644
+index cf551b19c94..9e16af7ca5f 100644
 --- a/Source/Windows/ARM64EC/Module.S
 +++ b/Source/Windows/ARM64EC/Module.S
 @@ -57,17 +57,17 @@ BeginSimulation:
@@ -209,7 +209,7 @@ index cf551b19c..9e16af7ca 100644
  
  .global ExitFunctionSuspendResumePoint
 diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
-index 714a2732c..4ae4fedcf 100644
+index 714a2732c74..4ae4fedcf92 100644
 --- a/Source/Windows/ARM64EC/Module.cpp
 +++ b/Source/Windows/ARM64EC/Module.cpp
 @@ -85,8 +85,8 @@ extern void* ExitFunctionSuspendResumePoint;
@@ -233,7 +233,7 @@ index 714a2732c..4ae4fedcf 100644
  }
  
 diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
-index 3360db758..029145042 100644
+index 3360db7582f..0291450429a 100644
 --- a/Source/Windows/WOW64/Module.cpp
 +++ b/Source/Windows/WOW64/Module.cpp
 @@ -120,7 +120,7 @@ struct FrontendThreadData {
@@ -246,5 +246,5 @@ index 3360db758..029145042 100644
    }
  };
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

@@ -1,7 +1,7 @@
-From 0e8626d9bd128a590c0f45a2be4387af08dc1b85 Mon Sep 17 00:00:00 2001
+From 1c0ff443c81c150244b3b35ecbdc78e55f2c989b Mon Sep 17 00:00:00 2001
 From: AxxzyWasTaken <axxzytte@gmail.com>
 Date: Sat, 28 Nov 2026 02:20:18 +0000
-Subject: [PATCH 23/33] RFCE: fold negative-immediate add/sub/cmp under Apple
+Subject: [PATCH 088/142] RFCE: fold negative-immediate add/sub/cmp under Apple
  APFLG when AF permits
 
 Under Apple APFLG, CalculateFlags_ADD and CalculateFlags_SUB intentionally
@@ -35,7 +35,7 @@ Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
  create mode 100644 unittests/InstructionCountCI/FlagM/FlagOpts_APFLG.json
 
 diff --git a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
-index 999604c56..d3abfd2b9 100644
+index 999604c5698..d3abfd2b939 100644
 --- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
 +++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
 @@ -175,6 +175,8 @@ private:
@@ -143,7 +143,7 @@ index 999604c56..d3abfd2b9 100644
    }
  
 diff --git a/Scripts/InstructionCountParser.py b/Scripts/InstructionCountParser.py
-index cc0a2b7f4..65acce0d7 100755
+index cc0a2b7f49e..65acce0d7c1 100755
 --- a/Scripts/InstructionCountParser.py
 +++ b/Scripts/InstructionCountParser.py
 @@ -62,6 +62,7 @@ class HostFeatures(Flag) :
@@ -163,7 +163,7 @@ index cc0a2b7f4..65acce0d7 100755
  
  def GetHostFeatures(data):
 diff --git a/Source/Tools/CodeSizeValidation/Main.cpp b/Source/Tools/CodeSizeValidation/Main.cpp
-index 834691f14..45db5d8c5 100644
+index 834691f143f..45db5d8c55c 100644
 --- a/Source/Tools/CodeSizeValidation/Main.cpp
 +++ b/Source/Tools/CodeSizeValidation/Main.cpp
 @@ -556,6 +556,7 @@ int main(int argc, char** argv, char** const envp) {
@@ -196,7 +196,7 @@ index 834691f14..45db5d8c5 100644
      FEXCore::Config::Set(FEXCore::Config::ConfigOption::CONFIG_TSOENABLED, "0");
 diff --git a/unittests/InstructionCountCI/FlagM/FlagOpts_APFLG.json b/unittests/InstructionCountCI/FlagM/FlagOpts_APFLG.json
 new file mode 100644
-index 000000000..d5695a12e
+index 00000000000..d5695a12e15
 --- /dev/null
 +++ b/unittests/InstructionCountCI/FlagM/FlagOpts_APFLG.json
 @@ -0,0 +1,166 @@
@@ -367,5 +367,5 @@ index 000000000..d5695a12e
 +  }
 +}
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

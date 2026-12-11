@@ -1,7 +1,7 @@
-From 70a08ef39a371b7dda54db204f6ff51e33e2e183 Mon Sep 17 00:00:00 2001
+From e95950b27a0ced8ff1bed583721cdce27e3a3ebe Mon Sep 17 00:00:00 2001
 From: AxxzyWasTaken <axxzytte@gmail.com>
 Date: Sun, 6 Dec 2026 19:48:11 +0000
-Subject: [PATCH 29/33] ARM64EC: add FastLeaf_QPC, DirectCallECLeaf, and
+Subject: [PATCH 094/142] ARM64EC: add FastLeaf_QPC, DirectCallECLeaf, and
  uncontended EnterCS/LeaveCS fast paths
 
 Add ARM64EC direct-JIT fast-leaf dispatcher stubs for hot Windows/Wine
@@ -35,7 +35,7 @@ Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
  create mode 100644 unittests/APITests/Arm64ECFastLeaves.cpp
 
 diff --git a/FEXCore/Source/Interface/Core/CPUBackend.h b/FEXCore/Source/Interface/Core/CPUBackend.h
-index cbe99a4c8..3662d9cc5 100644
+index cbe99a4c84a..3662d9cc5c5 100644
 --- a/FEXCore/Source/Interface/Core/CPUBackend.h
 +++ b/FEXCore/Source/Interface/Core/CPUBackend.h
 @@ -59,6 +59,8 @@ namespace CPU {
@@ -48,7 +48,7 @@ index cbe99a4c8..3662d9cc5 100644
  
      // Header that can live at the start of a JIT block.
 diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
-index ab72d4802..a5e3b3df5 100644
+index ab72d48028e..a5e3b3df566 100644
 --- a/FEXCore/Source/Interface/Core/Core.cpp
 +++ b/FEXCore/Source/Interface/Core/Core.cpp
 @@ -1158,7 +1158,7 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
@@ -61,7 +61,7 @@ index ab72d4802..a5e3b3df5 100644
        if (DebugData && DebugData->Relocations) {
          Relocations = *DebugData->Relocations;
 diff --git a/FEXCore/Source/Interface/Core/DiskCache.cpp b/FEXCore/Source/Interface/Core/DiskCache.cpp
-index cf341913b..aa9881b01 100644
+index cf341913bcc..aa9881b0106 100644
 --- a/FEXCore/Source/Interface/Core/DiskCache.cpp
 +++ b/FEXCore/Source/Interface/Core/DiskCache.cpp
 @@ -974,7 +974,7 @@ namespace DiskCache {
@@ -74,7 +74,7 @@ index cf341913b..aa9881b01 100644
      }
      if (!DecodedBlockInfo) {
 diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
-index 1b6847611..fb4a340ab 100644
+index 1b6847611ea..fb4a340abe9 100644
 --- a/FEXCore/Source/Interface/Core/DiskCache.h
 +++ b/FEXCore/Source/Interface/Core/DiskCache.h
 @@ -249,7 +249,7 @@ namespace DiskCache {
@@ -88,7 +88,7 @@ index 1b6847611..fb4a340ab 100644
  
 diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Arm64ECFastLeaves.h b/FEXCore/Source/Interface/Core/Dispatcher/Arm64ECFastLeaves.h
 new file mode 100644
-index 000000000..ed2e14f0d
+index 00000000000..ed2e14f0db0
 --- /dev/null
 +++ b/FEXCore/Source/Interface/Core/Dispatcher/Arm64ECFastLeaves.h
 @@ -0,0 +1,246 @@
@@ -339,7 +339,7 @@ index 000000000..ed2e14f0d
 +
 +} // namespace FEXCore::CPU
 diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
-index 1933b9c0b..89a7c1248 100644
+index 1933b9c0b23..89a7c124886 100644
 --- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 @@ -4,6 +4,7 @@
@@ -395,7 +395,7 @@ index 1933b9c0b..89a7c1248 100644
  }
  
 diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
-index 9df667efb..eaeec7074 100644
+index 9df667efb76..eaeec7074ff 100644
 --- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
 +++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
 @@ -5,6 +5,7 @@
@@ -417,7 +417,7 @@ index 9df667efb..eaeec7074 100644
    uint64_t PauseReturnInstruction {};
    std::array<uint64_t, FallbackABI::FABI_UNKNOWN> ABIPointers {};
 diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
-index 507cd8333..081923a6a 100644
+index 507cd833342..081923a6a58 100644
 --- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
 @@ -94,6 +94,9 @@ DEF_OP(ExitFunction) {
@@ -503,7 +503,7 @@ index 507cd8333..081923a6a 100644
      } else {
  #endif
 diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-index 1c640ffd1..e38ef72cd 100644
+index 1c640ffd1d5..e38ef72cdf9 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 @@ -1046,6 +1046,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
@@ -523,7 +523,7 @@ index 1c640ffd1..e38ef72cd 100644
    this->IR = nullptr;
  
 diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
-index 2f271b357..425ff633e 100644
+index 2f271b357b4..425ff633eac 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
 +++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
 @@ -132,6 +132,8 @@ private:
@@ -536,7 +536,7 @@ index 2f271b357..425ff633e 100644
    struct PendingAFPColdStub {
      ARMEmitter::ForwardLabel ColdLabel;
 diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
-index c0f69cf6c..7cc15c691 100644
+index 831390bc5a8..8bddfa4e002 100644
 --- a/FEXCore/include/FEXCore/Core/CoreState.h
 +++ b/FEXCore/include/FEXCore/Core/CoreState.h
 @@ -349,6 +349,31 @@ enum FallbackHandlerIndex {
@@ -571,7 +571,7 @@ index c0f69cf6c..7cc15c691 100644
  struct FallbackABIInfo {
    uint64_t ABIHandler;
    uint64_t Func;
-@@ -416,6 +441,15 @@ struct JITPointers {
+@@ -417,6 +442,15 @@ struct JITPointers {
  
    // Copy of process-wide named vector constants data.
    alignas(16) uint64_t NamedVectorConstants[FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_CONST_POOL_MAX][2];
@@ -588,7 +588,7 @@ index c0f69cf6c..7cc15c691 100644
  
  // Each guest JIT frame has one of these
 diff --git a/FEXCore/include/FEXCore/Core/SignalDelegator.h b/FEXCore/include/FEXCore/Core/SignalDelegator.h
-index 4386f0c9d..b93fb71d4 100644
+index 4386f0c9d92..b93fb71d4ca 100644
 --- a/FEXCore/include/FEXCore/Core/SignalDelegator.h
 +++ b/FEXCore/include/FEXCore/Core/SignalDelegator.h
 @@ -1,7 +1,9 @@
@@ -933,7 +933,7 @@ index 4386f0c9d..b93fb71d4 100644
  
  class SignalDelegator {
 diff --git a/FEXCore/include/FEXCore/HLE/SyscallHandler.h b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
-index d52c5090e..b5835a166 100644
+index d52c5090e96..b5835a16659 100644
 --- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
 +++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
 @@ -17,6 +17,15 @@ struct CpuStateFrame;
@@ -963,7 +963,7 @@ index d52c5090e..b5835a166 100644
  };
  } // namespace FEXCore::HLE
 diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
-index cdcde2bb7..497a25c60 100644
+index cdcde2bb7e7..497a25c6069 100644
 --- a/Source/Windows/ARM64EC/Module.cpp
 +++ b/Source/Windows/ARM64EC/Module.cpp
 @@ -55,8 +55,11 @@ $end_info$
@@ -1305,7 +1305,7 @@ index cdcde2bb7..497a25c60 100644
        // A new thread has no debug registers set, whatever an earlier thread with this TID had.
 diff --git a/unittests/APITests/Arm64ECFastLeaves.cpp b/unittests/APITests/Arm64ECFastLeaves.cpp
 new file mode 100644
-index 000000000..3a5a2d7a0
+index 00000000000..3a5a2d7a0f8
 --- /dev/null
 +++ b/unittests/APITests/Arm64ECFastLeaves.cpp
 @@ -0,0 +1,697 @@
@@ -2007,7 +2007,7 @@ index 000000000..3a5a2d7a0
 +}
 +#endif
 diff --git a/unittests/APITests/CMakeLists.txt b/unittests/APITests/CMakeLists.txt
-index 456909a12..113eae9a0 100644
+index 456909a124c..113eae9a032 100644
 --- a/unittests/APITests/CMakeLists.txt
 +++ b/unittests/APITests/CMakeLists.txt
 @@ -1,6 +1,7 @@
@@ -2034,7 +2034,7 @@ index 456909a12..113eae9a0 100644
    WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
    USES_TERMINAL
 diff --git a/unittests/InstructionCountCI/AFP/LazyAFP.json b/unittests/InstructionCountCI/AFP/LazyAFP.json
-index 0316d8626..24775fbf0 100644
+index 0316d862620..24775fbf0bc 100644
 --- a/unittests/InstructionCountCI/AFP/LazyAFP.json
 +++ b/unittests/InstructionCountCI/AFP/LazyAFP.json
 @@ -10,7 +10,7 @@
@@ -2047,5 +2047,5 @@ index 0316d8626..24775fbf0 100644
    "Comment": [
      "ARM64EC lazy FEAT_AFP codegen: integer and bitwise ops stay FPCR-free, guarded FP ops emit one 2-instruction guard per basic block"
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

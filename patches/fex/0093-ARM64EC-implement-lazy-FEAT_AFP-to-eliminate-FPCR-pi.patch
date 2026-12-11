@@ -1,7 +1,7 @@
-From d0ef6f0c237407d3703384f6cad4915e1d7161ed Mon Sep 17 00:00:00 2001
+From a54fea513adf24815bb4ccc6aa95c16a397562a9 Mon Sep 17 00:00:00 2001
 From: AxxzyWasTaken <98161954+AxxzyWasTaken@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 14:05:49 +0000
-Subject: [PATCH 28/33] ARM64EC: implement lazy FEAT_AFP to eliminate FPCR
+Subject: [PATCH 093/142] ARM64EC: implement lazy FEAT_AFP to eliminate FPCR
  ping-pong on native calls (#79)
 
 Signed-off-by: Ryan Murray <ryan@aurorasilicon.org>
@@ -34,7 +34,7 @@ Signed-off-by: Ryan Murray <ryan@aurorasilicon.org>
  create mode 100644 unittests/InstructionCountCI/AFP/LazyAFP.json
 
 diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
-index aa860482e..dcffe9a71 100644
+index aa860482e8a..dcffe9a7149 100644
 --- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
 +++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
 @@ -661,40 +661,60 @@ void Arm64Emitter::FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Regi
@@ -141,7 +141,7 @@ index aa860482e..dcffe9a71 100644
  #endif
  
 diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
-index 6cd7dd6a4..ab72d4802 100644
+index 6cd7dd6a465..ab72d48028e 100644
 --- a/FEXCore/Source/Interface/Core/Core.cpp
 +++ b/FEXCore/Source/Interface/Core/Core.cpp
 @@ -117,6 +117,14 @@ ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features)
@@ -160,7 +160,7 @@ index 6cd7dd6a4..ab72d4802 100644
  }
  
 diff --git a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
-index fcc1b56df..cc15dfe6a 100644
+index fcc1b56df7f..cc15dfe6a7a 100644
 --- a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
 @@ -1387,6 +1387,7 @@ DEF_OP(Select) {
@@ -196,7 +196,7 @@ index fcc1b56df..cc15dfe6a 100644
    const auto EmitSubSize = Op->ElementSize == IR::OpSize::i64Bit ? ARMEmitter::ScalarRegSize::i64Bit : ARMEmitter::ScalarRegSize::i32Bit;
  
 diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
-index 4c76e4d6d..507cd8333 100644
+index 4c76e4d6df1..507cd833342 100644
 --- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
 @@ -372,6 +372,7 @@ DEF_OP(Thunk) {
@@ -216,7 +216,7 @@ index 4c76e4d6d..507cd8333 100644
    PopDynamicRegs();
  
 diff --git a/FEXCore/Source/Interface/Core/JIT/ConversionOps.cpp b/FEXCore/Source/Interface/Core/JIT/ConversionOps.cpp
-index 03cc9af41..bd4879138 100644
+index 03cc9af4169..bd4879138ed 100644
 --- a/FEXCore/Source/Interface/Core/JIT/ConversionOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/ConversionOps.cpp
 @@ -134,6 +134,7 @@ DEF_OP(VDupFromGPR) {
@@ -308,7 +308,7 @@ index 03cc9af41..bd4879138 100644
    const auto OpSize = IROp->Size;
    const auto Round = Op->Round;
 diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-index d57c76806..1c640ffd1 100644
+index d57c76806f9..1c640ffd1d5 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 @@ -539,6 +539,8 @@ void Arm64JITCore::Op_Unhandled(const IR::IROp_Header* IROp, IR::Ref Node) {
@@ -409,7 +409,7 @@ index d57c76806..1c640ffd1 100644
    for (auto& PendingJumpThunk : PendingJumpThunks) {
      // Align as 64-bit atomics are used on the HostCode field.
 diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
-index 4086d7462..2f271b357 100644
+index 4086d746258..2f271b357b4 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
 +++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
 @@ -69,6 +69,14 @@ private:
@@ -446,7 +446,7 @@ index 4086d7462..2f271b357 100644
  
    static uint64_t ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record);
 diff --git a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
-index 991d6f0f2..f59705d01 100644
+index 991d6f0f262..f59705d01fe 100644
 --- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
 @@ -152,6 +152,10 @@ DEF_OP(PushRoundingMode) {
@@ -522,7 +522,7 @@ index 991d6f0f2..f59705d01 100644
  }
  
 diff --git a/FEXCore/Source/Interface/Core/JIT/VectorOps.cpp b/FEXCore/Source/Interface/Core/JIT/VectorOps.cpp
-index f45ca9e3c..885a5039f 100644
+index f45ca9e3c59..885a5039f4c 100644
 --- a/FEXCore/Source/Interface/Core/JIT/VectorOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/VectorOps.cpp
 @@ -12,8 +12,11 @@ $end_info$
@@ -914,10 +914,10 @@ index f45ca9e3c..885a5039f 100644
  
  
 diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
-index a64403cfc..c0f69cf6c 100644
+index fdc907173a2..831390bc5a8 100644
 --- a/FEXCore/include/FEXCore/Core/CoreState.h
 +++ b/FEXCore/include/FEXCore/Core/CoreState.h
-@@ -454,11 +454,21 @@ struct CpuStateFrame {
+@@ -455,11 +455,21 @@ struct CpuStateFrame {
  #ifdef _WIN32
    // Set by the kernel on ARM64EC whenever the JIT should cooperatively suspend running guest code.
    uint32_t SuspendDoorbell {};
@@ -940,7 +940,7 @@ index a64403cfc..c0f69cf6c 100644
  static_assert(offsetof(CpuStateFrame, Pointers) % 8 == 0, "JITPointers need to be aligned to 8 bytes");
  static_assert(offsetof(CpuStateFrame, Pointers) + sizeof(CpuStateFrame::Pointers) <= 32760, "JITPointers maximum pointer needs to be less "
 diff --git a/FEXCore/include/FEXCore/Core/HostFeatures.h b/FEXCore/include/FEXCore/Core/HostFeatures.h
-index 1dd350c1c..4c21a57ff 100644
+index 1dd350c1c15..4c21a57fff3 100644
 --- a/FEXCore/include/FEXCore/Core/HostFeatures.h
 +++ b/FEXCore/include/FEXCore/Core/HostFeatures.h
 @@ -104,9 +104,11 @@ struct HostFeatures {
@@ -958,7 +958,7 @@ index 1dd350c1c..4c21a57ff 100644
    HostTypeEnum HostType {};
 diff --git a/FEXCore/unittests/APITests/LazyAFPEmitter.cpp b/FEXCore/unittests/APITests/LazyAFPEmitter.cpp
 new file mode 100644
-index 000000000..507fe8a5b
+index 00000000000..507fe8a5b79
 --- /dev/null
 +++ b/FEXCore/unittests/APITests/LazyAFPEmitter.cpp
 @@ -0,0 +1,170 @@
@@ -1133,7 +1133,7 @@ index 000000000..507fe8a5b
 +  }
 +}
 diff --git a/Scripts/InstructionCountParser.py b/Scripts/InstructionCountParser.py
-index 65acce0d7..144cfc1ac 100755
+index 65acce0d7c1..144cfc1acbc 100755
 --- a/Scripts/InstructionCountParser.py
 +++ b/Scripts/InstructionCountParser.py
 @@ -63,6 +63,7 @@ class HostFeatures(Flag) :
@@ -1153,7 +1153,7 @@ index 65acce0d7..144cfc1ac 100755
  
  def GetHostFeatures(data):
 diff --git a/Source/Tools/CodeSizeValidation/Main.cpp b/Source/Tools/CodeSizeValidation/Main.cpp
-index 45db5d8c5..4faae7356 100644
+index 45db5d8c55c..4faae7356a3 100644
 --- a/Source/Tools/CodeSizeValidation/Main.cpp
 +++ b/Source/Tools/CodeSizeValidation/Main.cpp
 @@ -557,6 +557,7 @@ int main(int argc, char** argv, char** const envp) {
@@ -1175,7 +1175,7 @@ index 45db5d8c5..4faae7356 100644
    }
  
 diff --git a/Source/Windows/ARM64EC/Module.S b/Source/Windows/ARM64EC/Module.S
-index 0d6805261..352ebe28e 100644
+index 0d680526171..352ebe28eea 100644
 --- a/Source/Windows/ARM64EC/Module.S
 +++ b/Source/Windows/ARM64EC/Module.S
 @@ -55,12 +55,15 @@ BeginSimulation:
@@ -1199,7 +1199,7 @@ index 0d6805261..352ebe28e 100644
    ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
    strb wzr, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
 diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
-index 28a81fae2..cdcde2bb7 100644
+index 28a81fae20a..cdcde2bb7e7 100644
 --- a/Source/Windows/ARM64EC/Module.cpp
 +++ b/Source/Windows/ARM64EC/Module.cpp
 @@ -33,6 +33,7 @@ $end_info$
@@ -1264,7 +1264,7 @@ index 28a81fae2..cdcde2bb7 100644
    }
 diff --git a/Source/Windows/Common/Arm64ECFPCRState.h b/Source/Windows/Common/Arm64ECFPCRState.h
 new file mode 100644
-index 000000000..fc1938e09
+index 00000000000..fc1938e091c
 --- /dev/null
 +++ b/Source/Windows/Common/Arm64ECFPCRState.h
 @@ -0,0 +1,32 @@
@@ -1301,7 +1301,7 @@ index 000000000..fc1938e09
 +}
 +} // namespace FEX::Windows::ARM64EC
 diff --git a/Source/Windows/Common/CPUFeatures.cpp b/Source/Windows/Common/CPUFeatures.cpp
-index 9a995229b..f4f24bcca 100644
+index 51b0e774641..b9c1e9b6901 100644
 --- a/Source/Windows/Common/CPUFeatures.cpp
 +++ b/Source/Windows/Common/CPUFeatures.cpp
 @@ -172,6 +172,7 @@ CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostFeatures::HostTypeEnum
@@ -1313,7 +1313,7 @@ index 9a995229b..f4f24bcca 100644
    const bool DisableAPFLG = (HostFeaturesOpt() & FEXCore::Config::HostFeatures::DISABLEAPFLG) != 0;
    HostFeatures.SupportsAPFLG = false;
 diff --git a/unittests/APITests/CMakeLists.txt b/unittests/APITests/CMakeLists.txt
-index db3ccf122..456909a12 100644
+index db3ccf1223f..456909a124c 100644
 --- a/unittests/APITests/CMakeLists.txt
 +++ b/unittests/APITests/CMakeLists.txt
 @@ -6,6 +6,7 @@ set(TESTS
@@ -1326,7 +1326,7 @@ index db3ccf122..456909a12 100644
  
 diff --git a/unittests/APITests/LazyAFP.cpp b/unittests/APITests/LazyAFP.cpp
 new file mode 100644
-index 000000000..cc683ce04
+index 00000000000..cc683ce04e2
 --- /dev/null
 +++ b/unittests/APITests/LazyAFP.cpp
 @@ -0,0 +1,425 @@
@@ -1757,7 +1757,7 @@ index 000000000..cc683ce04
 +}
 diff --git a/unittests/InstructionCountCI/AFP/LazyAFP.json b/unittests/InstructionCountCI/AFP/LazyAFP.json
 new file mode 100644
-index 000000000..0316d8626
+index 00000000000..0316d862620
 --- /dev/null
 +++ b/unittests/InstructionCountCI/AFP/LazyAFP.json
 @@ -0,0 +1,123 @@
@@ -1885,5 +1885,5 @@ index 000000000..0316d8626
 +  }
 +}
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

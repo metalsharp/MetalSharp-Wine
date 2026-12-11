@@ -1,7 +1,7 @@
-From 0fe319c61252fefaa12471e1a6689152813189ba Mon Sep 17 00:00:00 2001
+From 220246e3352d075aaab7fc87901ac62f6ef9b24f Mon Sep 17 00:00:00 2001
 From: Ryan Houdek <Sonicadvance1@gmail.com>
 Date: Tue, 3 Nov 2026 09:24:27 -0800
-Subject: [PATCH 06/12] Windows/CPUFeatures: Fixes disabled cache instruct
+Subject: [PATCH 059/142] Windows/CPUFeatures: Fixes disabled cache instruct
  operations on wine
 
 This check was inverted. We were accidentally disabling cache operations
@@ -24,5 +24,5 @@ index 6c0a2abd44c..521278b7106 100644
    // Force-disable SVE until wine/windows gain support for SVE context save/restore
    HostFeatures.SupportsSVE128 = false;
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

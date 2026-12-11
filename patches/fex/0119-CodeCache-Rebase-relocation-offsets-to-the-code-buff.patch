@@ -1,8 +1,8 @@
-From 2e8bb15412f464d1c6893e7d5d9885a6bbb33854 Mon Sep 17 00:00:00 2001
+From 3b664237fbf7034274605e0a4bf1f14f9b2e5696 Mon Sep 17 00:00:00 2001
 From: Utkarsh Dalal <dalal.utkarsh@gmail.com>
 Date: Wed, 28 Oct 2026 20:02:48 +0530
-Subject: [PATCH 21/34] CodeCache: Rebase relocation offsets to the code buffer
- when serializing
+Subject: [PATCH 119/142] CodeCache: Rebase relocation offsets to the code
+ buffer when serializing
 
 Since ad3939a44 ("Avoid double offset relocations") relocation offsets
 are relative to their compile unit. That suits the disk cache, which
@@ -24,7 +24,7 @@ staging window offset from the lazy finalization path on Linux.
  3 files changed, 24 insertions(+), 6 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
-index 6ba71528a..fc08405da 100644
+index 6ba71528ade..fc08405dad2 100644
 --- a/FEXCore/Source/Interface/Context/Context.h
 +++ b/FEXCore/Source/Interface/Context/Context.h
 @@ -123,11 +123,13 @@ public:
@@ -43,7 +43,7 @@ index 6ba71528a..fc08405da 100644
    // Same but on disk cache packed relocations
    [[nodiscard]]
 diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
-index f52b6e32a..c562854e4 100644
+index f52b6e32aea..c562854e48a 100644
 --- a/FEXCore/Source/Interface/Core/CodeCache.cpp
 +++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
 @@ -312,6 +312,8 @@ bool CodeCache::SaveData(Core::InternalThreadState& Thread, int fd, const Execut
@@ -106,7 +106,7 @@ index f52b6e32a..c562854e4 100644
    }
  
 diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-index ed32bbfe0..156b38021 100644
+index ed32bbfe0e9..156b38021cc 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 @@ -1567,6 +1567,13 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
@@ -124,5 +124,5 @@ index ed32bbfe0..156b38021 100644
  
    ClearICache(CodeBegin, CodeOnlySize);
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

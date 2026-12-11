@@ -1,7 +1,7 @@
-From 30d6b721d6ff805fbf14b63e0801ba5286d12453 Mon Sep 17 00:00:00 2001
+From 8ca9842186476d8a14f7c31438c04260c8c84586 Mon Sep 17 00:00:00 2001
 From: Tarik Caramanico <tarikcaramanico@gmail.com>
 Date: Thu, 8 Oct 2026 09:24:45 -0300
-Subject: [PATCH 05/12] ARM64EC: Load NtDllRedirectionLUTSize as 32-bit in
+Subject: [PATCH 058/142] ARM64EC: Load NtDllRedirectionLUTSize as 32-bit in
  CheckCall
 
 NtDllRedirectionLUTSize is a uint32_t, but CheckCall loaded it with a
@@ -29,5 +29,5 @@ index edcd82c079a..1ea2c8bfeba 100644
    b.hs end
    adrp x17, NtDllRedirectionLUT
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

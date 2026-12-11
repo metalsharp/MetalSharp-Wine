@@ -1,9 +1,11 @@
-From fb66d11354a2a2009d0615304c40352245e7a149 Mon Sep 17 00:00:00 2001
-From: LC <mai.iam2048@gmail.com>
+From 5e8398d14f7378ba67f12b351a5e72f8c2cb01ba Mon Sep 17 00:00:00 2001
+From: Ryan Houdek <Sonicadvance1@gmail.com>
 Date: Fri, 20 Nov 2026 15:31:50 -0500
-Subject: [PATCH 03/12] Merge pull request #6146 from Sonicadvance1/326
+Subject: [PATCH 056/142] Wow64: Fixes incorrect zext on syscalls
 
-Wow64: Fixes incorrect zext on syscalls
+FEX-Emu/FEX#6146, ported to MetalSharp's FEX by Catalin.
+
+Co-authored-by: Catalin <catalinb13@gmail.com>
 ---
  Source/Windows/WOW64/Module.cpp | 16 ++++++++--------
  1 file changed, 8 insertions(+), 8 deletions(-)
@@ -53,5 +55,5 @@ index cbfa61535d2..c3d504d4375 100644
        Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
      }
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

@@ -1,7 +1,7 @@
-From 0a92baf2db0bf5be959fc436395a99e1f0dc3c1b Mon Sep 17 00:00:00 2001
+From 8a3928dceb81e66a40579993efdfa65fdc96c2a9 Mon Sep 17 00:00:00 2001
 From: AxxzyWasTaken <axxzytte@gmail.com>
 Date: Mon, 30 Nov 2026 20:34:51 +0000
-Subject: [PATCH 15/34] LookupCache/JIT: make L1 lookup cache 2-way
+Subject: [PATCH 113/142] LookupCache/JIT: make L1 lookup cache 2-way
  set-associative
 
 Convert the per-thread L1 block lookup cache from direct-mapped to 2-way
@@ -32,7 +32,7 @@ lookup codegen change.
  5 files changed, 72 insertions(+), 35 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
-index 459f1a78f..b22cdc5c1 100644
+index 459f1a78faf..b22cdc5c1dd 100644
 --- a/FEXCore/Source/Interface/Core/DiskCache.h
 +++ b/FEXCore/Source/Interface/Core/DiskCache.h
 @@ -254,7 +254,7 @@ namespace DiskCache {
@@ -45,7 +45,7 @@ index 459f1a78f..b22cdc5c1 100644
    static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
  
 diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
-index e3d9da1fa..87504ed37 100644
+index e3d9da1fae5..87504ed3752 100644
 --- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 @@ -276,15 +276,16 @@ void Dispatcher::EmitDispatcher() {
@@ -70,7 +70,7 @@ index e3d9da1fa..87504ed37 100644
          // Jump to the block
          br(TMP4);
 diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
-index 5bc97c019..1ada29fa9 100644
+index 5bc97c019ff..1ada29fa936 100644
 --- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
 @@ -323,19 +323,30 @@ DEF_OP(ExitFunction) {
@@ -111,7 +111,7 @@ index 5bc97c019..1ada29fa9 100644
      const bool IsCall = Op->Hint == IR::BranchHint::Call;
      PendingL1ColdStubs.emplace_back(PendingL1ColdStub {.RipReg = RipReg, .IsCall = IsCall});
 diff --git a/FEXCore/Source/Interface/Core/LookupCache.cpp b/FEXCore/Source/Interface/Core/LookupCache.cpp
-index bd05edcf6..2abe547dd 100644
+index bd05edcf697..2abe547dd62 100644
 --- a/FEXCore/Source/Interface/Core/LookupCache.cpp
 +++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
 @@ -63,10 +63,10 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
@@ -128,7 +128,7 @@ index bd05edcf6..2abe547dd 100644
  }
  
 diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
-index 8c5df2b12..fca6f5db3 100644
+index 8c5df2b1249..fca6f5db345 100644
 --- a/FEXCore/Source/Interface/Core/LookupCache.h
 +++ b/FEXCore/Source/Interface/Core/LookupCache.h
 @@ -171,6 +171,13 @@ public:
@@ -266,5 +266,5 @@ index 8c5df2b12..fca6f5db3 100644
    constexpr static size_t CODE_SIZE = 128 * 1024 * 1024;
    constexpr static size_t SIZE_PER_PAGE = FEXCore::Utils::FEX_PAGE_SIZE * sizeof(LookupCacheEntry);
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

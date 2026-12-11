@@ -1,7 +1,7 @@
-From 54cf1cd749e822c05371f3e630999e62c7162d28 Mon Sep 17 00:00:00 2001
+From 9af80360218d3742a7504ed225d0ed89ff2f6c26 Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 17:13:31 +0200
-Subject: [PATCH 33/41] kk: split Metal command buffers every 4096 encoders
+Subject: [PATCH 33/52] kk: split Metal command buffers every 4096 encoders
  (steamac 0104)
 
 Metal 4 fails a command buffer with too many encoders at commit (OutOfMemory, nothing runs). Record into a fresh buffer on the same allocator once the current one has 4096 encoders, between encoders only (every encoder already ends with a barrier after all stages, so order is kept); submit commits the whole list in order. Adapted from steamac 0104 to the Nov tree, which had a single buffer per command buffer.
@@ -179,5 +179,5 @@ index 1f93400..245bf89 100644
     mtl_release(options);
  }
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

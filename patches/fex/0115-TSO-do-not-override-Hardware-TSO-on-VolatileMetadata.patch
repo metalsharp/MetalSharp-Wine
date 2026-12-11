@@ -1,7 +1,7 @@
-From e57c5728126c54279aa82017be2ba262ef208f7f Mon Sep 17 00:00:00 2001
+From 53d4f0a3a481423ba26b8321cf4093129b50a8f9 Mon Sep 17 00:00:00 2001
 From: AxxzyWasTaken <axxzytte@gmail.com>
 Date: Sun, 6 Dec 2026 15:04:35 +0000
-Subject: [PATCH 17/34] TSO: do not override Hardware TSO on VolatileMetadata
+Subject: [PATCH 115/142] TSO: do not override Hardware TSO on VolatileMetadata
  or MonoHacks
 
 When Hardware TSO is active on the host (SupportsHardwareTSO == true),
@@ -41,7 +41,7 @@ Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
  13 files changed, 100 insertions(+), 22 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
-index 52f60bdcf..fba2237cc 100644
+index 52f60bdcfe4..fba2237ccad 100644
 --- a/FEXCore/Source/Interface/Context/Context.h
 +++ b/FEXCore/Source/Interface/Context/Context.h
 @@ -468,8 +468,17 @@ public:
@@ -63,7 +63,7 @@ index 52f60bdcf..fba2237cc 100644
  
    void EnableExitOnHLT() override {
 diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
-index 1ba5a3081..73efa1344 100644
+index 1ba5a308198..73efa134439 100644
 --- a/FEXCore/Source/Interface/Core/Core.cpp
 +++ b/FEXCore/Source/Interface/Core/Core.cpp
 @@ -107,6 +107,7 @@ ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features)
@@ -139,7 +139,7 @@ index 1ba5a3081..73efa1344 100644
            }
          } else {
 diff --git a/FEXCore/Source/Interface/Core/DiskCache.cpp b/FEXCore/Source/Interface/Core/DiskCache.cpp
-index 8037d275c..b3fd3f14f 100644
+index 8037d275cfc..b3fd3f14fb8 100644
 --- a/FEXCore/Source/Interface/Core/DiskCache.cpp
 +++ b/FEXCore/Source/Interface/Core/DiskCache.cpp
 @@ -393,8 +393,36 @@ namespace DiskCache {
@@ -180,7 +180,7 @@ index 8037d275c..b3fd3f14f 100644
      if (!EnableDiskCache) {
        return;
 diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
-index b22cdc5c1..42c89a840 100644
+index b22cdc5c1dd..42c89a840d3 100644
 --- a/FEXCore/Source/Interface/Core/DiskCache.h
 +++ b/FEXCore/Source/Interface/Core/DiskCache.h
 @@ -190,6 +190,8 @@ namespace DiskCache {
@@ -223,7 +223,7 @@ index b22cdc5c1..42c89a840 100644
    static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
  
 diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
-index 0e9dcda4b..4e74bbbd7 100644
+index 0e9dcda4b1b..4e74bbbd72a 100644
 --- a/FEXCore/Source/Interface/Core/Frontend.cpp
 +++ b/FEXCore/Source/Interface/Core/Frontend.cpp
 @@ -1108,7 +1108,7 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
@@ -236,7 +236,7 @@ index 0e9dcda4b..4e74bbbd7 100644
      // offsets, which are consistent between 32-bit and 64-bit Unity versions from 2015 onwards.
      auto IsKnownAtomicDisplacement = [](uint64_t Displacement) {
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
-index 607a41c64..fb014b98c 100644
+index 607a41c64f6..fb014b98ccd 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
 @@ -2655,7 +2655,9 @@ private:
@@ -251,7 +251,7 @@ index 607a41c64..fb014b98c 100644
      } else if (ForceTSO == ForceTSOMode::ForceDisabled) {
        return false;
 diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
-index ddb5d196a..2fc2f22b9 100644
+index ddb5d196acd..2fc2f22b910 100644
 --- a/FEXCore/include/FEXCore/Core/Context.h
 +++ b/FEXCore/include/FEXCore/Core/Context.h
 @@ -166,6 +166,7 @@ public:
@@ -263,7 +263,7 @@ index ddb5d196a..2fc2f22b9 100644
    /**
     * @brief Enable exiting the JIT when HLT is hit.
 diff --git a/FEXCore/include/FEXCore/Core/HostFeatures.h b/FEXCore/include/FEXCore/Core/HostFeatures.h
-index 4c21a57ff..b98c9708b 100644
+index 4c21a57fff3..b98c9708b8b 100644
 --- a/FEXCore/include/FEXCore/Core/HostFeatures.h
 +++ b/FEXCore/include/FEXCore/Core/HostFeatures.h
 @@ -107,8 +107,10 @@ struct HostFeatures {
@@ -280,7 +280,7 @@ index 4c21a57ff..b98c9708b 100644
    // This affects codegen, but it isn't machine state
    HostTypeEnum HostType {};
 diff --git a/Source/Tools/FEXInterpreter/FEXInterpreter.cpp b/Source/Tools/FEXInterpreter/FEXInterpreter.cpp
-index 52bdba1e6..9fcac1d22 100644
+index 52bdba1e698..9fcac1d2236 100644
 --- a/Source/Tools/FEXInterpreter/FEXInterpreter.cpp
 +++ b/Source/Tools/FEXInterpreter/FEXInterpreter.cpp
 @@ -265,29 +265,37 @@ bool QueryInterpreterInstalled(bool ExecutedWithFD, const FEX::Config::PortableI
@@ -342,7 +342,7 @@ index 52bdba1e6..9fcac1d22 100644
      SupportsAVX = HostFeatures.SupportsAVX;
      SupportsSVE256 = HostFeatures.SupportsSVE256;
 diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
-index 9387239b0..2b2c0daba 100644
+index 9387239b0be..2b2c0dababc 100644
 --- a/Source/Windows/ARM64EC/Module.cpp
 +++ b/Source/Windows/ARM64EC/Module.cpp
 @@ -1022,6 +1022,10 @@ NTSTATUS ProcessInit() {
@@ -357,7 +357,7 @@ index 9387239b0..2b2c0daba 100644
    }
  
 diff --git a/Source/Windows/Common/ImageTracker.cpp b/Source/Windows/Common/ImageTracker.cpp
-index c459c446f..0ba45aefd 100644
+index c459c446f8e..0ba45aefdd9 100644
 --- a/Source/Windows/Common/ImageTracker.cpp
 +++ b/Source/Windows/Common/ImageTracker.cpp
 @@ -193,9 +193,11 @@ FEXCore::ExecutableFileSectionInfo ImageTracker::HandleImageMap(std::string_view
@@ -376,7 +376,7 @@ index c459c446f..0ba45aefd 100644
  
    return ImageInfo->SectionInfo;
 diff --git a/Source/Windows/Common/TSOHandlerConfig.h b/Source/Windows/Common/TSOHandlerConfig.h
-index f63478d79..d29ca0486 100644
+index f63478d792d..d29ca048660 100644
 --- a/Source/Windows/Common/TSOHandlerConfig.h
 +++ b/Source/Windows/Common/TSOHandlerConfig.h
 @@ -17,7 +17,7 @@ public:
@@ -389,7 +389,7 @@ index f63478d79..d29ca0486 100644
      }
  
 diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
-index 2034a8151..1c0a02294 100644
+index 2034a815144..1c0a02294da 100644
 --- a/Source/Windows/WOW64/Module.cpp
 +++ b/Source/Windows/WOW64/Module.cpp
 @@ -615,6 +615,10 @@ void BTCpuProcessInit() {
@@ -404,5 +404,5 @@ index 2034a8151..1c0a02294 100644
    }
  
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

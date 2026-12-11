@@ -1,8 +1,8 @@
-From b6397fca765649832085ed73854cfa957f1a8d1e Mon Sep 17 00:00:00 2001
+From b6bf25c7fda4e22ee2cbd755a99e3465f2161994 Mon Sep 17 00:00:00 2001
 From: Utkarsh Dalal <dalal.utkarsh@gmail.com>
 Date: Wed, 28 Oct 2026 20:02:49 +0530
-Subject: [PATCH 24/34] WOW64: Handle exceptions raised before the first thread
- is set up
+Subject: [PATCH 122/142] WOW64: Handle exceptions raised before the first
+ thread is set up
 
 Code caches for the main executable are loaded from BTCpuProcessInit,
 before any thread state exists. With cache validation enabled, the
@@ -20,7 +20,7 @@ everything else to regular dispatch.
  1 file changed, 10 insertions(+)
 
 diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
-index 1c0a02294..21bbbacee 100644
+index 1c0a02294da..21bbbacee40 100644
 --- a/Source/Windows/WOW64/Module.cpp
 +++ b/Source/Windows/WOW64/Module.cpp
 @@ -839,6 +839,16 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
@@ -41,5 +41,5 @@ index 1c0a02294..21bbbacee 100644
  
    if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

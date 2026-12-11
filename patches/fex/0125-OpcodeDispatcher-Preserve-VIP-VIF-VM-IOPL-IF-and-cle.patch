@@ -1,7 +1,7 @@
-From d1052de2192bd5bb5d6aca58bef47e1f01dbb595 Mon Sep 17 00:00:00 2001
+From 0bc2f4ca8796664dc37df91df2367f055417a125 Mon Sep 17 00:00:00 2001
 From: Simon Scherer <git69566@pinebound.com>
 Date: Fri, 7 Aug 2026 12:45:59 +0200
-Subject: [PATCH 27/34] OpcodeDispatcher: Preserve VIP, VIF, VM, IOPL, IF and
+Subject: [PATCH 125/142] OpcodeDispatcher: Preserve VIP, VIF, VM, IOPL, IF and
  clear RF for popf. Clear VM and RF for pushf
 
 (cherry picked from commit d8a01feb22806a0696e90ab75bfd7151e5535ce0)
@@ -12,7 +12,7 @@ Subject: [PATCH 27/34] OpcodeDispatcher: Preserve VIP, VIF, VM, IOPL, IF and
  3 files changed, 25 insertions(+), 5 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
-index 65d76a180..80bd68cf0 100644
+index 65d76a1809d..80bd68cf071 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 @@ -3792,7 +3792,10 @@ void OpDispatchBuilder::BSWAPOp(OpcodeArgs) {
@@ -51,7 +51,7 @@ index 65d76a180..80bd68cf0 100644
    auto NewRIP = GetRelocatedPC(Op);
    ExitFunction(NewRIP, BranchHint::CheckTF);
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
-index 07d607ea1..44d9a1f62 100644
+index 07d607ea100..44d9a1f6249 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
 @@ -1160,7 +1160,7 @@ public:
@@ -64,7 +64,7 @@ index 07d607ea1..44d9a1f62 100644
  
    void SetMultiblock(bool _Multiblock) {
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp
-index 264b37f6f..878a1a17b 100644
+index 264b37f6f5d..878a1a17b29 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp
 @@ -37,7 +37,7 @@ void OpDispatchBuilder::ZeroPF_AF() {
@@ -93,5 +93,5 @@ index 264b37f6f..878a1a17b 100644
        // AF is in bit 4 architecturally, and we need to store it to bit 4 of our
        // AF register, with garbage in the other bits. The extract is deferred.
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

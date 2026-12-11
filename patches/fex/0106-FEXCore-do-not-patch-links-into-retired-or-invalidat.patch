@@ -1,8 +1,8 @@
-From be56610b619cc962643fa1d7ac118ec6969a294e Mon Sep 17 00:00:00 2001
+From 4e5a6a2570b4acc859db8602c7f35c68f21034ab Mon Sep 17 00:00:00 2001
 From: Jonathan Goyvaerts <jonathan.goyvaerts@gmail.com>
 Date: Mon, 7 Dec 2026 15:17:58 -0300
-Subject: [PATCH 08/34] FEXCore: do not patch links into retired or invalidated
- code buffers
+Subject: [PATCH 106/142] FEXCore: do not patch links into retired or
+ invalidated code buffers
 
 Arm64JITCore::ExitFunctionLink drops CodeInvalidationMutex between
 looking up or compiling the target block and taking it again to patch
@@ -33,7 +33,7 @@ Signed-off-by: Jonathan Goyvaerts <jonathan.goyvaerts@gmail.com>
  1 file changed, 11 insertions(+), 1 deletion(-)
 
 diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-index 53d42ade6..fca18b4c8 100644
+index 53d42ade61a..fca18b4c849 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 @@ -632,6 +632,16 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
@@ -63,5 +63,5 @@ index 53d42ade6..fca18b4c8 100644
  
      uint32_t LdrInst = 0;
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

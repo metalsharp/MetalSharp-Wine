@@ -1,7 +1,7 @@
-From 6ff76db235c0605aed9ffdc1d21abd8524d140d7 Mon Sep 17 00:00:00 2001
+From 2cb41c258257c326fb24ec04389fc6b3870d805a Mon Sep 17 00:00:00 2001
 From: Utkarsh Dalal <dalal.utkarsh@gmail.com>
 Date: Wed, 28 Oct 2026 20:02:49 +0530
-Subject: [PATCH 25/34] CodeCache: Keep the main dispatcher config when
+Subject: [PATCH 123/142] CodeCache: Keep the main dispatcher config when
  creating the validation context
 
 The validation context shares the main context's SignalDelegator, and
@@ -17,7 +17,7 @@ Save the config before InitCore and restore it afterwards.
  1 file changed, 3 insertions(+)
 
 diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
-index c8583e558..dc76d8509 100644
+index c8583e55869..dc76d8509c4 100644
 --- a/FEXCore/Source/Interface/Core/CodeCache.cpp
 +++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
 @@ -416,9 +416,12 @@ void CodeCache::Validate(const ExecutableFileSectionInfo& Section, fextl::set<ui
@@ -34,5 +34,5 @@ index c8583e558..dc76d8509 100644
      ValidationThread.reset(ValidationCTX->CreateThread(nullptr));
  
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

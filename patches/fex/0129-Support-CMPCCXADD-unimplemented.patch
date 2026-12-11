@@ -1,7 +1,7 @@
-From 6fd1ab13010d8a918194eca3e6539a17fa158646 Mon Sep 17 00:00:00 2001
+From e9b6d20394673ffae13d7aad77339c303e718b86 Mon Sep 17 00:00:00 2001
 From: Laine Taffin Altman <alexanderaltman@me.com>
 Date: Mon, 7 Dec 2026 22:50:42 -0800
-Subject: [PATCH 31/34] Support CMPCCXADD (unimplemented)
+Subject: [PATCH 129/142] Support CMPCCXADD (unimplemented)
 
 (cherry picked from commit 377f6d6a3131d35c93d393a160923d883ea087ca)
 ---
@@ -13,7 +13,7 @@ Subject: [PATCH 31/34] Support CMPCCXADD (unimplemented)
  5 files changed, 54 insertions(+), 6 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Core/CPUID.cpp b/FEXCore/Source/Interface/Core/CPUID.cpp
-index 45941e759..9a98f766f 100644
+index 45941e75948..9a98f766f5c 100644
 --- a/FEXCore/Source/Interface/Core/CPUID.cpp
 +++ b/FEXCore/Source/Interface/Core/CPUID.cpp
 @@ -662,6 +662,9 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_07h(uint32_t Leaf) const {
@@ -45,7 +45,7 @@ index 45941e759..9a98f766f 100644
                (0U << 9) |              // Reserved
                (0U << 10) |             // FAST_REP_MOVSB
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
-index 80bd68cf0..a369467fb 100644
+index 80bd68cf071..a369467fb64 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 @@ -4245,6 +4245,10 @@ void OpDispatchBuilder::CMPXCHGPairOp(OpcodeArgs) {
@@ -60,7 +60,7 @@ index 80bd68cf0..a369467fb 100644
    Ref PrevCodeBlock {};
    for (auto& Target : *Blocks) {
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
-index 44d9a1f62..c3ea17089 100644
+index 44d9a1f6249..c3ea17089c6 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
 @@ -592,6 +592,9 @@ public:
@@ -74,7 +74,7 @@ index 44d9a1f62..c3ea17089 100644
    void AVXVectorXOROp(OpcodeArgs);
  
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/VEXTables.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher/VEXTables.h
-index 4a0d792eb..3117555cd 100644
+index 4a0d792eb4a..3117555cdcc 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/VEXTables.h
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/VEXTables.h
 @@ -5,10 +5,31 @@
@@ -114,7 +114,7 @@ index 4a0d792eb..3117555cd 100644
  
    {OPD(3, 0b11, 0xF0), 1, &OpDispatchBuilder::RORX},
 diff --git a/FEXCore/Source/Interface/Core/X86Tables/VEXTables.cpp b/FEXCore/Source/Interface/Core/X86Tables/VEXTables.cpp
-index 4aa60b440..c62f7d6ff 100644
+index 4aa60b4406b..c62f7d6ff11 100644
 --- a/FEXCore/Source/Interface/Core/X86Tables/VEXTables.cpp
 +++ b/FEXCore/Source/Interface/Core/X86Tables/VEXTables.cpp
 @@ -1279,6 +1279,23 @@ auto BaseTableLambda = [](const auto RuntimeTable) consteval {
@@ -142,5 +142,5 @@ index 4aa60b440..c62f7d6ff 100644
  
      {OPD(2, 0b00, 0xF3), 1, X86InstInfo{"", TYPE_VEX_GROUP_17, FLAGS_NONE, 0}}, // VEX Group 17
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

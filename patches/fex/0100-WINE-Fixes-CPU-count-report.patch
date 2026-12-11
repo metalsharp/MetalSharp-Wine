@@ -1,7 +1,7 @@
-From 6b05620518f16e5aaf4ab09a06b60d891ee18449 Mon Sep 17 00:00:00 2001
+From 6aaecbc53d726f713b29543d7f6d79f4b2b6984a Mon Sep 17 00:00:00 2001
 From: Ryan Houdek <Sonicadvance1@gmail.com>
 Date: Wed, 9 Dec 2026 21:12:56 -0800
-Subject: [PATCH 02/34] WINE: Fixes CPU count report
+Subject: [PATCH 100/142] WINE: Fixes CPU count report
 
 cc:stable
 Fixes #6228
@@ -12,7 +12,7 @@ Fixes #6228
  1 file changed, 3 insertions(+)
 
 diff --git a/Source/Windows/Common/CPUFeatures.cpp b/Source/Windows/Common/CPUFeatures.cpp
-index 34abefeb4..ab62d0eba 100644
+index 34abefeb444..ab62d0ebaa6 100644
 --- a/Source/Windows/Common/CPUFeatures.cpp
 +++ b/Source/Windows/Common/CPUFeatures.cpp
 @@ -315,6 +315,8 @@ CPUFeatures::CPUFeatures(FEXCore::Context::Context& CTX, bool SupportsAPFLG)
@@ -33,5 +33,5 @@ index 34abefeb4..ab62d0eba 100644
    Info->ProcessorLevel = CpuInfo.ProcessorLevel;
    Info->ProcessorRevision = CpuInfo.ProcessorRevision;
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

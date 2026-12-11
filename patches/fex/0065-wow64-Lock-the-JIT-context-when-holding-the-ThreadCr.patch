@@ -1,9 +1,12 @@
-From 7474b70fe07623d88af19fc93d8d1f9a05815f5e Mon Sep 17 00:00:00 2001
-From: LC <mai.iam2048@gmail.com>
+From e25caaef3b92ea480dd700ebac2a181a18b092c6 Mon Sep 17 00:00:00 2001
+From: Ryan Houdek <Sonicadvance1@gmail.com>
 Date: Tue, 8 Dec 2026 20:38:27 -0500
-Subject: [PATCH 12/12] Merge pull request #6220 from Sonicadvance1/346
+Subject: [PATCH 065/142] wow64: Lock the JIT context when holding the
+ ThreadCreationMutex
 
-wow64: Lock the JIT context when holding the ThreadCreationMutex
+FEX-Emu/FEX#6220, ported to MetalSharp's FEX by Catalin.
+
+Co-authored-by: Catalin <catalinb13@gmail.com>
 ---
  Source/Windows/WOW64/Module.cpp | 101 ++++++++++++++++++++++----------
  1 file changed, 71 insertions(+), 30 deletions(-)
@@ -201,5 +204,5 @@ index 2280af88ca3..86c6517e305 100644
  
  BOOLEAN WINAPI BTCpuIsProcessorFeaturePresent(UINT Feature) {
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

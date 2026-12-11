@@ -1,7 +1,7 @@
-From 297185d04e5b2f1d0071878135b98fc15cb974a2 Mon Sep 17 00:00:00 2001
+From 42c8c5b181ff2c0bf34eddcf1196ef0c8dc40a6c Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 15:13:48 +0200
-Subject: [PATCH 30/41] kk: depth/stencil states with the pipeline; inline
+Subject: [PATCH 30/52] kk: depth/stencil states with the pipeline; inline
  compiles free orphaned programs (steamac 0063)
 
 Hand-ported onto 3c253c7f: DS state built at creation (kk_compile_shaders/deserialize) via kk_create_ds_state, removed from kk_compile_graphics_pipeline; bind no longer waits (graphics or compute); steal path in kk_compile_wait frees orphans like the never-queued path.
@@ -105,5 +105,5 @@ index 6904d40..399044a 100644
     bool requires_dynamic_depth_stencil = shader->pipeline.gfx.ds_handle == NULL;
     if (cmd->state.gfx.is_depth_stencil_dynamic) {
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

@@ -1,8 +1,8 @@
-From 038dc78348ff61d884071d5e513b93647f13b7b8 Mon Sep 17 00:00:00 2001
+From a7629c4f4f52f90131a378f3327d17db0fe8869d Mon Sep 17 00:00:00 2001
 From: AxxzyWasTaken <axxzytte@gmail.com>
 Date: Sun, 6 Dec 2026 08:14:47 +0000
-Subject: [PATCH 11/34] JIT/BranchOps: invert RET & L1 hit to fall-through cold
- stubs and balance HW RAS
+Subject: [PATCH 109/142] JIT/BranchOps: invert RET & L1 hit to fall-through
+ cold stubs and balance HW RAS
 
 Invert the CallRetStack hit path for RET and the L1 hit path for indirect CALL/JMP from taken forward branches over cold lookup code into not-taken cbnz branches falling straight through into ret/br/blr.
 
@@ -22,7 +22,7 @@ Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
  4 files changed, 99 insertions(+), 24 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
-index 5ed7b1b07..5ccac999d 100644
+index 5ed7b1b07b9..5ccac999d86 100644
 --- a/FEXCore/Source/Interface/Core/DiskCache.h
 +++ b/FEXCore/Source/Interface/Core/DiskCache.h
 @@ -254,7 +254,7 @@ namespace DiskCache {
@@ -35,7 +35,7 @@ index 5ed7b1b07..5ccac999d 100644
    static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
  
 diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
-index a38997856..5bc97c019 100644
+index a389978566f..5bc97c019ff 100644
 --- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
 @@ -271,8 +271,9 @@ DEF_OP(ExitFunction) {
@@ -140,7 +140,7 @@ index a38997856..5bc97c019 100644
        br(TMP2);
      }
 diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-index fca18b4c8..e14850f81 100644
+index fca18b4c849..e14850f818f 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 @@ -1073,12 +1073,16 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
@@ -215,7 +215,7 @@ index fca18b4c8..e14850f81 100644
    for (auto& PendingJumpThunk : PendingJumpThunks) {
      // Align as 64-bit atomics are used on the HostCode field.
 diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
-index fb79678a4..3488916d1 100644
+index fb79678a40f..3488916d1fa 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
 +++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
 @@ -151,6 +151,20 @@ private:
@@ -240,5 +240,5 @@ index fb79678a4..3488916d1 100644
  
    static uint64_t ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record);
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

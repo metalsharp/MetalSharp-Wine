@@ -1,7 +1,7 @@
-From 9bc9c098b8dca46d2dc248573a6ebb867e7056e3 Mon Sep 17 00:00:00 2001
+From adb7c66151b6bbb7f2abfac58e9a605c9f64484c Mon Sep 17 00:00:00 2001
 From: AxxzyWasTaken <axxzytte@gmail.com>
 Date: Fri, 27 Nov 2026 18:17:00 +0000
-Subject: [PATCH 16/34] Dispatcher/Core: add NoFP fast L3 lookup path in
+Subject: [PATCH 114/142] Dispatcher/Core: add NoFP fast L3 lookup path in
  NoBlock
 
 Add a non-blocking, zero-allocation NoFP/NoSIMD L1/L2/L3 lookup path
@@ -47,7 +47,7 @@ them identically to the NoFP direct-passthrough syscall path.
  create mode 100644 FEXCore/Source/Interface/Core/LookupBlockNoFP.cpp
 
 diff --git a/FEXCore/Source/CMakeLists.txt b/FEXCore/Source/CMakeLists.txt
-index dd8e4aa24..0f369b912 100644
+index dd8e4aa240b..0f369b912f1 100644
 --- a/FEXCore/Source/CMakeLists.txt
 +++ b/FEXCore/Source/CMakeLists.txt
 @@ -19,6 +19,7 @@ set(SRCS
@@ -70,7 +70,7 @@ index dd8e4aa24..0f369b912 100644
    list(APPEND SRCS Utils/ArchHelpers/Arm64_stubs.cpp)
  endif()
 diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
-index f516af3f3..52f60bdcf 100644
+index f516af3f3e3..52f60bdcfe4 100644
 --- a/FEXCore/Source/Interface/Context/Context.h
 +++ b/FEXCore/Source/Interface/Context/Context.h
 @@ -437,6 +437,7 @@ public:
@@ -82,7 +82,7 @@ index f516af3f3..52f60bdcf 100644
  
    // Drops lookup data and block links of every CodeBuffer generation older than the latest one and
 diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
-index 87504ed37..5d3e433c2 100644
+index 87504ed3752..5d3e433c234 100644
 --- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 @@ -75,6 +75,9 @@ void Dispatcher::EmitDispatcher() {
@@ -254,7 +254,7 @@ index 87504ed37..5d3e433c2 100644
    FEXCore::Utils::MemberFunctionToPointerCast PMFCompileSingleStep(&FEXCore::Context::ContextImpl::CompileSingleStep);
 diff --git a/FEXCore/Source/Interface/Core/LookupBlockNoFP.cpp b/FEXCore/Source/Interface/Core/LookupBlockNoFP.cpp
 new file mode 100644
-index 000000000..9a5d4b3c6
+index 00000000000..9a5d4b3c648
 --- /dev/null
 +++ b/FEXCore/Source/Interface/Core/LookupBlockNoFP.cpp
 @@ -0,0 +1,38 @@
@@ -297,7 +297,7 @@ index 000000000..9a5d4b3c6
 +
 +} // namespace FEXCore::Context
 diff --git a/FEXCore/Source/Interface/Core/LookupCache.cpp b/FEXCore/Source/Interface/Core/LookupCache.cpp
-index 2abe547dd..b081b1042 100644
+index 2abe547dd62..b081b1042b6 100644
 --- a/FEXCore/Source/Interface/Core/LookupCache.cpp
 +++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
 @@ -86,6 +86,81 @@ void LookupCache::ClearL2Cache(const FEXCore::LookupCacheBaseLockToken& lk) {
@@ -383,7 +383,7 @@ index 2abe547dd..b081b1042 100644
    // TODO: Preserve code cache entries?
    // Clear L1 and L2 by clearing the full cache.
 diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
-index fca6f5db3..975212d3f 100644
+index fca6f5db345..975212d3f5c 100644
 --- a/FEXCore/Source/Interface/Core/LookupCache.h
 +++ b/FEXCore/Source/Interface/Core/LookupCache.h
 @@ -245,55 +245,115 @@ public:
@@ -570,7 +570,7 @@ index fca6f5db3..975212d3f 100644
    FEX_CONFIG_OPT(DynamicL1CacheIncreaseCountHeuristic, DYNAMICL1CACHEINCREASECOUNTHEURISTIC);
    FEX_CONFIG_OPT(DynamicL1CacheDecreaseCountHeuristic, DYNAMICL1CACHEDECREASECOUNTHEURISTIC);
 diff --git a/FEXCore/include/FEXCore/Utils/WritePriorityMutex.h b/FEXCore/include/FEXCore/Utils/WritePriorityMutex.h
-index bf1bd2bbc..655594478 100644
+index bf1bd2bbc63..65559447889 100644
 --- a/FEXCore/include/FEXCore/Utils/WritePriorityMutex.h
 +++ b/FEXCore/include/FEXCore/Utils/WritePriorityMutex.h
 @@ -261,6 +261,38 @@ public:
@@ -652,5 +652,5 @@ index bf1bd2bbc..655594478 100644
      auto ReadWaiterAddress = reinterpret_cast<uint8_t*>(&Futex) + 2;
      WakeByAddressAll(ReadWaiterAddress);
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

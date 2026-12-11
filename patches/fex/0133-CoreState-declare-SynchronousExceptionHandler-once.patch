@@ -1,0 +1,30 @@
+From fb3682e113201350287bc3420ff248ad04842ff0 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 07:06:59 -0700
+Subject: [PATCH 133/142] CoreState: declare SynchronousExceptionHandler once
+
+The fault-free synchronous signals port (FEX-Emu/FEX#6154) and the build
+repairs after it each added JITPointers::SynchronousExceptionHandler, so
+FEXCore didn't compile. Keep the one among the frontend handler pointers,
+where upstream has it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ FEXCore/include/FEXCore/Core/CoreState.h | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+index ad8656b98b4..208fd7ef2be 100644
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -426,7 +426,6 @@ struct JITPointers {
+   uint64_t GuestSignal_SIGILL {};
+   uint64_t GuestSignal_SIGTRAP {};
+   uint64_t GuestSignal_SIGSEGV {};
+-  uint64_t SynchronousExceptionHandler {};
+   uint64_t SignalReturnHandler {};
+   uint64_t SignalReturnHandlerRT {};
+   uint64_t L2Pointer {};
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,9 +1,12 @@
-From 6f39b3692165e88f5256bc4e8cd1c660bb00ce2a Mon Sep 17 00:00:00 2001
-From: Ryan Houdek <Sonicadvance1@gmail.com>
+From 62bbe14f599512e7c25f59a7856d73302b6c1109 Mon Sep 17 00:00:00 2001
+From: Jacek Caban <jacek@codeweavers.com>
 Date: Wed, 11 Nov 2026 11:02:53 -0800
-Subject: [PATCH 02/12] Merge pull request #6123 from cjacek/ymmstate
+Subject: [PATCH 055/142] ARM64EC: Remove no longer needed
+ CONTEXT_ARM64_FEX_YMMSTATE flag
 
-ARM64EC: Remove no longer needed CONTEXT_ARM64_FEX_YMMSTATE flag
+FEX-Emu/FEX#6123, ported to MetalSharp's FEX by Catalin.
+
+Co-authored-by: Catalin <catalinb13@gmail.com>
 ---
  Source/Windows/ARM64EC/Module.cpp | 5 -----
  Source/Windows/include/winnt.h    | 3 ---
@@ -40,5 +43,5 @@ index d7b185f3f78..33bee6fe0e2 100644
  }
  #endif
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

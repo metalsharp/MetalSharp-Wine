@@ -1,7 +1,7 @@
-From e8204566080986125d38e48b3d5e98321b770413 Mon Sep 17 00:00:00 2001
-From: Catalin <catalinb13@gmail.com>
+From a1462e1f3b4f2f4c67e3182ff995afb6e93320b9 Mon Sep 17 00:00:00 2001
+From: Asumu Takikawa <asumu@igalia.com>
 Date: Fri, 11 Dec 2026 01:16:00 +0200
-Subject: [PATCH 29/34] Fix X87 FIST overflow/nan check in reduced precision
+Subject: [PATCH 127/142] Fix X87 FIST overflow/nan check in reduced precision
  mode
 
 Previously neither invalid conditions were being flagged
@@ -20,6 +20,10 @@ mode).
 Fixes issue #5868
 
 (cherry picked from commit 8503bf036b94616248c324301258ad09b1933a33)
+
+FEX-Emu/FEX#6083, ported to MetalSharp's FEX by Catalin.
+
+Co-authored-by: Catalin <catalinb13@gmail.com>
 ---
  CodeEmitter/CodeEmitter/Emitter.h             |  1 +
  FEXCore/Source/Interface/Core/JIT/MiscOps.cpp | 13 ++++
@@ -28,7 +32,7 @@ Fixes issue #5868
  4 files changed, 87 insertions(+), 2 deletions(-)
 
 diff --git a/CodeEmitter/CodeEmitter/Emitter.h b/CodeEmitter/CodeEmitter/Emitter.h
-index 001adcbaf..207890dfd 100644
+index 001adcbaf60..207890dfd27 100644
 --- a/CodeEmitter/CodeEmitter/Emitter.h
 +++ b/CodeEmitter/CodeEmitter/Emitter.h
 @@ -361,6 +361,7 @@ enum class SystemRegister : uint32_t {
@@ -40,7 +44,7 @@ index 001adcbaf..207890dfd 100644
    CNTFRQ_EL0 = GenSystemReg<0b11, 0b011, 0b1110, 0b0000, 0b000>,
    CNTVCT_EL0 = GenSystemReg<0b11, 0b011, 0b1110, 0b0000, 0b010>,
 diff --git a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
-index 350bdf0bb..40521b7e4 100644
+index 350bdf0bbfe..40521b7e492 100644
 --- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
 @@ -197,6 +197,19 @@ DEF_OP(PopRoundingMode) {
@@ -64,7 +68,7 @@ index 350bdf0bb..40521b7e4 100644
    auto Op = IROp->C<IR::IROp_Print>();
  
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp
-index 964ff33f2..1df91ac4b 100644
+index 964ff33f235..1df91ac4be9 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp
 @@ -106,6 +106,12 @@ void OpDispatchBuilder::FISTF64(OpcodeArgs, bool Truncate) {
@@ -147,7 +151,7 @@ index 964ff33f2..1df91ac4b 100644
                                CTX->IsVectorAtomicTSOEnabled() ? MemoryAccessType::DEFAULT : MemoryAccessType::NONTSO);
    }
 diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
-index 27dc278de..330099334 100644
+index 27dc278de2b..330099334db 100644
 --- a/FEXCore/Source/Interface/IR/IR.json
 +++ b/FEXCore/Source/Interface/IR/IR.json
 @@ -236,6 +236,21 @@
@@ -173,5 +177,5 @@ index 27dc278de..330099334 100644
          "HasSideEffects": true,
          "Desc": ["Debug operation that prints an SSA value to the console",
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

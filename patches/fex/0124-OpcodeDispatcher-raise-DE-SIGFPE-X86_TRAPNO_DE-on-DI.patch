@@ -1,8 +1,8 @@
-From 84624e1e030304daaf366277ac835bd413ef8c44 Mon Sep 17 00:00:00 2001
+From 076af35184e87721f7e940c0ee76337806e393db Mon Sep 17 00:00:00 2001
 From: Kamel Ahmed Mostafa <160814802+KamelAhmed01@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 19:26:25 +0200
-Subject: [PATCH 26/34] OpcodeDispatcher: raise #DE (SIGFPE / X86_TRAPNO_DE) on
- DIV and IDIV zero/overflow
+Subject: [PATCH 124/142] OpcodeDispatcher: raise #DE (SIGFPE / X86_TRAPNO_DE)
+ on DIV and IDIV zero/overflow
 
 (cherry picked from commit ac148df7f38dc1e4a392382a3e42d6f2b5cf4e28)
 ---
@@ -14,7 +14,7 @@ Subject: [PATCH 26/34] OpcodeDispatcher: raise #DE (SIGFPE / X86_TRAPNO_DE) on
  5 files changed, 164 insertions(+), 26 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
-index 7a5710d23..65d76a180 100644
+index 7a5710d239f..65d76a1809d 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 @@ -3830,6 +3830,30 @@ void OpDispatchBuilder::NEGOp(OpcodeArgs) {
@@ -235,7 +235,7 @@ index 7a5710d23..65d76a180 100644
  }
  
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
-index 0cdcecbe3..07d607ea1 100644
+index 0cdcecbe352..07d607ea100 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
 @@ -923,6 +923,7 @@ public:
@@ -247,7 +247,7 @@ index 0cdcecbe3..07d607ea1 100644
    void PermissionRestrictedOp(OpcodeArgs);
  
 diff --git a/FEXCore/include/FEXCore/Core/SignalDelegator.h b/FEXCore/include/FEXCore/Core/SignalDelegator.h
-index 8468e5c96..63cfdfce4 100644
+index 8468e5c9659..63cfdfce4f6 100644
 --- a/FEXCore/include/FEXCore/Core/SignalDelegator.h
 +++ b/FEXCore/include/FEXCore/Core/SignalDelegator.h
 @@ -16,10 +16,12 @@ namespace Core {
@@ -264,7 +264,7 @@ index 8468e5c96..63cfdfce4 100644
    };
  } // namespace Core
 diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
-index 72f422047..928ebd995 100644
+index 72f42204773..928ebd995b5 100644
 --- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
 +++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
 @@ -677,6 +677,11 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
@@ -280,7 +280,7 @@ index 72f422047..928ebd995 100644
    if (ThreadObject->SignalInfo.CurrentSignalMask.Val & (1ULL << (Signal - 1)) && IsAsyncSignal(&SigInfo, Signal)) {
      // This signal is masked, must defer until the guest updates the signal mask.
 diff --git a/Source/Windows/Common/Exception.h b/Source/Windows/Common/Exception.h
-index 2002dfeda..a7a65b846 100644
+index 2002dfeda6a..a7a65b8460e 100644
 --- a/Source/Windows/Common/Exception.h
 +++ b/Source/Windows/Common/Exception.h
 @@ -17,6 +17,12 @@ static inline EXCEPTION_RECORD ReconstructExceptionRecordFromSynchronousFault(FE
@@ -310,5 +310,5 @@ index 2002dfeda..a7a65b846 100644
      switch (Fault.TrapNo) {
      case FEXCore::X86State::X86_TRAPNO_DB: Dst.ExceptionCode = EXCEPTION_SINGLE_STEP; return Dst;
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

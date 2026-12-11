@@ -1,9 +1,11 @@
-From 251c287fb6b27ce72acb6565844e15834ee35ca1 Mon Sep 17 00:00:00 2001
-From: LC <mai.iam2048@gmail.com>
+From f4e78e0c64c2f5e669377c0a4a780de2d7f063c1 Mon Sep 17 00:00:00 2001
+From: Ryan Houdek <Sonicadvance1@gmail.com>
 Date: Sun, 22 Nov 2026 23:34:07 -0500
-Subject: [PATCH 10/12] Merge pull request #6154 from Sonicadvance1/328
+Subject: [PATCH 063/142] Wow64: Implement fault-free synchronous signals
 
-Wow64: Implement fault-free synchronous signals
+FEX-Emu/FEX#6154, ported to MetalSharp's FEX by Catalin.
+
+Co-authored-by: Catalin <catalinb13@gmail.com>
 ---
  FEXCore/include/FEXCore/Core/CoreState.h      |   1 +
  Source/Windows/Common/Exception.h             |  22 ++
@@ -358,5 +360,5 @@ index 00000000000..034b998ea16
 +  }
 +}
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

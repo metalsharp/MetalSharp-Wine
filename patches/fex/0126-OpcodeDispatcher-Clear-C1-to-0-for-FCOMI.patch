@@ -1,7 +1,7 @@
-From 3db45acf7955e6aca80238e88ef914551d856749 Mon Sep 17 00:00:00 2001
+From 0568e718b96a460c7301e8142d7480b7b9ed7afb Mon Sep 17 00:00:00 2001
 From: Simon Scherer <git69566@pinebound.com>
 Date: Fri, 28 Aug 2026 16:25:47 +0200
-Subject: [PATCH 28/34] OpcodeDispatcher: Clear C1 to 0 for FCOMI
+Subject: [PATCH 126/142] OpcodeDispatcher: Clear C1 to 0 for FCOMI
 
 (cherry picked from commit b73589439fa4b5dc4ac537f3f6a507b14b915009)
 ---
@@ -10,7 +10,7 @@ Subject: [PATCH 28/34] OpcodeDispatcher: Clear C1 to 0 for FCOMI
  2 files changed, 6 insertions(+)
 
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
-index aedac34ef..5446f7ded 100644
+index aedac34ef0a..5446f7deddb 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
 @@ -691,6 +691,9 @@ void OpDispatchBuilder::FCOMI(OpcodeArgs, IR::OpSize Width, bool Integer, OpDisp
@@ -24,7 +24,7 @@ index aedac34ef..5446f7ded 100644
  
    // Set Invalid Operation flag when unordered (NaN comparison)
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp
-index 33fba6901..964ff33f2 100644
+index 33fba690158..964ff33f235 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp
 @@ -368,6 +368,9 @@ void OpDispatchBuilder::FCOMIF64(OpcodeArgs, IR::OpSize Width, bool Integer, OpD
@@ -38,5 +38,5 @@ index 33fba6901..964ff33f2 100644
  
    if (PopTwice) {
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

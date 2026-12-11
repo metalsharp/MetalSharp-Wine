@@ -1,7 +1,7 @@
-From adc9c71307d59d6271e90486017ac0cdfc96e21f Mon Sep 17 00:00:00 2001
+From 73a5396e8d44b5a686eae092e49eed85c89d293e Mon Sep 17 00:00:00 2001
 From: Utkarsh Dalal <dalal.utkarsh@gmail.com>
 Date: Wed, 28 Oct 2026 20:02:48 +0530
-Subject: [PATCH 23/34] CodeCache: Copy cached code to a writable buffer on
+Subject: [PATCH 121/142] CodeCache: Copy cached code to a writable buffer on
  WoW64
 
 Code cache files are mapped PAGE_EXECUTE_READ. Since 0ac6b3e8f only
@@ -16,7 +16,7 @@ copy on all Windows targets.
  1 file changed, 5 insertions(+), 9 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
-index c562854e4..c8583e558 100644
+index c562854e48a..c8583e55869 100644
 --- a/FEXCore/Source/Interface/Core/CodeCache.cpp
 +++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
 @@ -51,7 +51,7 @@ MappedCodeCacheFile::~MappedCodeCacheFile() {
@@ -68,5 +68,5 @@ index c562854e4..c8583e558 100644
      auto PageRelocations = SpanPageRelocations(Code, i);
      (void)ApplyCodeRelocations(Code.GuestBase, Code.CodeBuffer, PageRelocations, false);
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

@@ -1,9 +1,11 @@
-From a4a1a939d350974567f4215c1c8cdde80a905678 Mon Sep 17 00:00:00 2001
-From: LC <mai.iam2048@gmail.com>
+From cd809189a1646bc67b0fda0041a863ae6b60b1fe Mon Sep 17 00:00:00 2001
+From: Ryan Houdek <Sonicadvance1@gmail.com>
 Date: Mon, 16 Nov 2026 23:28:07 -0500
-Subject: [PATCH 09/12] Merge pull request #6139 from Sonicadvance1/324
+Subject: [PATCH 062/142] wow64/arm64ec: Stop tracking reserve only allocations
 
-wow64/arm64ec: Stop tracking reserve only allocations
+FEX-Emu/FEX#6139, ported to MetalSharp's FEX by Catalin.
+
+Co-authored-by: Catalin <catalinb13@gmail.com>
 ---
  Source/Windows/ARM64EC/Module.cpp | 11 +++++++++--
  Source/Windows/WOW64/Module.cpp   | 11 +++++++++--
@@ -54,5 +56,5 @@ index ad9ffcca00d..23fe2d58d9f 100644
      }
      ThreadCreationMutex.unlock();
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

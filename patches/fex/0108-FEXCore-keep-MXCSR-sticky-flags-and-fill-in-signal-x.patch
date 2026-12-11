@@ -1,7 +1,7 @@
-From a1ef4dde6cb84e48b5ecec9bb141f889cb014394 Mon Sep 17 00:00:00 2001
+From 3c41dd4bf198693bde2717cdefc95c37e3ef85d7 Mon Sep 17 00:00:00 2001
 From: Jonathan Goyvaerts <jonathan.goyvaerts@gmail.com>
 Date: Mon, 2 Nov 2026 12:20:57 -0300
-Subject: [PATCH 10/34] FEXCore: keep MXCSR sticky flags and fill in signal
+Subject: [PATCH 108/142] FEXCore: keep MXCSR sticky flags and fill in signal
  xfeatures
 
 LDMXCSR, STMXCSR, FXSAVE, XSAVE and sigreturn masked MXCSR with 0xFFC0,
@@ -30,7 +30,7 @@ Signed-off-by: Jonathan Goyvaerts <jonathan.goyvaerts@gmail.com>
  3 files changed, 11 insertions(+), 10 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
-index e4acc0595..5ed7b1b07 100644
+index e4acc0595fb..5ed7b1b07b9 100644
 --- a/FEXCore/Source/Interface/Core/DiskCache.h
 +++ b/FEXCore/Source/Interface/Core/DiskCache.h
 @@ -254,7 +254,7 @@ namespace DiskCache {
@@ -43,7 +43,7 @@ index e4acc0595..5ed7b1b07 100644
    static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
  
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
-index 37de3a087..f38a698bb 100644
+index 37de3a08704..f38a698bb37 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
 @@ -3148,7 +3148,7 @@ void OpDispatchBuilder::SaveSSEState(Ref MemBase) {
@@ -76,7 +76,7 @@ index 37de3a087..f38a698bb 100644
    _StoreContextGPR(OpSize::i32Bit, MXCSR, offsetof(FEXCore::Core::CPUState, mxcsr));
    // We only support the rounding mode and FTZ bit being set
 diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
-index 2401fe496..00ccd1deb 100644
+index 2401fe496dc..00ccd1deb65 100644
 --- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
 +++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
 @@ -117,7 +117,8 @@ static void SetXStateInfo(T* xstate, bool is_avx_enabled) {
@@ -126,5 +126,5 @@ index 2401fe496..00ccd1deb 100644
    // FCW store default
    fpstate->fcw = Frame->State.FCW;
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

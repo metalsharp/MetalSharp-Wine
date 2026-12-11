@@ -1,7 +1,7 @@
-From 45dea3d2f8bf4159f3f1b4cef31f3199b0f8ee8e Mon Sep 17 00:00:00 2001
+From 28837c3c8cea3280102a792a7fb68c224ef565cb Mon Sep 17 00:00:00 2001
 From: Willie Abrams <willie@pobox.com>
 Date: Thu, 1 Oct 2026 14:07:10 -0500
-Subject: [PATCH 12/41] kk: Support transform feedback stream queries
+Subject: [PATCH 12/52] kk: Support transform feedback stream queries
 
 Track the active query for each stream through the indexed begin/end
 entrypoints. Pre-GS adds the primitives written and needed to those
@@ -121,5 +121,5 @@ index 732e477..55f862e 100644
        .dst_stride = pDstRange->stride,
        .first_query = firstQuery,
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

@@ -1,0 +1,98 @@
+From 209ba139eab8a120db1aa0a135ba7dc8a5f52327 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 07:26:49 -0700
+Subject: [PATCH 46/52] kk: start compile threads through a real start routine,
+ with 8 MiB stacks
+
+kk_thread_create passed the thrd_start_t (int (*)(void *)) straight to
+pthread_create, cast to void *(*)(void *). Calling a function through a
+pointer of an incompatible type is undefined behavior, and thrd_join
+then converts the garbage "void *" the thread returned (whatever was in
+the return register for an int function) into the result. Start the
+thread through kk_thread_start_routine instead, a void *(*)(void *)
+that calls the thrd_start_t and returns its int as a pointer, the way
+Mesa's c11 thrd_create does. The function and argument go through a
+small heap block the routine frees.
+
+The workers got 16 MiB stacks. macOS gives secondary threads 512 KiB,
+which deep NIR recursion does overflow, but nothing points at needing
+more than the 8 MiB those passes get everywhere else: it is the default
+stack of the main thread on macOS and of every thread on Linux
+(RLIMIT_STACK), where Mesa's own compile threads (util_queue, which sets
+no stack size) run the same passes. Use 8 MiB. The stack is reserved
+address space committed as it is used, so this mostly matters for the
+address space of the up to 64 workers plus the per-stage threads of
+nested jobs, but there is no reason to reserve double.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kosmickrisp/vulkan/kk_shader.c | 45 ++++++++++++++++++++++++++----
+ 1 file changed, 40 insertions(+), 5 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 3edace6..1aa4e75 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -2518,19 +2518,54 @@ kk_compile_worker(void *data)
+ /* NIR lowering and translation recurse deeply (CF nesting, expression
+  * trees); macOS gives secondary threads 512KB stacks by default, which
+  * overflows on deep shaders and corrupts adjacent state instead of
+- * faulting cleanly. Spawn every compilation worker with a large stack. */
++ * faulting cleanly. Spawn every compilation worker with the stack the same
++ * passes get everywhere else: 8 MiB is the default stack of the macOS main
++ * thread and of every thread on Linux (RLIMIT_STACK), where Mesa's compile
++ * threads (util_queue) run them. The stack is reserved address space and
++ * is only committed as it is used. */
++#define KK_COMPILE_THREAD_STACK_SIZE (8u << 20)
++
++#ifdef __APPLE__
++struct kk_thread_start {
++   int (*func)(void *);
++   void *arg;
++};
++
++/* pthread start routine running a thrd_start_t: thrd_join gets its result
++ * back as the int it returned */
++static void *
++kk_thread_start_routine(void *data)
++{
++   struct kk_thread_start start = *(struct kk_thread_start *)data;
++   free(data);
++   return (void *)(intptr_t)start.func(start.arg);
++}
++#endif
++
+ static int
+ kk_thread_create(thrd_t *thr, int (*func)(void *), void *arg)
+ {
+ #ifdef __APPLE__
++   struct kk_thread_start *start = malloc(sizeof(*start));
++   if (start == NULL)
++      return thrd_nomem;
++   start->func = func;
++   start->arg = arg;
++
+    pthread_attr_t attr;
+-   if (pthread_attr_init(&attr) != 0)
++   if (pthread_attr_init(&attr) != 0) {
++      free(start);
+       return thrd_create(thr, func, arg);
+-   pthread_attr_setstacksize(&attr, 16u << 20);
++   }
++   pthread_attr_setstacksize(&attr, KK_COMPILE_THREAD_STACK_SIZE);
+    const int rc = pthread_create((pthread_t *)thr, &attr,
+-                                 (void *(*)(void *))func, arg);
++                                 kk_thread_start_routine, start);
+    pthread_attr_destroy(&attr);
+-   return rc == 0 ? thrd_success : thrd_nomem;
++   if (rc != 0) {
++      free(start);
++      return thrd_error;
++   }
++   return thrd_success;
+ #else
+    return thrd_create(thr, func, arg);
+ #endif
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,7 +1,7 @@
-From 30b767c5dc8fa4e14aea542987181d73364218ec Mon Sep 17 00:00:00 2001
+From 92d752f3204d1d8a833e3be9180b9737d7823bcc Mon Sep 17 00:00:00 2001
 From: AxxzyWasTaken <axxzytte@gmail.com>
 Date: Wed, 25 Nov 2026 13:05:11 +0000
-Subject: [PATCH 21/33] RegisterAllocationPass: expand 32-bit KillMove ALU
+Subject: [PATCH 086/142] RegisterAllocationPass: expand 32-bit KillMove ALU
  opcodes and guard post-RA spills
 
 Expand KillMove() to merge immediately-consumed 32-bit zero-extending
@@ -31,7 +31,7 @@ Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
  create mode 100644 unittests/ASM/FEX_bugs/killmove_alu32.asm
 
 diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
-index 40dcfcc61..1b6847611 100644
+index 40dcfcc61dd..1b6847611ea 100644
 --- a/FEXCore/Source/Interface/Core/DiskCache.h
 +++ b/FEXCore/Source/Interface/Core/DiskCache.h
 @@ -249,7 +249,7 @@ namespace DiskCache {
@@ -44,7 +44,7 @@ index 40dcfcc61..1b6847611 100644
    static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
  
 diff --git a/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp b/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
-index c47998aec..d461bda77 100644
+index c47998aec87..d461bda776e 100644
 --- a/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
 +++ b/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
 @@ -374,7 +374,8 @@ private:
@@ -135,7 +135,7 @@ index c47998aec..d461bda77 100644
        if (IsTrivial(CodeNode, IROp)) {
 diff --git a/unittests/ASM/FEX_bugs/killmove_alu32.asm b/unittests/ASM/FEX_bugs/killmove_alu32.asm
 new file mode 100644
-index 000000000..c58571524
+index 00000000000..c58571524c5
 --- /dev/null
 +++ b/unittests/ASM/FEX_bugs/killmove_alu32.asm
 @@ -0,0 +1,75 @@
@@ -215,7 +215,7 @@ index 000000000..c58571524
 +
 +hlt
 diff --git a/unittests/InstructionCountCI/FlagM/HotBlocks.json b/unittests/InstructionCountCI/FlagM/HotBlocks.json
-index ffa2060b2..400af4eab 100644
+index ffa2060b20c..400af4eab89 100644
 --- a/unittests/InstructionCountCI/FlagM/HotBlocks.json
 +++ b/unittests/InstructionCountCI/FlagM/HotBlocks.json
 @@ -475,7 +475,7 @@
@@ -238,5 +238,5 @@ index ffa2060b2..400af4eab 100644
          "movi v16.2d, #0x0",
          "scvtf d0, x11",
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

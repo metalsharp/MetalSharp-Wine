@@ -1,7 +1,7 @@
-From 0c59e5a0944dc287846452707de13bd74a1eef6b Mon Sep 17 00:00:00 2001
+From b09eaf6d3d24cb9049faf33a2b7fac658f70b358 Mon Sep 17 00:00:00 2001
 From: Utkarsh Dalal <dalal.utkarsh@gmail.com>
 Date: Wed, 28 Oct 2026 20:02:48 +0530
-Subject: [PATCH 22/34] FEXOfflineCompiler: Quote process-all child arguments
+Subject: [PATCH 120/142] FEXOfflineCompiler: Quote process-all child arguments
  on Windows
 
 _spawnv joins argv with spaces without quoting, so paths containing
@@ -14,7 +14,7 @@ failed. Quote each argument following the CommandLineToArgvW rules.
  1 file changed, 34 insertions(+), 2 deletions(-)
 
 diff --git a/Source/Tools/FEXOfflineCompiler/Main.cpp b/Source/Tools/FEXOfflineCompiler/Main.cpp
-index f95097f75..621a27d5c 100644
+index f95097f7515..621a27d5cfb 100644
 --- a/Source/Tools/FEXOfflineCompiler/Main.cpp
 +++ b/Source/Tools/FEXOfflineCompiler/Main.cpp
 @@ -387,6 +387,28 @@ static LONG ExceptionHandler(_EXCEPTION_POINTERS* ExceptionInfo) {
@@ -68,5 +68,5 @@ index f95097f75..621a27d5c 100644
          fmt::println("ERROR: Cache generation failed for {}", BinaryName);
        }
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

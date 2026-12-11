@@ -1,0 +1,57 @@
+From 1024433a6dd43670699deebea86ec7cc729ca0d8 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 09:02:24 -0700
+Subject: [PATCH 51/52] kk: dispatches wait for their program unless
+ MESA_KK_ASYNC_DISPATCHES=1
+
+A draw left out while its program compiles is a frame without an
+object. A dispatch left out can leave state the application keeps wrong
+from then on (culling lists, simulations, histograms), so dispatches
+are no longer left out by default.
+
+kk_compile_wait also clears compile_queued and compile_running for a
+program it takes out of the queue and compiles, as a worker does.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kosmickrisp/vulkan/kk_shader.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 74a6f0f..6207383 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -2632,9 +2632,13 @@ kk_compile_pool_init(struct kk_device *dev)
+       const int64_t ms = wait != NULL ? MAX2(atoi(wait), 0) : 2;
+       dev->draw_compile_budget_ns =
+          async != NULL && strcmp(async, "0") == 0 ? 0 : ms * 1000000ll;
++      /* A dispatch left out is not a frame drawn without an object: what it
++       * writes can be state the application keeps (culling lists,
++       * simulations, histograms), wrong from then on. So dispatches wait
++       * unless MESA_KK_ASYNC_DISPATCHES=1 leaves them out as draws are. */
+       const char *dispatches = getenv("MESA_KK_ASYNC_DISPATCHES");
+       dev->async_dispatches = dev->draw_compile_budget_ns != 0 &&
+-                              !(dispatches != NULL && strcmp(dispatches, "0") == 0);
++                              dispatches != NULL && strcmp(dispatches, "0") != 0;
+       const char *translate = getenv("MESA_KK_ASYNC_TRANSLATE");
+       dev->async_translate = !(translate != NULL && strcmp(translate, "0") == 0);
+    }
+@@ -3096,6 +3100,7 @@ kk_compile_wait(struct kk_device *dev, struct kk_shader *s)
+       if (dev->compile_tail == s)
+          dev->compile_tail = prev;
+       s->compile_next = NULL;
++      s->compile_queued = false;
+       s->compile_running = true;
+       mtx_unlock(&dev->compile_mtx);
+ 
+@@ -3104,6 +3109,7 @@ kk_compile_wait(struct kk_device *dev, struct kk_shader *s)
+ 
+       mtx_lock(&dev->compile_mtx);
+       s->compile_result = result;
++      s->compile_running = false;
+       s->compile_done = true;
+       kk_compile_counted_done(dev, true);
+       cnd_broadcast(&dev->compile_cnd);
+-- 
+2.54.0 (Apple Git-157)
+

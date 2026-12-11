@@ -1,7 +1,7 @@
-From 9f12f846ec1432aef73bac2cabc882ec3b19642b Mon Sep 17 00:00:00 2001
+From b10dcd4cd4723120d67bd034a044a0a81f076219 Mon Sep 17 00:00:00 2001
 From: Erik Bourget <erik@ebourget.net>
 Date: Mon, 23 Nov 2026 20:07:20 -0500
-Subject: [PATCH 17/33] Windows: gate APFLG on UnixLib capability query and
+Subject: [PATCH 082/142] Windows: gate APFLG on UnixLib capability query and
  Wine CPSR preservation
 
 Wine's __wine_unix_call_dispatcher indexes the Unix library function table
@@ -43,7 +43,7 @@ Signed-off-by: Erik Bourget <erik@ebourget.net>
  8 files changed, 327 insertions(+), 17 deletions(-)
 
 diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
-index 08aaf49a0..7bfac39cc 100644
+index 08aaf49a00d..7bfac39ccf6 100644
 --- a/Source/Windows/ARM64EC/Module.cpp
 +++ b/Source/Windows/ARM64EC/Module.cpp
 @@ -714,6 +714,8 @@ extern "C" void SyncThreadContext(CONTEXT* Context) {
@@ -102,7 +102,7 @@ index 08aaf49a0..7bfac39cc 100644
    FEX::Windows::InitCRTThread();
    const auto CPUArea = GetCPUArea();
 diff --git a/Source/Windows/Common/CPUFeatures.cpp b/Source/Windows/Common/CPUFeatures.cpp
-index 93001f9f5..fc4e43b0b 100644
+index 581fdc4b7b4..bad80151c7b 100644
 --- a/Source/Windows/Common/CPUFeatures.cpp
 +++ b/Source/Windows/Common/CPUFeatures.cpp
 @@ -7,6 +7,7 @@
@@ -293,7 +293,7 @@ index 93001f9f5..fc4e43b0b 100644
    switch (Feature) {
    case PF_FLOATING_POINT_PRECISION_ERRATA: return FALSE;
 diff --git a/Source/Windows/Common/CPUFeatures.h b/Source/Windows/Common/CPUFeatures.h
-index 405be0d45..f361dde8f 100644
+index 405be0d4571..f361dde8f7a 100644
 --- a/Source/Windows/Common/CPUFeatures.h
 +++ b/Source/Windows/Common/CPUFeatures.h
 @@ -16,9 +16,19 @@ class Context;
@@ -377,7 +377,7 @@ index 405be0d45..f361dde8f 100644
 +    return FnName##_NtContinueRestore() && FEX::Windows::CPUFeatures::ProbeWineAPFLGExceptionRoundTrip();                                      \
 +  }
 diff --git a/Source/Windows/Common/FEXUnixLib.cpp b/Source/Windows/Common/FEXUnixLib.cpp
-index a4c7dd29a..119797b4a 100644
+index a4c7dd29a7e..119797b4af2 100644
 --- a/Source/Windows/Common/FEXUnixLib.cpp
 +++ b/Source/Windows/Common/FEXUnixLib.cpp
 @@ -21,6 +21,7 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;
@@ -458,7 +458,7 @@ index a4c7dd29a..119797b4a 100644
  
  } // namespace FEX::Windows::UnixLib
 diff --git a/Source/Windows/Common/FEXUnixLib.h b/Source/Windows/Common/FEXUnixLib.h
-index 0d8c95cde..839ecc528 100644
+index 0d8c95cdec9..839ecc528c3 100644
 --- a/Source/Windows/Common/FEXUnixLib.h
 +++ b/Source/Windows/Common/FEXUnixLib.h
 @@ -60,7 +60,12 @@ void JITWriteProtect(bool Enable);
@@ -476,7 +476,7 @@ index 0d8c95cde..839ecc528 100644
 +
  } // namespace FEX::Windows::UnixLib
 diff --git a/Source/Windows/UnixLib/FEXUnixLib.cpp b/Source/Windows/UnixLib/FEXUnixLib.cpp
-index 0a98b480e..1b5b3d1a9 100644
+index 0a98b480ec6..1b5b3d1a998 100644
 --- a/Source/Windows/UnixLib/FEXUnixLib.cpp
 +++ b/Source/Windows/UnixLib/FEXUnixLib.cpp
 @@ -1,5 +1,6 @@
@@ -538,7 +538,7 @@ index 0a98b480e..1b5b3d1a9 100644
  
  static_assert(sizeof(__wine_unix_call_funcs) / sizeof(__wine_unix_call_funcs[0]) == ToUnderlying(FEXUnixLibFunctions::MAX));
 diff --git a/Source/Windows/UnixLib/FEXUnixLib.h b/Source/Windows/UnixLib/FEXUnixLib.h
-index 83d63b4c3..a0bdd8a27 100644
+index 83d63b4c31d..a0bdd8a2791 100644
 --- a/Source/Windows/UnixLib/FEXUnixLib.h
 +++ b/Source/Windows/UnixLib/FEXUnixLib.h
 @@ -16,6 +16,7 @@ enum class FEXUnixLibFunctions : uint32_t {
@@ -585,10 +585,10 @@ index 83d63b4c3..a0bdd8a27 100644
    bool Enable;
  };
 diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
-index 4852e34a2..48e808b88 100644
+index a545f86c74c..3360db7582f 100644
 --- a/Source/Windows/WOW64/Module.cpp
 +++ b/Source/Windows/WOW64/Module.cpp
-@@ -559,6 +559,9 @@ public:
+@@ -560,6 +560,9 @@ public:
    }
  };
  
@@ -598,7 +598,7 @@ index 4852e34a2..48e808b88 100644
  void BTCpuProcessInit() {
    FEX::Windows::InitCRTProcess();
    FEX::Windows::SetupThreadHandlers();
-@@ -603,9 +606,11 @@ void BTCpuProcessInit() {
+@@ -604,9 +607,11 @@ void BTCpuProcessInit() {
      FEXCore::DiskCache::SetFileMapper(FEX::Windows::UnixLib::MapFile);
    }
  
@@ -612,7 +612,7 @@ index 4852e34a2..48e808b88 100644
      CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
    }
  
-@@ -622,7 +627,7 @@ void BTCpuProcessInit() {
+@@ -623,7 +628,7 @@ void BTCpuProcessInit() {
    auto NtDllX86 = reinterpret_cast<SYSTEM_DLL_INIT_BLOCK*>(GetProcAddress(NtDll, "LdrSystemDllInitBlock"))->ntdll_handle;
    HandleImageMap(NtDllX86);
  
@@ -621,7 +621,7 @@ index 4852e34a2..48e808b88 100644
  
    // Allocate the syscall/unixcall trampolines in the lower 2GB of the address space
    SIZE_T Size = 4;
-@@ -660,6 +665,10 @@ void BTCpuProcessInit() {
+@@ -661,6 +666,10 @@ void BTCpuProcessInit() {
  void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {}
  
  void BTCpuThreadInit() {
@@ -632,7 +632,7 @@ index 4852e34a2..48e808b88 100644
    static constexpr size_t DefaultWow64CS {4};
    std::scoped_lock Lock(ThreadCreationMutex);
    FEX::Windows::InitCRTThread();
-@@ -903,6 +912,12 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+@@ -904,6 +913,12 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
  }
  
  NTSTATUS BTCpuResetToConsistentState(EXCEPTION_POINTERS* Ptrs) {
@@ -646,5 +646,5 @@ index 4852e34a2..48e808b88 100644
      NtContinue(Ptrs->ContextRecord, FALSE);
    }
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

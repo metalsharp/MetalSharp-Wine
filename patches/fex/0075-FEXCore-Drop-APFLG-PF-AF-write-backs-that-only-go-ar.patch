@@ -1,7 +1,7 @@
-From 8dd66bcf82cb6f10f86202369f8da41e2d28e3ee Mon Sep 17 00:00:00 2001
+From 77b14de1a1c136f78998645c4d62caeef0dcc3f8 Mon Sep 17 00:00:00 2001
 From: DjDeveloperr <hey@djdev.me>
 Date: Tue, 3 Nov 2026 16:09:46 -0500
-Subject: [PATCH 10/33] FEXCore: Drop APFLG PF/AF write-backs that only go
+Subject: [PATCH 075/142] FEXCore: Drop APFLG PF/AF write-backs that only go
  around loops
 
 ADCX/ADOX keep PF/AF, so with APFLG a block of them reads PF/AF from
@@ -36,7 +36,7 @@ Assisted-by: Claude Opus 5.5
  create mode 100644 unittests/ASM/Flags/APFLG_loop_passthrough.asm
 
 diff --git a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
-index 050dc92c3..999604c56 100644
+index 050dc92c3a8..999604c5698 100644
 --- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
 +++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
 @@ -148,6 +148,19 @@ struct ControlFlowGraph {
@@ -417,7 +417,7 @@ index 050dc92c3..999604c56 100644
    // But it only needs to run once, we don't do it in the loop.
 diff --git a/unittests/ASM/Flags/APFLG_loop_passthrough.asm b/unittests/ASM/Flags/APFLG_loop_passthrough.asm
 new file mode 100644
-index 000000000..918597b9d
+index 00000000000..918597b9de8
 --- /dev/null
 +++ b/unittests/ASM/Flags/APFLG_loop_passthrough.asm
 @@ -0,0 +1,131 @@
@@ -553,5 +553,5 @@ index 000000000..918597b9d
 +
 +hlt
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

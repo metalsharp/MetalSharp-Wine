@@ -1,7 +1,7 @@
-From b9319d6200229186c85a862406fed840bbbacdb5 Mon Sep 17 00:00:00 2001
+From ba7f8d939b412afc6f9a9a7816b5ff71bd6e04f9 Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 13:48:03 +0200
-Subject: [PATCH 09/41] kk: Support transform feedback in GS emulation (steamac
+Subject: [PATCH 09/52] kk: Support transform feedback in GS emulation (steamac
  0010)
 
 Hand-ported onto 3c253c7f (Nov Mesa already has poly XFB params and GS): kk_shader.c count/pre_gs kept when GS is xfb (kk_compile_msl gains Nov's apply_wa19 arg), geometry params XFB wiring, prefix-sum + pre-GS launch, Cmd{Bind,Begin,End}TransformFeedback2EXT. Steamac 0001 and 0002-0009 are already upstream in this tree (poly GS), so TF starts here. Adapted from steamac host/kosmickrisp 0010 (mesa!44928 series).
@@ -414,5 +414,5 @@ index b603943..9b81396 100644
  
  VK_DEFINE_NONDISP_HANDLE_CASTS(kk_shader, vk.base, VkShaderEXT,
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

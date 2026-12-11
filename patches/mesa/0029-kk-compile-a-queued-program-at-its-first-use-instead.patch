@@ -1,7 +1,7 @@
-From 614a884b0bdd835221cffee8e25fc3d4ebe0a4fe Mon Sep 17 00:00:00 2001
+From d94d60f929d9be4357befc80e0ac275dfa0fe151 Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 15:00:40 +0200
-Subject: [PATCH 29/41] kk: compile a queued program at its first use instead
+Subject: [PATCH 29/52] kk: compile a queued program at its first use instead
  of waiting for the queue (steamac 0057)
 
 Hand-ported onto 3c253c7f: kk_compile_wait steals a still-queued program from the pool queue and compiles it inline; worker already sets compile_running. With 0053 in tree this completes the steamac perf series except 0052-state-sharing follow-ons and 0056 (debug-only, depends on unported 0047 logging).
@@ -49,5 +49,5 @@ index 0e48281..6904d40 100644
        cnd_wait(&dev->compile_cnd, &dev->compile_mtx);
     if (s->compile_done) {
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

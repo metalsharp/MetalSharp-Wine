@@ -1,8 +1,8 @@
-From 25b6d8750efcd363cf263eebe934222dbaf3297e Mon Sep 17 00:00:00 2001
+From 98ff8338e81bd48fdfe06a97ef5fa17e0ba2f7d1 Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 19:12:47 +0200
-Subject: [PATCH] fix: build repairs for the aurora harvest on the MetalSharp
- base
+Subject: [PATCH 098/142] fix: build repairs for the aurora harvest on the
+ MetalSharp base
 
 MetalSharp CpuStateFrame is 312 bytes larger than aurora's at SuspendDoorbell (1640 vs 1328, probe-verified): update Module.S loads and static_asserts to 0x668/0x66C. Restore HTML-entity-escaped operators in CPUFeatures.cpp and WOW64/Module.cpp base code. Add FrontendThreadData::TmpRecord and JITPointers::SynchronousExceptionHandler (present in MetalSharp verify-fixed, missing in source/fex base; the WOW64 target did not build before this harvest either). Exclude __APPLE__ from the getauxval APFLG handler paths in the unixlib (no <sys/auxv.h> on macOS; the capability query then fails closed).
 
@@ -20,7 +20,7 @@ Re-exported for the combined series order (upstream 0054-0065 before aurora): th
  7 files changed, 24 insertions(+), 8 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
-index 89a7c1248..c06a92d40 100644
+index 89a7c124886..c06a92d40ef 100644
 --- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 @@ -133,6 +133,7 @@ void Dispatcher::EmitDispatcher() {
@@ -32,7 +32,7 @@ index 89a7c1248..c06a92d40 100644
    sub(ARMEmitter::Size::i64Bit, TMP1, EC_CALL_CHECKER_PC_REG, TMP1);
    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &l_NotReturn);
 diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-index 9be5eca7f..e6cadc170 100644
+index 9be5eca7f44..e6cadc17093 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 @@ -960,6 +960,19 @@ void Arm64JITCore::EnsureAFPActive() {
@@ -56,7 +56,7 @@ index 9be5eca7f..e6cadc170 100644
    // Get the address of the JITCodeHeader and store in to the core state.
    // Two instruction cost, each 1 cycle.
 diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
-index e0986ea7a..fb79678a4 100644
+index e0986ea7a5f..fb79678a40f 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
 +++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
 @@ -676,6 +676,7 @@ private:
@@ -68,7 +68,7 @@ index e0986ea7a..fb79678a4 100644
    void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF, bool CheckSuspend = true);
    bool NeedsAFP(const IR::IROp_Header* IROp) const;
 diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
-index 8bddfa4e0..b6bd9568a 100644
+index 8bddfa4e002..b6bd9568a3d 100644
 --- a/FEXCore/include/FEXCore/Core/CoreState.h
 +++ b/FEXCore/include/FEXCore/Core/CoreState.h
 @@ -398,6 +398,7 @@ struct JITPointers {
@@ -80,7 +80,7 @@ index 8bddfa4e0..b6bd9568a 100644
    // Handles returning/calling ARM64EC code from the JIT, expects the target PC in TMP3
    uint64_t ExitFunctionEC {};
 diff --git a/Source/Windows/ARM64EC/Module.S b/Source/Windows/ARM64EC/Module.S
-index 352ebe28e..cf551b19c 100644
+index 352ebe28eea..cf551b19c94 100644
 --- a/Source/Windows/ARM64EC/Module.S
 +++ b/Source/Windows/ARM64EC/Module.S
 @@ -57,17 +57,17 @@ BeginSimulation:
@@ -106,7 +106,7 @@ index 352ebe28e..cf551b19c 100644
  
  .global ExitFunctionSuspendResumePoint
 diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
-index 28df6b5c3..714a2732c 100644
+index 28df6b5c3de..714a2732c74 100644
 --- a/Source/Windows/ARM64EC/Module.cpp
 +++ b/Source/Windows/ARM64EC/Module.cpp
 @@ -85,8 +85,8 @@ extern void* ExitFunctionSuspendResumePoint;
@@ -121,7 +121,7 @@ index 28df6b5c3..714a2732c 100644
  void* X64ReturnInstr; // See Module.S
  uintptr_t NtDllBase;
 diff --git a/Source/Windows/UnixLib/FEXUnixLib.cpp b/Source/Windows/UnixLib/FEXUnixLib.cpp
-index 1b5b3d1a9..d0be1c8ab 100644
+index 1b5b3d1a998..d0be1c8ab21 100644
 --- a/Source/Windows/UnixLib/FEXUnixLib.cpp
 +++ b/Source/Windows/UnixLib/FEXUnixLib.cpp
 @@ -227,7 +227,7 @@ static NTSTATUS FEXUnixLib_GetPIDHandler(void* _Args) {
@@ -143,5 +143,5 @@ index 1b5b3d1a9..d0be1c8ab 100644
      return STATUS_NOT_SUPPORTED;
    }
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

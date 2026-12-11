@@ -1,7 +1,7 @@
-From 05f99a116c12681274a42072e18ddbbd0294d121 Mon Sep 17 00:00:00 2001
+From c2dee72b6cce70a048016dd40fba105286644d04 Mon Sep 17 00:00:00 2001
 From: AxxzyWasTaken <axxzytte@gmail.com>
 Date: Sun, 6 Dec 2026 08:16:45 +0000
-Subject: [PATCH 14/34] JIT: remove InlineJITBlockHeader writes via lock-free
+Subject: [PATCH 112/142] JIT: remove InlineJITBlockHeader writes via lock-free
  CodeBuffer::BlockStartBitmap
 
 Eliminate the 2-instruction adr + str [x28, #0] InlineJITBlockHeader store from Arm64JITCore::EmitEntryPoint() and PendingExternalEntryStubs across Linux ARM64, ARM64EC, and WOW64, recovering JITCodeHeader* on cold fault/signal/SMC/unaligned/suspend paths directly from HostPC.
@@ -39,7 +39,7 @@ Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
  18 files changed, 390 insertions(+), 114 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
-index ffc2aa91e..f516af3f3 100644
+index ffc2aa91ea1..f516af3f3e3 100644
 --- a/FEXCore/Source/Interface/Context/Context.h
 +++ b/FEXCore/Source/Interface/Context/Context.h
 @@ -103,7 +103,7 @@ public:
@@ -72,7 +72,7 @@ index ffc2aa91e..f516af3f3 100644
    uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
    uint32_t ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs, uint64_t PSTATE) override;
 diff --git a/FEXCore/Source/Interface/Core/CPUBackend.cpp b/FEXCore/Source/Interface/Core/CPUBackend.cpp
-index 715472ba1..f48462ff4 100644
+index 715472ba19e..f48462ff470 100644
 --- a/FEXCore/Source/Interface/Core/CPUBackend.cpp
 +++ b/FEXCore/Source/Interface/Core/CPUBackend.cpp
 @@ -346,19 +346,30 @@ namespace CPU {
@@ -114,7 +114,7 @@ index 715472ba1..f48462ff4 100644
  
  } // namespace CPU
 diff --git a/FEXCore/Source/Interface/Core/CPUBackend.h b/FEXCore/Source/Interface/Core/CPUBackend.h
-index 3662d9cc5..8a49807c5 100644
+index 3662d9cc5c5..8a49807c511 100644
 --- a/FEXCore/Source/Interface/Core/CPUBackend.h
 +++ b/FEXCore/Source/Interface/Core/CPUBackend.h
 @@ -139,6 +139,15 @@ namespace CPU {
@@ -134,7 +134,7 @@ index 3662d9cc5..8a49807c5 100644
      // The returned reference should be kept alive carefully to avoid early deletion of resources.
      [[nodiscard]]
 diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
-index 3fa7fe652..59457c874 100644
+index 3fa7fe652b5..59457c87437 100644
 --- a/FEXCore/Source/Interface/Core/CodeCache.cpp
 +++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
 @@ -59,25 +59,35 @@ MappedCodeCacheFile::~MappedCodeCacheFile() {
@@ -323,7 +323,7 @@ index 3fa7fe652..59457c874 100644
  
    return true;
 diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
-index 10cb80566..1ba5a3081 100644
+index 10cb805663e..1ba5a308198 100644
 --- a/FEXCore/Source/Interface/Core/Core.cpp
 +++ b/FEXCore/Source/Interface/Core/Core.cpp
 @@ -128,69 +128,67 @@ ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features)
@@ -441,7 +441,7 @@ index 10cb80566..1ba5a3081 100644
  
    // Fallback to what is stored in the RIP currently.
 diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
-index 5ccac999d..459f1a78f 100644
+index 5ccac999d86..459f1a78faf 100644
 --- a/FEXCore/Source/Interface/Core/DiskCache.h
 +++ b/FEXCore/Source/Interface/Core/DiskCache.h
 @@ -254,7 +254,7 @@ namespace DiskCache {
@@ -454,7 +454,7 @@ index 5ccac999d..459f1a78f 100644
    static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
  
 diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-index edb9db651..ed32bbfe0 100644
+index edb9db65103..ed32bbfe0e9 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 @@ -985,12 +985,7 @@ void Arm64JITCore::EmitPendingInterruptFaultCheck() {
@@ -591,7 +591,7 @@ index edb9db651..ed32bbfe0 100644
    Result.BlockBegin = Dest;
    Result.Size = HostBytes.size();
 diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
-index 9b1021b9d..c7532b34b 100644
+index 9b1021b9d19..c7532b34bf1 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
 +++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
 @@ -703,7 +703,7 @@ private:
@@ -604,7 +604,7 @@ index 9b1021b9d..c7532b34b 100644
    // Set when the op just emitted called a fallback thunk, which returns with the AFP bits clear.
    bool AFPClearedByCall {};
 diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
-index 3145c8c04..d38f33568 100644
+index 3145c8c04b6..d38f33568a8 100644
 --- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
 +++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
 @@ -29,6 +29,47 @@ static size_t MaxCodeSize() {
@@ -664,7 +664,7 @@ index 3145c8c04..d38f33568 100644
  
  CodeBuffer::~CodeBuffer() {
 diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
-index 33e788bc2..e096909c6 100644
+index 33e788bc2d4..e096909c639 100644
 --- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
 +++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
 @@ -11,8 +11,10 @@ $end_info$
@@ -817,7 +817,7 @@ index 33e788bc2..e096909c6 100644
  
  /**
 diff --git a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
-index 07427da09..6170d10d0 100644
+index 07427da0968..6170d10d088 100644
 --- a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
 +++ b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
 @@ -2046,11 +2046,6 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
@@ -845,7 +845,7 @@ index 07427da09..6170d10d0 100644
  
    if ((Instr & LDAXR_MASK) == LDAR_INST ||  // LDAR*
 diff --git a/FEXCore/include/FEXCore/Core/CodeCache.h b/FEXCore/include/FEXCore/Core/CodeCache.h
-index a09c574fe..418d31ce4 100644
+index a09c574feaa..418d31ce468 100644
 --- a/FEXCore/include/FEXCore/Core/CodeCache.h
 +++ b/FEXCore/include/FEXCore/Core/CodeCache.h
 @@ -10,8 +10,10 @@
@@ -909,7 +909,7 @@ index a09c574fe..418d31ce4 100644
  
  } // namespace FEXCore
 diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
-index 8aa448e2e..ddb5d196a 100644
+index 8aa448e2e68..ddb5d196acd 100644
 --- a/FEXCore/include/FEXCore/Core/Context.h
 +++ b/FEXCore/include/FEXCore/Core/Context.h
 @@ -79,9 +79,10 @@ public:
@@ -927,7 +927,7 @@ index 8aa448e2e..ddb5d196a 100644
    ///< State reconstruction helpers
    ///< Reconstructs the guest RIP from the passed in thread context and related Host PC.
 diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
-index 04c078c18..208fd7ef2 100644
+index 068e52a3d83..ad8656b98b4 100644
 --- a/FEXCore/include/FEXCore/Core/CoreState.h
 +++ b/FEXCore/include/FEXCore/Core/CoreState.h
 @@ -88,7 +88,10 @@ struct alignas(64) CPUState {
@@ -943,7 +943,7 @@ index 04c078c18..208fd7ef2 100644
    // Counts the nesting depth of program sections that cause signals to be deferred.
    NonAtomicRefCounter<uint64_t> DeferredSignalRefCount;
 diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
-index 94bdd378b..30a8d99c4 100644
+index 94bdd378b5d..30a8d99c468 100644
 --- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
 +++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
 @@ -117,8 +117,9 @@ bool SyscallHandler::HandleSegfault(FEXCore::Core::InternalThreadState* Thread,
@@ -959,7 +959,7 @@ index 94bdd378b..30a8d99c4 100644
        // reconstruct the context and repeat the faulting instruction as a single-instruction block so any SMC it performs
        // is immediately picked up.
 diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
-index 4ae4fedcf..9387239b0 100644
+index 4ae4fedcf92..9387239b0be 100644
 --- a/Source/Windows/ARM64EC/Module.cpp
 +++ b/Source/Windows/ARM64EC/Module.cpp
 @@ -1130,8 +1130,8 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
@@ -974,7 +974,7 @@ index 4ae4fedcf..9387239b0 100644
          Exception::ReconstructThreadState(Thread, *NativeContext);
          FEX::Windows::ARM64EC::ClearLazyAFPStateOnJITExit(NativeContext->Fpcr, Thread->CurrentFrame->AFPActive);
 diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
-index 2baffd6e6..a2ad10963 100644
+index 2baffd6e6c1..a2ad10963dc 100644
 --- a/Source/Windows/Common/InvalidationTracker.cpp
 +++ b/Source/Windows/Common/InvalidationTracker.cpp
 @@ -508,7 +508,7 @@ void InvalidationTracker::DetectMonoBackpatcherBlock(FEXCore::Core::InternalThre
@@ -987,7 +987,7 @@ index 2baffd6e6..a2ad10963 100644
    DisableSMCDetection();
    {
 diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
-index 4b78ff948..2034a8151 100644
+index 4b78ff94837..2034a815144 100644
 --- a/Source/Windows/WOW64/Module.cpp
 +++ b/Source/Windows/WOW64/Module.cpp
 @@ -857,8 +857,8 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
@@ -1002,5 +1002,5 @@ index 4b78ff948..2034a8151 100644
            LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", Context->Pc,
                              Thread->CurrentFrame->State.rip, FaultAddress);
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

@@ -1,0 +1,115 @@
+From 774c488af0b122486dcb7873b4a42349c6b8410f Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 07:29:21 -0700
+Subject: [PATCH 50/52] kk: keep a pipeline archive per program, and release it
+ on every path
+
+Every program shared ~/.cache/kosmickrisp/archive-v1/pipelines.metallib4,
+and a flush replaces the archive with the pipelines that run captured, so
+two games kept throwing away each other's archive. Name it after the
+program (under Wine, the Windows program's name Wine sets).
+
+The archive, its serializer and its path were set up before the compiler
+but released only with a compiler of the device's own: a device sharing
+the process's compiler, or failing to create one, leaked them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kosmickrisp/vulkan/kk_device.c | 49 +++++++++++++++++++++++++-----
+ 1 file changed, 41 insertions(+), 8 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 998ffa6..97bff7c 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -29,7 +29,9 @@
+ #include "vulkan/wsi/wsi_common.h"
+ #include "vk_pipeline_cache.h"
+ #include "git_sha1.h"
++#include "util/u_process.h"
+ 
++#include <ctype.h>
+ #include <stdio.h>
+ #include <time.h>
+ #include <unistd.h>
+@@ -104,9 +106,26 @@ kk_make_archive_path(void)
+    mkdir(p2, 0700);
+    snprintf(dir, sizeof(dir), "%s/archive-v1", p2);
+    mkdir(dir, 0700);
+-   char *path = malloc(strlen(dir) + 32);
++   /* One archive per program: a flush replaces the archive with the
++    * pipelines this run captured, so programs sharing one would keep
++    * replacing each other's. Under Wine the name is the Windows program's
++    * (set_process_name). */
++   char name[128] = "";
++   const char *process = util_get_process_name();
++   if (process != NULL && process[0] != '\0') {
++      size_t i = 0;
++      name[i++] = '-';
++      for (const char *c = process; *c != '\0' && i < sizeof(name) - 1; c++)
++         name[i++] = (isalnum((unsigned char)*c) || *c == '_' || *c == '-' ||
++                      *c == '.')
++                        ? *c
++                        : '_';
++      name[i] = '\0';
++   }
++   const size_t len = strlen(dir) + strlen(name) + 32;
++   char *path = malloc(len);
+    if (path != NULL)
+-      snprintf(path, strlen(dir) + 32, "%s/pipelines.metallib4", dir);
++      snprintf(path, len, "%s/pipelines%s.metallib4", dir, name);
+    return path;
+ }
+ 
+@@ -143,6 +162,23 @@ kk_flush_archive(struct kk_device *dev)
+    free(tmp);
+ }
+ 
++/* Releases the archive, its serializer and its path, flushing the
++ * pipelines captured first when asked: also on the paths without a compiler
++ * of the device's own, where they were set up all the same. */
++static void
++kk_archive_finish(struct kk_device *dev, bool flush)
++{
++   if (flush && dev->mtl_archive_serializer_handle != NULL &&
++       dev->mtl_archive_path != NULL)
++      kk_flush_archive(dev);
++   mtl_release(dev->mtl_archive_serializer_handle);
++   mtl_release(dev->mtl_archive_handle);
++   free(dev->mtl_archive_path);
++   dev->mtl_archive_serializer_handle = NULL;
++   dev->mtl_archive_handle = NULL;
++   dev->mtl_archive_path = NULL;
++}
++
+ static void
+ kk_release_compiler(struct kk_device *dev)
+ {
+@@ -150,14 +186,10 @@ kk_release_compiler(struct kk_device *dev)
+    struct kk_physical_device *pdev = kk_device_physical(dev);
+    if (dev->own_compiler) {
+       mtl_release(dev->mtl_compiler_handle);
+-      if (dev->mtl_archive_serializer_handle != NULL &&
+-          dev->mtl_archive_path != NULL)
+-         kk_flush_archive(dev);
+-      mtl_release(dev->mtl_archive_serializer_handle);
+-      mtl_release(dev->mtl_archive_handle);
+-      free(dev->mtl_archive_path);
++      kk_archive_finish(dev, true);
+       return;
+    }
++   kk_archive_finish(dev, false);
+    if (pdev->settings.disabled_workarounds & BITFIELD64_BIT(11)) {
+       mtl_release(dev->mtl_compiler_handle);
+       return;
+@@ -478,6 +510,7 @@ fail_vab_memory:
+ fail_compiler:
+    kk_release_compiler(dev);
+ fail_init:
++   kk_archive_finish(dev, false);
+    kk_compile_pool_finish(dev);
+    kk_metal_pipelines_finish(dev);
+    if (dev->msl_libraries)
+-- 
+2.54.0 (Apple Git-157)
+

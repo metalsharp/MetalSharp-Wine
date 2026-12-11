@@ -1,7 +1,7 @@
-From d41a6ad67de03405ab301087649025e4282e628e Mon Sep 17 00:00:00 2001
+From d7c808400e2442e8e7c665c35d78665632a2aafb Mon Sep 17 00:00:00 2001
 From: AxxzyWasTaken <axxzytte@gmail.com>
 Date: Tue, 24 Nov 2026 21:13:43 +0000
-Subject: [PATCH 19/33] FEXCore/Frontend: preserve ForceFullSMCDetection when
+Subject: [PATCH 084/142] FEXCore/Frontend: preserve ForceFullSMCDetection when
  splitting decoded blocks
 
 When AddBranchTarget splits an already-decoded block on a backward branch
@@ -18,7 +18,7 @@ Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
  1 file changed, 1 insertion(+)
 
 diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
-index 2251035ec..820c2f221 100644
+index 2251035ecf0..820c2f221bf 100644
 --- a/FEXCore/Source/Interface/Core/Frontend.cpp
 +++ b/FEXCore/Source/Interface/Core/Frontend.cpp
 @@ -1344,6 +1344,7 @@ void Decoder::AddBranchTarget(uint64_t Target) {
@@ -30,5 +30,5 @@ index 2251035ec..820c2f221 100644
  
          if (BlockIt->DataMasks.size()) {
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

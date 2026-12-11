@@ -1,7 +1,7 @@
-From b8e0b6c775bef627069ef936632cd8b1db94873b Mon Sep 17 00:00:00 2001
+From 1035a3cc49f2a18ebc9af70560848fb126b8c6b2 Mon Sep 17 00:00:00 2001
 From: AxxzyWasTaken <axxzytte@gmail.com>
 Date: Sun, 6 Dec 2026 15:12:40 +0000
-Subject: [PATCH 19/34] Frontend/DiskCache: gate DetectDataMasks on anon
+Subject: [PATCH 117/142] Frontend/DiskCache: gate DetectDataMasks on anon
  cacheability and exempt 64-bit anon 32-bit imms/disps
 
 Stop penalizing anonymous 64-bit code (unpacked/manually-mapped DLLs,
@@ -33,7 +33,7 @@ Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
  4 files changed, 35 insertions(+), 12 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
-index 73efa1344..ccd67036d 100644
+index 73efa134439..ccd67036db2 100644
 --- a/FEXCore/Source/Interface/Core/Core.cpp
 +++ b/FEXCore/Source/Interface/Core/Core.cpp
 @@ -576,7 +576,8 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
@@ -47,7 +47,7 @@ index 73efa1344..ccd67036d 100644
    if (HasCustomIRHandlers.load(std::memory_order_relaxed)) {
      std::shared_lock lk(CustomIRMutex);
 diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
-index 42c89a840..b3916b0b4 100644
+index 42c89a840d3..b3916b0b49a 100644
 --- a/FEXCore/Source/Interface/Core/DiskCache.h
 +++ b/FEXCore/Source/Interface/Core/DiskCache.h
 @@ -216,6 +216,9 @@ namespace DiskCache {
@@ -70,7 +70,7 @@ index 42c89a840..b3916b0b4 100644
    static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
  
 diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
-index 4e74bbbd7..97683fcd2 100644
+index 4e74bbbd72a..97683fcd2e2 100644
 --- a/FEXCore/Source/Interface/Core/Frontend.cpp
 +++ b/FEXCore/Source/Interface/Core/Frontend.cpp
 @@ -1787,8 +1787,8 @@ bool Decoder::CheckIfCacheable(FEXCore::Core::InternalThreadState& Thread, const
@@ -157,7 +157,7 @@ index 4e74bbbd7..97683fcd2 100644
        }
  
 diff --git a/unittests/APITests/CMakeLists.txt b/unittests/APITests/CMakeLists.txt
-index b571dee40..7b76144c4 100644
+index b571dee4096..7b76144c4d6 100644
 --- a/unittests/APITests/CMakeLists.txt
 +++ b/unittests/APITests/CMakeLists.txt
 @@ -2,7 +2,6 @@ set(TESTS
@@ -178,5 +178,5 @@ index b571dee40..7b76144c4 100644
    target_link_libraries(Arm64ECFastLeaves PRIVATE vixl::vixl)
  endif()
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

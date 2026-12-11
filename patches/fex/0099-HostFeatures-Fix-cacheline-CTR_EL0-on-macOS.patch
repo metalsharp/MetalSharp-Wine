@@ -1,7 +1,7 @@
-From 9bc18e281b4ac9546a74be0213cebfb15fbfb31d Mon Sep 17 00:00:00 2001
+From aac499b7cb51cd69a19a62e109f625e427cd1bcb Mon Sep 17 00:00:00 2001
 From: fractuscontext <106440141+fractuscontext@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 03:22:09 +1030
-Subject: [PATCH 01/34] HostFeatures: Fix cacheline / CTR_EL0 on macOS
+Subject: [PATCH 099/142] HostFeatures: Fix cacheline / CTR_EL0 on macOS
 
 (cherry picked from commit 499d852956bf05bf29e240beb40700e3bb18c03f)
 ---
@@ -10,7 +10,7 @@ Subject: [PATCH 01/34] HostFeatures: Fix cacheline / CTR_EL0 on macOS
  2 files changed, 2 insertions(+)
 
 diff --git a/Source/Common/HostFeatures.h b/Source/Common/HostFeatures.h
-index 0fe73c9c5..dad631e6a 100644
+index 0fe73c9c518..dad631e6ad4 100644
 --- a/Source/Common/HostFeatures.h
 +++ b/Source/Common/HostFeatures.h
 @@ -652,6 +652,7 @@ public:
@@ -22,7 +22,7 @@ index 0fe73c9c5..dad631e6a 100644
    static_assert(FEXCore::ToUnderlying(Feature::MAX) < 128);
    static_assert((FEXCore::ToUnderlying(Feature::MAX) / (sizeof(uint64_t) * 8)) == 1);
 diff --git a/Source/Windows/Common/CPUFeatures.cpp b/Source/Windows/Common/CPUFeatures.cpp
-index b9c1e9b69..34abefeb4 100644
+index b9c1e9b6901..34abefeb444 100644
 --- a/Source/Windows/Common/CPUFeatures.cpp
 +++ b/Source/Windows/Common/CPUFeatures.cpp
 @@ -123,6 +123,7 @@ public:
@@ -34,5 +34,5 @@ index b9c1e9b69..34abefeb4 100644
    }
  };
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

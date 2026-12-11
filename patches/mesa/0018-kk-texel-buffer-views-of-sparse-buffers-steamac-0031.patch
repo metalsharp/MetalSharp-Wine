@@ -1,19 +1,17 @@
-From 4dc1430ca8bcc640c8e8e267a4e725afd63c4d00 Mon Sep 17 00:00:00 2001
+From d1560a83a7fb013ebd26b7c9986e2db79e6399b4 Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 14:13:47 +0200
-Subject: [PATCH 18/41] kk: texel buffer views of sparse buffers (steamac 0031)
+Subject: [PATCH 18/52] kk: texel buffer views of sparse buffers (steamac 0031)
 
 Hand-ported onto 3c253c7f: kk_buffer_view.c via patch+fuzz (destroy sparse_finish adapted to the RGB32-aware destroy from the 0042 port).
 ---
- src/kosmickrisp/vulkan/kk_buffer.c           |  12 +-
- src/kosmickrisp/vulkan/kk_buffer.h           |   3 +
- src/kosmickrisp/vulkan/kk_buffer_view.c      |  36 +++-
- src/kosmickrisp/vulkan/kk_buffer_view.c.orig | 216 +++++++++++++++++++
- src/kosmickrisp/vulkan/kk_buffer_view.h      |  10 +
- src/kosmickrisp/vulkan/kk_sparse.c           | 198 ++++++++++++++++-
- src/kosmickrisp/vulkan/kk_sparse.h           |  17 ++
- 7 files changed, 476 insertions(+), 16 deletions(-)
- create mode 100644 src/kosmickrisp/vulkan/kk_buffer_view.c.orig
+ src/kosmickrisp/vulkan/kk_buffer.c      |  12 +-
+ src/kosmickrisp/vulkan/kk_buffer.h      |   3 +
+ src/kosmickrisp/vulkan/kk_buffer_view.c |  36 ++++-
+ src/kosmickrisp/vulkan/kk_buffer_view.h |  10 ++
+ src/kosmickrisp/vulkan/kk_sparse.c      | 198 ++++++++++++++++++++++--
+ src/kosmickrisp/vulkan/kk_sparse.h      |  17 ++
+ 6 files changed, 260 insertions(+), 16 deletions(-)
 
 diff --git a/src/kosmickrisp/vulkan/kk_buffer.c b/src/kosmickrisp/vulkan/kk_buffer.c
 index df1f912..ecdb175 100644
@@ -136,228 +134,6 @@ index 538e2c4..295b26e 100644
     if (view->mtl_texel_buffer_handle)
        mtl_release(view->mtl_texel_buffer_handle);
     vk_buffer_view_destroy(&dev->vk, pAllocator, &view->vk);
-diff --git a/src/kosmickrisp/vulkan/kk_buffer_view.c.orig b/src/kosmickrisp/vulkan/kk_buffer_view.c.orig
-new file mode 100644
-index 0000000..538e2c4
---- /dev/null
-+++ b/src/kosmickrisp/vulkan/kk_buffer_view.c.orig
-@@ -0,0 +1,216 @@
-+/*
-+ * Copyright © 2022 Collabora Ltd. and Red Hat Inc.
-+ * Copyright 2025 LunarG, Inc.
-+ * Copyright 2025 Google LLC
-+ * SPDX-License-Identifier: MIT
-+ */
-+
-+#include "kk_buffer_view.h"
-+
-+#include "kk_buffer.h"
-+#include "kk_descriptor_types.h"
-+#include "kk_device.h"
-+#include "kk_entrypoints.h"
-+#include "kk_format.h"
-+#include "kk_image_layout.h"
-+#include "kk_nir_lower_vbo.h"
-+#include "kk_physical_device.h"
-+
-+#include "kosmickrisp/bridge/mtl_bridge.h"
-+#include "kosmickrisp/bridge/mtl_format.h"
-+
-+#include "vk_format.h"
-+#include "util/log.h"
-+#include "vk_enum_to_str.h"
-+
-+/* Metal has no 3-component pixel formats: uniform texel buffers of R32G32B32
-+ * formats are R32 texture buffers of three texels per element
-+ * (struct kk_texel_buffer_descriptor, KK_TEXEL_BUFFER_RGB32). vkd3d-proton
-+ * views structured buffers of 12-byte strides as R32G32B32_UINT texel
-+ * buffers. Returns the R32 format, PIPE_FORMAT_NONE for other formats. */
-+static enum pipe_format
-+kk_texel_buffer_rgb32_component(enum pipe_format format)
-+{
-+   switch (format) {
-+   case PIPE_FORMAT_R32G32B32_UINT:
-+      return PIPE_FORMAT_R32_UINT;
-+   case PIPE_FORMAT_R32G32B32_SINT:
-+      return PIPE_FORMAT_R32_SINT;
-+   case PIPE_FORMAT_R32G32B32_FLOAT:
-+      return PIPE_FORMAT_R32_FLOAT;
-+   default:
-+      return PIPE_FORMAT_NONE;
-+   }
-+}
-+
-+VkFormatFeatureFlags2
-+kk_get_buffer_format_features(struct kk_physical_device *pdev,
-+                              VkFormat vk_format)
-+{
-+   VkFormatFeatureFlags2 features = 0;
-+   enum pipe_format p_format = vk_format_to_pipe_format(vk_format);
-+
-+   if (p_format == PIPE_FORMAT_NONE)
-+      return 0;
-+
-+   const struct kk_va_format *format = kk_get_va_format(p_format);
-+   if (format && pdev->info.gpu_apple_family >= format->gpu_family) {
-+      if (format->texel_buffer.read)
-+         features |= VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
-+
-+      if (format->texel_buffer.write) {
-+         features |= VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT;
-+         features |= VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
-+         features |= VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT;
-+      }
-+
-+      /* Only these formats allow atomics for texel buffers */
-+      if (vk_format == VK_FORMAT_R32_UINT || vk_format == VK_FORMAT_R32_SINT)
-+         features |= VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
-+   }
-+
-+   if (kk_texel_buffer_rgb32_component(p_format) != PIPE_FORMAT_NONE)
-+      features |= VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
-+
-+   if (kk_vbo_supports_format(p_format))
-+      features |= VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
-+
-+   return features;
-+}
-+
-+
-+/* A view no Metal texture buffer can back: vkd3d-proton creates typed views
-+ * without checking the format's features, so one reaching us dereferenced
-+ * the missing format. The view gets no texture; its descriptors read as
-+ * null descriptors (zero). */
-+static void
-+kk_buffer_view_warn_unsupported(VkFormat format)
-+{
-+   if ((format >> 8) != 0) {
-+      mesa_logw("kk: texel buffer views of %s are not supported; they read "
-+                "as null descriptors",
-+                vk_Format_to_str(format));
-+      return;
-+   }
-+   static uint32_t warned[8];
-+   const unsigned bit = 1u << (format & 31);
-+   if (warned[format >> 5] & bit)
-+      return;
-+   warned[format >> 5] |= bit;
-+   mesa_logw("kk: texel buffer views of %s are not supported; they read "
-+             "as null descriptors",
-+             vk_Format_to_str(format));
-+}
-+
-+VKAPI_ATTR VkResult VKAPI_CALL
-+kk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
-+                    const VkAllocationCallbacks *pAllocator,
-+                    VkBufferView *pBufferView)
-+{
-+   VK_FROM_HANDLE(kk_device, dev, _device);
-+   struct kk_buffer_view *view =
-+      vk_buffer_view_create(&dev->vk, pCreateInfo, pAllocator, sizeof(*view));
-+   if (!view)
-+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-+
-+   struct kk_buffer *buffer =
-+      container_of(view->vk.buffer, struct kk_buffer, vk);
-+   enum pipe_format p_format = vk_format_to_pipe_format(view->vk.format);
-+   const enum pipe_format rgb32_component =
-+      kk_texel_buffer_rgb32_component(p_format);
-+   const bool rgb32 = rgb32_component != PIPE_FORMAT_NONE;
-+   if (rgb32)
-+      p_format = rgb32_component;
-+   const struct kk_va_format *supported_format = kk_get_va_format(p_format);
-+
-+   if (!supported_format || !supported_format->texel_buffer.read) {
-+      kk_buffer_view_warn_unsupported(view->vk.format);
-+      *pBufferView = kk_buffer_view_to_handle(view);
-+      return VK_SUCCESS;
-+   }
-+
-+   /* If we reached here, we support reading at least */
-+   enum mtl_texture_usage usage = MTL_TEXTURE_USAGE_SHADER_READ;
-+   if (supported_format->texel_buffer.write && !rgb32)
-+      usage |= MTL_TEXTURE_USAGE_SHADER_WRITE;
-+
-+   /* Only these formats allow atomics for texel buffers */
-+   if (view->vk.format == VK_FORMAT_R32_UINT ||
-+       view->vk.format == VK_FORMAT_R32_SINT)
-+      usage |= MTL_TEXTURE_USAGE_SHADER_ATOMIC;
-+
-+   /* Metal needs texture buffers at KK_MIN_TEXEL_BUFFER_ALIGNMENT; views may
-+    * start at any texel. Start the texture at the aligned offset below the
-+    * view, texel_offset texels earlier (shaders add it to coordinates).
-+    */
-+   const uint64_t mtl_offset = kk_buffer_mtl_offset(buffer, view->vk.offset);
-+   uint64_t texture_offset =
-+      mtl_offset & ~(uint64_t)(KK_MIN_TEXEL_BUFFER_ALIGNMENT - 1);
-+   const uint32_t texel_B = util_format_get_blocksize(p_format);
-+   if ((mtl_offset - texture_offset) % texel_B != 0)
-+      texture_offset = mtl_offset;
-+   view->texel_offset = (mtl_offset - texture_offset) / texel_B;
-+   uint64_t width_px = view->vk.elements + view->texel_offset;
-+   if (rgb32) {
-+      /* Texels past maxTexelBufferElements read as out of bounds */
-+      width_px = MIN2(view->vk.elements * 3u + view->texel_offset,
-+                      KK_MAX_TEXEL_BUFFER_ELEMENTS);
-+      view->texel_offset |= KK_TEXEL_BUFFER_RGB32;
-+   }
-+
-+   struct kk_image_layout layout = {
-+      .width_px = width_px,
-+      .height_px = 1u,
-+      .depth_px = 1u,
-+      .layers = 1u,
-+      .type = MTL_TEXTURE_TYPE_TEXTURE_BUFFER,
-+      .sample_count_sa = 1u,
-+      .levels = 1u,
-+      .linear = true,
-+      .optimized_layout = false,
-+      .usage = usage,
-+      .format = {.pipe = p_format, .mtl = supported_format->mtl_pixel_format},
-+      .swizzle =
-+         {
-+            .red = supported_format->unswizzle.red,
-+            .green = supported_format->unswizzle.green,
-+            .blue = supported_format->unswizzle.blue,
-+            .alpha = supported_format->unswizzle.alpha,
-+         },
-+      .linear_stride_B = view->vk.range + (mtl_offset - texture_offset),
-+   };
-+   view->mtl_texel_buffer_handle = mtl_new_texture_with_descriptor_linear(
-+      buffer->metal.handle, &layout, texture_offset);
-+   if (!view->mtl_texel_buffer_handle) {
-+      vk_buffer_view_destroy(&dev->vk, pAllocator, &view->vk);
-+      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-+   }
-+   view->texel_buffer_gpu_id =
-+      mtl_texture_get_gpu_resource_id(view->mtl_texel_buffer_handle);
-+
-+   *pBufferView = kk_buffer_view_to_handle(view);
-+
-+   return VK_SUCCESS;
-+}
-+
-+VKAPI_ATTR void VKAPI_CALL
-+kk_DestroyBufferView(VkDevice _device, VkBufferView bufferView,
-+                     const VkAllocationCallbacks *pAllocator)
-+{
-+   VK_FROM_HANDLE(kk_device, dev, _device);
-+   VK_FROM_HANDLE(kk_buffer_view, view, bufferView);
-+
-+   if (!view)
-+      return;
-+
-+   if (view->mtl_texel_buffer_handle)
-+      mtl_release(view->mtl_texel_buffer_handle);
-+   vk_buffer_view_destroy(&dev->vk, pAllocator, &view->vk);
-+}
-+
-+void
-+kk_buffer_view_set_label(struct kk_buffer_view *bview, const char *label)
-+{
-+   if (bview->mtl_texel_buffer_handle)
-+      mtl_resource_set_label(bview->mtl_texel_buffer_handle, label);
-+}
 diff --git a/src/kosmickrisp/vulkan/kk_buffer_view.h b/src/kosmickrisp/vulkan/kk_buffer_view.h
 index bf5ea0d..4c7de5e 100644
 --- a/src/kosmickrisp/vulkan/kk_buffer_view.h
@@ -661,5 +437,5 @@ index 7f2989d..dbf9785 100644
  VkResult kk_queue_sparse_init(struct kk_device *dev, struct kk_queue *queue);
  void kk_queue_sparse_finish(struct kk_device *dev, struct kk_queue *queue);
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

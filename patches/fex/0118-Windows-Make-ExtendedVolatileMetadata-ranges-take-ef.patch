@@ -1,7 +1,7 @@
-From ba8df98a26bfd386964392743b32d0a55548e560 Mon Sep 17 00:00:00 2001
+From 90349db8e7a6de451ca5b0133df9c95efa659acc Mon Sep 17 00:00:00 2001
 From: Utkarsh Dalal <utkarsh.dalal@toptal.com>
 Date: Fri, 20 Nov 2026 18:22:09 +0530
-Subject: [PATCH 20/34] Windows: Make ExtendedVolatileMetadata ranges take
+Subject: [PATCH 118/142] Windows: Make ExtendedVolatileMetadata ranges take
  effect without listed instructions
 
 GenerateIR only relaxes TSO for a block inside a volatile metadata range
@@ -29,7 +29,7 @@ Modules that only carry PE volatile metadata behave as before.
  7 files changed, 64 insertions(+), 1 deletion(-)
 
 diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
-index 63a9ca01c..7cf7447b9 100644
+index 63a9ca01caa..7cf7447b96f 100644
 --- a/FEXCore/Source/Interface/Config/Config.json.in
 +++ b/FEXCore/Source/Interface/Config/Config.json.in
 @@ -750,7 +750,10 @@
@@ -45,7 +45,7 @@ index 63a9ca01c..7cf7447b9 100644
        }
      }
 diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
-index fba2237cc..6ba71528a 100644
+index fba2237ccad..6ba71528ade 100644
 --- a/FEXCore/Source/Interface/Context/Context.h
 +++ b/FEXCore/Source/Interface/Context/Context.h
 @@ -249,6 +249,8 @@ public:
@@ -66,7 +66,7 @@ index fba2237cc..6ba71528a 100644
    bool MonoDetected = false;
    std::atomic<uint64_t> MonoBackpatcherBlock;
 diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
-index ccd67036d..b3646c07a 100644
+index ccd67036db2..b3646c07a59 100644
 --- a/FEXCore/Source/Interface/Core/Core.cpp
 +++ b/FEXCore/Source/Interface/Core/Core.cpp
 @@ -658,6 +658,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
@@ -124,7 +124,7 @@ index ccd67036d..b3646c07a 100644
  }
  
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
-index fb014b98c..0cdcecbe3 100644
+index fb014b98ccd..0cdcecbe352 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
 @@ -85,6 +85,7 @@ enum class BTAction {
@@ -145,7 +145,7 @@ index fb014b98c..0cdcecbe3 100644
        return CTX->IsVectorAtomicTSOEnabled();
      } else {
 diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
-index 2fc2f22b9..eb7081ea4 100644
+index 2fc2f22b910..eb7081ea49f 100644
 --- a/FEXCore/include/FEXCore/Core/Context.h
 +++ b/FEXCore/include/FEXCore/Core/Context.h
 @@ -192,6 +192,16 @@ public:
@@ -166,7 +166,7 @@ index 2fc2f22b9..eb7081ea4 100644
  
    FEX_DEFAULT_VISIBILITY virtual void MarkMonoDetected() = 0;
 diff --git a/Source/Common/VolatileMetadata.h b/Source/Common/VolatileMetadata.h
-index a6141fe1b..2edfc160c 100644
+index a6141fe1b62..2edfc160c94 100644
 --- a/Source/Common/VolatileMetadata.h
 +++ b/Source/Common/VolatileMetadata.h
 @@ -48,4 +48,23 @@ inline void ApplyFEXExtendedVolatileMetadata(FEX::VolatileMetadata::ExtendedVola
@@ -194,7 +194,7 @@ index a6141fe1b..2edfc160c 100644
 +
  } // namespace FEX::VolatileMetadata
 diff --git a/Source/Windows/Common/ImageTracker.cpp b/Source/Windows/Common/ImageTracker.cpp
-index 0ba45aefd..02e8886db 100644
+index 0ba45aefdd9..02e8886db7c 100644
 --- a/Source/Windows/Common/ImageTracker.cpp
 +++ b/Source/Windows/Common/ImageTracker.cpp
 @@ -185,12 +185,15 @@ FEXCore::ExecutableFileSectionInfo ImageTracker::HandleImageMap(std::string_view
@@ -224,5 +224,5 @@ index 0ba45aefd..02e8886db 100644
  
    return ImageInfo->SectionInfo;
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

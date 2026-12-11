@@ -1,10 +1,11 @@
-From a0e89ce665b039c0d0697a8d22bb931b9a82231e Mon Sep 17 00:00:00 2001
-From: Ryan Houdek <Sonicadvance1@gmail.com>
+From 487dc6198d65cfea82071b83ab1857e0650caaaf Mon Sep 17 00:00:00 2001
+From: Justin Becker <jubecker@nvidia.com>
 Date: Tue, 1 Dec 2026 11:58:45 -0800
-Subject: [PATCH 11/12] Merge pull request #6191 from
- javelina-pkwy/fix/wow64-int81-cntvct
+Subject: [PATCH 064/142] Misc: Support int 0x81 for WOW64
 
-Misc: Support int 0x81 for WOW64
+FEX-Emu/FEX#6191, ported to MetalSharp's FEX by Catalin.
+
+Co-authored-by: Catalin <catalinb13@gmail.com>
 ---
  .../Interface/Core/OpcodeDispatcher.cpp       | 19 +++++++++++++------
  1 file changed, 13 insertions(+), 6 deletions(-)
@@ -41,5 +42,5 @@ index ee405268584..2679395516f 100644
      }
  
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

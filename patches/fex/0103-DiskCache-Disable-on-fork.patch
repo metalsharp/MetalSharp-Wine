@@ -1,7 +1,7 @@
-From 34080723648ed4b8fcbfa298d7029d59713de990 Mon Sep 17 00:00:00 2001
+From e6d2ff31e2dfee94909ce9991c924d27462076d6 Mon Sep 17 00:00:00 2001
 From: Ryan Houdek <Sonicadvance1@gmail.com>
 Date: Tue, 8 Dec 2026 12:02:24 -0800
-Subject: [PATCH 05/34] DiskCache: Disable on fork
+Subject: [PATCH 103/142] DiskCache: Disable on fork
 
 On fork the disk cache is dead and with bad timing this can cause the
 child to hang. Disable reading and writing entirely which disables
@@ -17,7 +17,7 @@ cc:stable
  3 files changed, 22 insertions(+)
 
 diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
-index a5e3b3df5..bb84d4fcf 100644
+index a5e3b3df566..bb84d4fcfac 100644
 --- a/FEXCore/Source/Interface/Core/Core.cpp
 +++ b/FEXCore/Source/Interface/Core/Core.cpp
 @@ -491,6 +491,7 @@ void ContextImpl::DestroyThread(FEXCore::Core::InternalThreadState* Thread) {
@@ -38,7 +38,7 @@ index a5e3b3df5..bb84d4fcf 100644
  #endif
  
 diff --git a/FEXCore/Source/Interface/Core/DiskCache.cpp b/FEXCore/Source/Interface/Core/DiskCache.cpp
-index aa9881b01..ea93dd1eb 100644
+index aa9881b0106..ea93dd1eb4e 100644
 --- a/FEXCore/Source/Interface/Core/DiskCache.cpp
 +++ b/FEXCore/Source/Interface/Core/DiskCache.cpp
 @@ -1248,6 +1248,20 @@ namespace DiskCache {
@@ -63,7 +63,7 @@ index aa9881b01..ea93dd1eb 100644
      return FormatVersion;
    }
 diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
-index 9e789f15b..5763320f9 100644
+index 9e789f15b01..5763320f9d9 100644
 --- a/FEXCore/Source/Interface/Core/DiskCache.h
 +++ b/FEXCore/Source/Interface/Core/DiskCache.h
 @@ -209,6 +209,11 @@ namespace DiskCache {
@@ -79,5 +79,5 @@ index 9e789f15b..5763320f9 100644
      bool OpenCacheDB(const fextl::string& CacheDBName, bool ReadOnly);
      uint64_t MakeLookupKey(Core::InternalThreadState* Thread, const uint64_t ModuleOffset, bool Writable, bool MonoBackpatcher);
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

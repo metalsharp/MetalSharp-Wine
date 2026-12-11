@@ -1,7 +1,7 @@
-From 397ef498a13666939981b210ee5ca1e32b916a30 Mon Sep 17 00:00:00 2001
+From 2a5277cb9ee5179aff98e267762dd0e0323bbaab Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 13:54:41 +0200
-Subject: [PATCH 14/41] kk: Advertise VK_EXT_transform_feedback (steamac 0015)
+Subject: [PATCH 14/52] kk: Advertise VK_EXT_transform_feedback (steamac 0015)
 
 Hand-ported onto 3c253c7f. TF limits/properties already present upstream; enables ext + transformFeedback/geometryStreams features, StreamsLinesTriangles=true (poly handles multistream lines/triangles).
 ---
@@ -55,5 +55,5 @@ index 1008268..dd07421 100644
        .transformFeedbackDraw = true,
  
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

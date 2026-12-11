@@ -1,7 +1,7 @@
-From 32fe75ac34df200585fedf2b3235ce6ed9497376 Mon Sep 17 00:00:00 2001
+From 6590b82c1d84510699368297f9719ca9d127471d Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Fri, 11 Dec 2026 01:32:42 +0200
-Subject: [PATCH 34/34] Build fixes for the round-2 stack (compile-verified
+Subject: [PATCH 132/142] Build fixes for the round-2 stack (compile-verified
  both targets)
 
 - LookupCache: remove extra closing brace from the 2-way L1 graft;
@@ -43,7 +43,7 @@ build-fex.sh flags.
  11 files changed, 27 insertions(+), 24 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
-index b3646c07a..09e1f6b70 100644
+index b3646c07a59..09e1f6b7098 100644
 --- a/FEXCore/Source/Interface/Core/Core.cpp
 +++ b/FEXCore/Source/Interface/Core/Core.cpp
 @@ -913,7 +913,6 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
@@ -70,7 +70,7 @@ index b3646c07a..09e1f6b70 100644
  ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst) {
    if (SourcecodeResolver && Config.GDBSymbols()) {
 diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
-index 97683fcd2..6ef5af21a 100644
+index 97683fcd2e2..6ef5af21a90 100644
 --- a/FEXCore/Source/Interface/Core/Frontend.cpp
 +++ b/FEXCore/Source/Interface/Core/Frontend.cpp
 @@ -1369,7 +1369,6 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
@@ -99,7 +99,7 @@ index 97683fcd2..6ef5af21a 100644
    ExecutableRangeEnd = SavedExecRangeEnd;
    ExecutableRangeWritable = SavedExecRangeWritable;
 diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
-index 5a4f25777..bb411ea05 100644
+index 5a4f2577757..bb411ea05d5 100644
 --- a/FEXCore/Source/Interface/Core/Frontend.h
 +++ b/FEXCore/Source/Interface/Core/Frontend.h
 @@ -25,11 +25,6 @@ class Decoder final {
@@ -115,7 +115,7 @@ index 5a4f25777..bb411ea05 100644
    enum class DecodedBlockStatus {
      SUCCESS,
 diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-index 156b38021..ae3008f25 100644
+index 156b38021cc..ae3008f259e 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 @@ -856,7 +856,7 @@ void Arm64JITCore::EmitSuspendInterruptCheck() {
@@ -128,7 +128,7 @@ index 156b38021..ae3008f25 100644
      constexpr size_t SuspendDoorbellOffset = offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage.InternalData.SuspendDoorbell) -
                                               offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
 diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
-index c7532b34b..3c8793f3e 100644
+index c7532b34bf1..3c8793f3ef5 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
 +++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
 @@ -312,6 +312,12 @@ private:
@@ -145,7 +145,7 @@ index c7532b34b..3c8793f3e 100644
    static ARMEmitter::VectorRegSizePair ConvertSubRegSizePair16(const IR::IROp_Header* Op) {
      return ARMEmitter::ToVectorSizePair(ConvertSubRegSize16(Op));
 diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
-index dcb3477d9..7be975d29 100644
+index dcb3477d95c..7be975d2909 100644
 --- a/FEXCore/Source/Interface/Core/LookupCache.h
 +++ b/FEXCore/Source/Interface/Core/LookupCache.h
 @@ -179,6 +179,15 @@ public:
@@ -210,7 +210,7 @@ index dcb3477d9..7be975d29 100644
        L1Bucket.Ways[0].HostCode = HostCode;
        return;
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
-index fc6b77dd6..cee409b62 100644
+index fc6b77dd684..cee409b6277 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 @@ -3864,8 +3864,7 @@ void OpDispatchBuilder::EmitDivideErrorBranch(FEXCore::X86Tables::DecodedOp Op,
@@ -224,7 +224,7 @@ index fc6b77dd6..cee409b62 100644
    SetCurrentCodeBlock(ContinueBlock);
    StartNewBlock();
 diff --git a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
-index 17c7fdafe..abc0db68f 100644
+index 17c7fdafe11..abc0db68f3b 100644
 --- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
 +++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
 @@ -711,8 +711,6 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
@@ -245,7 +245,7 @@ index 17c7fdafe..abc0db68f 100644
                                                          uint32_t LiveFlags) {
    if (IROp->Size < OpSize::i32Bit) {
 diff --git a/FEXCore/include/FEXCore/Core/HostFeatures.h b/FEXCore/include/FEXCore/Core/HostFeatures.h
-index b98c9708b..be06f4f8d 100644
+index b98c9708b8b..be06f4f8d71 100644
 --- a/FEXCore/include/FEXCore/Core/HostFeatures.h
 +++ b/FEXCore/include/FEXCore/Core/HostFeatures.h
 @@ -110,7 +110,7 @@ struct HostFeatures {
@@ -258,7 +258,7 @@ index b98c9708b..be06f4f8d 100644
    // This affects codegen, but it isn't machine state
    HostTypeEnum HostType {};
 diff --git a/Source/Windows/ARM64EC/Module.S b/Source/Windows/ARM64EC/Module.S
-index 9e16af7ca..4e3c1c792 100644
+index 9e16af7ca5f..4e3c1c79277 100644
 --- a/Source/Windows/ARM64EC/Module.S
 +++ b/Source/Windows/ARM64EC/Module.S
 @@ -67,7 +67,7 @@ ExitFunctionEC:
@@ -271,7 +271,7 @@ index 9e16af7ca..4e3c1c792 100644
  
  .global ExitFunctionSuspendResumePoint
 diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
-index 2b2c0daba..d72932ba3 100644
+index 2b2c0dababc..d72932ba38e 100644
 --- a/Source/Windows/ARM64EC/Module.cpp
 +++ b/Source/Windows/ARM64EC/Module.cpp
 @@ -85,7 +85,7 @@ extern void* ExitFunctionSuspendResumePoint;
@@ -284,5 +284,5 @@ index 2b2c0daba..d72932ba3 100644
  
  void* X64ReturnInstr; // See Module.S
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

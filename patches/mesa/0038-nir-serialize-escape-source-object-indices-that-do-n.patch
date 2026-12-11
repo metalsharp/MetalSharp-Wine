@@ -1,7 +1,7 @@
-From e2982dd30b04c83dc1959292950d506e83262165 Mon Sep 17 00:00:00 2001
-From: steamac <steamac@local>
+From a2dab589771c7da5ae1f3eec723076e253695d17 Mon Sep 17 00:00:00 2001
+From: steamac <steamac@fxgam.es>
 Date: Fri, 11 Dec 2026 14:09:08 +0200
-Subject: [PATCH 39/41] nir/serialize: escape source object indices that do not
+Subject: [PATCH 38/52] nir/serialize: escape source object indices that do not
  fit 20 bits
 
 packed_src stores a source's object index in 20 bits and only a debug-build
@@ -78,5 +78,5 @@ index ce1e578..d1b78b6 100644
  }
  
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

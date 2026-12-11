@@ -1,7 +1,7 @@
-From 9d098fad5ec7621e4d5285a5925a60afbd49accf Mon Sep 17 00:00:00 2001
+From 68f620d5c0a7d2240fb9a9d5b5c223549ee1f3e6 Mon Sep 17 00:00:00 2001
 From: jgoyvaerts <1125884+jgoyvaerts@users.noreply.github.com>
 Date: Mon, 2 Nov 2026 00:59:19 -0300
-Subject: [PATCH 05/33] FEXCore: stop multiblock at padding after a call
+Subject: [PATCH 070/142] FEXCore: stop multiblock at padding after a call
 
 The frontend goes on past every call, to translate the code it returns
 to. After a call that doesn't return, that code is the next function,
@@ -26,7 +26,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 unittests/FEXLinuxTests/tests/cpu/call_padding.64.cpp
 
 diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
-index a6da65a55..131661408 100644
+index a6da65a55a2..13166140816 100644
 --- a/FEXCore/Source/Interface/Core/Frontend.cpp
 +++ b/FEXCore/Source/Interface/Core/Frontend.cpp
 @@ -1146,6 +1146,18 @@ void Decoder::BranchTargetInMultiblockRange() {
@@ -49,7 +49,7 @@ index a6da65a55..131661408 100644
      BlockInfo.EntryPoints.emplace(InstEnd);
      return;
 diff --git a/unittests/FEXLinuxTests/CMakeLists.txt b/unittests/FEXLinuxTests/CMakeLists.txt
-index 64bb44d42..fa91144a6 100644
+index 64bb44d421b..fa91144a6b7 100644
 --- a/unittests/FEXLinuxTests/CMakeLists.txt
 +++ b/unittests/FEXLinuxTests/CMakeLists.txt
 @@ -71,6 +71,11 @@ function(AddTests Tests BinDirectory Bitness)
@@ -66,7 +66,7 @@ index 64bb44d42..fa91144a6 100644
          "FEX_THUNKCONFIG=${CMAKE_SOURCE_DIR}/Data/CI/VulkanThunks.json;FEX_THUNKHOSTLIBS=${HOSTLIBS_DATA_DIRECTORY}/HostThunks;FEX_THUNKGUESTLIBS=${CMAKE_INSTALL_PREFIX}/share/fex-emu/GuestThunks")
 diff --git a/unittests/FEXLinuxTests/tests/cpu/call_padding.64.cpp b/unittests/FEXLinuxTests/tests/cpu/call_padding.64.cpp
 new file mode 100644
-index 000000000..0ddc27b8f
+index 00000000000..0ddc27b8f69
 --- /dev/null
 +++ b/unittests/FEXLinuxTests/tests/cpu/call_padding.64.cpp
 @@ -0,0 +1,127 @@
@@ -198,5 +198,5 @@ index 000000000..0ddc27b8f
 +  CHECK(Traps == 1);
 +}
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

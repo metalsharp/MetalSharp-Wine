@@ -1,7 +1,7 @@
-From 0e5a0a7cabb12b41cfa5499d46156bff69e52221 Mon Sep 17 00:00:00 2001
+From 8ee7f1bf0b4e6ba789f3de5353a2f42722d56042 Mon Sep 17 00:00:00 2001
 From: AxxzyWasTaken <axxzytte@gmail.com>
 Date: Wed, 25 Nov 2026 03:13:29 +0000
-Subject: [PATCH 20/33] FEXCore, Linux: don't spill or fill SRA while
+Subject: [PATCH 085/142] FEXCore, Linux: don't spill or fill SRA while
  IN_THUNK_CALL is set
 
 In DEF_OP(Thunk), FEX spills all static registers to Frame->State, marks
@@ -53,7 +53,7 @@ Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
  5 files changed, 59 insertions(+), 9 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
-index 0b433655e..40dcfcc61 100644
+index 0b433655e3e..40dcfcc61dd 100644
 --- a/FEXCore/Source/Interface/Core/DiskCache.h
 +++ b/FEXCore/Source/Interface/Core/DiskCache.h
 @@ -249,7 +249,7 @@ namespace DiskCache {
@@ -66,7 +66,7 @@ index 0b433655e..40dcfcc61 100644
    static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
  
 diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
-index 31782423e..e1351d55b 100644
+index 31782423e85..e1351d55b03 100644
 --- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 @@ -533,6 +533,14 @@ void Dispatcher::EmitDispatcher() {
@@ -85,7 +85,7 @@ index 31782423e..e1351d55b 100644
      ldr(ARMEmitter::WReg::w2, STATE_PTR(CpuStateFrame, SignalHandlerRefCounter));
      add(ARMEmitter::Size::i32Bit, ARMEmitter::Reg::r2, ARMEmitter::Reg::r2, 1);
 diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
-index 9a66c2090..cd8b3f6ef 100644
+index 9a66c2090cf..cd8b3f6ef63 100644
 --- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
 @@ -37,6 +37,19 @@ DEF_OP(CallbackReturn) {
@@ -135,7 +135,7 @@ index 9a66c2090..cd8b3f6ef 100644
  
  DEF_OP(ValidateCode) {
 diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/GdbServer.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/GdbServer.cpp
-index db7a11a6c..50f46b875 100644
+index db7a11a6c79..50f46b875d1 100644
 --- a/Source/Tools/LinuxEmulation/LinuxSyscalls/GdbServer.cpp
 +++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/GdbServer.cpp
 @@ -111,7 +111,9 @@ GdbServer::GdbServer(FEXCore::Context::Context* ctx, FEX::HLE::SignalDelegator*
@@ -150,7 +150,7 @@ index db7a11a6c..50f46b875 100644
          // Let GDB know that we have a signal
          this->Break(Thread, Signal);
 diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
-index 6d6c899f7..72f422047 100644
+index 6d6c899f7e9..72f42204773 100644
 --- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
 +++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
 @@ -297,7 +297,14 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
@@ -218,5 +218,5 @@ index 6d6c899f7..72f422047 100644
        ArchHelpers::Context::SetPc(ucontext, Config.ThreadStopHandlerAddress);
      }
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

@@ -1,9 +1,12 @@
-From f592aab89f2610edf09218b049a13e8e49bc9793 Mon Sep 17 00:00:00 2001
-From: Ryan Houdek <Sonicadvance1@gmail.com>
+From 629e3c6839ec37a34e974f5a414e792910985c48 Mon Sep 17 00:00:00 2001
+From: k33bs <k33bs@users.noreply.github.com>
 Date: Mon, 9 Nov 2026 17:13:10 -0800
-Subject: [PATCH 08/12] Merge pull request #6112 from k33bs/upstream-tf-l1
+Subject: [PATCH 061/142] Dispatcher: honour TF on the L1 fast path after
+ SYSCALL and CPUID
 
-Dispatcher: honour TF on the L1 fast path after SYSCALL and CPUID
+FEX-Emu/FEX#6112, ported to MetalSharp's FEX by Catalin.
+
+Co-authored-by: Catalin <catalinb13@gmail.com>
 ---
  .../signal/trap_flag_cpuid_syscall.64.cpp     | 167 ++++++++++++++++++
  1 file changed, 167 insertions(+)
@@ -183,5 +186,5 @@ index 00000000000..80d363b672c
 +  }
 +}
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

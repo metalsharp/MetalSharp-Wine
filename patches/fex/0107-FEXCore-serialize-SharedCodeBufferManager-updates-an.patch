@@ -1,8 +1,8 @@
-From 1d9725af2dff0f4a57bddf6cfd3e3c9362949574 Mon Sep 17 00:00:00 2001
+From 9d04aff426fc8352efbf40b36c9d3fa37f5ba0a2 Mon Sep 17 00:00:00 2001
 From: Jonathan Goyvaerts <jonathan.goyvaerts@gmail.com>
 Date: Mon, 7 Dec 2026 15:21:51 -0300
-Subject: [PATCH 09/34] FEXCore: serialize SharedCodeBufferManager updates and
- deduplicate growth
+Subject: [PATCH 107/142] FEXCore: serialize SharedCodeBufferManager updates
+ and deduplicate growth
 
 SharedCodeBufferManager's Latest and Replaced were read and changed
 by several threads without a lock. GetLatest, StartLargerCodeBuffer,
@@ -27,7 +27,7 @@ Signed-off-by: Jonathan Goyvaerts <jonathan.goyvaerts@gmail.com>
  3 files changed, 25 insertions(+), 13 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Core/CPUBackend.cpp b/FEXCore/Source/Interface/Core/CPUBackend.cpp
-index c8a0f12f6..715472ba1 100644
+index c8a0f12f685..715472ba19e 100644
 --- a/FEXCore/Source/Interface/Core/CPUBackend.cpp
 +++ b/FEXCore/Source/Interface/Core/CPUBackend.cpp
 @@ -311,8 +311,9 @@ namespace CPU {
@@ -43,7 +43,7 @@ index c8a0f12f6..715472ba1 100644
      RegisterForSignalHandler(std::move(PrevCodeBuffer));
      return CurrentCodeBuffer.get();
 diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
-index ba1579862..3145c8c04 100644
+index ba1579862df..3145c8c04b6 100644
 --- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
 +++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
 @@ -69,7 +69,7 @@ SharedCodeBufferManager::SharedCodeBufferManager() {
@@ -102,7 +102,7 @@ index ba1579862..3145c8c04 100644
 +
  } // namespace FEXCore::CPU
 diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
-index c03383429..33e788bc2 100644
+index c03383429dc..33e788bc2d4 100644
 --- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
 +++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
 @@ -15,6 +15,7 @@ $end_info$
@@ -142,5 +142,5 @@ index c03383429..33e788bc2 100644
    bool NameJITBuffers {true};
  };
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 
