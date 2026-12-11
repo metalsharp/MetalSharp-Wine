@@ -1,10 +1,11 @@
 #include "core/share_group.h"
 
+#include "core/bindless.h"
 #include "core/metal/pipeline_cache.h"
 
 namespace wmgl {
 
-ShareGroup::ShareGroup() : pipelines_(new PipelineCache()) {}
+ShareGroup::ShareGroup() : pipelines_(new PipelineCache()), bindless_(std::make_unique<BindlessRegistry>()) {}
 
 ShareGroup::~ShareGroup() {
     queue.waitIdle();

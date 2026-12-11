@@ -14,8 +14,10 @@
 #include <cstring>
 #include <functional>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -89,6 +91,13 @@ const TBuiltInResource* resources() {
         x.maxComputeWorkGroupSizeX = L::kMaxComputeWorkGroupSize[0];
         x.maxComputeWorkGroupSizeY = L::kMaxComputeWorkGroupSize[1];
         x.maxComputeWorkGroupSizeZ = L::kMaxComputeWorkGroupSize[2];
+        // GL_EXT_mesh_shader's gl_MaxMesh* and gl_MaxTask* (limits.h).
+        x.maxMeshOutputVerticesEXT = L::kMaxMeshOutputVertices;
+        x.maxMeshOutputPrimitivesEXT = L::kMaxMeshOutputPrimitives;
+        x.maxMeshWorkGroupSizeX_EXT = x.maxTaskWorkGroupSizeX_EXT = L::kMaxComputeWorkGroupSize[0];
+        x.maxMeshWorkGroupSizeY_EXT = x.maxTaskWorkGroupSizeY_EXT = L::kMaxComputeWorkGroupSize[1];
+        x.maxMeshWorkGroupSizeZ_EXT = x.maxTaskWorkGroupSizeZ_EXT = L::kMaxComputeWorkGroupSize[2];
+        x.maxMeshViewCountEXT = 1;
         return x;
     }();
     return &r;
@@ -106,6 +115,8 @@ EShLanguage language(Stage stage) {
     case Stage::TessEval: return EShLangTessEvaluation;
     case Stage::Geometry: return EShLangGeometry;
     case Stage::Fragment: return EShLangFragment;
+    case Stage::Task: return EShLangTask;
+    case Stage::Mesh: return EShLangMesh;
     default: return EShLangCompute;
     }
 }
@@ -117,6 +128,8 @@ spv::ExecutionModel executionModel(Stage stage) {
     case Stage::TessEval: return spv::ExecutionModelTessellationEvaluation;
     case Stage::Geometry: return spv::ExecutionModelGeometry;
     case Stage::Fragment: return spv::ExecutionModelFragment;
+    case Stage::Task: return spv::ExecutionModelTaskEXT;
+    case Stage::Mesh: return spv::ExecutionModelMeshEXT;
     default: return spv::ExecutionModelGLCompute;
     }
 }
@@ -132,14 +145,21 @@ const EShMessages kMessages = static_cast<EShMessages>(EShMsgSpvRules | EShMsgVu
 constexpr const char* kPreamble =
     "#define GL_ARB_cull_distance 1\n"
     "#define GL_EXT_gpu_shader4 1\n"
+    "#define GL_NV_shader_atomic_float 1\n"
+    "#define GL_ARB_compute_variable_group_size 1\n"
+    "#define GL_EXT_vertex_attrib_64bit 1\n"
+    "#define GL_EXT_shader_image_load_store 1\n"
     "#undef VULKAN\n";
 
 // Configures a shader for codegen: relaxed Vulkan rules, one default block.
-void configure(glslang::TShader& shader, EShLanguage lang) {
+// GL_EXT_mesh_shader (`mesh`: the task and mesh stages, and fragment shaders
+// enabling it for per-primitive inputs) needs SPIR-V 1.4.
+void configure(glslang::TShader& shader, EShLanguage lang, bool mesh = false) {
     shader.setPreamble(kPreamble);
     shader.setEnvInput(glslang::EShSourceGlsl, lang, glslang::EShClientVulkan, 100);
     shader.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_1);
-    shader.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_3);
+    shader.setEnvTarget(glslang::EShTargetSpv, mesh || lang == EShLangTask || lang == EShLangMesh ? glslang::EShTargetSpv_1_4
+                                                                                                   : glslang::EShTargetSpv_1_3);
     shader.setEnvInputVulkanRulesRelaxed();
     shader.setGlobalUniformBlockName(kDefaultBlockName);
     shader.setGlobalUniformSet(0);
@@ -263,6 +283,312 @@ void addPointSize(std::string& msl) {
     for (const auto& [from, to] : clip)
         for (size_t at = main.find(from); at != std::string::npos; at = main.find(from, at + to.size())) main.replace(at, from.size(), to);
     msl = patched + main;
+}
+
+// GL_EXT_mesh_shader's cull distances. Metal has none, but a mesh function
+// knows each primitive's vertices: after the shader's outputs are complete
+// (SPIRV-Cross's epilogue, past a threadgroup barrier) a primitive whose
+// vertices all have one of the distances negative is culled through
+// [[primitive_culled]], OR'd with the shader's gl_CullPrimitiveEXT. The
+// distances stay [[user(cullN)]] varyings, which a fragment stage reads as
+// gl_CullDistance (as addCullDistances passes on a vertex stage's).
+void addMeshCullDistances(std::string& msl) {
+    const size_t fn = msl.find("[[mesh]] void main0(");
+    const size_t vertexAt = msl.find("struct spvPerVertex\n{\n");
+    if (fn == std::string::npos || vertexAt == std::string::npos || vertexAt > fn) return;
+    // Written distances are copied to the Metal vertices as [[user(cullN)]].
+    const size_t vertexEnd = msl.find("};", vertexAt);
+    const bool written = msl.substr(vertexAt, vertexEnd - vertexAt).find("[[user(cull0)]]") != std::string::npos;
+    // The shader's per-vertex block (threadgroup gl_MeshVerticesEXT):
+    // "float gl_CullDistance [[cull_distance]] [N]" or "spvUnsafeArray<float, N> gl_CullDistance [[cull_distance]]".
+    int count = 0;
+    {
+        const std::string native = "float gl_CullDistance [[cull_distance]] [", wrapped = "> gl_CullDistance [[cull_distance]]";
+        if (const size_t at = msl.find(native); at != std::string::npos && at < fn) {
+            count = std::atoi(msl.c_str() + at + native.size());
+        } else if (const size_t at2 = msl.find(wrapped); at2 != std::string::npos && at2 < fn) {
+            const size_t comma = msl.rfind(", ", at2);
+            if (comma != std::string::npos) count = std::atoi(msl.c_str() + comma + 2);
+        }
+    }
+    // Metal has no [[cull_distance]] attribute, nor a Metal vertex member for the array.
+    for (size_t at = msl.find(" [[cull_distance]]"); at != std::string::npos; at = msl.find(" [[cull_distance]]", at))
+        msl.erase(at, 18);
+    {
+        std::istringstream lines(msl);
+        std::string line, kept;
+        while (std::getline(lines, line)) {
+            const size_t first = line.find_first_not_of(' ');
+            if (first != std::string::npos && line.compare(first, 21, "spvV.gl_CullDistance[") == 0) continue;
+            kept += line + "\n";
+        }
+        if (!msl.empty() && msl.back() != '\n') kept.pop_back();
+        msl = kept;
+    }
+    if (!written || count <= 0 || count > 8 ||
+        msl.find("threadgroup gl_MeshPerVertexEXT gl_MeshVerticesEXT[") == std::string::npos)
+        return;
+
+    // Each primitive's indices: the run of spvMesh.set_index calls in its block.
+    const std::string setIndex = "spvMesh.set_index(";
+    bool perPrimitive = false, culledMember = false;
+    if (const size_t primAt = msl.find("struct spvPerPrimitive\n{\n"); primAt != std::string::npos) {
+        perPrimitive = true;
+        const size_t end = msl.find("};", primAt);
+        const std::string body = msl.substr(primAt, end - primAt);
+        culledMember = body.find("gl_CullPrimitiveEXT [[primitive_culled]]") != std::string::npos;
+        if (!culledMember) msl.insert(end, "    bool wmgl_culled [[primitive_culled]];\n");
+    } else {
+        const std::string use = "using spvMesh_t = mesh<spvPerVertex, void, ";
+        const size_t at = msl.find(use);
+        if (at == std::string::npos) return;
+        msl.replace(at, use.size(), "using spvMesh_t = mesh<spvPerVertex, wmgl_PerPrimitive, ");
+        msl.insert(at, "struct wmgl_PerPrimitive\n{\n    bool culled [[primitive_culled]];\n};\n\n");
+    }
+    size_t at = msl.find(setIndex, msl.find("[[mesh]] void main0("));
+    while (at != std::string::npos) {
+        std::vector<std::string> indices;
+        size_t lineEnd = at;
+        // The consecutive set_index lines of this primitive.
+        for (size_t call = at; call != std::string::npos;) {
+            const size_t comma = msl.find(", ", call);
+            const size_t close = msl.find(");\n", call);
+            if (comma == std::string::npos || close == std::string::npos) return;
+            indices.push_back(msl.substr(comma + 2, close - comma - 2));
+            lineEnd = close + 3;
+            const size_t next = msl.find_first_not_of(' ', lineEnd);
+            call = next != std::string::npos && msl.compare(next, setIndex.size(), setIndex) == 0 ? next : std::string::npos;
+        }
+        const size_t indentAt = msl.rfind('\n', at) + 1;
+        const std::string indent = msl.substr(indentAt, at - indentAt);
+        std::string test;
+        for (int k = 0; k < count; ++k) {
+            std::string all;
+            for (const std::string& index : indices)
+                all += std::string(all.empty() ? "" : " && ") + "gl_MeshVerticesEXT[" + index + "].gl_CullDistance[" +
+                       std::to_string(k) + "] < 0.0";
+            test += std::string(k ? " || " : "") + "(" + all + ")";
+        }
+        std::string code = indent + "bool wmgl_culled = " + test + ";\n";
+        if (!perPrimitive)
+            code += indent + "wmgl_PerPrimitive wmgl_p;\n" + indent + "wmgl_p.culled = wmgl_culled;\n" + indent +
+                    "spvMesh.set_primitive(spvPI, wmgl_p);\n";
+        msl.insert(lineEnd, code);
+        size_t resume = lineEnd + code.size();
+        if (perPrimitive) {
+            const std::string setPrimitive = "spvMesh.set_primitive(spvPI, spvP);";
+            const size_t sp = msl.find(setPrimitive, resume);
+            if (sp == std::string::npos) return;
+            const std::string apply = culledMember ? "spvP.gl_CullPrimitiveEXT = spvP.gl_CullPrimitiveEXT || wmgl_culled; "
+                                                   : "spvP.wmgl_culled = wmgl_culled; ";
+            msl.insert(sp, apply);
+            resume = sp + apply.size() + setPrimitive.size();
+        }
+        at = msl.find(setIndex, resume);
+    }
+}
+
+// GL_EXT_mesh_shader: what addPointSize does for vertex functions, for the
+// vertices a mesh function emits (SPIRV-Cross copies them into the Metal mesh
+// with the Y flip of flip_vert_y in emit_mesh_outputs): GL_ARB_clip_control's
+// depth remap and origin, disabled clip planes, and for point meshes the
+// point size (the shader's gl_PointSize with PROGRAM_POINT_SIZE, else
+// glPointSize). The driver uniforms are the vertex stage's (addPointSize).
+namespace {
+
+// An MSL type's bytes, alignment and scalar components, from its name (and
+// the structs `structs` sizes); nullopt for one this does not know.
+struct MslLayout { uint64_t size = 0, align = 1, scalars = 0; };
+
+std::optional<MslLayout> mslTypeLayout(std::string type, const std::map<std::string, MslLayout>& structs) {
+    for (const char* prefix : {"const ", "metal::"})
+        if (type.rfind(prefix, 0) == 0) type.erase(0, std::strlen(prefix));
+    if (type.rfind("spvUnsafeArray<", 0) == 0 && type.back() == '>') {
+        const size_t comma = type.rfind(',');
+        if (comma == std::string::npos) return std::nullopt;
+        const auto element = mslTypeLayout(type.substr(15, comma - 15), structs);
+        const std::string count = type.substr(comma + 1, type.size() - comma - 2);
+        const unsigned long n = std::strtoul(count.c_str(), nullptr, 10);
+        if (!element || !n) return std::nullopt;
+        return MslLayout{element->size * n, element->align, element->scalars * n};
+    }
+    if (auto it = structs.find(type); it != structs.end()) return it->second;
+    bool packed = false;
+    if (type.rfind("packed_", 0) == 0) {
+        packed = true;
+        type.erase(0, 7);
+    }
+    static const std::pair<const char*, uint64_t> kScalars[] = {
+        {"bool", 1}, {"char", 1}, {"uchar", 1}, {"short", 2}, {"ushort", 2}, {"half", 2}, {"int", 4}, {"uint", 4},
+        {"float", 4}, {"long", 8}, {"ulong", 8}, {"atomic_uint", 4}, {"atomic_int", 4}};
+    for (const auto& [name, bytes] : kScalars) {
+        const size_t length = std::strlen(name);
+        if (type.compare(0, length, name) != 0) continue;
+        const std::string rest = type.substr(length);
+        if (rest.empty()) return MslLayout{bytes, bytes, 1};
+        if (rest.size() == 1 && rest[0] >= '2' && rest[0] <= '4') {
+            const uint64_t n = static_cast<uint64_t>(rest[0] - '0');
+            if (packed) return MslLayout{bytes * n, bytes, n};
+            const uint64_t stored = n == 3 ? 4 : n;
+            return MslLayout{bytes * stored, bytes * stored, n};
+        }
+        if (rest.size() == 3 && rest[1] == 'x' && rest[0] >= '2' && rest[0] <= '4' && rest[2] >= '2' && rest[2] <= '4') {
+            const uint64_t columns = static_cast<uint64_t>(rest[0] - '0'), rows = static_cast<uint64_t>(rest[2] - '0');
+            const uint64_t column = bytes * (rows == 3 ? 4 : rows);
+            return MslLayout{column * columns, column, columns * rows};
+        }
+    }
+    return std::nullopt;
+}
+
+// A declaration "T name[N][M]" (attributes, initializer and ';' removed):
+// its type's layout times its elements; nullopt if not understood.
+std::optional<MslLayout> mslDeclarationLayout(std::string text, const std::map<std::string, MslLayout>& structs) {
+    for (size_t open = text.find("[["); open != std::string::npos; open = text.find("[[")) {
+        const size_t close = text.find("]]", open);
+        if (close == std::string::npos) return std::nullopt;
+        text.erase(open, close + 2 - open);
+    }
+    if (const size_t init = text.find('='); init != std::string::npos) text.erase(init);
+    while (!text.empty() && (text.back() == ';' || text.back() == ' ')) text.pop_back();
+    uint64_t elements = 1;
+    while (!text.empty() && text.back() == ']') {
+        const size_t open = text.rfind('[');
+        if (open == std::string::npos) return std::nullopt;
+        char* end = nullptr;
+        const unsigned long n = std::strtoul(text.c_str() + open + 1, &end, 10);
+        if (!n || *end != ']') return std::nullopt;
+        elements *= n;
+        text.erase(open);
+        while (!text.empty() && text.back() == ' ') text.pop_back();
+    }
+    const size_t space = text.rfind(' ');
+    if (space == std::string::npos) return std::nullopt;
+    size_t start = text.find_first_not_of(' ');
+    auto layout = mslTypeLayout(text.substr(start, space - start), structs);
+    if (!layout) return std::nullopt;
+    const uint64_t stride = (layout->size + layout->align - 1) / layout->align * layout->align;
+    return MslLayout{stride * elements, layout->align, layout->scalars * elements};
+}
+
+// The structs an MSL source defines, laid out ("struct Name\n{\n...};").
+std::map<std::string, MslLayout> mslStructLayouts(const std::string& msl) {
+    std::map<std::string, MslLayout> structs;
+    for (size_t at = msl.find("\nstruct "); at != std::string::npos; at = msl.find("\nstruct ", at + 1)) {
+        const size_t nameEnd = msl.find('\n', at + 8);
+        if (nameEnd == std::string::npos || msl.compare(nameEnd, 3, "\n{\n") != 0) continue;
+        const std::string name = msl.substr(at + 8, nameEnd - at - 8);
+        const size_t end = msl.find("\n};", nameEnd);
+        if (end == std::string::npos) break;
+        MslLayout layout;
+        bool known = true;
+        std::istringstream lines(msl.substr(nameEnd + 3, end - nameEnd - 3));
+        for (std::string line; known && std::getline(lines, line);) {
+            if (line.find_first_not_of(' ') == std::string::npos) continue;
+            const auto member = mslDeclarationLayout(line, structs);
+            if (!member) {
+                known = false;
+                break;
+            }
+            layout.size = (layout.size + member->align - 1) / member->align * member->align + member->size;
+            layout.align = std::max(layout.align, member->align);
+            layout.scalars += member->scalars;
+        }
+        if (!known) continue;  // (its uses are then not understood either)
+        layout.size = (layout.size + layout.align - 1) / layout.align * layout.align;
+        structs[name] = layout;
+    }
+    return structs;
+}
+
+std::string meshLimitErrors(const std::string& msl) {
+    const bool mesh = msl.find("[[mesh]] void main0(") != std::string::npos;
+    const size_t fn = msl.find(mesh ? "[[mesh]] void main0(" : "[[object]] void main0(");
+    if (fn == std::string::npos) return std::string();
+    const size_t body = msl.find("\n{\n", fn);
+    if (body == std::string::npos) return std::string();
+    const std::map<std::string, MslLayout> structs = mslStructLayouts(msl);
+    // Metal's threadgroup memory: the function's threadgroup variables (a
+    // mesh function's outputs, which SPIRV-Cross keeps there, and the shared
+    // variables), as Metal counts them, summed.
+    uint64_t threadgroup = 0;
+    std::istringstream lines(msl.substr(body + 3));
+    for (std::string line; std::getline(lines, line);) {
+        if (line == "}") break;
+        if (line.rfind("    threadgroup ", 0) != 0) continue;
+        const auto layout = mslDeclarationLayout(line.substr(16), structs);
+        if (!layout) return std::string();
+        threadgroup += layout->size;
+    }
+    const uint64_t available = mesh ? static_cast<uint64_t>(limits::kMaxComputeSharedMemorySize)
+                                    : static_cast<uint64_t>(limits::kMaxTaskSharedMemorySize);
+    if (threadgroup > available)
+        return "error: the " + std::string(mesh ? "mesh shader's outputs and shared variables" : "task shader's shared variables") +
+               " take " + std::to_string(threadgroup) + " bytes of Metal threadgroup memory, which has " +
+               std::to_string(available) + "\n";
+    // A Metal mesh's vertex and primitive outputs, gl_Position with them.
+    if (mesh) {
+        uint64_t scalars = 0;
+        for (const char* name : {"spvPerVertex", "spvPerPrimitive"}) {
+            const auto it = structs.find(name);
+            if (it != structs.end()) scalars += it->second.scalars;
+            else if (msl.find(std::string("struct ") + name + "\n") != std::string::npos) return std::string();
+        }
+        if (scalars > static_cast<uint64_t>(kMeshOutputScalars))
+            return "error: the mesh shader's per-vertex and per-primitive outputs take " + std::to_string(scalars) +
+                   " components with gl_Position, more than Metal's " + std::to_string(kMeshOutputScalars) + "\n";
+    }
+    return std::string();
+}
+
+}  // namespace
+
+void addMeshDriver(std::string& msl) {
+    const size_t fn = msl.find("[[mesh]] void main0(");
+    const size_t structAt = msl.find("struct spvPerVertex\n{\n");
+    if (fn == std::string::npos) return;
+    const std::string driver =
+        "struct wmgl_DriverUniforms\n{\n    float pointSize;\n    uint programPointSize;\n    uint clipFlags;\n    uint clipEnables;\n};\n\n";
+    std::string head = msl.substr(0, fn), main = msl.substr(fn);
+    const bool points = msl.find(", topology::point>") != std::string::npos;
+    std::string assign;
+    if (structAt != std::string::npos) {
+        const size_t end = head.find("};", structAt);
+        std::string body = head.substr(structAt, end - structAt);
+        if (body.find("[[position]]") != std::string::npos)
+            assign += "if ((wmgl_driver.clipFlags & 1u) == 0u) spvV.gl_Position.z = (spvV.gl_Position.z + spvV.gl_Position.w) * 0.5; ";
+        const std::string clipDecl = "float gl_ClipDistance [[clip_distance]] [";
+        if (const size_t clipAt = body.find(clipDecl); clipAt != std::string::npos) {
+            const int planes = std::atoi(body.c_str() + clipAt + clipDecl.size());
+            assign += "for (uint wmgl_i = 0u; wmgl_i < " + std::to_string(planes) +
+                      "u; ++wmgl_i) if ((wmgl_driver.clipEnables & (1u << wmgl_i)) == 0u) spvV.gl_ClipDistance[wmgl_i] = 0.0; ";
+        }
+        if (points) {
+            // Metal takes a point mesh's sizes from [[point_size]].
+            const std::string written = "    float gl_PointSize;\n";
+            if (const size_t at = body.find(written); at != std::string::npos) {
+                body.replace(at, written.size(), "    float gl_PointSize [[point_size]];\n");
+                assign += "spvV.gl_PointSize = wmgl_driver.programPointSize != 0u ? spvV.gl_PointSize : wmgl_driver.pointSize; ";
+            } else if (body.find("[[point_size]]") != std::string::npos) {
+                assign += "spvV.gl_PointSize = wmgl_driver.programPointSize != 0u ? spvV.gl_PointSize : wmgl_driver.pointSize; ";
+            } else {
+                body += "    float gl_PointSize [[point_size]];\n";
+                assign += "spvV.gl_PointSize = wmgl_driver.pointSize; ";
+            }
+            head.replace(structAt, end - structAt, body);
+        }
+    }
+    head.insert(structAt != std::string::npos ? structAt : head.rfind("using spvMesh_t"), driver);
+    const size_t open = main.find('(');
+    main.insert(open + 1, "constant wmgl_DriverUniforms& wmgl_driver [[buffer(" + std::to_string(kSlotDriverUniforms) + ")]], ");
+    const std::string flip = "spvV.gl_Position.y = -(spvV.gl_Position.y);";
+    for (size_t at = main.find(flip); at != std::string::npos; at = main.find(flip, at + 60))
+        main.insert(at, "if ((wmgl_driver.clipFlags & 2u) == 0u) ");
+    const std::string set = "spvMesh.set_vertex(spvVI, spvV);";
+    for (size_t at = main.find(set); at != std::string::npos; at = main.find(set, at + assign.size() + set.size()))
+        main.insert(at, assign);
+    msl = head + main;
+    addMeshCullDistances(msl);
 }
 
 // Fragment stage: GL's gl_PointCoord origin is POINT_SPRITE_COORD_ORIGIN
@@ -527,6 +853,130 @@ std::string fragmentCountingInvocations(const std::string& msl) {
                              (noParameters ? "" : ", "));
     out.insert(out.find('{', out.find(')', fn)) + 1,
                "\n    atomic_fetch_add_explicit(wmgl_fs_invocations, 1u, memory_order_relaxed);");
+    return out;
+}
+
+std::string meshStageCounting(const std::string& msl, unsigned counters) {
+    std::string out = msl;
+    size_t fn = out.find("[[mesh]] void main0(");
+    const bool mesh = fn != std::string::npos;
+    if (!mesh) fn = out.find("[[object]] void main0(");
+    if (fn == std::string::npos) return std::string();
+    const size_t open = out.find('(', fn);
+    std::string parameters;
+    if (counters & kMeshCountInvocations)
+        parameters += "device atomic_uint* wmgl_invocations [[buffer(" + std::to_string(kSlotMeshInvocations) + ")]], ";
+    // The work group's thread index (a parameter of its own when the shader has none).
+    std::string thread;
+    if (mesh && (counters & kMeshCountPrimitives)) {
+        parameters += "device atomic_uint* wmgl_primitives [[buffer(" + std::to_string(kSlotMeshPrimitives) + ")]], ";
+        const size_t close = out.find(")\n{", fn);
+        const size_t at = out.find(" [[thread_index_in_threadgroup]]", open);
+        if (at != std::string::npos && at < close) {
+            const size_t start = out.rfind(' ', at - 1) + 1;
+            thread = out.substr(start, at - start);
+        } else {
+            thread = "wmgl_thread";
+            parameters += "uint wmgl_thread [[thread_index_in_threadgroup]], ";
+        }
+    }
+    out.insert(open + 1, parameters);
+    if (counters & kMeshCountInvocations)
+        out.insert(out.find("\n{\n", fn) + 3, "    atomic_fetch_add_explicit(wmgl_invocations, 1u, memory_order_relaxed);\n");
+    if (mesh && (counters & kMeshCountPrimitives)) {
+        const std::string set = "spvMesh.set_primitive_count(";
+        for (size_t at = out.find(set, fn); at != std::string::npos; at = out.find(set, at + 1)) {
+            const size_t end = out.find(");", at);
+            const std::string count = out.substr(at + set.size(), end - at - set.size());
+            const std::string add = "if (" + thread + " == 0u) atomic_fetch_add_explicit(wmgl_primitives, " + count +
+                                    ", memory_order_relaxed);\n    ";
+            out.insert(at, add);
+            at += add.size();
+        }
+    }
+    return out;
+}
+
+const std::string& meshLauncherMsl() {
+    static const std::string msl = R"(#include <metal_stdlib>
+using namespace metal;
+
+struct wmgl_MeshLaunch
+{
+    uint3 base;
+    uint3 groups;
+};
+
+[[object]] void wmgl_mesh_launch(object_data wmgl_MeshLaunch& wmgl_launch [[payload]], mesh_grid_properties wmgl_grid,
+                                 constant uint4& wmgl_batch [[buffer(0)]], uint3 wmgl_group [[threadgroup_position_in_grid]],
+                                 uint3 wmgl_groups [[threadgroups_per_grid]])
+{
+    wmgl_launch.base = uint3(wmgl_group.x * wmgl_batch.x, wmgl_group.y, wmgl_group.z);
+    wmgl_launch.groups = wmgl_batch.y != 0u ? wmgl_batch.yzw : wmgl_groups;
+    wmgl_grid.set_threadgroups_per_grid(uint3(min(wmgl_batch.x, wmgl_launch.groups.x - wmgl_launch.base.x), 1u, 1u));
+}
+)";
+    return msl;
+}
+
+std::string meshStageLimitErrors(const std::string& msl) { return meshLimitErrors(msl); }
+
+uint32_t taskPayloadMslBytes(const std::string& msl) {
+    const size_t fn = msl.find("[[object]] void main0(");
+    if (fn == std::string::npos) return 0;
+    const size_t close = msl.find(")\n{", fn), payload = msl.find(" [[payload]]", fn);
+    if (payload == std::string::npos || payload > close) return 0;
+    // "object_data T& name [[payload]]"
+    const size_t object = msl.rfind("object_data ", payload);
+    const size_t amp = msl.find('&', object);
+    if (object == std::string::npos || object < fn || amp == std::string::npos || amp > payload) return 0;
+    const auto layout = mslTypeLayout(msl.substr(object + 12, amp - object - 12), mslStructLayouts(msl));
+    return layout ? static_cast<uint32_t>(std::min<uint64_t>(layout->size, UINT32_MAX)) : 0;
+}
+
+bool meshLaunchable(const std::string& msl) {
+    const size_t fn = msl.find("[[mesh]] void main0(");
+    if (fn == std::string::npos) return false;
+    const size_t close = msl.find(")\n{", fn);
+    const size_t payload = msl.find("[[payload]]", fn);
+    return close != std::string::npos && (payload == std::string::npos || payload > close);
+}
+
+std::string meshLaunched(const std::string& msl, const uint32_t localSize[3]) {
+    if (!meshLaunchable(msl)) return std::string();
+    std::string out = msl;
+    const size_t fn = out.find("[[mesh]] void main0(");
+    const size_t open = out.find('(', fn);
+    // The parameters SPIRV-Cross gives the work group built-ins keep their
+    // attributes under names of their own; the built-ins become locals.
+    std::string definitions;
+    bool ownGroup = false;
+    for (const auto& [attribute, renamed] : {std::pair<const char*, const char*>{"threadgroup_position_in_grid", "wmgl_meshGroup"},
+                                             {"threadgroups_per_grid", "wmgl_meshGroups"},
+                                             {"thread_position_in_grid", "wmgl_meshThread"}}) {
+        const size_t close = out.find(")\n{", fn);
+        const size_t at = out.find(std::string(" [[") + attribute + "]]", open);
+        if (at == std::string::npos || at > close) continue;
+        const size_t start = out.rfind(' ', at - 1) + 1;
+        const std::string name = out.substr(start, at - start);
+        out.replace(start, name.size(), renamed);
+        const std::string attr = attribute;
+        if (attr == "threadgroup_position_in_grid") {
+            ownGroup = true;
+            definitions += "    uint3 " + name + " = wmgl_launch.base + uint3(wmgl_meshGroup.x, 0u, 0u);\n";
+        } else if (attr == "threadgroups_per_grid") {
+            definitions += "    uint3 " + name + " = wmgl_launch.groups;\n";
+        } else {
+            definitions += "    uint3 " + name + " = wmgl_meshThread + wmgl_launch.base * uint3(" +
+                           std::to_string(localSize[0]) + "u, " + std::to_string(localSize[1]) + "u, " +
+                           std::to_string(localSize[2]) + "u);\n";
+        }
+    }
+    std::string parameters = "const object_data wmgl_MeshLaunch& wmgl_launch [[payload]], ";
+    if (!ownGroup) parameters += "uint3 wmgl_meshGroup [[threadgroup_position_in_grid]], ";
+    out.insert(open + 1, parameters);
+    if (!definitions.empty()) out.insert(out.find("\n{\n", fn) + 3, definitions);
+    out.insert(out.rfind('\n', fn) + 1, "struct wmgl_MeshLaunch\n{\n    uint3 base;\n    uint3 groups;\n};\n\n");
     return out;
 }
 
@@ -968,6 +1418,29 @@ std::string insertAfterDirectives(const std::string& source, const std::string& 
     return source.substr(0, insertAt) + text + "#line " + std::to_string(lineValue) + "\n" + source.substr(insertAt);
 }
 
+// The source with its comments' characters (newlines aside) as spaces: the
+// same length and lines, for matching the code alone by position.
+std::string blankComments(const std::string& source) {
+    std::string out = source;
+    for (size_t i = 0; i + 1 < out.size();) {
+        if (out[i] == '/' && out[i + 1] == '/') {
+            // To the end of the line (a backslash-newline continues it).
+            for (; i < out.size(); ++i) {
+                if (out[i] == '\n' && (i == 0 || source[i - 1] != '\\')) break;
+                if (out[i] != '\n') out[i] = ' ';
+            }
+        } else if (out[i] == '/' && out[i + 1] == '*') {
+            const size_t end = source.find("*/", i + 2);
+            const size_t stop = end == std::string::npos ? out.size() : end + 2;
+            for (; i < stop; ++i)
+                if (out[i] != '\n') out[i] = ' ';
+        } else {
+            ++i;
+        }
+    }
+    return out;
+}
+
 std::string raiseComputeVersion(Stage stage, const std::string& source);
 std::string relaxBitcastConstants(const std::string& source);
 
@@ -1114,7 +1587,7 @@ bool parseForCodegen(Stage stage, const std::string& original, ParsedShader& out
     out.shader = std::make_unique<glslang::TShader>(lang);
     const char* texts[2] = {out.source.c_str(), out.epilogue.c_str()};
     out.shader->setStrings(texts, capture ? 2 : 1);
-    configure(*out.shader, lang);
+    configure(*out.shader, lang, out.source.find("GL_EXT_mesh_shader") != std::string::npos);
     // Validity was decided by compile()'s GL-rules parse; codegen tolerates
     // what desktop drivers accept (e.g. 'defined' produced by macro expansion).
     if (!out.shader->parse(resources(), 140, ENoProfile, false, false,
@@ -1168,6 +1641,9 @@ GLenum glTypeOf(const spirv_cross::SPIRType& type) {
         return n == 2 ? GL_DOUBLE_MAT4x2 : n == 3 ? GL_DOUBLE_MAT4x3 : GL_DOUBLE_MAT4;
     case BT::Int: return pick(GL_INT, GL_INT_VEC2, GL_INT_VEC3, GL_INT_VEC4);
     case BT::UInt: return pick(GL_UNSIGNED_INT, GL_UNSIGNED_INT_VEC2, GL_UNSIGNED_INT_VEC3, GL_UNSIGNED_INT_VEC4);
+    case BT::Int64: return pick(GL_INT64_ARB, GL_INT64_VEC2_ARB, GL_INT64_VEC3_ARB, GL_INT64_VEC4_ARB);
+    case BT::UInt64:
+        return pick(GL_UNSIGNED_INT64_ARB, GL_UNSIGNED_INT64_VEC2_ARB, GL_UNSIGNED_INT64_VEC3_ARB, GL_UNSIGNED_INT64_VEC4_ARB);
     case BT::Boolean: return pick(GL_BOOL, GL_BOOL_VEC2, GL_BOOL_VEC3, GL_BOOL_VEC4);
     default: return 0;
     }
@@ -1335,10 +1811,41 @@ GLenum boolType(const glslang::TType& type) {
 
 // Records the GL bool type of every bool member under `prefix` (names without
 // array subscripts, see arrayBaseName). With `self`, `type` itself is named `prefix`.
+// The GL type of a combined sampler or storage image in the AST (0: other
+// types). GL_ARB_bindless_texture handles are uvec2 in SPIR-V
+// (lowerBindlessHandles), so their GL types come from here.
+GLenum opaqueGlType(const glslang::TType& type) {
+    if (type.getBasicType() != glslang::EbtSampler) return 0;
+    const glslang::TSampler& s = type.getSampler();
+    if (!s.isCombined() && !s.isImage()) return 0;
+    spirv_cross::SPIRType t;
+    t.basetype = spirv_cross::SPIRType::Image;
+    switch (s.dim) {
+    case glslang::Esd1D: t.image.dim = spv::Dim1D; break;
+    case glslang::Esd2D: t.image.dim = spv::Dim2D; break;
+    case glslang::Esd3D: t.image.dim = spv::Dim3D; break;
+    case glslang::EsdCube: t.image.dim = spv::DimCube; break;
+    case glslang::EsdRect: t.image.dim = spv::DimRect; break;
+    case glslang::EsdBuffer: t.image.dim = spv::DimBuffer; break;
+    default: return 0;
+    }
+    t.image.arrayed = s.isArrayed();
+    t.image.ms = s.isMultiSample();
+    t.image.depth = s.isShadow();
+    using BT = spirv_cross::SPIRType::BaseType;
+    const BT component = s.type == glslang::EbtInt ? BT::Int : s.type == glslang::EbtUint ? BT::UInt : BT::Float;
+    if (s.isImage()) return imageTypeOf(t, component);
+    t.basetype = BT::SampledImage;
+    return samplerTypeWithComponent(glTypeOf(t), component);
+}
+
+// The GL types SPIR-V loses, by uniform or buffer variable name: bools
+// (stored as uint in blocks) and bindless handles (uvec2).
 void collectBoolMembers(const glslang::TType& type, const std::string& prefix, std::map<std::string, GLenum>& out,
                         bool self = false) {
     if (self) {
         if (type.getBasicType() == glslang::EbtBool) out[prefix] = boolType(type);
+        else if (GLenum opaque = opaqueGlType(type)) out[prefix] = opaque;
         else if (type.isStruct()) collectBoolMembers(type, prefix + ".", out);
         return;
     }
@@ -1348,6 +1855,7 @@ void collectBoolMembers(const glslang::TType& type, const std::string& prefix, s
         const std::string name = prefix + unescapeName(m.getFieldName().c_str());
         if (m.isStruct()) collectBoolMembers(m, name + ".", out);
         else if (m.getBasicType() == glslang::EbtBool) out[name] = boolType(m);
+        else if (GLenum opaque = opaqueGlType(m)) out[name] = opaque;
     }
 }
 
@@ -1540,10 +2048,14 @@ int atomicCounterBlockBinding(const std::string& blockName) {
 
 int glTypeComponents(GLenum type) {
     switch (type) {
-    case GL_FLOAT: case GL_INT: case GL_UNSIGNED_INT: case GL_BOOL: case GL_DOUBLE: return 1;
-    case GL_FLOAT_VEC2: case GL_INT_VEC2: case GL_UNSIGNED_INT_VEC2: case GL_BOOL_VEC2: case GL_DOUBLE_VEC2: return 2;
-    case GL_FLOAT_VEC3: case GL_INT_VEC3: case GL_UNSIGNED_INT_VEC3: case GL_BOOL_VEC3: case GL_DOUBLE_VEC3: return 3;
-    case GL_FLOAT_VEC4: case GL_INT_VEC4: case GL_UNSIGNED_INT_VEC4: case GL_BOOL_VEC4: case GL_DOUBLE_VEC4: return 4;
+    case GL_FLOAT: case GL_INT: case GL_UNSIGNED_INT: case GL_BOOL: case GL_DOUBLE: case GL_INT64_ARB:
+    case GL_UNSIGNED_INT64_ARB: return 1;
+    case GL_FLOAT_VEC2: case GL_INT_VEC2: case GL_UNSIGNED_INT_VEC2: case GL_BOOL_VEC2: case GL_DOUBLE_VEC2:
+    case GL_INT64_VEC2_ARB: case GL_UNSIGNED_INT64_VEC2_ARB: return 2;
+    case GL_FLOAT_VEC3: case GL_INT_VEC3: case GL_UNSIGNED_INT_VEC3: case GL_BOOL_VEC3: case GL_DOUBLE_VEC3:
+    case GL_INT64_VEC3_ARB: case GL_UNSIGNED_INT64_VEC3_ARB: return 3;
+    case GL_FLOAT_VEC4: case GL_INT_VEC4: case GL_UNSIGNED_INT_VEC4: case GL_BOOL_VEC4: case GL_DOUBLE_VEC4:
+    case GL_INT64_VEC4_ARB: case GL_UNSIGNED_INT64_VEC4_ARB: return 4;
     case GL_FLOAT_MAT2: case GL_DOUBLE_MAT2: return 4;
     case GL_FLOAT_MAT3: case GL_DOUBLE_MAT3: return 9;
     case GL_FLOAT_MAT4: case GL_DOUBLE_MAT4: return 16;
@@ -1608,7 +2120,28 @@ bool glTypeIsDouble(GLenum type) {
     }
 }
 
-int glTypeWords(GLenum type) { return glTypeComponents(type) * (glTypeIsDouble(type) ? 2 : 1); }
+std::string featureExtension(const std::string& directive) {
+    static const std::regex kDirective(R"(^\s*#\s*extension\s+(\w+)\s*:\s*(\w+))");
+    std::smatch m;
+    if (!std::regex_search(directive, m, kDirective) || m[2] == "disable") return "";
+    const std::string name = m[1];
+    for (const char* prefix : {"GL_ARB_gpu_shader_int64", "GL_ARB_shader_ballot", "GL_ARB_shader_group_vote", "GL_KHR_shader_subgroup",
+                               "GL_NV_shader_atomic_int64", "GL_NV_shader_atomic_float", "GL_EXT_shader_atomic_float",
+                               "GL_EXT_shader_explicit_arithmetic_types", "GL_ARB_shader_clock", "GL_EXT_shader_realtime_clock",
+                               "GL_ARB_bindless_texture", "GL_EXT_shader_image_load_formatted", "GL_ARB_shader_texture_lod"})
+        if (name.compare(0, std::strlen(prefix), prefix) == 0) return "#extension " + name + " : enable\n";
+    return "";
+}
+
+bool glTypeIsInt64(GLenum type) {
+    switch (type) {
+    case GL_INT64_ARB: case GL_INT64_VEC2_ARB: case GL_INT64_VEC3_ARB: case GL_INT64_VEC4_ARB: case GL_UNSIGNED_INT64_ARB:
+    case GL_UNSIGNED_INT64_VEC2_ARB: case GL_UNSIGNED_INT64_VEC3_ARB: case GL_UNSIGNED_INT64_VEC4_ARB: return true;
+    default: return false;
+    }
+}
+
+int glTypeWords(GLenum type) { return glTypeComponents(type) * (glTypeIsDouble(type) || glTypeIsInt64(type) ? 2 : 1); }
 
 bool glTypeIsSampler(GLenum type) { return textureTargetForSampler(type) >= 0; }
 
@@ -1873,6 +2406,50 @@ std::string legacyTextureFunctions(Stage stage, const std::string& source) {
     return out;
 }
 
+// GL_EXT_shader_image_load_store's size qualifiers (size1x8 ... size4x32):
+// integer images take the integer format of the size (r32i for size1x32,
+// which atomics need); floating-point images none, so they are read in the
+// image unit's format, as the extension reads them.
+std::string imageSizeQualifiersAsFormats(const std::string& source) {
+    static const std::regex kLayout(R"(layout\s*\(([^)]*)\))");
+    static const std::regex kSize(R"(\bsize(1x8|1x16|1x32|2x32|4x32)\b)");
+    static const std::regex kImage(R"(\b([iu]?)image(1D|2D|3D|Cube|2DRect|Buffer|1DArray|2DArray|CubeArray|2DMS|2DMSArray)\b)");
+    std::string out;
+    size_t from = 0;
+    for (auto it = std::sregex_iterator(source.begin(), source.end(), kLayout); it != std::sregex_iterator(); ++it) {
+        const std::smatch& m = *it;
+        std::string list = m[1];
+        std::smatch size;
+        if (!std::regex_search(list, size, kSize)) continue;
+        // The declaration's image type, before its end.
+        const size_t after = static_cast<size_t>(m.position(0) + m.length(0));
+        const size_t end = source.find_first_of(";{", after);
+        const std::string rest = source.substr(after, end == std::string::npos ? std::string::npos : end - after);
+        std::smatch image;
+        if (!std::regex_search(rest, image, kImage)) continue;
+        const std::string kind = image[1];
+        std::string format;
+        if (!kind.empty()) {
+            const std::string s = size[1];
+            const std::string base = s == "1x8" ? "r8" : s == "1x16" ? "r16" : s == "1x32" ? "r32" : s == "2x32" ? "rg32" : "rgba32";
+            format = base + (kind == "u" ? "ui" : "i");
+        }
+        std::string replaced = list.substr(0, static_cast<size_t>(size.position(0))) + format +
+                               list.substr(static_cast<size_t>(size.position(0) + size.length(0)));
+        if (format.empty()) {
+            // Without the qualifier: its comma goes too.
+            static const std::regex kCommas(R"(^\s*,|,\s*(?=,)|,\s*$)");
+            replaced = std::regex_replace(replaced, kCommas, "");
+        }
+        const bool empty = replaced.find_first_not_of(" \t\r\n,") == std::string::npos;
+        out += source.substr(from, static_cast<size_t>(m.position(0)) - from);
+        out += empty ? std::string() : "layout(" + replaced + ")";
+        from = after;
+    }
+    out += source.substr(from);
+    return out;
+}
+
 std::string raiseComputeVersion(Stage stage, const std::string& source) {
     // Redeclared built-ins and profile-less GLSL 1.50 with compatibility
     // built-ins, as desktop drivers accept them (issue #25).
@@ -1881,7 +2458,7 @@ std::string raiseComputeVersion(Stage stage, const std::string& source) {
     // GLSL 4.50 only and no such extension, so the #extension line goes
     // (kPreamble defines the macro) and the shader becomes GLSL 4.50.
     const GlslVersion version = parseGlslVersion(raised);
-    bool cull = false, gpuShader4 = false;
+    bool cull = false, gpuShader4 = false, variableGroupSize = false, attrib64 = false, imageExt = false;
     for (size_t at = raised.find("#extension"); at != std::string::npos; at = raised.find("#extension", at + 1)) {
         const size_t end = raised.find('\n', at);
         const std::string line = raised.substr(at, end == std::string::npos ? std::string::npos : end - at);
@@ -1889,6 +2466,41 @@ std::string raiseComputeVersion(Stage stage, const std::string& source) {
         std::string name;
         words >> name;
         if (!name.empty() && name.back() == ':') name.pop_back();
+        // GL_NV_shader_atomic_float is glslang's GL_EXT_shader_atomic_float
+        // (its atomicAdd and atomicExchange of floats, and more).
+        if (name == "GL_NV_shader_atomic_float") {
+            raised.replace(at + line.find(name), name.size(), "GL_EXT_shader_atomic_float");
+            continue;
+        }
+        // GL_ARB_compute_variable_group_size: glslang does not know it (below).
+        if (name == "GL_ARB_compute_variable_group_size" && stage == Stage::Compute && !version.es) {
+            raised.replace(at, line.size(), "");
+            variableGroupSize = true;
+            continue;
+        }
+        // GL_EXT_vertex_attrib_64bit: double inputs, as GL_ARB_vertex_attrib_64bit
+        // has them over GL_ARB_gpu_shader_fp64 (which glslang knows).
+        if (name == "GL_EXT_vertex_attrib_64bit" && !version.es) {
+            const std::string behavior = line.find("require") != std::string::npos ? "require" : "enable";
+            const std::string replacement = "#extension GL_ARB_gpu_shader_fp64 : " + behavior +
+                                            "\n#extension GL_ARB_vertex_attrib_64bit : " + behavior;
+            raised.replace(at, line.size(), replacement);
+            at += replacement.size() - 1;
+            attrib64 = true;
+            continue;
+        }
+        // GL_EXT_shader_image_load_store: GL_ARB_shader_image_load_store's
+        // images, with size qualifiers (below), and loads in the image unit's
+        // format (GL_EXT_shader_image_load_formatted).
+        if (name == "GL_EXT_shader_image_load_store" && !version.es) {
+            const std::string behavior = line.find("require") != std::string::npos ? "require" : "enable";
+            const std::string replacement = "#extension GL_ARB_shader_image_load_store : " + behavior +
+                                            "\n#extension GL_EXT_shader_image_load_formatted : enable";
+            raised.replace(at, line.size(), replacement);
+            at += replacement.size() - 1;
+            imageExt = true;
+            continue;
+        }
         if (name == "GL_EXT_gpu_shader4" && !version.es) {
             raised.replace(at, line.size(), "");
             gpuShader4 = version.number < 130;
@@ -1922,12 +2534,47 @@ std::string raiseComputeVersion(Stage stage, const std::string& source) {
         const std::string legacy = legacyTextureFunctions(stage, raised);
         if (!legacy.empty()) raised = insertAfterDirectives(raised, legacy, version.number);
     }
+    if (imageExt) raised = imageSizeQualifiersAsFormats(raised);
+    // Doubles and images without formats need a profile in glslang: GLSL
+    // 1.30 and 1.40 shaders of GL_EXT_vertex_attrib_64bit or
+    // GL_EXT_shader_image_load_store (which require GLSL 1.30) become GLSL
+    // 1.50's compatibility profile, which has all of theirs.
+    if ((attrib64 || imageExt) && (version.number < 150 || gpuShader4)) {
+        const size_t at = raised.find("#version");
+        if (at != std::string::npos) {
+            const size_t end = raised.find('\n', at);
+            raised.replace(at, end == std::string::npos ? std::string::npos : end - at, "#version 150 compatibility");
+        }
+    }
     if (cull && version.number < 450 && !version.es) {
         const size_t at = raised.find("#version");
         if (at != std::string::npos) {
             const size_t end = raised.find('\n', at);
             raised.replace(at, end == std::string::npos ? std::string::npos : end - at,
                            version.compatibility ? "#version 450 compatibility" : "#version 450");
+        }
+    }
+    // layout(local_size_variable): a fixed size of 1 for glslang, and
+    // gl_LocalGroupSizeARB a hidden uniform that becomes the kernel's
+    // threads-per-threadgroup (variableGroupSizeAsBuiltin), each dispatch's
+    // group size. Its declaration marks the program (kLocalGroupSizeDeclaration).
+    // (Matched in the code, not its comments.)
+    if (variableGroupSize) {
+        static const std::regex kVariable(R"(layout\s*\(\s*local_size_variable\s*\)\s*in\s*;)");
+        std::smatch declaration;
+        const std::string code = blankComments(raised);
+        if (std::regex_search(code, declaration, kVariable)) {
+            static const std::regex kUse(R"(\bgl_LocalGroupSizeARB\b)");
+            std::vector<std::pair<size_t, size_t>> uses;
+            for (auto it = std::sregex_iterator(code.begin(), code.end(), kUse); it != std::sregex_iterator(); ++it)
+                uses.emplace_back(static_cast<size_t>(it->position(0)), static_cast<size_t>(it->length(0)));
+            const size_t at = static_cast<size_t>(declaration.position(0)), length = static_cast<size_t>(declaration.length(0));
+            // From the end, so earlier positions hold.
+            for (auto use = uses.rbegin(); use != uses.rend(); ++use)
+                if (use->first > at) raised.replace(use->first, use->second, kLocalGroupSizeName);
+            raised.replace(at, length, std::string("layout(local_size_x = 1) in; ") + kLocalGroupSizeDeclaration);
+            for (auto use = uses.rbegin(); use != uses.rend(); ++use)
+                if (use->first < at) raised.replace(use->first, use->second, kLocalGroupSizeName);
         }
     }
     if (stage != Stage::Compute || version.number >= 420 || cull) return raised;
@@ -2073,9 +2720,44 @@ CompileResult compile(Stage stage, const std::string& source) {
 
 namespace {
 
-CompileResult compileUncached(Stage stage, const std::string& original) {
+// The extensions of Metal 3 GPUs (limits::metal3) on other GPUs: a shader
+// requiring one does not compile, and one enabling it gets a warning and
+// none of its features (GLSL 4.60 section 3.3). Their directives become
+// comments.
+bool withoutMetal3Extensions(std::string& source, std::string& log) {
+    if (limits::metal3().load()) return true;
+    static const std::regex kDirective(
+        R"(^[ \t]*#[ \t]*extension[ \t]+(GL_NV_shader_atomic_int64|GL_EXT_shader_atomic_int64|GL_ARB_bindless_texture)[ \t]*:[ \t]*(\w+))");
+    std::string out;
+    size_t at = 0;
+    bool ok = true;
+    while (at < source.size()) {
+        size_t end = source.find('\n', at);
+        if (end == std::string::npos) end = source.size();
+        std::string line = source.substr(at, end - at);
+        std::smatch m;
+        if (std::regex_search(line, m, kDirective) && m[2] != "disable") {
+            if (m[2] == "require") {
+                log += "ERROR: extension '" + m[1].str() + "' is not supported on this GPU\n";
+                ok = false;
+            } else {
+                log += "WARNING: extension '" + m[1].str() + "' is not supported on this GPU\n";
+            }
+            line = "// " + line;
+        }
+        out += line;
+        if (end < source.size()) out += '\n';
+        at = end + 1;
+    }
+    source = std::move(out);
+    return ok;
+}
+
+CompileResult compileUncached(Stage stage, const std::string& given) {
     initGlslang();
     CompileResult result;
+    std::string original = given;
+    if (!withoutMetal3Extensions(original, result.log)) return result;
     // Subroutines are lowered first: glslang does not implement them.
     const SubroutineLowering subroutines = lowerSubroutines(stage, spliceLineContinuations(original));
     if (!subroutines.ok) {
@@ -2635,6 +3317,9 @@ GLenum glTypeOfAst(const glslang::TType& t) {
     case glslang::EbtDouble: return pick(GL_DOUBLE, GL_DOUBLE_VEC2, GL_DOUBLE_VEC3, GL_DOUBLE_VEC4);
     case glslang::EbtInt: return pick(GL_INT, GL_INT_VEC2, GL_INT_VEC3, GL_INT_VEC4);
     case glslang::EbtUint: return pick(GL_UNSIGNED_INT, GL_UNSIGNED_INT_VEC2, GL_UNSIGNED_INT_VEC3, GL_UNSIGNED_INT_VEC4);
+    case glslang::EbtInt64: return pick(GL_INT64_ARB, GL_INT64_VEC2_ARB, GL_INT64_VEC3_ARB, GL_INT64_VEC4_ARB);
+    case glslang::EbtUint64:
+        return pick(GL_UNSIGNED_INT64_ARB, GL_UNSIGNED_INT64_VEC2_ARB, GL_UNSIGNED_INT64_VEC3_ARB, GL_UNSIGNED_INT64_VEC4_ARB);
     case glslang::EbtBool: return pick(GL_BOOL, GL_BOOL_VEC2, GL_BOOL_VEC3, GL_BOOL_VEC4);
     default: return pick(GL_FLOAT, GL_FLOAT_VEC2, GL_FLOAT_VEC3, GL_FLOAT_VEC4);
     }
@@ -2948,14 +3633,17 @@ void applyUniformInitializers(const std::vector<ShaderSource>& shaders, LinkResu
         default: break;
         }
         const int rows = components / columns;
-        const bool isDouble = glTypeWords(u.type) == 2 * components;
+        const bool isDouble = glTypeIsDouble(u.type);
+        const bool isInt64 = glTypeIsInt64(u.type);
         const char kind = isDouble ? 'd'
+                          : isInt64 ? (u.type == GL_INT64_ARB || u.type == GL_INT64_VEC2_ARB || u.type == GL_INT64_VEC3_ARB ||
+                                       u.type == GL_INT64_VEC4_ARB ? 'l' : 'L')
                           : (u.type == GL_INT || u.type == GL_INT_VEC2 || u.type == GL_INT_VEC3 || u.type == GL_INT_VEC4) ? 'i'
                           : (u.type == GL_UNSIGNED_INT || u.type == GL_UNSIGNED_INT_VEC2 || u.type == GL_UNSIGNED_INT_VEC3 ||
                              u.type == GL_UNSIGNED_INT_VEC4) ? 'u'
                           : (u.type == GL_BOOL || u.type == GL_BOOL_VEC2 || u.type == GL_BOOL_VEC3 || u.type == GL_BOOL_VEC4) ? 'b'
                                                                                                                         : 'f';
-        const size_t scalar = isDouble ? 8 : 4;
+        const size_t scalar = isDouble || isInt64 ? 8 : 4;
         const size_t matrixStride = u.matrixStride ? static_cast<size_t>(u.matrixStride) : 16;
         const size_t stride = u.arrayStride ? static_cast<size_t>(u.arrayStride) : 0;
         for (GLint e = 0; e < u.size; ++e)
@@ -2969,6 +3657,8 @@ void applyUniformInitializers(const std::vector<ShaderSource>& shaders, LinkResu
                 uint8_t* dst = result.defaultBlockInit.data() + at;
                 const double v = values[index];
                 if (kind == 'd') std::memcpy(dst, &v, 8);
+                else if (kind == 'l') { const int64_t i = static_cast<int64_t>(v); std::memcpy(dst, &i, 8); }
+                else if (kind == 'L') { const uint64_t i = static_cast<uint64_t>(v); std::memcpy(dst, &i, 8); }
                 else if (kind == 'f') { const float f = static_cast<float>(v); std::memcpy(dst, &f, 4); }
                 else if (kind == 'i') { const int32_t i = static_cast<int32_t>(v); std::memcpy(dst, &i, 4); }
                 else { const uint32_t i = static_cast<uint32_t>(v); std::memcpy(dst, &i, 4); }
@@ -3079,7 +3769,7 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
     }
     if (!stagePresent[static_cast<int>(Stage::Compute)] && !input.separable) {
         if (!stagePresent[static_cast<int>(Stage::Vertex)] && !stagePresent[static_cast<int>(Stage::Fragment)] &&
-            !stagePresent[static_cast<int>(Stage::Geometry)]) {
+            !stagePresent[static_cast<int>(Stage::Geometry)] && !stagePresent[static_cast<int>(Stage::Mesh)]) {
             result.log += "error: no shaders attached\n";
             return result;
         }
@@ -3090,6 +3780,19 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
         if ((stagePresent[static_cast<int>(Stage::TessControl)] || stagePresent[static_cast<int>(Stage::TessEval)]) &&
             !stagePresent[static_cast<int>(Stage::Vertex)]) {
             result.log += "error: tessellation shaders require a vertex shader\n";
+            return result;
+        }
+    }
+    // GL_EXT_mesh_shader: the task and mesh stages replace the vertex
+    // processing stages, and a task stage feeds a mesh stage.
+    if (stagePresent[static_cast<int>(Stage::Task)] || stagePresent[static_cast<int>(Stage::Mesh)]) {
+        for (Stage other : {Stage::Vertex, Stage::TessControl, Stage::TessEval, Stage::Geometry})
+            if (stagePresent[static_cast<int>(other)]) {
+                result.log += "error: task and mesh shaders cannot be linked with vertex, tessellation or geometry shaders\n";
+                return result;
+            }
+        if (stagePresent[static_cast<int>(Stage::Task)] && !stagePresent[static_cast<int>(Stage::Mesh)] && !input.separable) {
+            result.log += "error: a task shader requires a mesh shader\n";
             return result;
         }
     }
@@ -3114,6 +3817,48 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
             return result;
         }
         for (int d = 0; d < 3; ++d) result.computeLocalSize[d] = cs->getLocalSize(d);
+        for (const ParsedShader& p : parsed)
+            if (p.shader->getStage() == EShLangCompute && p.source.find(kLocalGroupSizeDeclaration) != std::string::npos) {
+                result.computeVariableGroupSize = true;
+                // "gl_WorkGroupSize" is no constant then (a compile-time error).
+                static const std::regex kWorkGroupSize(R"(\bgl_WorkGroupSize\b)");
+                if (std::regex_search(blankComments(p.source), kWorkGroupSize)) {
+                    result.log += "ERROR: 'gl_WorkGroupSize' : undefined with a variable local group size (local_size_variable)\n";
+                    return result;
+                }
+            }
+        if (result.computeVariableGroupSize)
+            for (const ParsedShader& p : parsed)
+                if (p.shader->getStage() == EShLangCompute && p.source.find(kLocalGroupSizeDeclaration) == std::string::npos) {
+                    // Every compute shader of the program declares it, or none.
+                    static const std::regex kFixed(R"(\blocal_size_[xyz]\s*=)");
+                    if (std::regex_search(p.source, kFixed)) {
+                        result.log += "error: compute shaders declare both a fixed and a variable local group size\n";
+                        return result;
+                    }
+                }
+        if (result.computeVariableGroupSize) std::fill(std::begin(result.computeLocalSize), std::end(result.computeLocalSize), 0u);
+    }
+    if (const glslang::TIntermediate* ms = stagePresent[static_cast<int>(Stage::Mesh)] ? program.getIntermediate(EShLangMesh) : nullptr) {
+        LinkResult::MeshLayout& m = result.mesh;
+        if (!ms->isLocalSizeSet() || ms->getVertices() == glslang::TQualifier::layoutNotSet ||
+            ms->getPrimitives() == glslang::TQualifier::layoutNotSet || ms->getOutputPrimitive() == glslang::ElgNone) {
+            result.log += "error: a mesh shader declares its local size, output primitive type, max_vertices and max_primitives\n";
+            return result;
+        }
+        for (int d = 0; d < 3; ++d) m.meshLocalSize[d] = ms->getLocalSize(d);
+        m.maxVertices = ms->getVertices();
+        m.maxPrimitives = ms->getPrimitives();
+        m.outputType = ms->getOutputPrimitive() == glslang::ElgTriangles ? GL_TRIANGLES
+                       : ms->getOutputPrimitive() == glslang::ElgLines   ? GL_LINES
+                                                                         : GL_POINTS;
+    }
+    if (const glslang::TIntermediate* ts = stagePresent[static_cast<int>(Stage::Task)] ? program.getIntermediate(EShLangTask) : nullptr) {
+        if (!ts->isLocalSizeSet()) {
+            result.log += "error: task shader has no local_size layout qualifier\n";
+            return result;
+        }
+        for (int d = 0; d < 3; ++d) result.mesh.taskLocalSize[d] = ts->getLocalSize(d);
     }
     const bool tessellated = stagePresent[static_cast<int>(Stage::TessEval)];
     if (tessellated) {
@@ -3375,6 +4120,10 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
         options.disableOptimizer = true;
         options.validate = false;
         glslang::GlslangToSpv(*intermediate, result.stages[s].spirv, &options);
+        if (intermediate->getBindlessMode()) result.stages[s].spirv = lowerBindlessHandles(std::move(result.stages[s].spirv));
+        if (s == static_cast<int>(Stage::Task)) result.mesh.payloadSize = taskPayloadBytes(result.stages[s].spirv);
+        if (s == static_cast<int>(Stage::Compute) && result.computeVariableGroupSize)
+            result.stages[s].spirv = variableGroupSizeAsBuiltin(std::move(result.stages[s].spirv), kLocalGroupSizeName);
         result.stages[s].present = true;
         if (input.separable && !input.internal)
             hashVaryingLocations(result.stages[s].spirv, static_cast<Stage>(s), explicitVaryings);
@@ -3479,10 +4228,35 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
         result.geometryInvocations = geometry->invocations;
     }
 
+    // The images float atomics use in any stage (or the program's, for an
+    // emulation kernel): r32ui in every stage (retypeFloatAtomicImages).
+    std::set<std::string> programFloatAtomicImages = input.floatAtomicImages;
+    for (int s = 0; s < kStageCount; ++s)
+        if (result.stages[s].present)
+            for (const std::string& name : floatAtomicImageNames(result.stages[s].spirv)) programFloatAtomicImages.insert(name);
+    bool retypeFailed = false;
+    auto retypeFloatAtomicImagesOf = [&](std::vector<uint32_t> spirv) {
+        return retypeFloatAtomicImages(std::move(spirv), programFloatAtomicImages, &retypeFailed);
+    };
     // Program-wide interface, built from the first stage that declares each resource.
     // Default uniform block members.
     std::map<std::string, int> blockIndexByName;
     std::map<std::string, int> samplerUniformByName, imageUniformByName;
+    // GL_ARB_bindless_texture handle uniforms by name: whether bindless
+    // qualified (in any stage), and their layout(binding) (-1: none).
+    std::map<std::string, std::pair<bool, int>> handleUniforms;
+    for (int s = 0; s < kStageCount; ++s) {
+        if (!stagePresent[s]) continue;
+        const glslang::TIntermediate* intermediate = program.getIntermediate(language(static_cast<Stage>(s)));
+        if (!intermediate) continue;
+        for (const auto& h : intermediate->getHandleUniforms()) {
+            auto [it, inserted] = handleUniforms.emplace(unescapeName(h.name.c_str()), std::make_pair(h.bindless, h.binding));
+            if (!inserted) {
+                it->second.first = it->second.first || h.bindless;
+                if (it->second.second < 0) it->second.second = h.binding;
+            }
+        }
+    }
     // A sampler variable's element within its uniform (struct sampler arrays, above).
     std::map<std::string, int> samplerElement;
     std::map<std::string, int> samplerUniformCount;  // uniforms per sampler variable (arrays of arrays: several)
@@ -3507,12 +4281,30 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
                     expandMember(compiler, type, m, "", 0, -1, members);
                     const uint32_t stageBit = all || accessed.count(m) ? 1u << s : 0u;
                     for (UniformInfo& u : members) {
-                        if (!liveDefault.count(topLevelName(u.name))) continue;
+                        if (!liveDefault.count(topLevelName(u.name)) || u.name == kLocalGroupSizeName) continue;
                         if (auto b = boolTypes.find(arrayBaseName(u.name)); b != boolTypes.end()) u.type = b->second;
                         auto it = std::find_if(result.uniforms.begin(), result.uniforms.end(),
                                                [&](const UniformInfo& e) { return e.name == u.name && e.blockIndex < 0; });
                         if (it == result.uniforms.end()) {
                             u.stageMask = stageBit;
+                            // GL_ARB_bindless_texture: a sampler or image
+                            // uniform gathered into the default block (glslang
+                            // ParseHelper.cpp) holds a handle per element.
+                            if (glTypeIsSampler(u.type) || glTypeIsImage(u.type)) {
+                                const auto h = handleUniforms.find(arrayBaseName(u.name));
+                                u.handleSlot = static_cast<int>(result.handles.size());
+                                if (h != handleUniforms.end() && h->second.second >= 0) u.explicitBinding = h->second.second;
+                                for (GLint e = 0; e < u.size; ++e) {
+                                    HandleSlotInfo slot;
+                                    slot.type = u.type;
+                                    slot.image = glTypeIsImage(u.type);
+                                    slot.textureTarget = slot.image ? -1 : textureTargetForSampler(u.type);
+                                    slot.shadow = !slot.image && isShadowSampler(u.type);
+                                    slot.bindless = h != handleUniforms.end() && h->second.first;
+                                    slot.offset = static_cast<uint32_t>(u.offset + e * (u.arrayStride ? u.arrayStride : 16));
+                                    result.handles.push_back(slot);
+                                }
+                            }
                             result.uniforms.push_back(u);
                         } else {
                             it->stageMask |= stageBit;
@@ -3534,7 +4326,12 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
                     blockIndexByName[name] = index;
                     UniformBlockInfo block;
                     block.name = name;
-                    block.dataSize = static_cast<GLint>(compiler.get_declared_struct_size(compiler.get_type(ubo.base_type_id)));
+                    // The declared size ends at the last member; a block's size includes
+                    // std140's padding to a multiple of 16 bytes (a vec4). Unity looks its
+                    // stereo eye index blocks up by name and size 16, and a 4-byte
+                    // UnityStereoEyeIndex never matched: both eyes rendered the left eye.
+                    block.dataSize = static_cast<GLint>(
+                        (compiler.get_declared_struct_size(compiler.get_type(ubo.base_type_id)) + 15) & ~size_t(15));
                     // An array of blocks binds consecutive points from its layout(binding).
                     if (auto b = explicitBindings.find("block:" + blockName); b != explicitBindings.end())
                         block.explicitBinding = b->second + static_cast<GLint>(element);
@@ -3681,15 +4478,23 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
             }
         }
         // Images (GL 4.2 image load/store): uniforms whose values are image units.
+        // An r32f image float atomics use binds as r32ui (retypeFloatAtomicImages).
+        const std::set<uint32_t> floatAtomicImages = floatAtomicImageVariables(result.stages[s].spirv, programFloatAtomicImages);
         for (const auto& image : resources.storage_images) {
             const spirv_cross::SPIRType& type = compiler.get_type(image.type_id);
             const spirv_cross::SPIRType& base = compiler.get_type(image.base_type_id);
             const std::string name = unescapeName(compiler.get_name(image.id));
             if (!liveSamplers.count(topLevelName(name))) continue;
             const GLenum glType = imageTypeOf(base, compiler.get_type(base.image.type).basetype);
+            const bool floatAtomics = floatAtomicImages.count(image.id) != 0;
             auto it = imageUniformByName.find(name);
             if (it != imageUniformByName.end()) {
-                for (int k = 0; k < imageUniformCount[name]; ++k) result.uniforms[it->second + k].stageMask |= 1u << s;
+                for (int k = 0; k < imageUniformCount[name]; ++k) {
+                    UniformInfo& u = result.uniforms[it->second + k];
+                    u.stageMask |= 1u << s;
+                    if (floatAtomics)
+                        for (GLint e = 0; e < u.size; ++e) result.images[static_cast<size_t>(u.imageSlot + e)].format = GL_R32UI;
+                }
                 continue;
             }
             // An array of arrays is a uniform per innermost array, as for
@@ -3722,7 +4527,7 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
                 for (uint32_t e = 0; e < inner; ++e) {
                     ImageSlotInfo slot;
                     slot.type = glType;
-                    slot.format = imageFormatOf(base.image.format);
+                    slot.format = floatAtomics ? GL_R32UI : imageFormatOf(base.image.format);
                     result.images.push_back(slot);
                 }
                 result.uniforms.push_back(u);
@@ -4143,7 +4948,10 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
         info.location = v.location != kNoLocation && v.name.rfind("gl_", 0) != 0 ? static_cast<GLint>(v.location) : -1;
         info.perPatch = v.patch;
         info.component = v.component;
-        info.stageMask = v.stages;
+        // glslang's EShLanguageMask bits; the task and mesh stages' differ from Stage's.
+        info.stageMask = v.stages & 0x3fu;
+        if (v.stages & EShLangTaskMask) info.stageMask |= 1u << static_cast<int>(Stage::Task);
+        if (v.stages & EShLangMeshMask) info.stageMask |= 1u << static_cast<int>(Stage::Mesh);
         return info;
     };
     // Members of the built-in block that the program never declared or
@@ -4215,8 +5023,12 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
         try {
             // Doubles become soft-float code (fp64.h); no-op without them.
             std::vector<uint32_t> spirv =
-                inferStorageImageAccess(mergeAliasedVertexInputs(
-                    flattenArraysOfArrays(cubeStorageImagesAs2DArrays(lowerGatherOffsets(rectImagesAs2D(stage.spirv))))));
+                int64VaryingsAsWords(inferStorageImageAccess(mergeAliasedVertexInputs(
+                    retypeFloatAtomicImagesOf(flattenArraysOfArrays(cubeStorageImagesAs2DArrays(lowerGatherOffsets(rectImagesAs2D(stage.spirv))))))));
+            if (retypeFailed) {
+                result.log += "error: an image float atomics use is passed to a function in another stage\n";
+                return result;
+            }
             if (!lowerFp64(spirv, result.log)) return result;
             BorderMsl msl(std::move(spirv));
             msl.renameMetalFunctionObjects();
@@ -4231,6 +5043,20 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
             mslOptions.enable_base_index_zero = false;
             mslOptions.texture_buffer_native = true;   // samplerBuffer -> texture_buffer
             mslOptions.texture_1D_as_2D = true;        // GL 1D textures are stored as 2D (mipmaps, rendering)
+            // 64-bit atomics (GL_NV_shader_atomic_int64): a lock table at
+            // kSlotAtomic64Locks, whose fences take MSL 3.2, or native
+            // unsigned min and max where the GPU has them.
+            {
+                const auto& capabilities = msl.get_declared_capabilities();
+                if (std::find(capabilities.begin(), capabilities.end(), spv::CapabilityInt64Atomics) != capabilities.end())
+                    mslOptions.set_msl_version(3, 2);
+            }
+            mslOptions.atomic64_lock_buffer_index = atomic64LockSlot(static_cast<Stage>(s));
+            mslOptions.native_atomic64_min_max = limits::nativeAtomic64MinMax().load();
+            mslOptions.atomic64_locks_only = input.atomic64Locked;
+            // Apple GPUs' SIMD-groups are 32 wide (GL_SUBGROUP_SIZE_KHR):
+            // vertex functions, which have no width attribute, use it too.
+            mslOptions.fixed_subgroup_size = 32;
             msl.set_msl_options(mslOptions);
             spirv_cross::CompilerGLSL::Options common = msl.get_common_options();
             common.vertex.flip_vert_y = true;        // GL row 0 = Metal row 0 (see docs/design/core.md)
@@ -4303,6 +5129,22 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
             for (const auto& ssbo : resources.storage_buffers) {
                 if (!active.count(ssbo.id)) continue;
                 const std::string blockName = msl.get_name(ssbo.base_type_id);
+                if (blockName == kBindlessHeapBlock) {
+                    // GL_ARB_bindless_texture's handle heap: an argument buffer entry.
+                    const uint32_t id = static_cast<uint32_t>(stage.storageArgs.size());
+                    stage.storageArgs.push_back({-1, false, true});
+                    msl.set_decoration(ssbo.id, spv::DecorationDescriptorSet, 1);
+                    msl.set_decoration(ssbo.id, spv::DecorationBinding, uniqueBinding++);
+                    spirv_cross::MSLResourceBinding b;
+                    b.stage = model;
+                    b.desc_set = 1;
+                    b.binding = msl.get_decoration(ssbo.id, spv::DecorationBinding);
+                    b.count = 1;
+                    b.msl_buffer = id;
+                    b.msl_texture = id;
+                    msl.add_msl_resource_binding(b);
+                    continue;
+                }
                 if (isUserStorageBlock(unescapeName(blockName))) {
                     // Shader storage block: the stage's argument buffer (kSlotStorageBlocks).
                     const std::string name = unescapeName(blockName);
@@ -4351,14 +5193,15 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
                         result.log += "error: too many atomic counter buffers in one stage\n";
                         return result;
                     }
-                    stage.storageArgs.push_back({-1, true, counterBinding});
+                    stage.storageArgs.push_back({-1, true, false, counterBinding});
                     msl.set_decoration(ssbo.id, spv::DecorationDescriptorSet, 1);
                     b.desc_set = 1;
                     b.count = 1;
                     b.msl_buffer = id;
                     b.msl_texture = id;
                 } else if (counterBinding >= 0) {
-                    if (s != static_cast<int>(Stage::Fragment) && s != static_cast<int>(Stage::Compute)) {
+                    if (s != static_cast<int>(Stage::Fragment) && s != static_cast<int>(Stage::Compute) &&
+                        s != static_cast<int>(Stage::Task) && s != static_cast<int>(Stage::Mesh)) {
                         result.log += "error: atomic counters are not supported in this shader stage\n";
                         return result;
                     }
@@ -4383,7 +5226,8 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
             // (which the function's structure leaves out when nothing asks
             // for a size, so nothing may follow it).
             const bool argumentSamplers = limits::argumentSamplers().load() &&
-                                          (s == static_cast<int>(Stage::Fragment) || s == static_cast<int>(Stage::Compute));
+                                          (s == static_cast<int>(Stage::Fragment) || s == static_cast<int>(Stage::Compute) ||
+                                           s == static_cast<int>(Stage::Task) || s == static_cast<int>(Stage::Mesh));
             const uint32_t firstArgumentSampler = static_cast<uint32_t>(stage.storageArgs.size());
             uint32_t argumentSamplerCount = 0;  // elements
             std::unordered_map<uint32_t, uint32_t> argumentSamplerIndex;  // image id -> its first element
@@ -4585,6 +5429,7 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
             }
             stage.msl = fenceTextureAtomics(finishFp64Msl(msl.compile()));
             addDefaultBorderMacros(stage.msl);
+            stage.atomic64Locks = stage.msl.find("spvAtomic64Locks") != std::string::npos;
             stage.sharedMemoryBlocks = 0;
             if (s == static_cast<int>(Stage::Compute)) {
                 // Shared variables past Metal's threadgroup memory: in a buffer.
@@ -4609,6 +5454,19 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
                 addCullDistances(stage.msl);
                 addPointSize(stage.msl);
                 instanceIdFromZero(stage.msl);
+            }
+            if (s == static_cast<int>(Stage::Mesh)) addMeshDriver(stage.msl);
+            // The payload as the MSL lays it out (taskPayloadBytes sized it from the SPIR-V).
+            if (s == static_cast<int>(Stage::Task))
+                result.mesh.payloadSize = std::max(result.mesh.payloadSize, taskPayloadMslBytes(stage.msl));
+            if (s == static_cast<int>(Stage::Mesh) || s == static_cast<int>(Stage::Task)) {
+                // What Metal would refuse (or fail to compile) when the draw
+                // builds its pipeline, as a link error.
+                const std::string errors = meshStageLimitErrors(stage.msl);
+                if (!errors.empty()) {
+                    result.log += errors;
+                    return result;
+                }
             }
             if (s == static_cast<int>(Stage::Fragment)) {
                 stage.usesPointCoord = patchPointCoord(stage.msl);
@@ -4761,6 +5619,8 @@ bool buildGeometryEmulation(const LinkInput& input, const GeometryShaderInfo& in
     LinkInput kernelInput;
     kernelInput.shaders = {{Stage::Compute, sources.compute}};
     kernelInput.internal = true;
+    kernelInput.atomic64Locked = input.atomic64Locked;
+    kernelInput.floatAtomicImages = input.floatAtomicImages;
     LinkResult kernel = linkImpl(kernelInput, nullptr);
     if (!kernel.ok) {
         result.log += "error: internal error building the geometry shader kernel:\n" + kernel.log;
@@ -4827,6 +5687,8 @@ bool buildTessellationEmulation(const LinkInput& input, const TessellationLink& 
         LinkInput kernelInput;
         kernelInput.shaders = {{Stage::Compute, control.kernel}};
         kernelInput.internal = true;
+        kernelInput.atomic64Locked = input.atomic64Locked;
+        kernelInput.floatAtomicImages = input.floatAtomicImages;
         LinkResult kernel = linkImpl(kernelInput, nullptr);
         if (!kernel.ok) {
             result.log += "error: internal error building the tessellation control kernel:\n" + kernel.log;
@@ -4850,6 +5712,8 @@ bool buildTessellationEmulation(const LinkInput& input, const TessellationLink& 
     // the evaluation stage declares them without and is hashed the same way
     // (as the geometry pass-through).
     evaluationInput.separable = input.separable;
+    evaluationInput.atomic64Locked = input.atomic64Locked;
+    evaluationInput.floatAtomicImages = input.floatAtomicImages;
     evaluationInput.shaders = {{Stage::Vertex, input.separable ? stripHashedLocations(vertex) : vertex}};
     if (!t.geometryGlsl.empty())
         evaluationInput.shaders.push_back({Stage::Geometry, input.separable ? stripHashedLocations(t.geometryGlsl) : t.geometryGlsl});
@@ -4909,17 +5773,73 @@ LinkInput withGeometryPrimitiveId(const LinkInput& input) {
     return out;
 }
 
+// GL_ARB_bindless_texture enabled in some stages of a program: every stage
+// enables it. A stage that enables it gathers its sampler and image uniforms
+// into the default uniform block as handles (bound to units until a handle
+// is set), and the same uniform an opaque binding in another stage would not
+// link (glslang's iomapper): the other stages read theirs the same way.
+LinkInput withBindlessEverywhere(const LinkInput& input) {
+    static const std::regex kEnabled(R"((^|\n)[ \t]*#[ \t]*extension[ \t]+GL_ARB_bindless_texture[ \t]*:[ \t]*(enable|require|warn)\b)");
+    bool any = false, all = true;
+    for (const ShaderSource& shader : input.shaders) {
+        const bool enabled = std::regex_search(shader.source, kEnabled);
+        any |= enabled;
+        all &= enabled;
+    }
+    if (!any || all) return input;
+    LinkInput out = input;
+    for (ShaderSource& shader : out.shaders)
+        if (!std::regex_search(shader.source, kEnabled))
+            shader.source = insertAfterDirectives(shader.source, "#extension GL_ARB_bindless_texture : enable\n",
+                                                  parseGlslVersion(shader.source).number);
+    return out;
+}
+
 }  // namespace
 
 namespace {
 
+// The module declares the Int64Atomics capability (glslang does for any
+// 64-bit atomic).
+static bool declaresInt64Atomics(const std::vector<uint32_t>& spirv) {
+    for (size_t i = 5; i < spirv.size();) {
+        const uint32_t count = spirv[i] >> 16, op = spirv[i] & 0xffff;
+        if (count == 0) break;
+        if (op == spv::OpCapability && count >= 2 && i + 1 < spirv.size() && spirv[i + 1] == spv::CapabilityInt64Atomics)
+            return true;
+        // Capabilities come first in a module.
+        if (op != spv::OpCapability) break;
+        i += count;
+    }
+    return false;
+}
+
 LinkResult linkUncached(const LinkInput& original) {
-    const LinkInput input = withGeometryPrimitiveId(original);
+    LinkInput input = withBindlessEverywhere(withGeometryPrimitiveId(original));
     GeometryShaderInfo geometry;
     LinkResult geometryCapture;
     TessellationLink tessellation;
     LinkResult result = linkImpl(input, nullptr, &geometry, &geometryCapture, &tessellation);
     if (!result.ok) return result;
+    // 64-bit atomics in more than one stage: all of them take the locks
+    // (LinkInput::atomic64Locked), in this link and the emulations'.
+    if (!input.atomic64Locked) {
+        int stages = 0;
+        for (const StageOutput& stage : result.stages)
+            if (stage.present && declaresInt64Atomics(stage.spirv)) ++stages;
+        if (stages > 1) {
+            input.atomic64Locked = true;
+            geometry = {};
+            geometryCapture = {};
+            tessellation = {};
+            result = linkImpl(input, nullptr, &geometry, &geometryCapture, &tessellation);
+            if (!result.ok) return result;
+        }
+    }
+    // The emulations' kernels retype the images other stages' float atomics use.
+    for (const StageOutput& stage : result.stages)
+        if (stage.present)
+            for (const std::string& name : floatAtomicImageNames(stage.spirv)) input.floatAtomicImages.insert(name);
     if (result.stages[static_cast<int>(Stage::TessEval)].present) {
         // The evaluation executable captures transform feedback and runs the
         // geometry shader (if any); the program's vertex stage feeds patches.
@@ -4975,7 +5895,9 @@ std::string linkKey(const LinkInput& input) {
     addNumber(input.transformFeedbackMode);
     addNumber(uint64_t{input.es});
     addNumber(uint64_t{input.separable} | uint64_t{input.internal} << 1 | uint64_t{input.captureLayout} << 2 |
-              uint64_t{input.spirv} << 3 | uint64_t{input.spirvUnnamed} << 4);
+              uint64_t{input.spirv} << 3 | uint64_t{input.spirvUnnamed} << 4 | uint64_t{input.atomic64Locked} << 5);
+    addNumber(input.floatAtomicImages.size());
+    for (const std::string& name : input.floatAtomicImages) add(name);
     return key;
 }
 
@@ -5135,6 +6057,8 @@ bool buildGeometryPieces(const LinkInput& vertexInput, const std::string& geomet
     LinkInput kernelInput;
     kernelInput.shaders = {{Stage::Compute, sources.compute}};
     kernelInput.internal = true;
+    kernelInput.atomic64Locked = vertexInput.atomic64Locked;
+    kernelInput.floatAtomicImages = vertexInput.floatAtomicImages;
     kernelSlots = linkImpl(kernelInput, nullptr);
     if (!kernelSlots.ok) {
         log += "error: internal error building the geometry shader kernel:\n" + kernelSlots.log;

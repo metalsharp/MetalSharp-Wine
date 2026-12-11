@@ -970,6 +970,29 @@ public:
     }
     const std::vector<ExplicitUniformLocation>& getExplicitUniformLocations() const { return explicitUniformLocations; }
 
+    // WineMetalGL: GL_ARB_bindless_texture. In a shader enabling it, the
+    // sampler and image uniforms of the default block are 64-bit handles
+    // there (members of the global uniform block); `bindless` tells those
+    // declared bindless_sampler or bindless_image (UniformHandleui64ARB may
+    // set them) from the bound ones, `binding` is their layout(binding).
+    struct HandleUniform { std::string name; bool bindless; int binding; };
+    void addHandleUniform(const char* name, bool bindless, int binding)
+    {
+        handleUniforms.push_back({name, bindless, binding});
+    }
+    const std::vector<HandleUniform>& getHandleUniforms() const { return handleUniforms; }
+    // Compilation units linked into one stage keep each other's.
+    void mergeWineMetalGLState(const TIntermediate& unit)
+    {
+        explicitUniformLocations.insert(explicitUniformLocations.end(), unit.explicitUniformLocations.begin(),
+                                        unit.explicitUniformLocations.end());
+        handleUniforms.insert(handleUniforms.end(), unit.handleUniforms.begin(), unit.handleUniforms.end());
+        for (const auto& caller : unit.bindlessTextureModeCaller)
+            bindlessTextureModeCaller.insert(caller);
+        for (const auto& caller : unit.bindlessImageModeCaller)
+            bindlessImageModeCaller.insert(caller);
+    }
+
     int getUniformLocationOverride(const char* nameStr) const
     {
         std::string name = nameStr;
@@ -1269,6 +1292,7 @@ protected:
     std::map<TString, AstRefType> bindlessImageModeCaller;
     std::unordered_map<std::string, int> uniformLocationOverrides;
     std::vector<ExplicitUniformLocation> explicitUniformLocations;
+    std::vector<HandleUniform> handleUniforms;
     int uniformLocationBase;
     bool quadDerivMode;
     bool reqFullQuadsMode;

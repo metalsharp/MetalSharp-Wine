@@ -180,6 +180,15 @@ void NamedBufferStorage(Context& ctx, GLuint buffer, GLsizeiptr size, const void
     BufferStorage(ctx, GL_COPY_WRITE_BUFFER, size, data, flags);
 }
 
+void NamedBufferPageCommitmentARB(Context& ctx, GLuint buffer, GLintptr offset, GLsizeiptr size, GLboolean commit) {
+    WMGL_NAMED_BUFFER("glNamedBufferPageCommitmentARB", buffer);
+    BufferPageCommitmentARB(ctx, GL_COPY_WRITE_BUFFER, offset, size, commit);
+}
+
+void NamedBufferPageCommitmentEXT(Context& ctx, GLuint buffer, GLintptr offset, GLsizeiptr size, GLboolean commit) {
+    NamedBufferPageCommitmentARB(ctx, buffer, offset, size, commit);
+}
+
 void NamedBufferData(Context& ctx, GLuint buffer, GLsizeiptr size, const void* data, GLenum usage) {
     WMGL_NAMED_BUFFER("glNamedBufferData", buffer);
     BufferData(ctx, GL_COPY_WRITE_BUFFER, size, data, usage);
@@ -462,7 +471,7 @@ bool parameterTarget(Context& ctx, const Texture& tex, GLenum pname) {
     case GL_TEXTURE_MIN_FILTER: case GL_TEXTURE_MAG_FILTER: case GL_TEXTURE_WRAP_S: case GL_TEXTURE_WRAP_T:
     case GL_TEXTURE_WRAP_R: case GL_TEXTURE_MIN_LOD: case GL_TEXTURE_MAX_LOD: case GL_TEXTURE_LOD_BIAS:
     case GL_TEXTURE_COMPARE_MODE: case GL_TEXTURE_COMPARE_FUNC: case GL_TEXTURE_BORDER_COLOR: case GL_TEXTURE_MAX_ANISOTROPY:
-    case GL_TEXTURE_SRGB_DECODE_EXT:
+    case GL_TEXTURE_SRGB_DECODE_EXT: case GL_TEXTURE_REDUCTION_MODE_ARB: case GL_TEXTURE_CUBE_MAP_SEAMLESS:
         if (multisample) return ctx.setError(GL_INVALID_OPERATION), false;
         break;
     default: break;
@@ -712,8 +721,17 @@ void NamedFramebufferReadBuffer(Context& ctx, GLuint framebuffer, GLenum src) {
 }
 
 void NamedFramebufferParameteri(Context& ctx, GLuint framebuffer, GLenum pname, GLint param) {
-    WMGL_DRAW_FRAMEBUFFER("glNamedFramebufferParameteri", framebuffer, false);
+    // The default framebuffer has GL_ARB_sample_locations' parameters.
+    const bool sampleLocations = pname == GL_FRAMEBUFFER_PROGRAMMABLE_SAMPLE_LOCATIONS_ARB ||
+                                 pname == GL_FRAMEBUFFER_SAMPLE_LOCATION_PIXEL_GRID_ARB;
+    WMGL_DRAW_FRAMEBUFFER("glNamedFramebufferParameteri", framebuffer, sampleLocations);
     FramebufferParameteri(ctx, GL_DRAW_FRAMEBUFFER, pname, param);
+}
+
+void NamedFramebufferSampleLocationsfvARB(Context& ctx, GLuint framebuffer, GLuint start, GLsizei count, const GLfloat* v) {
+    if (!ctx.hasExtension("GL_ARB_sample_locations")) return ctx.unimplemented("glNamedFramebufferSampleLocationsfvARB");
+    WMGL_DRAW_FRAMEBUFFER("glNamedFramebufferSampleLocationsfvARB", framebuffer, true);
+    FramebufferSampleLocationsfvARB(ctx, GL_DRAW_FRAMEBUFFER, start, count, v);
 }
 
 void GetNamedFramebufferParameteriv(Context& ctx, GLuint framebuffer, GLenum pname, GLint* param) {

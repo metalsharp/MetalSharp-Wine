@@ -39,6 +39,9 @@ struct RenderTargetDesc {
     // renderbuffer or texture of one sample, which Metal renders single-sample.
     bool multisampled = false;
     uint32_t layers = 0;           // renderTargetArrayLength for layered rendering (0 = not layered)
+    // Programmable sample positions, one per sample (GL_ARB_sample_locations; 0: the default ones).
+    uint32_t samplePositionCount = 0;
+    std::array<MTLSamplePosition, 8> samplePositions{};
     // A multisampled default framebuffer's resolve texture for colour 0
     // (Surface): passes carry it, so a read of the resolved image while
     // the pass is open resolves as the pass ends (CommandStream::resolveOpenPass).

@@ -15,11 +15,15 @@ LinkedProgram* computeProgram(Context& ctx) {
     return lp && lp->hasStage(shader::Stage::Compute) ? lp : nullptr;
 }
 
+// A program of a variable group size dispatches only with glDispatchComputeGroupSizeARB.
+bool variableGroupSize(LinkedProgram* lp) { return lp && lp->link.computeVariableGroupSize; }
+
 }  // namespace
 
 void DispatchCompute(Context& ctx, GLuint x, GLuint y, GLuint z) {
     if (!ctx.computeShaders()) return ctx.unimplemented("glDispatchCompute");
-    if (!computeProgram(ctx)) return ctx.setError(GL_INVALID_OPERATION);
+    LinkedProgram* lp = computeProgram(ctx);
+    if (!lp || variableGroupSize(lp)) return ctx.setError(GL_INVALID_OPERATION);
     const GLuint max = static_cast<GLuint>(limits::kMaxComputeWorkGroupCount);
     if (x > max || y > max || z > max) return ctx.setError(GL_INVALID_VALUE);
     if (!x || !y || !z) return;
@@ -29,11 +33,28 @@ void DispatchCompute(Context& ctx, GLuint x, GLuint y, GLuint z) {
 void DispatchComputeIndirect(Context& ctx, GLintptr indirect) {
     if (!ctx.computeShaders()) return ctx.unimplemented("glDispatchComputeIndirect");
     if (indirect < 0 || indirect % 4) return ctx.setError(GL_INVALID_VALUE);
-    if (!computeProgram(ctx)) return ctx.setError(GL_INVALID_OPERATION);
+    LinkedProgram* lp = computeProgram(ctx);
+    if (!lp || variableGroupSize(lp)) return ctx.setError(GL_INVALID_OPERATION);
     Buffer* buffer = ctx.state.dispatchIndirectBuffer.get();
     if (!buffer || !buffer->mtl || buffer->mappedNonPersistent() || indirect + 12 > buffer->size) return ctx.setError(GL_INVALID_OPERATION);
     // Group counts above the limit are undefined behaviour; Metal ignores them safely.
     ctx.draw().dispatch(0, 0, 0, buffer, indirect);
+}
+
+// GL_ARB_compute_variable_group_size: the group size Metal takes with each dispatch.
+void DispatchComputeGroupSizeARB(Context& ctx, GLuint x, GLuint y, GLuint z, GLuint gx, GLuint gy, GLuint gz) {
+    if (!ctx.hasExtension("GL_ARB_compute_variable_group_size")) return ctx.unimplemented("glDispatchComputeGroupSizeARB");
+    LinkedProgram* lp = computeProgram(ctx);
+    if (!lp || !variableGroupSize(lp)) return ctx.setError(GL_INVALID_OPERATION);
+    const GLuint max = static_cast<GLuint>(limits::kMaxComputeWorkGroupCount);
+    if (x > max || y > max || z > max) return ctx.setError(GL_INVALID_VALUE);
+    const GLuint group[3] = {gx, gy, gz};
+    for (int d = 0; d < 3; ++d)
+        if (!group[d] || group[d] > static_cast<GLuint>(limits::kMaxComputeWorkGroupSize[d])) return ctx.setError(GL_INVALID_VALUE);
+    if (uint64_t{gx} * gy * gz > static_cast<uint64_t>(limits::kMaxComputeVariableGroupInvocations))
+        return ctx.setError(GL_INVALID_VALUE);
+    if (!x || !y || !z) return;
+    ctx.draw().dispatch(x, y, z, nullptr, 0, group);
 }
 
 }  // namespace wmgl::api

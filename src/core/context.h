@@ -83,11 +83,21 @@ public:
     NameTable<Query> queries;
     NameTable<TransformFeedback> transformFeedbacks;
     NameTable<ProgramPipeline> programPipelines;
+    // GL_EXT_separate_shader_objects (glUseShaderProgramEXT): the stages'
+    // programs as a pipeline of no name, bound while that API is in use
+    // (extSeparateActive; glUseProgram ends it), and the pipeline bound
+    // before, bound again then.
+    RefPtr<ProgramPipeline> extSeparatePipeline, extSavedPipeline;
+    bool extSeparateActive = false;
     RefPtr<VertexArray> defaultVertexArray;
     RefPtr<TransformFeedback> defaultTransformFeedback;
     // Texture object 0 of each target, and the proxy texture of each target.
     std::array<RefPtr<Texture>, kTexTargetCount> defaultTextures;
     std::array<RefPtr<Texture>, kTexTargetCount> proxyTextures;
+    // GL_ARB_bindless_texture: the handles resident in this context, with the
+    // access image handles were made resident for (core/bindless.h).
+    std::unordered_map<uint32_t, GLenum> residentHandles;
+    uint64_t residentVersion = 0;
 
     // Lookup helpers that apply the share-group lock.
     Buffer* buffer(GLuint name);
@@ -122,6 +132,7 @@ public:
     bool advertises(const char* name) const;
     // Compute shaders: GL 4.3 or GL_ARB_compute_shader.
     bool computeShaders() const { return version() >= 43 || hasExtension("GL_ARB_compute_shader"); }
+    bool meshShaders() const { return hasExtension("GL_EXT_mesh_shader"); }
     // Tessellation shaders: GL 4.0 or GL_ARB_tessellation_shader.
     bool tessellationShaders() const { return version() >= 40 || hasExtension("GL_ARB_tessellation_shader"); }
     // Image load/store: GL 4.2 or GL_ARB_shader_image_load_store.
@@ -147,7 +158,7 @@ public:
         uint64_t programUid = 0;
         std::vector<GLuint> indices;  // by subroutine uniform location
     };
-    std::array<SubroutineSelection, 6> subroutineSelections;
+    std::array<SubroutineSelection, shader::kStageCount> subroutineSelections;
 
     // Occlusion-query slot of the current pass (see core/query.h).
     struct {

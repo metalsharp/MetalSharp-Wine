@@ -709,6 +709,7 @@ bool borderEmulation(const Texture& tex, const SamplerParams& p, bool shadow, sh
               : p.minFilter == GL_NEAREST_MIPMAP_LINEAR || p.minFilter == GL_LINEAR_MIPMAP_LINEAR ? 2
                                                                                                   : 0;
     out.rect = rect;
+    out.reduction = p.reductionMode == GL_MIN ? 1 : p.reductionMode == GL_MAX ? 2 : 0;
     out.minLod = std::max(0.0f, p.minLod);
     out.maxLod = std::max(out.minLod, p.maxLod);
     out.lodBias = p.lodBias;
@@ -779,6 +780,8 @@ id<MTLSamplerState> samplerStateUncached(Context& ctx, const SamplerParams& p, b
     // Apple GPUs truncate both the sampler and the shader bias to 1/64;
     // rounding the sampler bias up keeps their sum within 1/64 of GL's.
     key.lodBias = std::ceil(std::clamp(p.lodBias, -limits::kMaxTextureLodBias, limits::kMaxTextureLodBias) * 64.0f) / 64.0f;
+    // MTLSamplerReductionModeMinimum 1, Maximum 2.
+    key.reduction = p.reductionMode == GL_MIN ? 1 : p.reductionMode == GL_MAX ? 2 : 0;
     return ctx.share().pipelines().sampler(key);
 }
 
@@ -797,6 +800,7 @@ id<MTLSamplerState> samplerState(Context& ctx, Texture& tex, const SamplerParams
         key.maxAnisotropy = 1;
         key.normalized = 0;
         key.lodMax = 0;
+        key.reduction = p.reductionMode == GL_MIN ? 1 : p.reductionMode == GL_MAX ? 2 : 0;
         return ctx.share().pipelines().sampler(key);
     }
     // OpenGL ES samples cube maps seamlessly, ignoring their wrap modes

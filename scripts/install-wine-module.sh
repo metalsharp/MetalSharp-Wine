@@ -172,8 +172,14 @@ fi
 
 # macOS keeps a signed app from being changed unless the program changing it
 # (the terminal) has App Management permission.
+# A file is copied next to its destination and renamed over it, never rewritten
+# in place: a program that has the old one loaded keeps its copy, and the
+# directory's modification time changes. NotProton gives each game a clone of
+# its runner's lib/wine and clones it again only when those times change, so
+# an update written in place never reached a game that had run before (issue #134).
 install_file() {
-    if ! out=$(cp "$1" "$2" 2>&1); then
+    if ! out=$(cp "$1" "$2.winemetalgl-new" 2>&1 && mv -f "$2.winemetalgl-new" "$2" 2>&1); then
+        rm -f "$2.winemetalgl-new"
         echo "$out" >&2
         case "$out" in
         *"Operation not permitted"*)

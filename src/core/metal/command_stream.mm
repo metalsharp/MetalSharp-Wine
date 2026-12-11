@@ -21,6 +21,9 @@ constexpr NSUInteger kVisibilitySlots = 4096;
 }  // namespace
 
 bool RenderTargetDesc::operator==(const RenderTargetDesc& o) const {
+    if (samplePositionCount != o.samplePositionCount) return false;
+    for (uint32_t i = 0; i < samplePositionCount; ++i)
+        if (samplePositions[i].x != o.samplePositions[i].x || samplePositions[i].y != o.samplePositions[i].y) return false;
     return color == o.color && depth == o.depth && stencil == o.stencil && width == o.width && height == o.height &&
            samples == o.samples && layers == o.layers;
 }
@@ -161,6 +164,7 @@ void CommandStream::startRender(const RenderTargetDesc& target) {
         pass.defaultRasterSampleCount = target.samples;
     }
     if (target.layers) pass.renderTargetArrayLength = target.layers;
+    if (target.samplePositionCount) [pass setSamplePositions:target.samplePositions.data() count:target.samplePositionCount];
     passVisibility_ = false;
     // Once a context uses occlusion queries, every pass carries the buffer:
     // a query begun mid-pass then needs no new pass.

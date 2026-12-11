@@ -53,6 +53,9 @@ GLenum glslTypeEnum(const std::string& t) {
         {"dmat3x3", GL_DOUBLE_MAT3}, {"dmat4x4", GL_DOUBLE_MAT4}, {"dmat2x3", GL_DOUBLE_MAT2x3}, {"dmat2x4", GL_DOUBLE_MAT2x4},
         {"dmat3x2", GL_DOUBLE_MAT3x2}, {"dmat3x4", GL_DOUBLE_MAT3x4}, {"dmat4x2", GL_DOUBLE_MAT4x2},
         {"dmat4x3", GL_DOUBLE_MAT4x3},
+        {"int64_t", GL_INT64_ARB}, {"i64vec2", GL_INT64_VEC2_ARB}, {"i64vec3", GL_INT64_VEC3_ARB},
+        {"i64vec4", GL_INT64_VEC4_ARB}, {"uint64_t", GL_UNSIGNED_INT64_ARB}, {"u64vec2", GL_UNSIGNED_INT64_VEC2_ARB},
+        {"u64vec3", GL_UNSIGNED_INT64_VEC3_ARB}, {"u64vec4", GL_UNSIGNED_INT64_VEC4_ARB},
     };
     auto it = kTypes.find(t);
     return it == kTypes.end() ? 0 : it->second;
@@ -173,6 +176,16 @@ std::string loadValue(const std::string& type, GLenum glType, const std::string&
         for (int c = 0; c < n; ++c) {
             if (!args.empty()) args += ", ";
             args += "packDouble2x32(uvec2(" + buffer + "[" + base + " + " + std::to_string(2 * c) + "u], " + buffer + "[" + base +
+                    " + " + std::to_string(2 * c + 1) + "u]))";
+        }
+        return type + "(" + args + ")";
+    }
+    if (glTypeIsInt64(glType)) {
+        // Two words per component, low word first (packUint2x32).
+        std::string args;
+        for (int c = 0; c < n; ++c) {
+            if (!args.empty()) args += ", ";
+            args += "packUint2x32(uvec2(" + buffer + "[" + base + " + " + std::to_string(2 * c) + "u], " + buffer + "[" + base +
                     " + " + std::to_string(2 * c + 1) + "u]))";
         }
         return type + "(" + args + ")";
@@ -348,7 +361,10 @@ bool parseGeometryGlsl(const std::string& glsl, GeometryShaderInfo& info, std::s
     for (const std::string& s : statements) {
         const std::string flat = trim(s);
         if (flat[0] == '#') {
-            continue;  // extensions are re-declared by the generated sources as needed
+            // Stage extensions are re-declared by the generated sources as
+            // needed; the shader's code keeps the ones it uses.
+            info.extensions += featureExtension(flat);
+            continue;
         }
         const size_t brace = flat.find('{');
         if (brace == std::string::npos) {
@@ -606,7 +622,7 @@ GeometrySources geometrySources(const GeometryShaderInfo& info, const LinkResult
 
     // ---- compute kernel
     std::string& c = out.compute;
-    c += "#version 450\nlayout(local_size_x = 64) in;\n";
+    c += "#version 450\n" + info.extensions + "layout(local_size_x = 64) in;\n";
     c += info.globals;
     // A block member's declaration in the struct standing in for its block
     // (a struct-typed member's fields are declared once, as the struct).
@@ -750,7 +766,7 @@ GeometrySources geometrySources(const GeometryShaderInfo& info, const LinkResult
 
     // ---- pass-through vertex shader
     std::string& p = out.passthrough;
-    p += "#version 450\n";
+    p += "#version 450\n" + info.extensions;
     if (info.writesLayer || info.writesViewportIndex) p += "#extension GL_ARB_shader_viewport_layer_array : require\n";
     p += "buffer wmgl_GsVertices { uint wmgl_gs_v[]; };\n" + info.structs;
     std::map<std::string, bool> declared;

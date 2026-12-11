@@ -67,6 +67,7 @@ struct BorderSlot {
     uint32_t wrap = 0;        // 4 bits per axis: 0 border, 1 repeat, 2 mirrored repeat, 3 clamp to edge, 4 mirror clamp to edge
     bool magLinear = false, minLinear = false;
     int mip = 0;              // 0: no mipmaps, 1: nearest, 2: linear
+    int reduction = 0;        // 0: weighted average, 1: minimum, 2: maximum (GL_ARB_texture_filter_minmax)
     bool rect = false;        // unnormalized coordinates
     float minLod = -1000.0f, maxLod = 1000.0f, lodBias = 0.0f;
     uint32_t compare = 0;     // GL compare function of a shadow sampler, 0: none

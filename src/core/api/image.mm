@@ -66,6 +66,13 @@ void BindImageTexture(Context& ctx, GLuint unit, GLuint texture, GLint level, GL
     ctx.markDirty(kDirtyTextures);
 }
 
+// GL_EXT_shader_image_load_store: the same binding (its format a GLint).
+void BindImageTextureEXT(Context& ctx, GLuint index, GLuint texture, GLint level, GLboolean layered, GLint layer, GLenum access,
+                         GLint format) {
+    if (!ctx.hasExtension("GL_EXT_shader_image_load_store")) return ctx.unimplemented("glBindImageTextureEXT");
+    BindImageTexture(ctx, index, texture, level, layered, layer, access, static_cast<GLenum>(format));
+}
+
 // glBindImageTextures (GL 4.4, GL_ARB_multi_bind): a range of image units,
 // each bound to level 0 of a texture, layered, read-write, in the format of
 // that level. Zero (or a null array) unbinds a unit.

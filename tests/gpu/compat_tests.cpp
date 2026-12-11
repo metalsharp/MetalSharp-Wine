@@ -1747,3 +1747,133 @@ COMPAT_TEST(compat_compressed_mipmaps) {
     glDeleteProgram(p);
     CHECK_GL();
 }
+
+// GL_EXT_provoking_vertex / QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION: a flat
+// quad takes its first vertex's colour under the first-vertex convention.
+COMPAT_TEST(compat_quads_follow_provoking_vertex) {
+    GLint follows = 0;
+    glGetIntegerv(GL_QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION, &follows);
+    CHECK_EQ(follows, 1);
+    auto provoking = reinterpret_cast<void (*)(GLenum)>(wmgl_get_proc_address("glProvokingVertexEXT"));
+    CHECK(provoking != nullptr);
+    if (!provoking) return;
+    clear();
+    glShadeModel(GL_FLAT);
+    provoking(GL_FIRST_VERTEX_CONVENTION);
+    glBegin(GL_QUADS);
+    glColor3f(0, 1, 0);
+    glVertex2f(-1, -1);
+    glColor3f(1, 0, 0);
+    glVertex2f(1, -1);
+    glVertex2f(1, 1);
+    glVertex2f(-1, 1);
+    glEnd();
+    CHECK(pixel(16, 16, kGreen));
+    CHECK(pixel(48, 48, kGreen));
+    provoking(GL_LAST_VERTEX_CONVENTION);
+    glShadeModel(GL_SMOOTH);
+    CHECK_GL();
+}
+
+// GL_ARB_shader_texture_lod: explicit LOD and gradients in GLSL 1.20
+// fragment shaders. The texture's level 1 is green, level 0 red.
+COMPAT_TEST(compat_shader_texture_lod) {
+    GLint count = 0;
+    glGetIntegerv(GL_NUM_EXTENSIONS, &count);
+    bool found = false;
+    for (GLint i = 0; i < count; ++i)
+        found |= std::string(reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i)))) ==
+                 "GL_ARB_shader_texture_lod";
+    CHECK(found);
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    std::vector<uint8_t> red(4 * 4 * 4), green(2 * 2 * 4);
+    for (size_t i = 0; i < red.size(); i += 4) red[i] = 255, red[i + 3] = 255;
+    for (size_t i = 0; i < green.size(); i += 4) green[i + 1] = 255, green[i + 3] = 255;
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, red.data());
+    glTexImage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, green.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 1);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    const char* vs = "#version 120\nvoid main() { gl_Position = gl_Vertex; }\n";
+    const char* fs = R"(#version 120
+#extension GL_ARB_shader_texture_lod : require
+uniform sampler2D t;
+void main() {
+    vec4 a = texture2DLod(t, vec2(0.5), 1.0);
+    vec4 b = texture2DGradARB(t, vec2(0.5), vec2(0.5, 0.0), vec2(0.0, 0.5));
+    vec4 c = texture2DProjLod(t, vec3(1.0, 1.0, 2.0), 1.0);
+    gl_FragColor = vec4(0.0, min(min(a.g, b.g), c.g), 0.0, 1.0);
+})";
+    GLuint p = gpu::program(vs, fs);
+    glUseProgram(p);
+    clear();
+    glBegin(GL_QUADS);
+    glVertex2f(-1, -1);
+    glVertex2f(1, -1);
+    glVertex2f(1, 1);
+    glVertex2f(-1, 1);
+    glEnd();
+    CHECK(pixel(32, 32, kGreen));
+    glUseProgram(0);
+    glDeleteProgram(p);
+    glDeleteTextures(1, &tex);
+    CHECK_GL();
+}
+
+// GL_EXT_separate_shader_objects (desktop): a vertex and a fragment program
+// made apart (glCreateShaderProgramEXT) used together per stage, talking
+// through built-in varyings; glActiveProgramEXT picks the uniforms' program;
+// glUseProgram ends it.
+COMPAT_TEST(compat_ext_separate_shader_objects) {
+    auto createProgram = reinterpret_cast<GLuint (*)(GLenum, const GLchar*)>(wmgl_get_proc_address("glCreateShaderProgramEXT"));
+    auto useStage = reinterpret_cast<void (*)(GLenum, GLuint)>(wmgl_get_proc_address("glUseShaderProgramEXT"));
+    auto active = reinterpret_cast<void (*)(GLuint)>(wmgl_get_proc_address("glActiveProgramEXT"));
+    CHECK(createProgram && useStage && active);
+    if (!createProgram || !useStage || !active) return;
+    const GLuint vs = createProgram(GL_VERTEX_SHADER, R"(#version 120
+void main() { gl_Position = gl_Vertex; gl_TexCoord[0] = vec4(0.0, 1.0, 0.0, 1.0); })");
+    const GLuint fs = createProgram(GL_FRAGMENT_SHADER, R"(#version 120
+uniform float scale;
+void main() { gl_FragColor = gl_TexCoord[0] * scale; })");
+    GLint linked = 0;
+    glGetProgramiv(vs, GL_LINK_STATUS, &linked);
+    CHECK(linked);
+    glGetProgramiv(fs, GL_LINK_STATUS, &linked);
+    CHECK(linked);
+    useStage(GL_VERTEX_SHADER, vs);
+    useStage(GL_FRAGMENT_SHADER, fs);
+    active(fs);
+    GLint current = 0;
+    glGetIntegerv(GL_ACTIVE_PROGRAM_EXT, &current);
+    CHECK_EQ(current, static_cast<GLint>(fs));
+    glUniform1f(glGetUniformLocation(fs, "scale"), 1.0f);  // to the active program
+    CHECK_GL();
+    clear();
+    glBegin(GL_QUADS);
+    glVertex2f(-1, -1);
+    glVertex2f(1, -1);
+    glVertex2f(1, 1);
+    glVertex2f(-1, 1);
+    glEnd();
+    CHECK(pixel(32, 32, kGreen));
+    useStage(GL_TESS_CONTROL_SHADER, vs);
+    CHECK_EQ(glGetError(), GLenum{GL_INVALID_ENUM});
+    // glUseProgram(0): fixed function again.
+    glUseProgram(0);
+    glGetIntegerv(GL_CURRENT_PROGRAM, &current);
+    CHECK_EQ(current, 0);
+    glColor4f(0, 0, 1, 1);
+    clear();
+    glBegin(GL_QUADS);
+    glVertex2f(-1, -1);
+    glVertex2f(1, -1);
+    glVertex2f(1, 1);
+    glVertex2f(-1, 1);
+    glEnd();
+    CHECK(pixel(32, 32, kBlue));
+    glDeleteProgram(vs);
+    glDeleteProgram(fs);
+    CHECK_GL();
+}

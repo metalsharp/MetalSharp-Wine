@@ -234,7 +234,12 @@ bool parseTessellationGlsl(Stage stage, const std::string& glsl, TessStageInfo& 
     for (size_t i = 0; i < functionsStart; ++i) {
         const std::string t = trim(lines[i]);
         if (t.empty() || t.compare(0, 8, "#version") == 0) continue;
-        if (t[0] == '#') continue;  // extensions are re-declared by the generated sources as needed
+        if (t[0] == '#') {
+            // Stage extensions are re-declared by the generated sources as
+            // needed; the shader's code keeps the ones it uses.
+            info.extensions += featureExtension(t);
+            continue;
+        }
         current += (current.empty() ? "" : "\n") + t;
         for (char c : t) depth += c == '{' ? 1 : c == '}' ? -1 : 0;
         if (depth == 0 && t.back() == ';') {
@@ -690,7 +695,7 @@ TessControlSources tessControlSources(const TessStageInfo& info, const LinkResul
     for (const TessVar& v : info.inputs)
         if (!lazy.count(v.name)) arrayedInputs.push_back(v);
     std::string& c = out.kernel;
-    c += "#version 450\nlayout(local_size_x = " + ns + ") in;\n";
+    c += "#version 450\n" + info.extensions + "layout(local_size_x = " + ns + ") in;\n";
     c += info.globals;
     c += declareVars(arrayedInputs, false, kMaxPatchVertices, "", "wmgl_tcs_in_");
     c += declareVars(info.outputs, false, n, "shared ", "wmgl_tcs_out_");
@@ -798,7 +803,7 @@ std::string tessEvaluationVertexShader(const TessStageInfo& info, const TessCont
                                        std::string& log) {
     const std::string maxIn = std::to_string(kMaxPatchVertices);
     std::string v;
-    v += "#version 450\n";
+    v += "#version 450\n" + info.extensions;
     v += info.globals;
     v += declareVars(info.inputs, false, kMaxPatchVertices, "", "wmgl_tes_in_");
     v += declareVars(info.inputs, true, 0, "", "wmgl_tes_patch_");

@@ -497,12 +497,15 @@ def implemented_commands():
     uniform_matrix = re.compile(r"^WMGL_UNIFORM_MATRIX\((\w+),", re.M)
     double_v = re.compile(r"^WMGL_UNIFORM_DOUBLE_V\((\w+)\)", re.M)
     double_matrix = re.compile(r"^WMGL_UNIFORM_DOUBLE_MATRIX\((\w+)\)", re.M)
+    int64 = re.compile(r"^WMGL_UNIFORM_64\((\w+),", re.M)
     for path in glob.glob(rel("src", "core", "**", "*.mm"), recursive=True) + glob.glob(
             rel("src", "core", "**", "*.cpp"), recursive=True):
         text = open(path).read()
         names.update("gl" + m.group(1) for m in pattern.finditer(text))
         names.update("glProgramUniform" + m.group(1) for m in double_v.finditer(text))
         names.update("glProgramUniformMatrix" + m.group(1) + "dv" for m in double_matrix.finditer(text))
+        names.update(prefix + str(n) + m.group(1) + "64ARB" for m in int64.finditer(text)
+                     for prefix in ("glUniform", "glProgramUniform") for n in range(1, 5))
         for prefix in ("glUniform", "glProgramUniform"):
             names.update(prefix + m.group(1) for m in uniform_v.finditer(text))
             for suffix in ("fv", "dv"):

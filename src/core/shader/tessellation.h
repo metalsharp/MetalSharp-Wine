@@ -92,7 +92,8 @@ struct TessStageInfo {
     bool readsPointSize = false, readsClipDistance = false, readsCullDistance = false;
     int inputClipDistances = 0, outputClipDistances = 0, inputCullDistances = 0, outputCullDistances = 0;
     bool writesPointSize = false;
-    std::string globals;    // uniforms, constants, structs, extensions
+    std::string extensions; // the shader-feature #extension lines (featureExtension), for the generated sources
+    std::string globals;    // uniforms, constants, structs
     std::string outputDeclarations;  // evaluation: output declarations (vertex shader outputs)
     std::string functions;  // function definitions, built-ins renamed; main is wmgl_tess_main
 };

@@ -94,6 +94,22 @@ void GetnUniformdv(Context& ctx, GLuint program, GLint location, GLsizei bufSize
     GetUniformdv(ctx, program, location, params);
 }
 
+void GetnUniformi64vARB(Context& ctx, GLuint program, GLint location, GLsizei bufSize, GLint64* params) {
+    const int n = uniformComponents(ctx, program, location);
+    if (n < 0) return GetUniformi64vARB(ctx, program, location, params);
+    if (static_cast<size_t>(n) * sizeof(GLint64) > static_cast<size_t>(std::max(bufSize, 0)))
+        return ctx.setError(GL_INVALID_OPERATION);
+    GetUniformi64vARB(ctx, program, location, params);
+}
+
+void GetnUniformui64vARB(Context& ctx, GLuint program, GLint location, GLsizei bufSize, GLuint64* params) {
+    const int n = uniformComponents(ctx, program, location);
+    if (n < 0) return GetUniformui64vARB(ctx, program, location, params);
+    if (static_cast<size_t>(n) * sizeof(GLuint64) > static_cast<size_t>(std::max(bufSize, 0)))
+        return ctx.setError(GL_INVALID_OPERATION);
+    GetUniformui64vARB(ctx, program, location, params);
+}
+
 void GetnTexImage(Context& ctx, GLenum target, GLint level, GLenum format, GLenum type, GLsizei bufSize, void* pixels) {
     GLint w = 0, h = 0, d = 0;
     const GLenum before = ctx.takeError();

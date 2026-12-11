@@ -1,4 +1,7 @@
+#include "core/bindless.h"
 #include "core/draw.h"
+
+#include <objc/message.h>
 
 #include <algorithm>
 #include <cmath>
@@ -13,6 +16,7 @@
 #include "core/compat/arb_programs.h"
 #include "core/compat/fixed_function.h"
 #include "core/format/vertex_decode.h"
+#include "core/limits.h"
 #include "core/shader/geometry_mesh.h"
 #include "core/shader/glsl_upgrade.h"
 #include "core/stats.h"
@@ -159,6 +163,20 @@ void warnUndrawable(const Framebuffer& fb, const char* point, const Attachment* 
 
 }  // namespace
 
+namespace {
+
+// A multisample target's programmable sample locations (GL_ARB_sample_locations).
+void applySampleLocations(RenderTargetDesc& target, const SampleLocations& locations) {
+    if (!locations.programmable || target.samples <= 1 || target.samples > target.samplePositions.size() ||
+        !Device::get().caps().programmableSamplePositions)
+        return;
+    target.samplePositionCount = target.samples;
+    for (uint32_t i = 0; i < target.samples; ++i)
+        target.samplePositions[i] = MTLSamplePositionMake(locations.table[2 * i], locations.table[2 * i + 1]);
+}
+
+}  // namespace
+
 bool DrawState::drawTarget(RenderTargetDesc& target, TargetFormats& formats, bool reportErrors) {
     target = RenderTargetDesc();
     formats = TargetFormats();
@@ -181,6 +199,7 @@ bool DrawState::drawTarget(RenderTargetDesc& target, TargetFormats& formats, boo
             target.color[0] = {};
             formats.color[0] = MTLPixelFormatInvalid;
         }
+        applySampleLocations(target, ctx_.state.defaultSampleLocations);
         return true;
     }
     uint32_t width = UINT32_MAX, height = UINT32_MAX, samples = 0, layers = UINT32_MAX;
@@ -242,6 +261,7 @@ bool DrawState::drawTarget(RenderTargetDesc& target, TargetFormats& formats, boo
         target.samples = samples;
         target.multisampled = fb->defaultSamples > 0;
         if (fb->defaultLayers > 0) target.layers = static_cast<uint32_t>(fb->defaultLayers);
+        applySampleLocations(target, fb->sampleLocations);
         return true;
     }
     if (!any) {
@@ -268,6 +288,7 @@ bool DrawState::drawTarget(RenderTargetDesc& target, TargetFormats& formats, boo
     // A layered framebuffer (every attachment is layered, checked by
     // completeness) renders to the layers its attachments have in common.
     if (layers != UINT32_MAX) target.layers = layers;
+    applySampleLocations(target, fb->sampleLocations);
     return true;
 }
 
@@ -371,6 +392,10 @@ bool DrawState::validateDraw(GLenum mode) {
             return false;
         }
         LinkedProgram* lp = executable();
+        if (lp && lp->hasStage(Stage::Mesh)) {  // (EXT_mesh_shader: below)
+            ctx_.setError(GL_INVALID_OPERATION);
+            return false;
+        }
         if (!lp || !lp->link.stages[static_cast<int>(Stage::Vertex)].present) return false;
     } else if (!program) {
         // OpenGL ES reports an incomplete framebuffer before a missing program.
@@ -388,6 +413,11 @@ bool DrawState::validateDraw(GLenum mode) {
         }
         if (ctx_.isCore() || !executable()) return false;
     } else if (!program->linked) {
+        ctx_.setError(GL_INVALID_OPERATION);
+        return false;
+    }
+    // EXT_mesh_shader: a program with a mesh stage draws only with DrawMeshTasks*.
+    if (LinkedProgram* lp = executable(); lp && lp->hasStage(Stage::Mesh)) {
         ctx_.setError(GL_INVALID_OPERATION);
         return false;
     }
@@ -481,6 +511,10 @@ bool DrawState::validateDraw(GLenum mode) {
             return false;
         }
     }
+    return validateDrawTarget();
+}
+
+bool DrawState::validateDrawTarget() {
     if (LinkedProgram* lp = executable()) uncompressFeedbackTextures(*lp);
     RenderTargetDesc target;
     TargetFormats formats;
@@ -491,6 +525,44 @@ bool DrawState::validateDraw(GLenum mode) {
     validatedFormats_ = formats;
     validatedFor_ = drawCount_;
     return true;
+}
+
+bool DrawState::validateMeshDraw() {
+    if (ctx_.state.fixed.renderMode != GL_RENDER) return false;
+    Program* program = ctx_.state.program.get();
+    if (!program && ctx_.state.programPipeline) {
+        if (!api::validateProgramPipeline(*ctx_.state.programPipeline, ctx_.isEs())) {
+            ctx_.setError(GL_INVALID_OPERATION);
+            return false;
+        }
+    } else if (program && !program->linked) {
+        ctx_.setError(GL_INVALID_OPERATION);
+        return false;
+    }
+    // EXT_mesh_shader section 13.x: a mesh shader must be active. (Transform
+    // feedback does not capture mesh output and is no error: section 13.)
+    LinkedProgram* lp = program || ctx_.state.programPipeline ? executable() : nullptr;
+    if (!lp || !lp->hasStage(Stage::Mesh)) {
+        ctx_.setError(GL_INVALID_OPERATION);
+        return false;
+    }
+    // KHR_blend_equation_advanced section 3.8.5, as validateDraw.
+    for (int i = 0; i < ContextState::kMaxDrawBuffers && ctx_.state.blendEnable; ++i) {
+        const int advanced = (ctx_.state.blendEnable >> i) & 1 ? advancedBlendIndex(ctx_.state.blend[i].equationRGB) : -1;
+        if (advanced < 0) continue;
+        const Framebuffer* fb = ctx_.state.drawFramebuffer.get();
+        int drawn = 0;
+        if (fb)
+            for (GLenum b : fb->drawBuffers) drawn += b != GL_NONE;
+        else
+            drawn = ctx_.state.defaultDrawBuffer == GL_FRONT_AND_BACK ? 2 : 1;
+        if (drawn > 1 || !(lp->link.blendSupport & ((1u << advanced) | (1u << 15)))) {
+            ctx_.setError(GL_INVALID_OPERATION);
+            return false;
+        }
+        break;
+    }
+    return validateDrawTarget();
 }
 
 // ---------------------------------------------------------- vertex input
@@ -616,6 +688,11 @@ VertexFetch vertexFetch(const shader::StageOutput::VertexInput& input, const Ver
         const uint32_t bytes = std::min({16u, element - start, static_cast<uint32_t>(input.components) * 4u});
         return {bytes == 8 ? MTLVertexFormatUInt2 : MTLVertexFormatUInt4, static_cast<NSUInteger>(a.offset) + start, bytes, false};
     }
+    if (a.isDouble && a.type == GL_UNSIGNED_INT64_ARB && input.kind == 'u') {
+        // GL_ARB_bindless_texture: handles of sampler and image inputs, read as uvec2 (or uvec4: two).
+        const uint32_t bytes = std::min(16u, a.elementBytes());
+        return {bytes == 8 ? MTLVertexFormatUInt2 : MTLVertexFormatUInt4, static_cast<NSUInteger>(a.offset), bytes, false};
+    }
     const MTLVertexFormat format = a.isDouble ? MTLVertexFormatInvalid : mtlVertexFormat(a.type, a.size, a.normalized, a.integer);
     bool flipSign = false;
     const MTLVertexFormat matched = a.integer && !manual ? matchSignedness(format, input.kind, allowSignFlip, flipSign) : format;
@@ -632,7 +709,8 @@ size_t DrawState::vertexBufferSlots(LinkedProgram& program) {
     // A vertex function's storage block argument buffer (storage blocks and
     // atomic counter buffers) takes slot 28.
     const size_t vertex = static_cast<size_t>(Stage::Vertex);
-    if (!program.link.stages[vertex].storageArgs.empty())
+    // (Its 64-bit atomics' lock table, which needs storage blocks, slot 29.)
+    if (!program.link.stages[vertex].storageArgs.empty() || program.link.stages[vertex].atomic64Locks)
         return shader::kSlotStorageBlocks - shader::kSlotFirstVertexBuffer;
     return shader::kMaxVertexBufferSlots;
 }
@@ -1409,6 +1487,16 @@ void DrawState::bindUniforms(id<MTLRenderCommandEncoder> encoder, LinkedProgram&
             else [encoder setFragmentBuffer:buffer offset:offset atIndex:static_cast<NSUInteger>(slot)];
         }
         bindStorageBlocks(encoder, program, s);
+        if (program.link.stages[s].atomic64Locks) {
+            if (vertex) {
+                [encoder setVertexBuffer:atomic64Locks() offset:0 atIndex:shader::kSlotVertexAtomic64Locks];
+                encoderState_.vertexBuffersSet = std::min<uint8_t>(
+                    encoderState_.vertexBuffersSet,
+                    static_cast<uint8_t>(shader::kSlotVertexAtomic64Locks - shader::kSlotFirstVertexBuffer));
+            }
+            else
+                [encoder setFragmentBuffer:atomic64Locks() offset:0 atIndex:shader::kSlotAtomic64Locks];
+        }
     }
 }
 
@@ -1515,6 +1603,7 @@ bool DrawState::storageArguments(const shader::StageOutput& stage, const Program
     std::memset(pointers, 0, ids * 8);
     out.resources.clear();
     out.textures.clear();
+    out.written.clear();
     if (argumentSamplers) {
         const bool prepared = preparedProgram_ == program && preparedSamplers_.size() == program->link.samplers.size();
         PipelineCache& cache = ctx_.share().pipelines();
@@ -1540,6 +1629,19 @@ bool DrawState::storageArguments(const shader::StageOutput& stage, const Program
     }
     for (size_t i = 0; i < n; ++i) {
         const shader::StageOutput::StorageArg& arg = stage.storageArgs[i];
+        if (arg.bindlessHeap) {
+            // GL_ARB_bindless_texture: the handle heap, and the views of the
+            // handles the draw may use (prepareBindless).
+            id<MTLBuffer> heap = bindlessHeap_ ? bindlessHeap_ : scratch;
+            pointers[i] = heap.gpuAddress;
+            sizes[i] = static_cast<uint32_t>(std::min<NSUInteger>(heap.length, UINT32_MAX));
+            out.resources.emplace_back(heap, false);
+            if (bindlessHeap_) {
+                out.textures.insert(out.textures.end(), bindlessRead_.begin(), bindlessRead_.end());
+                out.written.insert(out.written.end(), bindlessWritten_.begin(), bindlessWritten_.end());
+            }
+            continue;
+        }
         id<MTLBuffer> buffer = scratch;
         NSUInteger offset = 0;
         uint32_t size = 0;
@@ -1577,6 +1679,18 @@ bool DrawState::storageArguments(const shader::StageOutput& stage, const Program
     return true;
 }
 
+// The spin locks of 64-bit atomics (shader::kSlotAtomic64Locks), shared by
+// every function: each lock is released by the invocation that takes it.
+id<MTLBuffer> DrawState::atomic64Locks() {
+    static id<MTLBuffer> locks = [] {
+        id<MTLDevice> device = Device::get().mtl();
+        id<MTLBuffer> buffer = [device newBufferWithLength:shader::kAtomic64LockBytes options:MTLResourceStorageModeShared];
+        std::memset(buffer.contents, 0, shader::kAtomic64LockBytes);
+        return buffer;
+    }();
+    return locks;
+}
+
 void DrawState::bindStorageBlocks(id<MTLRenderCommandEncoder> encoder, LinkedProgram& program, int s) {
     StorageArguments args;
     if (!storageArguments(program.link.stages[s], stageProgram(program, s), args, &program, s)) return;
@@ -1585,6 +1699,8 @@ void DrawState::bindStorageBlocks(id<MTLRenderCommandEncoder> encoder, LinkedPro
     for (const auto& [buffer, writes] : args.resources)
         [encoder useResource:buffer usage:writes ? MTLResourceUsageRead | MTLResourceUsageWrite : MTLResourceUsageRead stages:stages];
     for (id<MTLTexture> texture : args.textures) [encoder useResource:texture usage:MTLResourceUsageRead stages:stages];
+    for (id<MTLTexture> texture : args.written)
+        [encoder useResource:texture usage:MTLResourceUsageRead | MTLResourceUsageWrite stages:stages];
     if (vertex) {
         [encoder setVertexBuffer:args.buffer offset:args.offset atIndex:shader::kSlotStorageBlocks];
         // A vertex buffer slot when no storage blocks take it (vertexBufferSlots).
@@ -1602,6 +1718,7 @@ void DrawState::bindStorageBlocks(id<MTLComputeCommandEncoder> encoder, const sh
     for (const auto& [buffer, writes] : args.resources)
         [encoder useResource:buffer usage:writes ? MTLResourceUsageRead | MTLResourceUsageWrite : MTLResourceUsageRead];
     for (id<MTLTexture> texture : args.textures) [encoder useResource:texture usage:MTLResourceUsageRead];
+    for (id<MTLTexture> texture : args.written) [encoder useResource:texture usage:MTLResourceUsageRead | MTLResourceUsageWrite];
     [encoder setBuffer:args.buffer offset:args.offset atIndex:meshStorageSlot_];
 }
 
@@ -1609,10 +1726,18 @@ void DrawState::bindStorageBlocks(id<MTLRenderCommandEncoder> encoder, const sha
                                   LinkedProgram* program, int s) {
     StorageArguments args;
     if (!storageArguments(stage, owner, args, program, s)) return;
-    const MTLRenderStages stages = bindingMeshStage_ ? MTLRenderStageMesh : MTLRenderStageVertex;
+    const MTLRenderStages stages = bindingObjectStage_ ? MTLRenderStageObject
+                                   : bindingMeshStage_ ? MTLRenderStageMesh
+                                                       : MTLRenderStageVertex;
     for (const auto& [buffer, writes] : args.resources)
         [encoder useResource:buffer usage:writes ? MTLResourceUsageRead | MTLResourceUsageWrite : MTLResourceUsageRead stages:stages];
     for (id<MTLTexture> texture : args.textures) [encoder useResource:texture usage:MTLResourceUsageRead stages:stages];
+    for (id<MTLTexture> texture : args.written)
+        [encoder useResource:texture usage:MTLResourceUsageRead | MTLResourceUsageWrite stages:stages];
+    if (bindingObjectStage_) {
+        [encoder setObjectBuffer:args.buffer offset:args.offset atIndex:shader::kSlotStorageBlocks];
+        return;
+    }
     if (bindingMeshStage_) {
         [encoder setMeshBuffer:args.buffer offset:args.offset atIndex:meshStorageSlot_];
         return;
@@ -1748,6 +1873,108 @@ void DrawState::prepareSamplerStorage(LinkedProgram& program) {
     preparedProgram_ = &program;
     for (size_t i = 0; i < program.link.images.size(); ++i) imageBinding(program, i);
     prepareImageShadows(program);
+    prepareBindless(program);
+}
+
+namespace {
+
+bool readsHandleHeap(const shader::StageOutput& stage) {
+    for (const shader::StageOutput::StorageArg& arg : stage.storageArgs)
+        if (arg.bindlessHeap) return true;
+    return false;
+}
+
+bool readsHandleHeap(const shader::LinkResult& link) {
+    for (const shader::StageOutput& stage : link.stages)
+        if (readsHandleHeap(stage)) return true;
+    if (readsHandleHeap(link.geometry.kernel) || readsHandleHeap(link.geometry.passthrough) ||
+        readsHandleHeap(link.tess.control))
+        return true;
+    return link.tess.evaluation && readsHandleHeap(*link.tess.evaluation);
+}
+
+}  // namespace
+
+void DrawState::resolveHandleUniforms(Program& p, std::vector<std::pair<uint32_t, GLenum>>& units) {
+    if (!p.linked) return;
+    const std::vector<shader::HandleSlotInfo>& slots = p.linked->link.handles;
+    if (p.handleValues.size() != slots.size()) p.handleValues.resize(slots.size());
+    BindlessRegistry& registry = ctx_.share().bindless();
+    PipelineCache& cache = ctx_.share().pipelines();
+    for (size_t i = 0; i < slots.size(); ++i) {
+        Program::HandleValue& v = p.handleValues[i];
+        if (!v.bound) continue;
+        const shader::HandleSlotInfo& slot = slots[i];
+        uint32_t index = 0;
+        GLenum access = GL_READ_ONLY;
+        if (slot.image) {
+            // The image unit's contents, as imageBinding binds them.
+            const ImageUnit* unit = v.unit >= 0 && v.unit < ContextState::kMaxImageUnits ? &ctx_.state.imageUnits[v.unit] : nullptr;
+            id<MTLTexture> view = nil;
+            if (unit && unit->texture) {
+                ImageShadow shadow;
+                view = imageView(ctx_, *unit, slot.type, 0, &shadow);
+                access = unit->access;
+                if (view && shadow.shadow) pendImageShadow(shadow, access != GL_READ_ONLY);
+            }
+            Texture* texture = view && unit ? unit->texture.get() : nullptr;
+            if (!view) view = dummyImage(slot.type);
+            const BindlessRegistry::UnitKey key{texture, nullptr, slot.type, texture ? unit->level : 0,
+                                                texture ? unit->layer : 0, texture && unit->layered,
+                                                texture ? unit->format : 0};
+            index = registry.unitHandle(key, texture, nullptr, true, view, nil);
+        } else {
+            // The texture unit's contents, as samplerBinding binds them.
+            const bool inRange = v.unit >= 0 && v.unit < ContextState::kMaxTextureUnits;
+            Texture* texture = inRange && slot.textureTarget >= 0 ? ctx_.state.textureUnits[v.unit].bound[slot.textureTarget].get()
+                                                                  : nullptr;
+            Sampler* samplerObject = inRange ? ctx_.state.textureUnits[v.unit].sampler.get() : nullptr;
+            id<MTLTexture> view = nil;
+            id<MTLSamplerState> sampler = nil;
+            if (texture && textureComplete(ctx_, *texture, samplerObject ? &samplerObject->params : &texture->sampler)) {
+                SamplerParams params = samplerObject ? samplerObject->params : texture->sampler;
+                view = samplingView(ctx_, *texture, params.srgbDecode == GL_SKIP_DECODE_EXT);
+                params.lodBias += compat::textureUnitLodBias(ctx_, v.unit);
+                sampler = samplerState(ctx_, *texture, params, slot.shadow);
+            } else {
+                texture = nullptr;
+                samplerObject = nullptr;
+                view = dummyTexture(slot.type);
+                SamplerParams params;
+                if (slot.shadow) {
+                    params.compareMode = GL_COMPARE_REF_TO_TEXTURE;
+                    params.compareFunc = GL_NEVER;
+                }
+                sampler = samplerState(ctx_, params, slot.shadow);
+            }
+            const BindlessRegistry::UnitKey key{texture, samplerObject, slot.type, 0, 0, false, 0};
+            index = registry.unitHandle(key, texture, samplerObject, false, view, cache.argumentSampler(sampler));
+        }
+        v.implicit = index;
+        units.emplace_back(index, access);
+        const uint64_t value = index;
+        uint8_t* at = p.uniformData.data() + slot.offset;
+        if (slot.offset + 8 <= p.uniformData.size() && std::memcmp(at, &value, 8) != 0) {
+            std::memcpy(at, &value, 8);
+            ++p.uniformVersion;
+        }
+    }
+}
+
+void DrawState::prepareBindless(LinkedProgram& program) {
+    bindlessHeap_ = nil;
+    if (!readsHandleHeap(program.link)) return;
+    std::vector<std::pair<uint32_t, GLenum>> units;
+    Program* resolved[shader::kStageCount] = {};
+    for (int s = 0; s < shader::kStageCount; ++s) {
+        Program* owner = stageProgram(program, s);
+        if (!owner || std::find(resolved, resolved + s, owner) != resolved + s) continue;
+        resolved[s] = owner;
+        resolveHandleUniforms(*owner, units);
+    }
+    std::vector<std::pair<ImageShadow, bool>> shadows;
+    bindlessHeap_ = ctx_.share().bindless().prepare(ctx_, units, bindlessRead_, bindlessWritten_, shadows);
+    for (const auto& [shadow, write] : shadows) pendImageShadow(shadow, write);
 }
 
 void DrawState::prepareImageShadows(LinkedProgram& program) {
@@ -1759,19 +1986,20 @@ void DrawState::prepareImageShadows(LinkedProgram& program) {
         if (unit < 0 || unit >= ContextState::kMaxImageUnits) continue;
         const ImageUnit& u = ctx_.state.imageUnits[unit];
         const shader::ImageSlotInfo& slot = program.link.images[i];
-        PendingShadow entry;
-        if (!imageView(ctx_, u, slot.type, slot.format, &entry.shadow) || !entry.shadow.shadow) continue;
-        bool known = false;
-        for (PendingShadow& other : imageShadows_)
-            if (other.shadow.shadow == entry.shadow.shadow) {
-                other.write = other.write || u.access != GL_READ_ONLY;
-                known = true;
-            }
-        if (known) continue;
-        entry.write = u.access != GL_READ_ONLY;
-        copyImageShadow(ctx_, entry.shadow, true);
-        imageShadows_.push_back(entry);
+        ImageShadow shadow;
+        if (!imageView(ctx_, u, slot.type, slot.format, &shadow) || !shadow.shadow) continue;
+        pendImageShadow(shadow, u.access != GL_READ_ONLY);
     }
+}
+
+void DrawState::pendImageShadow(const ImageShadow& shadow, bool write) {
+    for (PendingShadow& other : imageShadows_)
+        if (other.shadow.shadow == shadow.shadow) {
+            other.write = other.write || write;
+            return;
+        }
+    copyImageShadow(ctx_, shadow, true);
+    imageShadows_.push_back({shadow, write});
 }
 
 void DrawState::finishImageShadows() {
@@ -1835,6 +2063,19 @@ void DrawState::bindTextures(id<MTLRenderCommandEncoder> encoder, LinkedProgram&
     }
 }
 
+namespace {
+
+// setDepthTestMinBound:maxBound: is macOS 26 API: called through the runtime
+// so builds with older SDKs (CI) have it where the system does
+// (DeviceCaps::depthBounds).
+void setDepthBounds(id<MTLRenderCommandEncoder> encoder, float minBound, float maxBound) {
+    static const SEL selector = NSSelectorFromString(@"setDepthTestMinBound:maxBound:");
+    if (![encoder respondsToSelector:selector]) return;
+    reinterpret_cast<void (*)(id, SEL, float, float)>(objc_msgSend)(encoder, selector, minBound, maxBound);
+}
+
+}  // namespace
+
 void DrawState::applyDynamicState(id<MTLRenderCommandEncoder> encoder, const RenderTargetDesc& target) {
     const ContextState& st = ctx_.state;
     // Every viewport of GL 4.1's array: shaders select one with gl_ViewportIndex.
@@ -1876,6 +2117,18 @@ void DrawState::applyDynamicState(id<MTLRenderCommandEncoder> encoder, const Ren
     }
     const MTLDepthClipMode clip = st.depthClamp ? MTLDepthClipModeClamp : MTLDepthClipModeClip;
     if (all || e.clip != clip) [encoder setDepthClipMode:(e.clip = clip)];
+    if (Device::get().caps().depthBounds) {
+        // [0, 1]: the test off (GL_EXT_depth_bounds_test; it passes without a depth buffer).
+        float bounds[2] = {0.0f, 1.0f};
+        if (st.depthBoundsTest && lastFormats_.depthAttached) {
+            bounds[0] = static_cast<float>(st.depthBounds[0]);
+            bounds[1] = static_cast<float>(st.depthBounds[1]);
+        }
+        if (all || std::memcmp(e.depthBounds, bounds, sizeof(bounds)) != 0) {
+            setDepthBounds(encoder, bounds[0], bounds[1]);
+            std::memcpy(e.depthBounds, bounds, sizeof(bounds));
+        }
+    }
     // The reference is clamped to the stencil range (GL 3.3 section 4.1.5).
     const uint32_t stencil[2] = {static_cast<uint32_t>(std::clamp(st.stencilFront.ref, 0, 255)),
                                  static_cast<uint32_t>(std::clamp(st.stencilBack.ref, 0, 255))};
@@ -3421,6 +3674,16 @@ struct MeshBinder {
     void sampler(id<MTLSamplerState> sampler, NSUInteger index) { [encoder setMeshSamplerState:sampler atIndex:index]; }
 };
 
+struct ObjectBinder {
+    id<MTLRenderCommandEncoder> encoder;
+    void bytes(const void* data, NSUInteger length, NSUInteger index) { [encoder setObjectBytes:data length:length atIndex:index]; }
+    void buffer(id<MTLBuffer> buffer, NSUInteger offset, NSUInteger index) {
+        [encoder setObjectBuffer:buffer offset:offset atIndex:index];
+    }
+    void texture(id<MTLTexture> texture, NSUInteger index) { [encoder setObjectTexture:texture atIndex:index]; }
+    void sampler(id<MTLSamplerState> sampler, NSUInteger index) { [encoder setObjectSamplerState:sampler atIndex:index]; }
+};
+
 // The vertex stage's resources, at the slots a kernel that runs it has for
 // them (shader::tessControlWithVertex).
 struct ComputeVertexBinder {
@@ -3537,13 +3800,14 @@ void DrawState::bindKernelResourcesTo(Binder& binder, LinkedProgram& program, bo
     // The kernel's storage blocks: a compute program's own, or the geometry
     // or tessellation control emulation kernel's (they index the program's).
     if (kernel) bindStorageBlocks(binder.encoder, *kernel, owner, &program, cs);
+    if (kernel && kernel->atomic64Locks) binder.buffer(atomic64Locks(), 0, shader::kSlotAtomic64Locks);
     for (size_t i = 0; i < program.link.images.size(); ++i) {
         const int index = program.link.images[i].stageTexture[cs];
         if (index >= 0) binder.texture(imageBinding(program, i), static_cast<NSUInteger>(index));
     }
 }
 
-void DrawState::dispatch(GLuint x, GLuint y, GLuint z, Buffer* indirect, GLintptr offset) {
+void DrawState::dispatch(GLuint x, GLuint y, GLuint z, Buffer* indirect, GLintptr offset, const GLuint* groupSize) {
     commitLargeWork(nullptr);
     // Conditional rendering applies to dispatches too (KHR-GL43.compute_shader.conditional-dispatching).
     if (!conditionalRenderAllows(ctx_)) return;
@@ -3570,7 +3834,7 @@ void DrawState::dispatch(GLuint x, GLuint y, GLuint z, Buffer* indirect, GLintpt
     [encoder setComputePipelineState:pipeline];
     bindKernelResources(encoder, lp, lp.stage(Stage::Compute).usesDefaultUniforms, static_cast<int>(Stage::Compute),
                         &lp.stage(Stage::Compute));
-    const uint32_t* local = lp.link.computeLocalSize;
+    const uint32_t* local = groupSize ? groupSize : lp.link.computeLocalSize;
     const MTLSize threads = MTLSizeMake(local[0], local[1], local[2]);
     if (const uint64_t groupBytes = uint64_t{lp.stage(Stage::Compute).sharedMemoryBlocks} * 256) {
         // The shared variables' buffer (shader::kSlotSharedMemory): the
@@ -3603,6 +3867,123 @@ void DrawState::dispatch(GLuint x, GLuint y, GLuint z, Buffer* indirect, GLintpt
                                   threadsPerThreadgroup:threads];
     } else {
         [encoder dispatchThreadgroups:MTLSizeMake(x, y, z) threadsPerThreadgroup:threads];
+    }
+}
+
+void DrawState::drawMeshTasks(GLuint x, GLuint y, GLuint z, Buffer* indirect, uintptr_t offset, GLsizei draws,
+                              uintptr_t stride) {
+    ImageShadowScope shadows(*this);
+    LinkedProgram* current = executable();
+    const GLenum mode = current && current->hasStage(Stage::Mesh) ? current->link.mesh.outputType : GL_TRIANGLES;
+    beginDraw(mode);
+    if (!validateMeshDraw()) return;
+    if (!conditionalRenderAllows(ctx_) || draws <= 0 || (!indirect && (!x || !y || !z))) return;
+    LinkedProgram& lp = *executable();
+    const int ts = static_cast<int>(Stage::Task), ms = static_cast<int>(Stage::Mesh);
+    const bool task = lp.hasStage(Stage::Task);
+    stats::count(&stats::Frame::draws);
+    prepareSamplerStorage(lp);
+    // Each command's key, bindings and draw (gl_DrawID differs between them:
+    // the default uniforms are bound again for each).
+    for (GLsizei d = 0; d < draws; ++d) {
+        DrawIdScope drawIndex(*this, indirect ? d : 0);
+        MTLPrimitiveType primitive = MTLPrimitiveTypeTriangle;
+        id<MTLRenderCommandEncoder> encoder = prepare(mode, primitive);
+        if (!encoder) return;
+        if (CommandStream::passProfile()) ctx_.stream().profileNote("mesh " + profileName());
+        queriesBeforeDraw(ctx_, encoder, 1);
+        PipelineKey key = lastKey_;
+        key.geometryPass = 7;
+        key.topologyClass = 0;
+        key.positionOnly = 0;
+        key.cull = 0;
+        key.borders[0] = borderVariant(lp, ms);
+        key.vertexSignFlip = task ? borderVariant(lp, ts) : 0;
+        // The statistics the functions count: bounded by the work groups the draw can run.
+        const uint64_t meshThreads = std::max<uint64_t>(1, uint64_t{lp.link.mesh.meshLocalSize[0]} * lp.link.mesh.meshLocalSize[1] *
+                                                               lp.link.mesh.meshLocalSize[2]);
+        const uint64_t taskThreads = std::max<uint64_t>(1, uint64_t{lp.link.mesh.taskLocalSize[0]} * lp.link.mesh.taskLocalSize[1] *
+                                                               lp.link.mesh.taskLocalSize[2]);
+        const uint64_t groups = indirect ? uint64_t{1} << 24 : uint64_t{x} * y * z;
+        const uint32_t grid = Device::get().caps().meshGridThreadgroups;
+        const uint64_t meshGroups = task ? groups * grid : groups;
+        // Without a task stage, past Metal's mesh grid, the driver's object
+        // function launches the mesh work groups: `batch` of them from each
+        // object work group along x. Indirect draws may be past it too, but
+        // take one object work group for each mesh work group (about twice as
+        // slow for small ones): only on GPUs whose grid is below the 65535 a
+        // dimension EXT_mesh_shader guarantees (M1 and M2's 1024).
+        const bool launched = !task &&
+                              (indirect ? grid < uint32_t{limits::kMaxMeshWorkGroupCount} : groups > grid) &&
+                              lp.meshLaunchable();
+        const uint32_t batch = indirect ? 1u : std::min(grid, 1024u);
+        if (launched) key.meshStatistics |= 8;
+        id<MTLBuffer> counters[3] = {nil, nil, nil};
+        NSUInteger counterOffsets[3] = {0, 0, 0};
+        const PipelineStatistic statistics[3] = {kStatTaskShaderInvocations, kStatMeshShaderInvocations, kStatMeshPrimitivesGenerated};
+        const uint64_t bounds[3] = {groups * taskThreads, meshGroups * meshThreads,
+                                    meshGroups * std::max<uint64_t>(1, lp.link.mesh.maxPrimitives)};
+        for (int c = 0; c < 3; ++c) {
+            if (c == 0 && !task) continue;
+            if (queriesStatisticCounter(ctx_, statistics[c], bounds[c], counters[c], counterOffsets[c]))
+                key.meshStatistics |= static_cast<uint8_t>(1u << c);
+        }
+        id<MTLRenderPipelineState> pipeline = ctx_.share().pipelines().render(key, lp);
+        if (!pipeline) return;
+        [encoder setRenderPipelineState:pipeline];
+        encoderState_.pipeline = nil;  // issue() sets its own again
+        bindDrawState(encoder, lp);
+        if (task) {
+            ObjectBinder binder{encoder};
+            bindingObjectStage_ = true;
+            bindKernelResourcesTo(binder, lp, lp.stage(Stage::Task).usesDefaultUniforms, ts, &lp.stage(Stage::Task));
+            bindingObjectStage_ = false;
+            if (counters[0]) [encoder setObjectBuffer:counters[0] offset:counterOffsets[0] atIndex:shader::kSlotMeshInvocations];
+        }
+        {
+            MeshBinder binder{encoder};
+            bindingMeshStage_ = true;
+            bindKernelResourcesTo(binder, lp, lp.stage(Stage::Mesh).usesDefaultUniforms, ms, &lp.stage(Stage::Mesh));
+            bindingMeshStage_ = false;
+        }
+        // The mesh function's driver uniforms (bindDrawState gave the vertex stage the same).
+        [encoder setMeshBytes:encoderState_.driver length:sizeof(encoderState_.driver) atIndex:shader::kSlotDriverUniforms];
+        if (counters[1]) [encoder setMeshBuffer:counters[1] offset:counterOffsets[1] atIndex:shader::kSlotMeshInvocations];
+        if (counters[2]) [encoder setMeshBuffer:counters[2] offset:counterOffsets[2] atIndex:shader::kSlotMeshPrimitives];
+        const uint32_t* taskSize = lp.link.mesh.taskLocalSize;
+        const uint32_t* meshSize = lp.link.mesh.meshLocalSize;
+        const MTLSize objectThreads = task ? MTLSizeMake(taskSize[0], taskSize[1], taskSize[2]) : MTLSizeMake(1, 1, 1);
+        const MTLSize meshThreadsSize = MTLSizeMake(meshSize[0], meshSize[1], meshSize[2]);
+        if (launched) {
+            const uint32_t launch[4] = {batch, indirect ? 0u : x, indirect ? 0u : y, indirect ? 0u : z};
+            [encoder setObjectBytes:launch length:sizeof(launch) atIndex:0];
+        }
+        if (indirect) {
+            indirect->lastUseSerial = ctx_.stream().serial();
+            [encoder drawMeshThreadgroupsWithIndirectBuffer:indirect->mtl
+                                       indirectBufferOffset:static_cast<NSUInteger>(offset + static_cast<uintptr_t>(d) * stride)
+                                threadsPerObjectThreadgroup:objectThreads
+                                  threadsPerMeshThreadgroup:meshThreadsSize];
+        } else {
+            [encoder drawMeshThreadgroups:launched ? MTLSizeMake((x + batch - 1) / batch, y, z) : MTLSizeMake(x, y, z)
+                threadsPerObjectThreadgroup:objectThreads
+                  threadsPerMeshThreadgroup:meshThreadsSize];
+        }
+        ctx_.stream().noteDraw();
+        // Image and storage writes of the task and mesh stages before later
+        // draws read them. Render barriers cannot wait on the fragment stage
+        // on Apple GPUs (CommandStream::memoryBarrier): its writes are ordered
+        // by glMemoryBarrier ending the pass.
+        bool writes = !lp.link.images.empty() || !lp.link.atomicBuffers.empty();
+        for (int s : {ts, ms})
+            for (const auto& arg : lp.link.stages[s].storageArgs) writes |= arg.writes;
+        if (writes)
+            [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
+                                afterStages:MTLRenderStageObject | MTLRenderStageMesh
+                               beforeStages:MTLRenderStageVertex | MTLRenderStageObject | MTLRenderStageMesh | MTLRenderStageFragment];
+        encoderState_.pipeline = nil;
+        encoderState_.vertexBuffersSet = 0;
+        encoderState_.pass = 0;
     }
 }
 
@@ -5889,6 +6270,7 @@ void DrawState::clearWithDraw(const RenderTargetDesc& target, const TargetFormat
     [encoder setTriangleFillMode:MTLTriangleFillModeFill];
     [encoder setDepthClipMode:MTLDepthClipModeClamp];
     [encoder setDepthBias:0.0f slopeScale:0.0f clamp:0.0f];  // the encoder may carry a draw's polygon offset
+    if (Device::get().caps().depthBounds) setDepthBounds(encoder, 0.0f, 1.0f);  // and its depth bounds
     [encoder setStencilReferenceValue:clear.stencilValue];
     const float depth[4] = {static_cast<float>(clear.depthValue), 0, 0, 0};
     [encoder setVertexBytes:depth length:sizeof(depth) atIndex:0];
