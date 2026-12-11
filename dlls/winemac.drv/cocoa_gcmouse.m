@@ -33,6 +33,7 @@ static NSMutableSet *configured_mice;
 static dispatch_queue_t gcmouse_queue;
 static BOOL observing_mice;
 static bool gcmouse_active;
+static BOOL observing_controllers;
 
 
 @interface WineApplicationController (GCMouseAccess)
@@ -46,6 +47,7 @@ static bool gcmouse_active;
 
     - (void) gcmouseDidConnect:(NSNotification *)notification;
     - (void) gcmouseDidDisconnect:(NSNotification *)notification;
+    - (void) gccontrollerDidConnect:(NSNotification *)notification;
 
 @end
 
@@ -132,6 +134,41 @@ static void start_gcmouse_input(void)
 }
 
 
+/* The Home button of a pad that GameController supports (Xbox, PS, Switch
+ * pads) runs a system gesture, opening Launchpad or the Games app, unless the
+ * frontmost app turns it off. The game reads the pad through winebus.sys in
+ * winedevice.exe, which is never frontmost, so the game process turns it off
+ * here; the button still reaches the game as XINPUT_GAMEPAD_GUIDE. */
+static void disable_system_gestures(GCController *controller)
+{
+    GCPhysicalInputProfile *profile = [controller physicalInputProfile];
+    NSDictionary<NSString *, GCControllerButtonInput *> *buttons = [profile buttons];
+
+    for (NSString *name in buttons)
+    {
+        GCControllerButtonInput *button = [buttons objectForKey:name];
+        if ([button isBoundToSystemGesture])
+            [button setPreferredSystemGestureState:GCSystemGestureStateDisabled];
+    }
+}
+
+
+static void start_controller_gestures(void)
+{
+    GCController *controller;
+
+    if (!disable_controller_gestures || observing_controllers) return;
+    if (!NSClassFromString(@"GCController")) return;
+    observing_controllers = TRUE;
+
+    [[NSNotificationCenter defaultCenter] addObserver:[WineApplicationController sharedController]
+                                             selector:@selector(gccontrollerDidConnect:)
+                                                 name:GCControllerDidConnectNotification object:nil];
+    for (controller in [GCController controllers])
+        disable_system_gestures(controller);
+}
+
+
 @implementation WineApplicationController (GCMouseNotifications)
 
     - (void) gcmouseDidConnect:(NSNotification *)notification
@@ -144,12 +181,20 @@ static void start_gcmouse_input(void)
         remove_mouse([notification object]);
     }
 
+    - (void) gccontrollerDidConnect:(NSNotification *)notification
+    {
+        disable_system_gestures([notification object]);
+    }
+
 @end
 
 
 void macdrv_start_gcmouse_input(void)
 {
-    OnMainThreadAsync(^{ start_gcmouse_input(); });
+    OnMainThreadAsync(^{
+        start_gcmouse_input();
+        start_controller_gestures();
+    });
 }
 
 

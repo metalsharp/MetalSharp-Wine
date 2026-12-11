@@ -52,6 +52,7 @@ bool cursor_clipping_locks_windows = true;
 bool use_precise_scrolling = true;
 bool native_fullscreen = true;
 bool use_gcmouse = true;
+bool disable_controller_gestures = true;
 int gl_surface_mode = GL_SURFACE_IN_FRONT_OPAQUE;
 bool retina_enabled = false;
 bool enable_app_nap = false;
@@ -379,6 +380,9 @@ static void setup_options(void)
 
     if (!get_config_key(hkey, appkey, "UseGCMouse", buffer, sizeof(buffer)))
         use_gcmouse = IS_OPTION_TRUE(buffer[0]);
+
+    if (!get_config_key(hkey, appkey, "DisableControllerGestures", buffer, sizeof(buffer)))
+        disable_controller_gestures = IS_OPTION_TRUE(buffer[0]);
 
     if (!get_config_key(hkey, appkey, "OpenGLSurfaceMode", buffer, sizeof(buffer)))
     {
