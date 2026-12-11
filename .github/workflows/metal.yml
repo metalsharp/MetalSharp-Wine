@@ -20,11 +20,11 @@ concurrency:
 
 jobs:
   gpu-tests:
-    # Every macOS the driver gates features on, and every Apple GPU family.
-    # The runners' GPU is a virtual one, so the earlier families are
-    # simulated (WINEMETALGL_GPU_FAMILY, core/gpu_family.h): the features
-    # they lack are off and the GPU tests go through the fallbacks. The suite
-    # takes seconds, so each job runs it once per family after one build.
+    # Every macOS the driver gates features on. The runners' GPU is a virtual
+    # Apple5 one without Metal 3, which takes every family fallback already,
+    # and WINEMETALGL_GPU_FAMILY only lowers the family, so the per-family
+    # runs of docs/testing.md are for Apple GPUs and the family table is
+    # covered by the host tests (tests/host/gpu_family_tests.cpp).
     # 4.7.0 crashed on M1 to M4 with macOS 26 (#141), which no job ran.
     name: Metal GPU tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -45,29 +45,14 @@ jobs:
         run: cmake --build build/host --parallel 4
 
       - name: Show the Metal device
-        # The core's view of it, as itself and as each simulated family. The
-        # runners' virtual GPU takes the fallbacks of
-        # docs/unsupported.md#macos-15 (lodBias=0, offsets16=1), and every
+        # The core's view of it. The runners' virtual GPU takes the fallbacks
+        # of docs/unsupported.md#macos-15 (lodBias=0, offsets16=1), and every
         # GPU test is required with them.
         run: |
-          for family in 0 9 8 7; do
-            WINEMETALGL_GPU_FAMILY=$family WINEMETALGL_LOG=2 ./build/host/wmgl_gpu_tests gpu_version_string 2>&1 | grep "winemetalgl:info: device"
-          done
+          WINEMETALGL_LOG=2 ./build/host/wmgl_gpu_tests gpu_version_string 2>&1 | grep "winemetalgl:info: device"
 
       - name: Run the GPU tests on the runner's GPU
         run: ./build/host/wmgl_gpu_tests
-
-      - name: Run the GPU tests as Apple9 (M3, M4)
-        if: ${{ !cancelled() }}
-        run: WINEMETALGL_GPU_FAMILY=9 ./build/host/wmgl_gpu_tests
-
-      - name: Run the GPU tests as Apple8 (M2)
-        if: ${{ !cancelled() }}
-        run: WINEMETALGL_GPU_FAMILY=8 ./build/host/wmgl_gpu_tests
-
-      - name: Run the GPU tests as Apple7 (M1)
-        if: ${{ !cancelled() }}
-        run: WINEMETALGL_GPU_FAMILY=7 ./build/host/wmgl_gpu_tests
 
       - name: Run the draw overhead benchmark
         run: WMGL_BENCH=300 ./build/host/wmgl_gpu_tests bench_draw_overhead

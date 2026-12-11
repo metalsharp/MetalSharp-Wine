@@ -37,10 +37,11 @@ those of later families off:
 for family in 9 8 7; do WINEMETALGL_GPU_FAMILY=$family build/host/wmgl_gpu_tests; done
 ```
 
-CI's Metal workflow runs the GPU tests on macOS 15 and 26, on the runner's
-own GPU and as Apple9, Apple8 and Apple7. The runners' GPU is a virtual one,
-so a feature a real GPU of a family lacks but whose call Metal still exposes
-is only caught by the host tests of the family table
+The family only goes down, so run these on an Apple GPU of a later family.
+CI's Metal workflow runs the GPU tests on macOS 15 and 26 on the runners'
+GPU, a virtual Apple5 one without Metal 3 that already takes every family's
+fallbacks. A feature a real GPU of a family lacks but whose call Metal still
+exposes is only caught by the host tests of the family table
 (`tests/host/gpu_family_tests.cpp`), not by a crash on the runner.
 
 ## Wine fixtures
