@@ -1,0 +1,140 @@
+From 4632ac15d25ce823dd486c98a0f4133f7c4483e8 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 07:26:49 -0700
+Subject: [PATCH 42/50] kk: reject unsupported 64-bit atomics at creation with
+ deferred translation
+
+nir_uses_unsupported_64bit_atomics exists so that a shader MSL cannot
+express fails pipeline creation with VK_ERROR_INVALID_SHADER_NV, where
+the application can skip the pipeline. Its only call is at the top of
+kk_compile_shader, which with deferred translation runs in the pool
+job after vkCreate*Pipelines has returned success. The error then only
+shows up as a failed compile at first use, and the draws or dispatches
+of that pipeline are silently dropped.
+
+The check looked at the lowered NIR (global_atomic, shared_atomic,
+load_global/store_global with ACCESS_ATOMIC). Before kk_lower_nir the
+same operations are deref intrinsics: deref_atomic and
+deref_atomic_swap on SSBO, global or shared memory, and
+load_deref/store_deref with ACCESS_ATOMIC. Teach the check those forms
+too, with the same rules (64-bit unsigned min/max on buffer memory is
+the only one allowed; no 64-bit shared atomics), and run it on the
+incoming NIR in kk_compile_shaders_deferred before anything is
+allocated. The check in kk_compile_shader stays for the synchronous
+path and as a backstop for the job.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kosmickrisp/compiler/nir_to_msl.c | 48 ++++++++++++++++++++++++++-
+ src/kosmickrisp/vulkan/kk_shader.c    | 17 +++++++++-
+ 2 files changed, 63 insertions(+), 2 deletions(-)
+
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+index 89ea076..2fb3380 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -977,12 +977,32 @@ atomic_swap_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr,
+    P(ctx, "%s t%d = ta%d;\n", type, instr->def.index, instr->def.index);
+ }
+ 
++/* The memory a deref intrinsic accesses (nir_uses_unsupported_64bit_atomics) */
++static bool
++deref_is_buffer(nir_intrinsic_instr *intrin)
++{
++   nir_deref_instr *deref = nir_src_as_deref(intrin->src[0]);
++   return deref != NULL &&
++          nir_deref_mode_is_one_of(deref, nir_var_mem_ssbo | nir_var_mem_global);
++}
++
++static bool
++deref_may_be_shared(nir_intrinsic_instr *intrin)
++{
++   nir_deref_instr *deref = nir_src_as_deref(intrin->src[0]);
++   return deref != NULL && nir_deref_mode_may_be(deref, nir_var_mem_shared);
++}
++
+ /* The one 64-bit atomic operation MSL has is the void min/max above, so a shader that uses any
+  * other one - the signed min/max OpAtomicSMax/SMin lowers to with no atomic_long to lower it to,
+  * add/and/or/xor/exchange, compare-exchange, an atomic load or store, or any of them in threadgroup
+  * memory - cannot be expressed at all. Saying it here, before the MSL is built, is what lets a
+  * caller that compiles programs in the background (kk_compile_pool_init) reject the pipeline while
+- * creation can still return the error to the application. */
++ * creation can still return the error to the application.
++ *
++ * Takes the NIR before or after explicit IO lowering: before it, buffer and shared memory atomics
++ * are deref intrinsics (a caller that lowers and translates later can decide at creation), after
++ * it they are the global and shared intrinsics below. Both forms give the same answer. */
+ bool
+ nir_uses_unsupported_64bit_atomics(nir_shader *shader)
+ {
+@@ -995,6 +1015,32 @@ nir_uses_unsupported_64bit_atomics(nir_shader *shader)
+ 
+          nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+          switch (intrin->intrinsic) {
++         case nir_intrinsic_deref_atomic: {
++            if (intrin->def.bit_size != 64)
++               break;
++            if (deref_may_be_shared(intrin))
++               return true;
++            nir_atomic_op op = nir_intrinsic_atomic_op(intrin);
++            if (deref_is_buffer(intrin) && op != nir_atomic_op_umax &&
++                op != nir_atomic_op_umin)
++               return true;
++            break;
++         }
++         case nir_intrinsic_deref_atomic_swap:
++            if (intrin->def.bit_size == 64 &&
++                (deref_may_be_shared(intrin) || deref_is_buffer(intrin)))
++               return true;
++            break;
++         case nir_intrinsic_load_deref:
++            if (nir_intrinsic_access(intrin) & ACCESS_ATOMIC &&
++                intrin->def.bit_size == 64 && deref_is_buffer(intrin))
++               return true;
++            break;
++         case nir_intrinsic_store_deref:
++            if (nir_intrinsic_access(intrin) & ACCESS_ATOMIC &&
++                nir_src_bit_size(intrin->src[1]) == 64 && deref_is_buffer(intrin))
++               return true;
++            break;
+          case nir_intrinsic_global_atomic: {
+             if (intrin->def.bit_size != 64)
+                break;
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 62dcf66..3f00dce 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -3032,7 +3032,8 @@ kk_compile_wait(struct kk_device *dev, struct kk_shader *s)
+  * vkCreateGraphicsPipelines into kk_compile_shaders in bursts). The NIRs
+  * are consumed here, per the compile contract: kk_compile_shader frees
+  * them during the job. Failures surface at first use, like Metal compile
+- * failures already do. */
++ * failures already do, except an unsupported 64-bit atomic, which is
++ * rejected here. */
+ static VkResult
+ kk_compile_shaders_deferred(struct vk_device *device, uint32_t shader_count,
+                             struct vk_shader_compile_info *infos,
+@@ -3045,6 +3046,20 @@ kk_compile_shaders_deferred(struct vk_device *device, uint32_t shader_count,
+    struct kk_physical_device *pdev = kk_device_physical(dev);
+    enum kk_feature_key features = kk_make_feature_key(enabled_features, pdev);
+ 
++   /* A 64-bit atomic operation MSL cannot express is the one translation
++    * failure creation reports (kk_compile_shader, which the job still runs
++    * too). Decide it here on the incoming NIR, where buffer and shared
++    * atomics are still deref intrinsics, so that creation keeps returning
++    * VK_ERROR_INVALID_SHADER_NV instead of the job failing at first use. */
++   for (uint32_t i = 0u; i != shader_count; ++i) {
++      if (nir_uses_unsupported_64bit_atomics(infos[i].nir)) {
++         for (uint32_t j = 0u; j != shader_count; ++j)
++            ralloc_free(infos[j].nir);
++         memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
++         return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
++      }
++   }
++
+    uint32_t last_vtg = 0u;
+    for (uint32_t i = 0u; i != shader_count; ++i) {
+       if (infos[i].stage == MESA_SHADER_VERTEX ||
+-- 
+2.54.0 (Apple Git-157)
+

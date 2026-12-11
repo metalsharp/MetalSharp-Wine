@@ -1,0 +1,53 @@
+From d94d60f929d9be4357befc80e0ac275dfa0fe151 Mon Sep 17 00:00:00 2001
+From: Catalin <catalinb13@gmail.com>
+Date: Thu, 10 Dec 2026 15:00:40 +0200
+Subject: [PATCH 29/50] kk: compile a queued program at its first use instead
+ of waiting for the queue (steamac 0057)
+
+Hand-ported onto 3c253c7f: kk_compile_wait steals a still-queued program from the pool queue and compiles it inline; worker already sets compile_running. With 0053 in tree this completes the steamac perf series except 0052-state-sharing follow-ons and 0056 (debug-only, depends on unported 0047 logging).
+---
+ src/kosmickrisp/vulkan/kk_shader.c | 28 ++++++++++++++++++++++++++++
+ 1 file changed, 28 insertions(+)
+
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 0e48281..6904d40 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -2410,6 +2410,34 @@ kk_compile_wait(struct kk_device *dev, struct kk_shader *s)
+       return VK_SUCCESS;
+ 
+    mtx_lock(&dev->compile_mtx);
++   if (s->compile_queued && !s->compile_running && !s->compile_done) {
++      /* First use of a program that is still in the queue: a title's whole
++       * pipeline set can be queued ahead of it, and the thread waiting here
++       * (a bind or draw on the creating thread) would wait for all of it.
++       * Take it out of the queue and compile it now. */
++      struct kk_shader **link = &dev->compile_head, *prev = NULL;
++      while (*link != s) {
++         prev = *link;
++         link = &(*link)->compile_next;
++      }
++      *link = s->compile_next;
++      if (dev->compile_tail == s)
++         dev->compile_tail = prev;
++      s->compile_next = NULL;
++      s->compile_running = true;
++      mtx_unlock(&dev->compile_mtx);
++
++      const VkResult result =
++         kk_compile_program(dev, s, dev->mtl_compiler_handle);
++
++      mtx_lock(&dev->compile_mtx);
++      s->compile_result = result;
++      s->compile_done = true;
++      dev->compile_pending--;
++      cnd_broadcast(&dev->compile_cnd);
++      mtx_unlock(&dev->compile_mtx);
++      return result;
++   }
+    while (!s->compile_done && (s->compile_queued || s->compile_running))
+       cnd_wait(&dev->compile_cnd, &dev->compile_mtx);
+    if (s->compile_done) {
+-- 
+2.54.0 (Apple Git-157)
+

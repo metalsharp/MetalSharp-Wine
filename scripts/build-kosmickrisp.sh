@@ -18,7 +18,7 @@
 set -e
 source ${0:A:h}/env.sh
 unset CFLAGS CXXFLAGS OBJCFLAGS LDFLAGS CPPFLAGS CC CXX OBJC
-MESA_REV=3c253c7f2363f07bff5167cc6a51148333fc55f3   # Mesa main, 2026-11-17
+MESA_REV=807e901f790f1b81a90080dba65d4378b882fe33   # Mesa main, 2026-12-10
 SPIRV_TOOLS_REV=vulkan-sdk-1.4.363.0
 SPIRV_HEADERS_REV=vulkan-sdk-1.4.363.0
 VULKAN_REV=vulkan-sdk-1.4.363.0      # Vulkan-Headers and Vulkan-Loader (x86_64 only)
@@ -38,10 +38,17 @@ fetch() {  # fetch <url> <rev> <dir>: a shallow checkout of one commit or tag, f
   mkdir -p $W && print -r -- $2 > $mark
 }
 fetch https://gitlab.freedesktop.org/mesa/mesa.git $MESA_REV $M
-# MetalSharp's patches (patches/mesa), applied once over MESA_REV
-for p in $ROOT/patches/mesa/*.patch(N); do
-  git -C $M apply --reverse --check $p 2>/dev/null || git -C $M apply $p
-done
+# MetalSharp's patches (patches/mesa) over a clean MESA_REV, again whenever the series changes. A patch can't be
+# checked for on its own: one that a later patch changes no longer reverses. The stamp is in the checkout, so a new
+# checkout gets them too.
+series=$(cat $ROOT/patches/mesa/*.patch(N) | shasum -a 256)
+if [[ ! -f $M/.git/metalsharp-patches || $(<$M/.git/metalsharp-patches) != $series ]]; then
+  git -C $M reset -q --hard && git -C $M clean -qfdx
+  for p in $ROOT/patches/mesa/*.patch(N); do
+    git -C $M apply $p
+  done
+  print -r -- $series > $M/.git/metalsharp-patches
+fi
 fetch https://github.com/KhronosGroup/SPIRV-Headers.git $SPIRV_HEADERS_REV $W/SPIRV-Headers
 fetch https://github.com/KhronosGroup/SPIRV-Tools.git $SPIRV_TOOLS_REV $W/SPIRV-Tools
 

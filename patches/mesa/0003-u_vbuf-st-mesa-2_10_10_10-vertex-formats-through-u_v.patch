@@ -1,7 +1,8 @@
-From e92ef49efb02feba77c21799d234b042128c1c64 Mon Sep 17 00:00:00 2001
+From 551e6e9c93b323542531651c1bda81442eb734e0 Mon Sep 17 00:00:00 2001
 From: Avery Felts <averyfelts@aol.com>
 Date: Sun, 22 Nov 2026 17:23:32 -0700
-Subject: [PATCH 3/3] u_vbuf, st/mesa: 2_10_10_10 vertex formats through u_vbuf
+Subject: [PATCH 03/50] u_vbuf, st/mesa: 2_10_10_10 vertex formats through
+ u_vbuf
 
 Metal has only the RGBA normalized 10:10:10:2 vertex formats, so on MoltenVK
 zink has no BGRA or scaled ones and GL_ARB_vertex_type_2_10_10_10_rev was not
@@ -36,7 +37,7 @@ index 774d6a0..662846f 100644
  
  void u_vbuf_get_caps(struct pipe_screen *screen, struct u_vbuf_caps *caps,
 diff --git a/src/mesa/state_tracker/st_extensions.c b/src/mesa/state_tracker/st_extensions.c
-index 5141068..f56568d 100644
+index 7c73828..3f4213a 100644
 --- a/src/mesa/state_tracker/st_extensions.c
 +++ b/src/mesa/state_tracker/st_extensions.c
 @@ -41,6 +41,7 @@

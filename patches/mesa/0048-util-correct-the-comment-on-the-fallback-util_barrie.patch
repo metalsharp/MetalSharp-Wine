@@ -1,0 +1,48 @@
+From eb9081eb0702dfca75e4b97b4101a674bba2141f Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 07:26:49 -0700
+Subject: [PATCH 48/50] util: correct the comment on the fallback
+ util_barrier_wait
+
+The comment added with the "last thread returns true" change says that
+util_queue_finish_execute destroys the barrier when util_barrier_wait
+returns true, and that returning true to every thread made the first
+thread out destroy the mutex and condvar under the other waiters and
+hang util_queue_finish. util_queue_finish_execute ignores the return
+value, and util_queue_finish destroys the barrier itself, only after
+every thread's fence has been signaled, which each thread does after it
+has returned from util_barrier_wait. Nothing destroys the barrier while
+a waiter is in it, on either path.
+
+Keep the change, which makes the fallback return true to exactly one
+thread per round as pthread_barrier_wait does with
+PTHREAD_BARRIER_SERIAL_THREAD, and make the comment say just that.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/util/u_thread.c | 9 ++++-----
+ 1 file changed, 4 insertions(+), 5 deletions(-)
+
+diff --git a/src/util/u_thread.c b/src/util/u_thread.c
+index 403e1f6..7c38879 100644
+--- a/src/util/u_thread.c
++++ b/src/util/u_thread.c
+@@ -264,11 +264,10 @@ void util_barrier_destroy(util_barrier *barrier)
+    cnd_destroy(&barrier->condvar);
+ }
+ 
+-/* Returns true for exactly one thread per round, like PTHREAD_BARRIER_SERIAL_THREAD: the last one to
+- * leave. util_queue_finish_execute destroys the barrier on true, so it must not be returned before
+- * every waiter has re-acquired and released the mutex: returning true everywhere let the first thread
+- * out destroy the mutex and condvar under the others, which then never left cnd_wait (macOS, no
+- * pthread barriers: util_queue_finish of disk_cache_destroy hung in kk_physical_device_destroy).
++/* Returns true for exactly one thread per round, as the pthread version above does (it returns
++ * true to the one thread pthread_barrier_wait gives PTHREAD_BARRIER_SERIAL_THREAD); this fallback
++ * used to return true to every thread. The thread picked here is the last one to leave the round,
++ * so in this fallback the other waiters of the round no longer use the barrier when it returns.
+  */
+ bool util_barrier_wait(util_barrier *barrier)
+ {
+-- 
+2.54.0 (Apple Git-157)
+

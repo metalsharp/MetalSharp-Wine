@@ -1,0 +1,81 @@
+From aaca4c564a9bb423929baa50d66915099ab43c01 Mon Sep 17 00:00:00 2001
+From: Catalin <catalinb13@gmail.com>
+Date: Thu, 10 Dec 2026 13:53:46 +0200
+Subject: [PATCH 11/50] kk: Rasterize the selected GS stream (steamac 0012)
+
+Hand-ported onto 3c253c7f: cmd_buffer.h/nir hunks applied clean; cmd_draw flush block adapted (kk_gs_info added in 0011 port matches steamac's helper signature).
+---
+ src/kosmickrisp/vulkan/kk_cmd_buffer.h            |  3 +++
+ src/kosmickrisp/vulkan/kk_cmd_draw.c              | 14 +++++++++++---
+ src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c |  2 ++
+ 3 files changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index 7fd1f1d..f1ef53d 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -93,6 +93,9 @@ struct kk_per_draw_data {
+ 
+    /* Whether the last vertex of a primitive is its provoking vertex */
+    uint32_t provoking_last;
++
++   /* GS stream selected for rasterization */
++   uint32_t rasterization_stream;
+ };
+ 
+ struct kk_attachment {
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 156691b..392f057 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1475,8 +1475,15 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+       desc->root_dirty = true;
+    }
+ 
+-   if (IS_DIRTY(RS_RASTERIZER_DISCARD_ENABLE)) {
+-      if (dyn->rs.rasterizer_discard_enable) {
++   /* A nonzero stream rasterizes nothing without a multistream GS. */
++   const struct poly_gs_info *gs = kk_gs_info(cmd);
++   bool rast_discard =
++      dyn->rs.rasterizer_discard_enable ||
++      (dyn->rs.rasterization_stream != 0 && !(gs && gs->multistream));
++
++   if (IS_DIRTY(RS_RASTERIZER_DISCARD_ENABLE) ||
++       IS_DIRTY(RS_RASTERIZATION_STREAM) || IS_SHADER_DIRTY(VERTEX)) {
++      if (rast_discard) {
+          set_empty_scissor(enc);
+       } else {
+          /* Enforce setting the correct scissors */
+@@ -1505,7 +1512,7 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+          enc, vk_polygon_mode_to_mtl_triangle_fill_mode(dyn->rs.polygon_mode));
+ 
+    /* We enable raster discard by setting scissor to size (0, 0) */
+-   if (!(dyn->rs.rasterizer_discard_enable || gfx->is_cull_front_and_back) &&
++   if (!(rast_discard || gfx->is_cull_front_and_back) &&
+        (IS_DIRTY(VP_VIEWPORT_COUNT) || IS_DIRTY(VP_VIEWPORTS) ||
+         IS_DIRTY(VP_SCISSOR_COUNT) || IS_DIRTY(VP_SCISSORS) ||
+         IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) || IS_DIRTY(RS_DEPTH_CLIP_ENABLE)))
+@@ -2208,6 +2215,7 @@ kk_upload_per_draw_data(struct kk_cmd_buffer *cmd, uint32_t upload_mask,
+          &cmd->vk.dynamic_graphics_state;
+       gfx->per_draw_data.provoking_last =
+          dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
++      gfx->per_draw_data.rasterization_stream = dyn->rs.rasterization_stream;
+    }
+ 
+    struct kk_ptr shader_data_gpu =
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+index 6a74c4e..ca24f9b 100644
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+@@ -935,6 +935,8 @@ lower_poly(struct nir_builder *b, nir_intrinsic_instr *intrin, void *data)
+       return lower_sysval_to_per_draw(b, intrin, geometry_params);
+    case nir_intrinsic_load_provoking_last:
+       return lower_sysval_to_per_draw(b, intrin, provoking_last);
++   case nir_intrinsic_load_rasterization_stream:
++      return lower_sysval_to_per_draw(b, intrin, rasterization_stream);
+    case nir_intrinsic_load_index_size_poly:
+       return lower_sysval_to_per_draw(b, intrin, index_size);
+    case nir_intrinsic_load_first_vertex:
+-- 
+2.54.0 (Apple Git-157)
+

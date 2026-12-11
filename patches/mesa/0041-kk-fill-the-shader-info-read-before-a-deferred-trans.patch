@@ -1,0 +1,103 @@
+From d2d105f8a56d0c02c011ee10fbdfdff891e4c2eb Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 07:26:49 -0700
+Subject: [PATCH 41/50] kk: fill the shader info read before a deferred
+ translation runs
+
+kk_compile_shaders_deferred hands out its stage shells before the job
+that translates them has run, and only the depth/stencil state was
+filled in at creation. Other info the synchronous path sets is read
+without waiting for the program:
+
+- info.cs.local_size: kk_CmdDispatchBase and kk_CmdDispatchIndirect2KHR
+  read it before kk_flush_compute_state waits for the program, so a
+  dispatch recorded while the job was pending used a 0x0x0 threadgroup.
+- info.vs.sample_count: binding the VS copies it into
+  pipeline_sample_count, and cs_get_render starts the render pass with
+  it before kk_flush_pipeline waits, so the pass got 0 samples.
+- info.stage: zero (vertex) for every shell until the job ran, which
+  kk_shader_free and the job cancel path at device teardown go by.
+
+Set the stage of every shell, the workgroup size of a compute shell
+(from its NIR, which the lowering does not change) and has_ms and the
+sample count of the VS (from the snapshotted multisample state) before
+the program is queued. The job writes the same values again when it
+gathers. gather_graphics_pipeline_create_info now stores the sample
+count once instead of storing 1 first, so a bind racing with the job
+never reads the transient value.
+
+The other info fields are only read after a draw or dispatch has waited
+for the program, which happens after the job has run.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kosmickrisp/vulkan/kk_shader.c | 31 +++++++++++++++++++++++-------
+ 1 file changed, 24 insertions(+), 7 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index b932fae..62dcf66 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -2053,12 +2053,12 @@ gather_graphics_pipeline_create_info(
+    if (info->vs.has_ds)
+       kk_gather_ds_info(state->ds, has_depth, has_stencil, info);
+ 
++   /* One store of the final value: with deferred translation this runs on
++    * the pool while a command buffer may already be binding the VS, which
++    * reads the sample count set at creation (kk_compile_shaders_deferred). */
+    info->vs.has_ms = state->ms != NULL;
+-   info->vs.sample_count = 1u;
+-   if (info->vs.has_ms) {
+-      const struct vk_multisample_state *ms = state->ms;
+-      info->vs.sample_count = ms->rasterization_samples;
+-   }
++   info->vs.sample_count =
++      state->ms != NULL ? state->ms->rasterization_samples : 1u;
+ 
+    /* We need to store all other stage sources in the vertex too otherwise we
+     * won't be able to create the whole pipeline correctly. */
+@@ -3107,6 +3107,18 @@ kk_compile_shaders_deferred(struct vk_device *device, uint32_t shader_count,
+          return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+       }
+ 
++      /* The shell is handed out before the job runs: fill the info that
++       * destruction, binding and command recording read without waiting
++       * for the program (the job's gather_shader_info writes the same
++       * values again). The workgroup size comes from the SPIR-V, and the
++       * lowering does not change it. */
++      shell->info.stage = info->stage;
++      if (info->stage == MESA_SHADER_COMPUTE) {
++         shell->info.cs.local_size.x = info->nir->info.workgroup_size[0];
++         shell->info.cs.local_size.y = info->nir->info.workgroup_size[1];
++         shell->info.cs.local_size.z = info->nir->info.workgroup_size[2];
++      }
++
+       job->shaders[i] = shell;
+       job->nir_shaders[i] = info->nir;
+       job->generated[i] = false;
+@@ -3131,7 +3143,10 @@ kk_compile_shaders_deferred(struct vk_device *device, uint32_t shader_count,
+       job->shaders[i]->job = job;
+ 
+    /* The depth/stencil state is built now, where binding reads it without
+-    * waiting for the deferred translation (kk_create_ds_state). */
++    * waiting for the deferred translation (kk_create_ds_state). So is the
++    * sample count: binding copies it into the command buffer
++    * (pipeline_sample_count), which starts the render pass with it before
++    * the draw waits for the program (cs_get_render in kk_flush_pipeline). */
+    if (state && job->shaders[0]->vk.stage == MESA_SHADER_VERTEX) {
+       struct kk_shader *vs = job->shaders[0];
+       const struct vk_graphics_pipeline_state *snap = &job->gfx.state;
+@@ -3139,7 +3154,9 @@ kk_compile_shaders_deferred(struct vk_device *device, uint32_t shader_count,
+          snap->rp->depth_attachment_format != VK_FORMAT_UNDEFINED;
+       const bool has_stencil =
+          snap->rp->stencil_attachment_format != VK_FORMAT_UNDEFINED;
+-      vs->info.stage = MESA_SHADER_VERTEX;
++      vs->info.vs.has_ms = snap->ms != NULL;
++      vs->info.vs.sample_count =
++         snap->ms != NULL ? snap->ms->rasterization_samples : 1u;
+       vs->info.vs.has_ds = has_static_depth_stencil_state(snap);
+       if (vs->info.vs.has_ds)
+          kk_gather_ds_info(snap->ds, has_depth, has_stencil, &vs->info);
+-- 
+2.54.0 (Apple Git-157)
+

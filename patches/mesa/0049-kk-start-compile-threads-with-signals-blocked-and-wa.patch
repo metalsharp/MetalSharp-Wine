@@ -1,0 +1,84 @@
+From 5b229d792587aafbb3ee46c5927fedddd056f588 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 07:28:18 -0700
+Subject: [PATCH 49/50] kk: start compile threads with signals blocked, and
+ wake every waiter on enqueue
+
+Compile threads were created with the caller's signal mask, so a
+process-directed signal could be delivered to one; under Wine its
+handlers then ran on a thread without Wine's thread state. Block every
+signal but SIGSYS and SIGSEGV around the creation, as u_thread_create
+does.
+
+kk_compile_enqueue woke one waiter of compile_cnd, which threads that
+wait for a program to finish share with the workers: the wakeup could go
+to one of them and leave the program queued beside an idle worker.
+Broadcast, as every other change of the queue does.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kosmickrisp/vulkan/kk_shader.c | 27 +++++++++++++++++++++++++--
+ 1 file changed, 25 insertions(+), 2 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 1aa4e75..74a6f0f 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -35,6 +35,9 @@
+ 
+ #include "util/disk_cache.h"
+ 
++#include <pthread.h>
++#include <signal.h>
++
+ static const nir_shader_compiler_options *
+ kk_get_nir_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
+                    UNUSED const struct vk_pipeline_robustness_state *rs)
+@@ -2543,7 +2546,7 @@ kk_thread_start_routine(void *data)
+ #endif
+ 
+ static int
+-kk_thread_create(thrd_t *thr, int (*func)(void *), void *arg)
++kk_thread_create_unmasked(thrd_t *thr, int (*func)(void *), void *arg)
+ {
+ #ifdef __APPLE__
+    struct kk_thread_start *start = malloc(sizeof(*start));
+@@ -2571,6 +2574,23 @@ kk_thread_create(thrd_t *thr, int (*func)(void *), void *arg)
+ #endif
+ }
+ 
++/* Starts a compile thread with every signal blocked but SIGSYS and SIGSEGV,
++ * as u_thread_create does: a process-directed signal must reach a thread of
++ * the application's (under Wine, one whose handlers expect Wine's thread
++ * state), never a compile thread. */
++static int
++kk_thread_create(thrd_t *thr, int (*func)(void *), void *arg)
++{
++   sigset_t saved_set, new_set;
++   sigfillset(&new_set);
++   sigdelset(&new_set, SIGSYS);
++   sigdelset(&new_set, SIGSEGV);
++   pthread_sigmask(SIG_BLOCK, &new_set, &saved_set);
++   const int rc = kk_thread_create_unmasked(thr, func, arg);
++   pthread_sigmask(SIG_SETMASK, &saved_set, NULL);
++   return rc;
++}
++
+ void
+ kk_compile_pool_init(struct kk_device *dev)
+ {
+@@ -2652,7 +2672,10 @@ kk_compile_enqueue(struct kk_device *dev, struct kk_shader *s)
+          dev->compile_head = s;
+       dev->compile_tail = s;
+       kk_compile_counted_queued(dev);
+-      cnd_signal(&dev->compile_cnd);
++      /* Threads that are not workers wait on compile_cnd too (for a program
++       * to finish): a signal could wake one of them and leave the program
++       * queued with an idle worker. */
++      cnd_broadcast(&dev->compile_cnd);
+    }
+    mtx_unlock(&dev->compile_mtx);
+ }
+-- 
+2.54.0 (Apple Git-157)
+
