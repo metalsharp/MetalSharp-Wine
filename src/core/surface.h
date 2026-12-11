@@ -15,6 +15,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
@@ -55,6 +56,10 @@ public:
     // scales the frame up to it (see the Wine module's upscalegl.c).
     void setOutputSize(int width, int height);
     void setSwapInterval(int interval);
+    // The refresh period of the screen the window is on, in seconds (0:
+    // unknown), from the host (wmgl_surface_set_refresh): the screen's own,
+    // not Wine's whole-hertz display mode, which reads 59 for 59.94 Hz.
+    void setRefreshPeriod(double seconds);
 
     id<MTLTexture> color() const { return color_; }          // what draws render into (MSAA if samples > 1)
     id<MTLTexture> resolvedColor() const { return resolve_ ? resolve_ : color_; }
@@ -116,6 +121,7 @@ private:
     int width_ = 0, height_ = 0;
     uint32_t samples_ = 1;
     int interval_ = 1;
+    std::atomic<double> refreshPeriod_{0.0};  // seconds; 0: unknown (setRefreshPeriod)
     id<MTLTexture> color_ = nil, resolve_ = nil, depthStencil_ = nil, depthResolve_ = nil, linearColor_ = nil;
     mutable bool freshDepthStencil_ = true;
     id<MTLTexture> pendingBlit_ = nil;

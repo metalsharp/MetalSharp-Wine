@@ -301,6 +301,12 @@ void Surface::setSwapInterval(int interval) {
 #endif  // iOS layers always wait for the display
 }
 
+void Surface::setRefreshPeriod(double seconds) {
+    if (!(seconds > 0.0 && seconds < 1.0)) seconds = 0.0;
+    if (refreshPeriod_.exchange(seconds, std::memory_order_relaxed) != seconds && seconds > 0.0)
+        WMGL_INFO(Surface, "%p: on a screen refreshing at %.3f Hz", static_cast<void*>(this), 1.0 / seconds);
+}
+
 id<MTLTexture> Surface::linearColor() {
     if (color_.pixelFormat != MTLPixelFormatRGBA8Unorm_sRGB) return color_;
     if (!linearColor_ || linearColor_.parentTexture != color_)
