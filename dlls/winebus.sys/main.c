@@ -1348,8 +1348,19 @@ static NTSTATUS fdo_pnp_dispatch(DEVICE_OBJECT *device, IRP *irp)
         mouse_device_create();
         keyboard_device_create();
 
+        /* is_hidraw_enabled() leaves gamepads to the SDL or evdev input buses,
+         * so record which of them actually run: when SDL is disabled or fails
+         * to load, and there is no udev bus (macOS), hidraw must take them. */
         if (!sdl_driver_init()) options.disable_input = TRUE;
-        udev_driver_init();
+        else if (!options.disable_sdl)
+        {
+            WARN("SDL bus failed to start, gamepads will use the other buses\n");
+            sdl_bus_free_mappings(&options);
+            options.mappings_count = 0;
+            options.mappings = NULL;
+            options.disable_sdl = TRUE;
+        }
+        if (udev_driver_init()) options.disable_input = TRUE;
         iohid_driver_init();
         obelisk_driver_init();
 
