@@ -1,0 +1,34 @@
+From d7c808400e2442e8e7c665c35d78665632a2aafb Mon Sep 17 00:00:00 2001
+From: AxxzyWasTaken <axxzytte@gmail.com>
+Date: Tue, 24 Nov 2026 21:13:43 +0000
+Subject: [PATCH 084/142] FEXCore/Frontend: preserve ForceFullSMCDetection when
+ splitting decoded blocks
+
+When AddBranchTarget splits an already-decoded block on a backward branch
+into [Entry, Target) and [Target, Entry + Size), SplitBlock copied Entry,
+Size, NumInstructions, DecodedInstructions, and BlockStatus, but left
+ForceFullSMCDetection default-initialized to false.
+
+Preserve BlockIt->ForceFullSMCDetection on SplitBlock so inline SMC
+validation is not silently dropped on the upper half of a split block.
+
+Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
+---
+ FEXCore/Source/Interface/Core/Frontend.cpp | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 2251035ecf0..820c2f221bf 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1344,6 +1344,7 @@ void Decoder::AddBranchTarget(uint64_t Target) {
+           .NumInstructions = BlockIt->NumInstructions - SplitIdx,
+           .DecodedInstructions = BlockIt->DecodedInstructions + SplitIdx,
+           .BlockStatus = BlockIt->BlockStatus,
++          .ForceFullSMCDetection = BlockIt->ForceFullSMCDetection,
+         };
+ 
+         if (BlockIt->DataMasks.size()) {
+-- 
+2.54.0 (Apple Git-157)
+

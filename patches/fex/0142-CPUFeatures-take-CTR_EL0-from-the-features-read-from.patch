@@ -1,0 +1,32 @@
+From a5006d48576a6fc54e8d29508a83acd97a5d5e11 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 07:10:41 -0700
+Subject: [PATCH 142/142] CPUFeatures: take CTR_EL0 from the features read from
+ the registry
+
+The CTR_EL0 port stores the register in CPUFeatures::CTRReg, but this
+tree already read it from the registry again for FetchHostFeatures, so
+the member was unused. Use it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Source/Windows/Common/CPUFeatures.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/Source/Windows/Common/CPUFeatures.cpp b/Source/Windows/Common/CPUFeatures.cpp
+index 327a4b85047..b9c9d080f68 100644
+--- a/Source/Windows/Common/CPUFeatures.cpp
++++ b/Source/Windows/Common/CPUFeatures.cpp
+@@ -137,7 +137,8 @@ CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostFeatures::HostTypeEnum
+ 
+   CPUFeaturesFromRegistry Features(Key);
+ 
+-  uint64_t CTR = ReadRegU64(Key, "CP 5801");
++  // CTR_EL0 from the registry, as macOS traps EL0 reads of it.
++  uint64_t CTR = Features.CTRReg;
+   uint64_t MIDR = ReadRegU64(Key, "CP 4000");
+ 
+   FEXCore::HostFeatures HostFeatures = {};
+-- 
+2.54.0 (Apple Git-157)
+

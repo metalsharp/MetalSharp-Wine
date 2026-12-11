@@ -1,0 +1,93 @@
+From 7638b0bd062d58d24ffd4b0fdbe9687f3e449a34 Mon Sep 17 00:00:00 2001
+From: DjDeveloperr <hey@djdev.me>
+Date: Tue, 3 Nov 2026 08:28:12 -0500
+Subject: [PATCH 074/142] FEXCore: Write APFLG PF/AF without MSR, and only when
+ they are read
+
+Two costs remained in ADCX/ADOX code such as OpenSSL's mulx Montgomery
+loops:
+
+- The dead-flag pass treated CondAddNZCV, CondSubNZCV and ShiftFlags as
+  reading PF/AF, because they keep PF/AF when their condition fails. ADOX
+  uses CondSubNZCV to move OF into C right before its ADCS, so every
+  StoreAPFLG between two ADX instructions stayed live. These ops read
+  PF/AF only when PF/AF are needed afterwards, since PF/AF feed nothing
+  but their own PF/AF.
+- StoreAPFLG used MRS, BFI and MSR. It now sets PF/AF with an ADDS whose
+  operands make the hardware compute the wanted values, and puts NZCV
+  back with RMIF, which keeps PF/AF. In a mul/adcs loop that halves the
+  cost of a write-back.
+
+On an M2 Pro, OpenSSL RSA-2048 sign goes from 412 to 430 signatures/s
+(432 with APFLG off) and the StoreAPFLG ops left in its JIT code from 46
+to 20. The ASM suite has the same 7551 tests and 3 known failures.
+
+Assisted-by: Claude Opus 5.5
+---
+ .../Source/Interface/Core/JIT/MemoryOps.cpp   | 20 ++++++++++++++++---
+ .../RedundantFlagCalculationElimination.cpp   | 13 ++++++++++++
+ 2 files changed, 30 insertions(+), 3 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+index 1629da77509..fd3753c965d 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -571,14 +571,28 @@ DEF_OP(StoreNZCV) {
+ DEF_OP(StoreAPFLG) {
+   auto Op = IROp->C<IR::IROp_StoreAPFLG>();
+ 
++  // No MSR: an ADDS of T + T computes PF/AF in hardware, and RMIF puts the
++  // rest of NZCV back (RMIF keeps PF/AF). With T = (AF << 3) | (AF XNOR PF)
++  // in the low bits, the sum has bit 4 = AF (the carry out of bit 3), and a
++  // low byte of even parity exactly when PF is set.
+   mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
++  ARMEmitter::Register PF = TMP2;
++  ARMEmitter::Register AF = TMP3;
+   if (Op->Mask & 1) {
+-    bfi(ARMEmitter::Size::i32Bit, TMP1, GetReg(Op->PF), 26, 1);
++    PF = GetReg(Op->PF);
++  } else {
++    ubfx(ARMEmitter::Size::i32Bit, TMP2, TMP1, 26, 1);
+   }
+   if (Op->Mask & 2) {
+-    bfi(ARMEmitter::Size::i32Bit, TMP1, GetReg(Op->AF), 27, 1);
++    AF = GetReg(Op->AF);
++  } else {
++    ubfx(ARMEmitter::Size::i32Bit, TMP3, TMP1, 27, 1);
+   }
+-  msr(ARMEmitter::SystemRegister::NZCV, TMP1);
++  eon(ARMEmitter::Size::i32Bit, TMP4, AF, PF);
++  lsl(ARMEmitter::Size::i32Bit, TMP2, AF, 3);
++  bfi(ARMEmitter::Size::i32Bit, TMP2, TMP4, 0, 1);
++  cmn(ARMEmitter::Size::i32Bit, TMP2, TMP2);
++  rmif(TMP1, 28, 0xf);
+ }
+ 
+ DEF_OP(LoadDF) {
+diff --git a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+index 40b2bf12b3d..050dc92c3a8 100644
+--- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+@@ -640,6 +640,19 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
+       // the block backwards, that means we handle the write first.
+       struct FlagInfo Info = Classify(IROp);
+ 
++      // APFLG: these keep PF/AF when their condition fails, and PF/AF feed
++      // only their own PF/AF, so they read PF/AF only if those are needed later.
++      if (APFLG && !(FlagsRead & (FLAG_P | FLAG_A)) &&
++          (IROp->Op == OP_CONDADDNZCV || IROp->Op == OP_CONDSUBNZCV || IROp->Op == OP_SHIFTFLAGS)) {
++        Info = FlagInfo::Pack({
++          .Read = Info.Read() & ~(FLAG_P | FLAG_A),
++          .Write = Info.Write(),
++          .CanEliminate = Info.CanEliminate(),
++          .Replacement = Info.Replacement(),
++          .ReplacementNoWrite = Info.ReplacementNoWrite(),
++        });
++      }
++
+       if (!Info.Trivial()) {
+         bool Eliminated = false;
+ 
+-- 
+2.54.0 (Apple Git-157)
+

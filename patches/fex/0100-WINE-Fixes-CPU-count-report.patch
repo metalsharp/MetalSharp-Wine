@@ -1,0 +1,37 @@
+From 6aaecbc53d726f713b29543d7f6d79f4b2b6984a Mon Sep 17 00:00:00 2001
+From: Ryan Houdek <Sonicadvance1@gmail.com>
+Date: Wed, 9 Dec 2026 21:12:56 -0800
+Subject: [PATCH 100/142] WINE: Fixes CPU count report
+
+cc:stable
+Fixes #6228
+
+(cherry picked from commit 0188aff2b51a484caf6f532477ca3b642352d1e1)
+---
+ Source/Windows/Common/CPUFeatures.cpp | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/Source/Windows/Common/CPUFeatures.cpp b/Source/Windows/Common/CPUFeatures.cpp
+index 34abefeb444..ab62d0ebaa6 100644
+--- a/Source/Windows/Common/CPUFeatures.cpp
++++ b/Source/Windows/Common/CPUFeatures.cpp
+@@ -315,6 +315,8 @@ CPUFeatures::CPUFeatures(FEXCore::Context::Context& CTX, bool SupportsAPFLG)
+   CpuInfo.ProcessorRevision = (FamilyIdentifier & 0xf0000) >> 4;                                // Extended Model
+   CpuInfo.ProcessorRevision |= (FamilyIdentifier & 0xf0) << 4;                                  // Model
+   CpuInfo.ProcessorRevision |= FamilyIdentifier & 0xf;                                          // Stepping
++  // 8-bits in CPUID 01.ebx for up to 256 cores.
++  CpuInfo.MaximumProcessors = (CPUIDResult01.ebx >> 16) & 0xFF;
+ }
+ 
+ void CPUFeatures::EnableAPFLGForCurrentThread() const {
+@@ -353,6 +355,7 @@ bool CPUFeatures::IsFeaturePresent(uint32_t Feature) {
+ }
+ 
+ void CPUFeatures::UpdateInformation(SYSTEM_CPU_INFORMATION* Info) {
++  Info->MaximumProcessors = CpuInfo.MaximumProcessors;
+   Info->ProcessorArchitecture = CpuInfo.ProcessorArchitecture;
+   Info->ProcessorLevel = CpuInfo.ProcessorLevel;
+   Info->ProcessorRevision = CpuInfo.ProcessorRevision;
+-- 
+2.54.0 (Apple Git-157)
+

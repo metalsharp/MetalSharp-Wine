@@ -1,0 +1,130 @@
+From 3c41dd4bf198693bde2717cdefc95c37e3ef85d7 Mon Sep 17 00:00:00 2001
+From: Jonathan Goyvaerts <jonathan.goyvaerts@gmail.com>
+Date: Mon, 2 Nov 2026 12:20:57 -0300
+Subject: [PATCH 108/142] FEXCore: keep MXCSR sticky flags and fill in signal
+ xfeatures
+
+LDMXCSR, STMXCSR, FXSAVE, XSAVE and sigreturn masked MXCSR with 0xFFC0,
+so the sticky exception flags a guest wrote read back as 0. FEX still
+never raises them itself, but a written value now round-trips, and
+MXCSR_MASK says so.
+
+Signal frames carry YMM state yet set XSAVE's xfeatures header to 0,
+which means every component is in its init state. A handler that trusts
+the header, as Kyty's instruction emulator does, skips clearing upper
+YMM lanes, and sigreturn then restores them. The header now lists
+what the frame holds.
+
+The generated code changes, so this bumps the DiskCache format to 52.
+
+sigill_xstate_magic checks the header bit for live YMM state. vldmxcsr
+and the 15 InstructionCountCI entries for LDMXCSR, STMXCSR, FXSAVE,
+FXRSTOR, XSAVE, XSAVEOPT and XRSTOR follow the new mask.
+
+Signed-off-by: Jonathan Goyvaerts <jonathan.goyvaerts@gmail.com>
+(cherry picked from commit 7642873ff8bde139d9b6418b7afa39768bbd101f)
+---
+ FEXCore/Source/Interface/Core/DiskCache.h             |  2 +-
+ .../Source/Interface/Core/OpcodeDispatcher/Vector.cpp |  8 ++++----
+ .../SignalDelegator/GuestFramesManagement.cpp         | 11 ++++++-----
+ 3 files changed, 11 insertions(+), 10 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index e4acc0595fb..5ed7b1b07b9 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -254,7 +254,7 @@ namespace DiskCache {
+   // The current version of the diskcache.
+   // This must be changed any time codegen changes occur!
+   // Be aware of the impact of changing this frequently!
+-  static constexpr uint16_t FormatVersion = 37;
++  static constexpr uint16_t FormatVersion = 38;
+ 
+   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
+ 
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
+index 37de3a08704..f38a698bb37 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
+@@ -3148,7 +3148,7 @@ void OpDispatchBuilder::SaveSSEState(Ref MemBase) {
+ 
+ void OpDispatchBuilder::SaveMXCSRState(Ref MemBase) {
+   // Store MXCSR and the mask for all bits.
+-  _StoreMemPairGPR(OpSize::i32Bit, GetMXCSR(), Constant(0xFFC0), MemBase, 24);
++  _StoreMemPairGPR(OpSize::i32Bit, GetMXCSR(), Constant(0xFFFF), MemBase, 24);
+ }
+ 
+ void OpDispatchBuilder::SaveAVXState(Ref MemBase) {
+@@ -3165,8 +3165,8 @@ void OpDispatchBuilder::SaveAVXState(Ref MemBase) {
+ Ref OpDispatchBuilder::GetMXCSR() {
+   Ref MXCSR = _LoadContextGPR(OpSize::i32Bit, offsetof(FEXCore::Core::CPUState, mxcsr));
+   // Mask out unsupported bits
+-  // Keeps FZ, RC, exception masks, and DAZ
+-  MXCSR = _And(OpSize::i32Bit, MXCSR, Constant(0xFFC0));
++  // Keeps FZ, RC, exception masks, DAZ and the sticky exception flags, which only change when the guest writes them
++  MXCSR = _And(OpSize::i32Bit, MXCSR, Constant(0xFFFF));
+   return MXCSR;
+ }
+ 
+@@ -3293,7 +3293,7 @@ void OpDispatchBuilder::RestoreSSEState(Ref MemBase) {
+ 
+ void OpDispatchBuilder::RestoreMXCSRState(Ref MXCSR) {
+   // Mask out unsupported bits
+-  MXCSR = _And(OpSize::i32Bit, MXCSR, Constant(0xFFC0));
++  MXCSR = _And(OpSize::i32Bit, MXCSR, Constant(0xFFFF));
+ 
+   _StoreContextGPR(OpSize::i32Bit, MXCSR, offsetof(FEXCore::Core::CPUState, mxcsr));
+   // We only support the rounding mode and FTZ bit being set
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
+index 2401fe496dc..00ccd1deb65 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
+@@ -117,7 +117,8 @@ static void SetXStateInfo(T* xstate, bool is_avx_enabled) {
+   fpstate->sw_reserved.xstate_size = fpstate->sw_reserved.extended_size;
+ 
+   if (is_avx_enabled) {
+-    xstate->xstate_hdr.xfeatures = 0;
++    // The frame carries every saved component, so an XSAVE reader must not take them for the init state.
++    xstate->xstate_hdr.xfeatures = fpstate->sw_reserved.xfeatures;
+     xstate->magic2.magic = FEXCore::x86_64::fpx_sw_bytes::FP_XSTATE_MAGIC_2;
+   }
+ }
+@@ -182,7 +183,7 @@ void SignalDelegator::RestoreFrame_x64(FEXCore::Core::InternalThreadState* Threa
+ 
+     // Technically if mxcsr contains invalid bits then rt_sigreturn should return -EINVAL.
+     // TODO: FEX doesn't support this today.
+-    Frame->State.mxcsr = fpstate->mxcsr & 0xFFC0;
++    Frame->State.mxcsr = fpstate->mxcsr & 0xFFFF;
+ 
+     // FCW store default
+     Frame->State.FCW = fpstate->fcw;
+@@ -259,7 +260,7 @@ void SignalDelegator::RestoreFrame_ia32(FEXCore::Core::InternalThreadState* Thre
+     }
+ 
+     // Invalid bits are silently masked off in 32-bit.
+-    Frame->State.mxcsr = fpstate->mxcsr & 0xFFC0;
++    Frame->State.mxcsr = fpstate->mxcsr & 0xFFFF;
+ 
+     // FCW store default
+     Frame->State.FCW = fpstate->fcw;
+@@ -338,7 +339,7 @@ void SignalDelegator::RestoreRTFrame_ia32(FEXCore::Core::InternalThreadState* Th
+     }
+ 
+     // Invalid bits are silently masked off in 32-bit.
+-    Frame->State.mxcsr = fpstate->mxcsr & 0xFFC0;
++    Frame->State.mxcsr = fpstate->mxcsr & 0xFFFF;
+ 
+     // FCW store default
+     Frame->State.FCW = fpstate->fcw;
+@@ -483,7 +484,7 @@ uint64_t SignalDelegator::SetupFrame_x64(FEXCore::Core::InternalThreadState* Thr
+ 
+   // Save mxcsr and the default mask.
+   fpstate->mxcsr = Frame->State.mxcsr;
+-  fpstate->mxcsr_mask = 0xFFC0;
++  fpstate->mxcsr_mask = 0xFFFF;
+ 
+   // FCW store default
+   fpstate->fcw = Frame->State.FCW;
+-- 
+2.54.0 (Apple Git-157)
+

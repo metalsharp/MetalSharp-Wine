@@ -1,0 +1,112 @@
+From 40ce9d70da973504d7f8d738ebc3280633806e8a Mon Sep 17 00:00:00 2001
+From: Jacek Caban <jacek@codeweavers.com>
+Date: Fri, 13 Nov 2026 23:27:32 +0100
+Subject: [PATCH 060/142] WOW64: Enable AVX support
+
+---
+ Source/Windows/Common/CPUFeatures.cpp |  5 -----
+ Source/Windows/WOW64/Module.cpp       | 18 +++++++++++++++--
+ Source/Windows/include/winnt.h        | 28 +++++++++++++++++++++++++++
+ 3 files changed, 44 insertions(+), 7 deletions(-)
+
+diff --git a/Source/Windows/Common/CPUFeatures.cpp b/Source/Windows/Common/CPUFeatures.cpp
+index 521278b7106..010dde50fc9 100644
+--- a/Source/Windows/Common/CPUFeatures.cpp
++++ b/Source/Windows/Common/CPUFeatures.cpp
+@@ -139,11 +139,6 @@ FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostF
+       HostFeatures.KUSERSharedDataDelta = reinterpret_cast<uint64_t>(*SharedData) - 0x7ffe0000;
+     }
+   }
+-
+-  if (HostType == FEXCore::HostFeatures::HostTypeEnum::Wow64) {
+-    // AVX is unsupported for WOW64
+-    HostFeatures.SupportsAVX = false;
+-  }
+   return HostFeatures;
+ }
+ 
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index c3d504d4375..ad9ffcca00d 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -235,7 +235,14 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
+   // Floating-point register state
+   const auto* XSave = reinterpret_cast<XSAVE_FORMAT*>(Context->ExtendedRegisters);
+ 
+-  CTX->SetXMMRegistersFromState(Thread, reinterpret_cast<const __uint128_t*>(XSave->XmmRegisters), nullptr);
++  const __uint128_t* Ymm = nullptr;
++  if ((Context->ContextFlags & CONTEXT_I386_XSTATE) == CONTEXT_I386_XSTATE) {
++    auto ContextEx = reinterpret_cast<CONTEXT_EX*>(Context + 1);
++    XSTATE* XState = reinterpret_cast<XSTATE*>(reinterpret_cast<char*>(ContextEx) + ContextEx->XState.Offset);
++    static const __uint128_t ZeroYmm[8] {};
++    Ymm = (XState->Mask & XSTATE_MASK_AVX) ? reinterpret_cast<__uint128_t*>(&XState->YmmContext) : ZeroYmm;
++  }
++  CTX->SetXMMRegistersFromState(Thread, reinterpret_cast<const __uint128_t*>(XSave->XmmRegisters), Ymm);
+   memcpy(State.mm, XSave->FloatRegisters, sizeof(State.mm));
+ 
+   State.FCW = XSave->ControlWord;
+@@ -279,7 +286,14 @@ void StoreWowContextFromState(WOW64_CONTEXT* Context) {
+ 
+   auto* XSave = reinterpret_cast<XSAVE_FORMAT*>(Context->ExtendedRegisters);
+ 
+-  CTX->ReconstructXMMRegisters(Thread, reinterpret_cast<__uint128_t*>(XSave->XmmRegisters), nullptr);
++  __uint128_t* Ymm = nullptr;
++  if ((Context->ContextFlags & CONTEXT_I386_XSTATE) == CONTEXT_I386_XSTATE) {
++    auto ContextEx = reinterpret_cast<CONTEXT_EX*>(Context + 1);
++    XSTATE* XState = reinterpret_cast<XSTATE*>(reinterpret_cast<char*>(ContextEx) + ContextEx->XState.Offset);
++    XState->Mask = XSTATE_MASK_AVX;
++    Ymm = reinterpret_cast<__uint128_t*>(&XState->YmmContext);
++  }
++  CTX->ReconstructXMMRegisters(Thread, reinterpret_cast<__uint128_t*>(XSave->XmmRegisters), Ymm);
+   memcpy(XSave->FloatRegisters, State.mm, sizeof(State.mm));
+ 
+   XSave->ControlWord = State.FCW;
+diff --git a/Source/Windows/include/winnt.h b/Source/Windows/include/winnt.h
+index 33bee6fe0e2..5d57d3dd1f7 100644
+--- a/Source/Windows/include/winnt.h
++++ b/Source/Windows/include/winnt.h
+@@ -9,6 +9,8 @@
+ extern "C" {
+ #endif
+ 
++#define CONTEXT_I386_XSTATE 0x00010040
++
+ typedef struct ___IMAGE_LOAD_CONFIG_CODE_INTEGRITY {
+   WORD Flags;
+   WORD Catalog;
+@@ -188,6 +190,32 @@ typedef struct _CONTEXT_EX {
+ #endif
+ } CONTEXT_EX, *PCONTEXT_EX;
+ 
++typedef struct _YMMCONTEXT {
++  M128A Ymm0;
++  M128A Ymm1;
++  M128A Ymm2;
++  M128A Ymm3;
++  M128A Ymm4;
++  M128A Ymm5;
++  M128A Ymm6;
++  M128A Ymm7;
++  M128A Ymm8;
++  M128A Ymm9;
++  M128A Ymm10;
++  M128A Ymm11;
++  M128A Ymm12;
++  M128A Ymm13;
++  M128A Ymm14;
++  M128A Ymm15;
++} YMMCONTEXT, *PYMMCONTEXT;
++
++typedef struct _XSTATE {
++  ULONG64 Mask;
++  ULONG64 CompactionMask;
++  ULONG64 Reserved[6];
++  YMMCONTEXT YmmContext;
++} XSTATE, *PXSTATE;
++
+ // From process hacker
+ typedef struct _IMAGE_VOLATILE_METADATA {
+   ULONG Size;
+-- 
+2.54.0 (Apple Git-157)
+

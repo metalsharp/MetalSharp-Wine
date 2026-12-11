@@ -1,0 +1,244 @@
+From a7629c4f4f52f90131a378f3327d17db0fe8869d Mon Sep 17 00:00:00 2001
+From: AxxzyWasTaken <axxzytte@gmail.com>
+Date: Sun, 6 Dec 2026 08:14:47 +0000
+Subject: [PATCH 109/142] JIT/BranchOps: invert RET & L1 hit to fall-through
+ cold stubs and balance HW RAS
+
+Invert the CallRetStack hit path for RET and the L1 hit path for indirect CALL/JMP from taken forward branches over cold lookup code into not-taken cbnz branches falling straight through into ret/br/blr.
+
+- RET hot path shrinks from inline lookup with a taken cbz to 4 adjacent instructions (16 B: ldp, sub, cbnz, ret) in a single fetch group. The out-of-line L1 lookup + DispatcherLoopTop miss stub preserves the popped CallRetStack host pointer in TMP4 across the L1 probe: non-zero (real bl/blr push) exits via ret to keep the CPU hardware RAS balanced, while the zero sentinel exits via br so unmatched entries never pop/poison HW RAS.
+- Indirect CALL/JMP hot paths probe L1 inline and fall straight through into br (JMP) or adr+stp+blr (CALL), moving the DispatcherLoopTop miss fallback out-of-line into PendingL1ColdStubs.
+- Truncated/Mono direct and indirect calls with CallReturnBlock.IsInvalid() now emit b/br instead of bl/blr (matching ExitFunctionLink) so calls without a following l_CallReturn never push a bogus address onto the CPU hardware RAS.
+- Clear DebugData->GuestOpcodes and DebugData->Subblocks on JIT restart to avoid duplicate entries.
+- Bump DiskCache::FormatVersion from 54 to 55 and update InstructionCountCI BinaryCacheVersion expectations.
+
+Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
+(cherry picked from commit 5d6451aa1bb7739fe925f2b2de4fcbfe1b57a01e)
+---
+ FEXCore/Source/Interface/Core/DiskCache.h     |  2 +-
+ .../Source/Interface/Core/JIT/BranchOps.cpp   | 56 +++++++++++--------
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp     | 51 +++++++++++++++++
+ FEXCore/Source/Interface/Core/JIT/JITClass.h  | 14 +++++
+ 4 files changed, 99 insertions(+), 24 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index 5ed7b1b07b9..5ccac999d86 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -254,7 +254,7 @@ namespace DiskCache {
+   // The current version of the diskcache.
+   // This must be changed any time codegen changes occur!
+   // Be aware of the impact of changing this frequently!
+-  static constexpr uint16_t FormatVersion = 38;
++  static constexpr uint16_t FormatVersion = 39;
+ 
+   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index a389978566f..5bc97c019ff 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -271,8 +271,9 @@ DEF_OP(ExitFunction) {
+ 
+       ARMEmitter::ForwardLabel l_BranchHost;
+       ARMEmitter::ForwardLabel l_CallReturn;
++      const bool KnownCallReturn = Op->Hint == IR::BranchHint::Call && !Op->CallReturnBlock.IsInvalid();
+       if (Op->Hint == IR::BranchHint::Call) {
+-        if (!Op->CallReturnBlock.IsInvalid()) {
++        if (KnownCallReturn) {
+           auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
+           PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
+           (void)adr(TMP1, &l_CallReturn);
+@@ -292,30 +293,38 @@ DEF_OP(ExitFunction) {
+         (void)Bind(&TFUnset);
+       }
+ 
+-      EmitLinkedBranch(NewRIP, Op->Hint == IR::BranchHint::Call, Op->PatchSiteAddress, Op->PatchSiteSize);
+-      (void)Bind(&l_CallReturn);
++      // Only emit `bl` when a valid `l_CallReturn` follows; truncated/Mono calls without a
++      // return block use `b` (matching ExitFunctionLink) so we never push a bogus address
++      // onto the CPU hardware return address stack.
++      EmitLinkedBranch(NewRIP, KnownCallReturn, Op->PatchSiteAddress, Op->PatchSiteSize);
++      if (KnownCallReturn) {
++        (void)Bind(&l_CallReturn);
++      }
+ #ifdef ARCHITECTURE_arm64ec
+     }
+ #endif
+   } else {
+-    ARMEmitter::ForwardLabel SkipFullLookup;
+-    ARMEmitter::ForwardLabel FullLookup;
+     auto RipReg = GetReg(Op->NewRIP);
+ 
+     // An entry whose host code is 0 is empty ({0, 0} in a zeroed L1 cache, or a call-ret entry pushed without a
+     // return block) and matches RIP 0: branching to it jumps to address 0 natively, so the guest's null-call fault
+     // arrives with FEX's stack and registers instead of the guest's. Such a match goes through the dispatcher.
+     if (Op->Hint == IR::BranchHint::Return) {
+-      // First try to pop from the call-ret stack, otherwise follow the normal path (but ending in a ret)
+-      ARMEmitter::ForwardLabel CallRetMiss;
++      // Fast CallRetStack return path: 4 adjacent instructions with a NOT-TAKEN cbnz on hit,
++      // falling straight through into `ret TMP2` in the same fetch group. On miss, jump to an
++      // out-of-line L1 lookup + Dispatcher fallback stub that balances the CPU hardware RAS.
++      PendingRetMissStubs.emplace_back(PendingRetMissStub {.RipReg = RipReg});
++      auto& Stub = PendingRetMissStubs.back();
+       ldp<ARMEmitter::IndexType::POST>(TMP1, TMP2, REG_CALLRET_SP, 0x10);
+       sub(TMP1, TMP1, RipReg.X());
+-      (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &CallRetMiss);
+-      (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &SkipFullLookup);
+-      (void)Bind(&CallRetMiss);
++      cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &Stub.ColdLabel);
++      (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &Stub.ColdLabel);
++      ret(TMP2);
++      return;
+     }
+ 
+-    // L1 Cache
++    // L1 Cache: probe inline and fall straight through on hit.
++    // DispatcherLoopTop miss fallback lives out-of-line in PendingL1ColdStubs.
+     ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+ 
+     // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
+@@ -327,27 +336,28 @@ DEF_OP(ExitFunction) {
+ 
+     // Note: sub+cbnz used over cmp+br to preserve flags.
+     sub(TMP1, TMP1, RipReg.X());
+-    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &FullLookup);
+-    (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &SkipFullLookup);
+-    (void)Bind(&FullLookup);
+-    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
+-    str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
+ 
+-    (void)Bind(&SkipFullLookup);
+-    if (Op->Hint == IR::BranchHint::Call) {
+-      ARMEmitter::ForwardLabel l_CallReturn;
++    const bool IsCall = Op->Hint == IR::BranchHint::Call;
++    PendingL1ColdStubs.emplace_back(PendingL1ColdStub {.RipReg = RipReg, .IsCall = IsCall});
++    auto& Stub = PendingL1ColdStubs.back();
++    cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &Stub.ColdLabel);
++    (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &Stub.ColdLabel);
++
++    if (IsCall) {
++      BindOrRestart(&Stub.ResumeLabel);
+       if (!Op->CallReturnBlock.IsInvalid()) {
++        ARMEmitter::ForwardLabel l_CallReturn;
+         auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
+         PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
+         (void)adr(TMP1, &l_CallReturn);
+         stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
++        blr(TMP2);
++        (void)Bind(&l_CallReturn);
+       } else {
+         stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
++        // No valid l_CallReturn follows; use br (not blr) so we never push a bogus address onto HW RAS.
++        br(TMP2);
+       }
+-      blr(TMP2);
+-      (void)Bind(&l_CallReturn);
+-    } else if (Op->Hint == IR::BranchHint::Return) {
+-      ret(TMP2);
+     } else {
+       br(TMP2);
+     }
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index fca18b4c849..e14850f818f 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -1073,12 +1073,16 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+ #ifdef ARCHITECTURE_arm64ec
+   PendingQPCFallbackStubs.clear();
+ #endif
++  PendingRetMissStubs.clear();
++  PendingL1ColdStubs.clear();
+   BlockAFPEnsured = false;
+   BlockHasArm64ECFastLeaf = false;
+   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
+   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
+ 
+   CodeData.EntryPoints.clear();
++  DebugData->GuestOpcodes.clear();
++  DebugData->Subblocks.clear();
+ 
+   // Fairly excessive buffer range to make sure we don't overflow
+   // One page baseline, plus SSANodeMultipler bytes, plus another page for guard page.
+@@ -1304,6 +1308,53 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+     }
+   }
+ #endif
++  for (auto& Stub : PendingRetMissStubs) {
++    BindOrRestart(&Stub.ColdLabel);
++    ARMEmitter::ForwardLabel l_Dispatch;
++    ARMEmitter::ForwardLabel l_Hit;
++    const auto RipReg = Stub.RipReg;
++
++    // Preserve popped CallRetStack host pointer across L1 probe: non-zero means
++    // a real bl/blr pushed HW RAS (exit via ret to stay balanced); zero is the
++    // sentinel from an invalid/truncated call (exit via br).
++    mov(TMP4, TMP2);
++
++    // L1 Cache
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
++    eor(ARMEmitter::Size::i64Bit, TMP3, RipReg, RipReg, ARMEmitter::ShiftType::LSR, LookupCache::L1_HASH_SHIFT);
++    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP3, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++    add(TMP1, TMP1, TMP2);
++
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
++    sub(TMP1, TMP1, RipReg.X());
++    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &l_Dispatch);
++    (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &l_Hit);
++    (void)Bind(&l_Dispatch);
++
++    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
++    str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
++
++    (void)Bind(&l_Hit);
++    ARMEmitter::ForwardLabel l_UseBr;
++    (void)cbz(ARMEmitter::Size::i64Bit, TMP4, &l_UseBr);
++    ret(TMP2);
++    (void)Bind(&l_UseBr);
++    br(TMP2);
++  }
++
++  for (auto& Stub : PendingL1ColdStubs) {
++    BindOrRestart(&Stub.ColdLabel);
++    const auto RipReg = Stub.RipReg;
++
++    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
++    str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
++    if (Stub.IsCall) {
++      b_OrRestart(&Stub.ResumeLabel);
++    } else {
++      br(TMP2);
++    }
++  }
++
+   ARMEmitter::ForwardLabel l_ExitLink;
+   for (auto& PendingJumpThunk : PendingJumpThunks) {
+     // Align as 64-bit atomics are used on the HostCode field.
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index fb79678a40f..3488916d1fa 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -151,6 +151,20 @@ private:
+   };
+   fextl::vector<PendingQPCFallbackStub> PendingQPCFallbackStubs;
+ #endif
++  struct PendingRetMissStub {
++    ARMEmitter::ForwardLabel ColdLabel;
++    ARMEmitter::Register RipReg;
++  };
++  fextl::vector<PendingRetMissStub> PendingRetMissStubs;
++
++  struct PendingL1ColdStub {
++    ARMEmitter::ForwardLabel ColdLabel;
++    ARMEmitter::BackwardLabel ResumeLabel;
++    ARMEmitter::Register RipReg;
++    bool IsCall {};
++  };
++  fextl::vector<PendingL1ColdStub> PendingL1ColdStubs;
++
+   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
+ 
+   static uint64_t ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record);
+-- 
+2.54.0 (Apple Git-157)
+
