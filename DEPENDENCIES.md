@@ -23,6 +23,12 @@ Local changes to vendored sources (each marked `WineMetalGL:` in the code):
   (`gl_PerVertex`) and redeclared built-in inputs (`gl_ClipDistance`), which
   GL provides implicitly, and inputs (and input blocks) the stage never
   reads, which GL does not require to be written.
+- glslang `glslang/MachineIndependent/linkValidate.cpp`, `TBuiltInIdTraverser`:
+  built-in blocks (`gl_PerVertex`) share one ID across the compilation units
+  of a stage. A unit that redeclares a member (`invariant gl_Position;`, which
+  wined3d puts in both objects of a vertex shader) holds its own copy of the
+  block, and two units' copies became two `gl_PerVertex` outputs, which Metal
+  rejects (two `[[position]]` outputs).
 - glslang `glslang/MachineIndependent/linkValidate.cpp`, `addUsedLocation`:
   vertex shader inputs may alias locations under the relaxed Vulkan rules
   WineMetalGL's OpenGL code generation uses, as they may in OpenGL.

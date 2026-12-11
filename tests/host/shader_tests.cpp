@@ -112,6 +112,33 @@ TEST(shader_uniform_block_interface) {
     CHECK(light && light->offset == 64);
 }
 
+// wined3d links a Direct3D 9 vertex shader from two vertex shader objects: the
+// body, and setup_vs_output, which writes gl_Position and declares it
+// invariant. Only one position output may come out of the link (EverQuest,
+// metalsharp/MetalSharp-Wine#222).
+TEST(shader_invariant_position_in_one_unit) {
+    LinkInput in;
+    in.shaders.push_back({Stage::Vertex,
+                          "#version 440\n#extension GL_ARB_cull_distance : enable\n"
+                          "invariant gl_Position;\nlayout(location = 0) in vec4 vs_in0;\nout float ffp_varying_fogcoord;\nvoid setup_vs_output(in vec4[2]);\n"
+                          "void main() { vec4 vs_out[2]; vs_out[0] = vs_in0; vs_out[1] = vs_in0.yxzw;\n"
+                          "  setup_vs_output(vs_out); ffp_varying_fogcoord = gl_Position.w; }\n"});
+    in.shaders.push_back({Stage::Vertex,
+                          "#version 440\ninvariant gl_Position;\nout vec4 ffp_varying_diffuse;\n"
+                          "void setup_vs_output(in vec4 outputs[2]) { ffp_varying_diffuse = outputs[1]; gl_Position = outputs[0]; }\n"});
+    in.shaders.push_back({Stage::Fragment,
+                          "#version 440\nin vec4 ffp_varying_diffuse; in float ffp_varying_fogcoord; out vec4 c;\n"
+                          "void main() { c = ffp_varying_diffuse * ffp_varying_fogcoord; }\n"});
+    LinkResult r = link(in);
+    if (!r.ok) std::fprintf(stderr, "%s\n", r.log.c_str());
+    CHECK(r.ok);
+    const std::string& msl = r.stages[0].msl;
+    size_t positions = 0;
+    for (size_t at = msl.find("[[position"); at != std::string::npos; at = msl.find("[[position", at + 1)) ++positions;
+    if (positions != 1) std::fprintf(stderr, "%s\n", msl.c_str());
+    CHECK_EQ(positions, size_t(1));
+}
+
 // A std140 block's size includes the padding to a multiple of 16 bytes. Unity
 // looks its single-pass stereo block up by name and size 16.
 TEST(shader_uniform_block_size_padded) {

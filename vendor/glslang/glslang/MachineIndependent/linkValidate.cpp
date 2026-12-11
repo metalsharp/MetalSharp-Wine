@@ -464,7 +464,14 @@ public:
     virtual void visitSymbol(TIntermSymbol* symbol)
     {
         const TQualifier& qualifier = symbol->getType().getQualifier();
-        if (qualifier.builtIn != EbvNone) {
+        // WineMetalGL: a built-in block (gl_PerVertex) is a built-in too. A
+        // unit that redeclares a member (`invariant gl_Position;`) holds its
+        // own copy of the block, which is not among its linker objects; unless
+        // it is seeded here, a second unit's copy gets an ID of its own and
+        // the stage has two gl_PerVertex outputs.
+        const bool builtInBlock = symbol->getBasicType() == EbtBlock &&
+                                  symbol->getType().getTypeName().compare(0, 3, "gl_") == 0;
+        if (qualifier.builtIn != EbvNone || builtInBlock) {
             TShaderInterface si = symbol->getType().getShaderInterface();
             idMaps[si][getNameForIdMap(symbol)] = symbol->getId();
         }
