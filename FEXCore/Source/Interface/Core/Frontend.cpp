@@ -1410,6 +1410,12 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
       ProtectCodePage(LeafMaxPage);
     }
 
+    // An instruction breakpoint is checked before each instruction of the block (GenerateIR), but not inside an inlined
+    // leaf, so a leaf with a breakpoint on it stays a call.
+    if (CTX->SyscallHandler->HasGuestBreakpoints() && CTX->SyscallHandler->IsGuestBreakpointAddress(LeafPC)) [[unlikely]] {
+      break;
+    }
+
     InstStream = AdjustAddrForSpecialRegion(BaseInstStream, EntryPoint, LeafPC);
     const auto Status = DecodeInstruction(LeafPC);
     if (Status != DecodedBlockStatus::SUCCESS || HitInlineSMCCheckRange || HitNonExecutableRange || HitBadRelocation ||
