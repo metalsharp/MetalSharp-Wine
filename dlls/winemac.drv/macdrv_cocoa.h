@@ -117,6 +117,7 @@ extern bool cursor_clipping_locks_windows;
 extern bool use_precise_scrolling;
 extern bool native_fullscreen;  /* MetalSharp: "NativeFullscreen" Mac Driver option */
 extern bool use_gcmouse;
+extern bool disable_controller_gestures;  /* MetalSharp: "DisableControllerGestures" Mac Driver option */
 extern int gl_surface_mode;
 extern CFDictionaryRef localized_strings;
 extern bool retina_enabled;  /* Whether Retina mode is enabled via registry setting. */
