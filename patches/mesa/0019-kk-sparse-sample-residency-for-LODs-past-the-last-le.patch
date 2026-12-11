@@ -1,7 +1,8 @@
-From e4b0ecdb87e345e9f03a082cc68d4f9a8ad94c56 Mon Sep 17 00:00:00 2001
+From 257da2714ebe527199ccda3249c906b6dcb4d051 Mon Sep 17 00:00:00 2001
 From: steamac <steamac@local>
 Date: Wed, 7 Oct 2026 13:04:03 +0300
-Subject: [PATCH] kk: sparse sample residency for LODs past the last level
+Subject: [PATCH 19/41] kk: sparse sample residency for LODs past the last
+ level
 
 Metal samples the last level when the LOD is past it, but sparse_sample
 reports the residency of the level past it, which doesn't exist: not
@@ -26,10 +27,10 @@ sparse_sample at level(limit)); colors are untouched.
  1 file changed, 94 insertions(+), 1 deletion(-)
 
 diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
-index 063c7b8..e53e7e9 100644
+index f0499fa..7ab363c 100644
 --- a/src/kosmickrisp/compiler/nir_to_msl.c
 +++ b/src/kosmickrisp/compiler/nir_to_msl.c
-@@ -1848,6 +1848,15 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+@@ -1852,6 +1852,15 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
        nir_src *min_lod_clamp = nir_tex_get_src(tex, nir_tex_src_min_lod);
        nir_src *offset = nir_tex_get_src(tex, nir_tex_src_offset);
        nir_src *comparator = nir_tex_get_src(tex, nir_tex_src_comparator);
@@ -45,7 +46,7 @@ index 063c7b8..e53e7e9 100644
        src_to_msl(ctx, texhandle);
        if (comparator) {
           P(ctx, ".%ssample_compare(", sp);
-@@ -1861,14 +1870,42 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+@@ -1865,14 +1874,42 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
           P(ctx, ", ");
           src_to_msl(ctx, comparator);
        }
@@ -89,7 +90,7 @@ index 063c7b8..e53e7e9 100644
           P(ctx, ")");
        }
        if (ddx) {
-@@ -1880,7 +1917,14 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+@@ -1884,7 +1921,14 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
        }
        if (min_lod_clamp) {
           P(ctx, ", min_lod_clamp(");
@@ -104,7 +105,7 @@ index 063c7b8..e53e7e9 100644
           P(ctx, ")");
        }
        if (offset) {
-@@ -1888,6 +1932,49 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+@@ -1892,6 +1936,49 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
           src_to_msl(ctx, offset);
        }
        P(ctx, ")%s;\n", sparse_end);
@@ -154,7 +155,7 @@ index 063c7b8..e53e7e9 100644
        break;
     }
     case nir_texop_txf: {
-@@ -2697,6 +2784,12 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
+@@ -2695,6 +2782,12 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
                "{\n"
                "   resident = uint(color.resident());\n"
                "   return color.value();\n"

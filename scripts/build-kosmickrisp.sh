@@ -18,7 +18,7 @@
 set -e
 source ${0:A:h}/env.sh
 unset CFLAGS CXXFLAGS OBJCFLAGS LDFLAGS CPPFLAGS CC CXX OBJC
-MESA_REV=3c253c7f2363f07bff5167cc6a51148333fc55f3   # Mesa main, 2026-11-17
+MESA_REV=807e901f790f1b81a90080dba65d4378b882fe33   # Mesa main, 2026-12-10
 SPIRV_TOOLS_REV=vulkan-sdk-1.4.363.0
 SPIRV_HEADERS_REV=vulkan-sdk-1.4.363.0
 VULKAN_REV=vulkan-sdk-1.4.363.0      # Vulkan-Headers and Vulkan-Loader (x86_64 only)

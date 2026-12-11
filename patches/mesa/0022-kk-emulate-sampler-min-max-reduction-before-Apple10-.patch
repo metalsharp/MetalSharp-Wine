@@ -1,8 +1,8 @@
-From 35504eaf443fb4894f9b9c5b7b1148a69d9cf65c Mon Sep 17 00:00:00 2001
+From ca6af8c29681e43d8d94c1fc01e40028abf8feac Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 14:21:19 +0200
-Subject: [PATCH] kk: emulate sampler min/max reduction before Apple10 (steamac
- 0029)
+Subject: [PATCH 22/41] kk: emulate sampler min/max reduction before Apple10
+ (steamac 0029)
 
 Hand-ported onto 3c253c7f (after 0035, order inverted vs steamac): 10/17 files clean, 4 via patch+fuzz with small adaptations (Nov all_usage/clamped-lod sites, KK_FEAT_IMAGE_VIEW_MIN_LOD_EMULATED rename, kk_bo.c already sparse-aware upstream). MSL_TEX_FLAG_MINMAX now set by nir_to_msl for minmax fetches (stub define from 0035 commit replaced by real one - dedupe if duplicated). Makes EXT_sampler_filter_minmax unconditional-ish (Apple10+ native, emulated below) -> filterMinmaxSingleComponentFormats true -> Tiled Tier 2 -> FL_12_0.
 ---
@@ -26,10 +26,10 @@ Hand-ported onto 3c253c7f (after 0035, order inverted vs steamac): 10/17 files c
  create mode 100644 src/kosmickrisp/vulkan/kk_nir_lower_sampler_minmax.c
 
 diff --git a/src/compiler/nir/nir_intrinsics.py b/src/compiler/nir/nir_intrinsics.py
-index 5093ca8..1113b91 100644
+index 63e6d6c..211e4c9 100644
 --- a/src/compiler/nir/nir_intrinsics.py
 +++ b/src/compiler/nir/nir_intrinsics.py
-@@ -3356,6 +3356,9 @@ intrinsic("load_sampler_handle_kk", [1], 1, [],
+@@ -3453,6 +3453,9 @@ intrinsic("load_sampler_handle_kk", [1], 1, [],
  # resident, 0 otherwise.
  intrinsic("sparse_residency_kk", src_comp=[0], dest_comp=1, bit_sizes=[32],
            flags=[CAN_ELIMINATE])
@@ -40,7 +40,7 @@ index 5093ca8..1113b91 100644
  image("fence_kk")
  # Store clip distance to vertex output.
 diff --git a/src/kosmickrisp/compiler/msl_type_inference.c b/src/kosmickrisp/compiler/msl_type_inference.c
-index 9d40472..0f4c8d8 100644
+index 059faa1..374553c 100644
 --- a/src/kosmickrisp/compiler/msl_type_inference.c
 +++ b/src/kosmickrisp/compiler/msl_type_inference.c
 @@ -6,6 +6,7 @@
@@ -67,10 +67,10 @@ index 9d40472..0f4c8d8 100644
           break;
        }
 diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
-index 77df7c9..21639c5 100644
+index b78692a..f48dd9e 100644
 --- a/src/kosmickrisp/compiler/nir_to_msl.c
 +++ b/src/kosmickrisp/compiler/nir_to_msl.c
-@@ -1818,6 +1818,142 @@ tex_coord_swizzle(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+@@ -1822,6 +1822,142 @@ tex_coord_swizzle(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
                               tex->coord_components, false, tex->is_array);
  }
  
@@ -213,7 +213,7 @@ index 77df7c9..21639c5 100644
  static void
  tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
  {
-@@ -1833,6 +1969,34 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+@@ -1837,6 +1973,34 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
     const char *sp = sparse ? "sparse_" : "";
     const char *sparse_end = sparse ? ")" : "";
     P_IND(ctx, "t%d = ", tex->def.index);
@@ -248,7 +248,7 @@ index 77df7c9..21639c5 100644
     if (sparse)
        P(ctx, "msl_sparse_value(tr%d, ", tex->def.index);
  
-@@ -2094,6 +2258,8 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+@@ -2098,6 +2262,8 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
        src_to_msl(ctx, sampler);
        P(ctx, ", ");
        src_to_msl(ctx, coord);
@@ -257,7 +257,7 @@ index 77df7c9..21639c5 100644
        P(ctx, ")");
        if (bias) {
           P(ctx, " + ");
-@@ -2109,6 +2275,8 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+@@ -2113,6 +2279,8 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
        src_to_msl(ctx, sampler);
        P(ctx, ", ");
        src_to_msl(ctx, coord);
@@ -266,7 +266,7 @@ index 77df7c9..21639c5 100644
        P(ctx, ")");
        P(ctx, ");\n");
        break;
-@@ -2795,6 +2963,8 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
+@@ -2793,6 +2961,8 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
                "}\n");
     }
  
@@ -517,7 +517,7 @@ index 0000000..824fe5b
 +   return nir_shader_tex_pass(nir, lower, nir_metadata_none, NULL);
 +}
 diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
-index 04d60d2..8408925 100644
+index f037516..1d876a6 100644
 --- a/src/kosmickrisp/vulkan/kk_physical_device.c
 +++ b/src/kosmickrisp/vulkan/kk_physical_device.c
 @@ -88,7 +88,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
@@ -624,10 +624,10 @@ index 3a7c595..f504475 100644
     struct {
        struct kk_rc_sampler *hw;
 diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
-index 5ac3e72..1145235 100644
+index a83b7d1..fa90d30 100644
 --- a/src/kosmickrisp/vulkan/kk_shader.c
 +++ b/src/kosmickrisp/vulkan/kk_shader.c
-@@ -176,6 +176,7 @@ enum kk_feature_key {
+@@ -184,6 +184,7 @@ enum kk_feature_key {
     KK_FEAT_CUSTOM_BORDER = BITFIELD_BIT(0),
     KK_FEAT_NULL_DESCRIPTOR = BITFIELD_BIT(1),
     KK_FEAT_IMAGE_VIEW_MIN_LOD_EMULATED = BITFIELD_BIT(2),
@@ -635,7 +635,7 @@ index 5ac3e72..1145235 100644
  };
  
  static enum kk_feature_key
-@@ -190,6 +191,8 @@ kk_make_feature_key(const struct vk_features *feats,
+@@ -198,6 +199,8 @@ kk_make_feature_key(const struct vk_features *feats,
     /* Emulated in shader on M5 and below */
     if (feats->minLod && pdev->info.gpu_apple_family < 11)
        key |= KK_FEAT_IMAGE_VIEW_MIN_LOD_EMULATED;
@@ -644,7 +644,7 @@ index 5ac3e72..1145235 100644
     return key;
  }
  
-@@ -801,12 +804,18 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
+@@ -809,12 +812,18 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
        kk_lower_fs(dev, nir, state);
     }
  
@@ -679,7 +679,7 @@ index f801027..9f841ae 100644
  bool kk_nir_lower_vs_multiview(nir_shader *nir, uint32_t view_mask);
  bool kk_nir_lower_fs_multiview(nir_shader *nir, uint32_t view_mask);
 diff --git a/src/kosmickrisp/vulkan/meson.build b/src/kosmickrisp/vulkan/meson.build
-index cca03bd..c3978ae 100644
+index f8a4b2c..c60c80a 100644
 --- a/src/kosmickrisp/vulkan/meson.build
 +++ b/src/kosmickrisp/vulkan/meson.build
 @@ -93,6 +93,7 @@ kk_files = files(

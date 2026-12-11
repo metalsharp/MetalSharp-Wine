@@ -1,7 +1,7 @@
-From 8a0d1034e4c25919da46088db34c7426b4e03f5c Mon Sep 17 00:00:00 2001
+From 95a24952486836d48e78d822cf7029f4abceb111 Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Fri, 11 Dec 2026 01:01:55 +0200
-Subject: [PATCH] kk: translate pipeline stages in parallel inside
+Subject: [PATCH 32/41] kk: translate pipeline stages in parallel inside
  kk_compile_shaders, with large compile stacks
 
 Ported from steamac's parallel-translation work via mesa-kk 3ab5adf plus
@@ -16,10 +16,10 @@ texel-fetch fix arriving via the deferral revert; it stays in 0035.)
  1 file changed, 186 insertions(+), 62 deletions(-)
 
 diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
-index 990e91c..6d4b251 100644
+index 2724d9a..493a8a3 100644
 --- a/src/kosmickrisp/vulkan/kk_shader.c
 +++ b/src/kosmickrisp/vulkan/kk_shader.c
-@@ -1146,7 +1146,7 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
+@@ -1153,7 +1153,7 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
  
  static VkResult
  kk_compile_shader(struct kk_device *dev, nir_shader *nir,
@@ -28,7 +28,7 @@ index 990e91c..6d4b251 100644
                    const struct vk_pipeline_robustness_state *robustness,
                    const struct vk_graphics_pipeline_state *state,
                    const VkAllocationCallbacks *pAllocator,
-@@ -1178,8 +1178,7 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
+@@ -1185,8 +1185,7 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
  
     gather_shader_info(shader, nir, state);
  
@@ -38,7 +38,7 @@ index 990e91c..6d4b251 100644
     /* A GS lowers clip and cull distances on its rasterization VS instead; the
      * stage feeding it has none after linking */
     if (stage != MESA_SHADER_GEOMETRY)
-@@ -1326,7 +1325,7 @@ kk_compile_nir_shader(struct kk_device *dev, nir_shader *nir,
+@@ -1333,7 +1332,7 @@ kk_compile_nir_shader(struct kk_device *dev, nir_shader *nir,
     struct kk_shader *shader = NULL;
     nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
     VkResult result =
@@ -47,7 +47,7 @@ index 990e91c..6d4b251 100644
     if (result != VK_SUCCESS)
        return result;
  
-@@ -2365,6 +2364,26 @@ kk_compile_worker(void *data)
+@@ -2370,6 +2369,26 @@ kk_compile_worker(void *data)
     mtx_unlock(&dev->compile_mtx);
     return 0;
  }
@@ -74,7 +74,7 @@ index 990e91c..6d4b251 100644
  
  void
  kk_compile_pool_init(struct kk_device *dev)
-@@ -2389,7 +2408,7 @@ kk_compile_pool_init(struct kk_device *dev)
+@@ -2394,7 +2413,7 @@ kk_compile_pool_init(struct kk_device *dev)
        return;
  
     for (uint32_t i = 0; i != threads; i++) {
@@ -83,7 +83,7 @@ index 990e91c..6d4b251 100644
            thrd_success)
           break;
        dev->compile_thread_count++;
-@@ -2506,6 +2525,84 @@ kk_compile_wait_budget(struct kk_device *dev, struct kk_shader *s,
+@@ -2511,6 +2530,84 @@ kk_compile_wait_budget(struct kk_device *dev, struct kk_shader *s,
     return result;
  }
  
@@ -168,7 +168,7 @@ index 990e91c..6d4b251 100644
  VkResult
  kk_compile_wait(struct kk_device *dev, struct kk_shader *s)
  {
-@@ -2611,54 +2708,67 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+@@ -2616,54 +2713,67 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
                   infos[last_vtg].stage != MESA_SHADER_GEOMETRY;
  
     uint32_t total_shaders = 0u;
@@ -277,9 +277,9 @@ index 990e91c..6d4b251 100644
     }
  
     /* Since we don't support GPL nor shader objects and Metal render pipelines
-@@ -2690,26 +2800,40 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+@@ -2695,26 +2805,40 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
     nir_opt_varyings_bulk(nir_shaders, total_shaders, true, UINT32_MAX,
-                          UINT32_MAX, nir_opts, NULL);
+                          UINT32_MAX, nir_opts, NULL, NULL);
  
 -   for (uint32_t i = 0; i < total_shaders; i++) {
 -      struct kk_shader *prev_stage = i > 0 ? shaders[i - 1] : NULL;

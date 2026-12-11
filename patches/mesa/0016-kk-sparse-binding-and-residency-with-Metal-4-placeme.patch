@@ -1,7 +1,7 @@
-From 4da8a2296feb6a1ab3fd3edc52ddfc8e124036b0 Mon Sep 17 00:00:00 2001
+From 2457897c51f7a41242f9ba44d741aa853bd8569d Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 14:13:12 +0200
-Subject: [PATCH] kk: sparse binding and residency with Metal 4 placement
+Subject: [PATCH 16/41] kk: sparse binding and residency with Metal 4 placement
  sparse resources (steamac 0028)
 
 Hand-ported onto 3c253c7f: 27/30 files applied clean; kk_image.c/kk_physical_device.c/.h via patch+fuzz with 3 small adaptations (Nov all_usage sample-count condition, heap hunk obsolete upstream - kk_bo.c already sparse-aware, info->placement_sparse in features fn). Bridge sparse placement APIs mostly upstream already.
@@ -19,10 +19,10 @@ Hand-ported onto 3c253c7f: 27/30 files applied clean; kk_image.c/kk_physical_dev
  src/kosmickrisp/bridge/stubs/mtl_device.c     |   26 +
  src/kosmickrisp/bridge/stubs/mtl_heap.c       |    2 +-
  src/kosmickrisp/bridge/stubs/mtl_texture.c    |   12 +
- src/kosmickrisp/vulkan/kk_bo.c                |   26 +-
+ src/kosmickrisp/vulkan/kk_bo.c                |   27 +-
  src/kosmickrisp/vulkan/kk_bo.h                |    4 +
  src/kosmickrisp/vulkan/kk_buffer.c            |   28 +
- src/kosmickrisp/vulkan/kk_cmd_buffer.c        |   15 +
+ src/kosmickrisp/vulkan/kk_cmd_buffer.c        |   17 +-
  src/kosmickrisp/vulkan/kk_device.c            |   18 +
  src/kosmickrisp/vulkan/kk_device.h            |    5 +
  src/kosmickrisp/vulkan/kk_device_memory.c     |    7 +
@@ -39,7 +39,7 @@ Hand-ported onto 3c253c7f: 27/30 files applied clean; kk_image.c/kk_physical_dev
  src/kosmickrisp/vulkan/kk_sparse.c            |  370 +++++
  src/kosmickrisp/vulkan/kk_sparse.h            |   43 +
  src/kosmickrisp/vulkan/meson.build            |    2 +
- 33 files changed, 3705 insertions(+), 17 deletions(-)
+ 33 files changed, 3706 insertions(+), 19 deletions(-)
  create mode 100644 src/kosmickrisp/vulkan/kk_image.c.orig
  create mode 100644 src/kosmickrisp/vulkan/kk_physical_device.c.orig
  create mode 100644 src/kosmickrisp/vulkan/kk_physical_device.h.orig
@@ -300,7 +300,7 @@ index d19adf0..7a48878 100644
 +   }
 +}
 diff --git a/src/kosmickrisp/bridge/mtl_types.h b/src/kosmickrisp/bridge/mtl_types.h
-index 727a7dd..13ba865 100644
+index 44c9b46..54e4f31 100644
 --- a/src/kosmickrisp/bridge/mtl_types.h
 +++ b/src/kosmickrisp/bridge/mtl_types.h
 @@ -10,7 +10,9 @@
@@ -313,7 +313,7 @@ index 727a7dd..13ba865 100644
  
  /** HANDLES */
  typedef void mtl_device;
-@@ -393,6 +395,24 @@ struct mtl_texture_memory_copy {
+@@ -402,6 +404,24 @@ struct mtl_texture_memory_copy {
     size_t image_level;
  };
  
@@ -434,7 +434,7 @@ index 9156802..36fdb6c 100644
 +   return 0u;
 +}
 diff --git a/src/kosmickrisp/vulkan/kk_bo.c b/src/kosmickrisp/vulkan/kk_bo.c
-index 5562b61..1276f5a 100644
+index e12ee6b..0aade68 100644
 --- a/src/kosmickrisp/vulkan/kk_bo.c
 +++ b/src/kosmickrisp/vulkan/kk_bo.c
 @@ -18,9 +18,12 @@
@@ -452,17 +452,19 @@ index 5562b61..1276f5a 100644
 +                 struct kk_bo **bo_out)
  {
     VkResult result = VK_SUCCESS;
- 
-@@ -40,7 +43,7 @@ kk_alloc_bo(struct kk_device *dev, struct vk_object_base *log_obj,
- 
-    size_B = align64(size_B, minimum_alignment);
+    struct kk_physical_device *pdev = kk_device_physical(dev);
+@@ -52,9 +55,8 @@ kk_alloc_bo(struct kk_device *dev, struct vk_object_base *log_obj,
+             log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+             "Allocation could potentially trigger a known kernel panic");
+    }
+-
     mtl_heap *handle =
 -      mtl_new_heap(dev->mtl_handle, size_B, KK_MTL_RESOURCE_OPTIONS);
 +      mtl_new_heap(dev->mtl_handle, size_B, KK_MTL_RESOURCE_OPTIONS, sparse);
     if (handle == NULL) {
        result = vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY, "%m");
        goto fail_heap;
-@@ -78,6 +81,21 @@ fail_heap:
+@@ -92,6 +94,21 @@ fail_heap:
     return result;
  }
  
@@ -553,11 +555,11 @@ index 73fd1f5..df1f912 100644
        switch (sType) {
        case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
 diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
-index 9ba8a71..63b9a49 100644
+index ed10963..aff8746 100644
 --- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
 +++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
-@@ -259,6 +259,19 @@ kk_encoder_update_debug(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder)
-       mtl_encoder_push_debug_group(encoder, label->pLabelName);
+@@ -323,6 +323,20 @@ kk_cmd_flush_pending_barriers(struct kk_cmd_buffer *cmd,
+    cmd->barrier.pending.after = 0u;
  }
  
 +/* vkQueueBindSparse updates mappings on the Metal queue (kk_queue_bind_sparse)
@@ -570,30 +572,38 @@ index 9ba8a71..63b9a49 100644
 +{
 +   if (kk_cmd_buffer_device(cmd)->vk.enabled_features.sparseBinding)
 +      mtl_barrier_after_queue_stages(encoder, MTL_STAGE_RESOURCE_STATE,
-+                                     MTL_STAGE_ALL);
++                                     MTL_STAGE_ALL,
++                                     MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
 +}
 +
  void
  cs_start_render(struct kk_cmd_buffer *cmd)
  {
-@@ -273,6 +286,7 @@ cs_start_render(struct kk_cmd_buffer *cmd)
-       cmd->metal.cmd_buf, state->render_pass_descriptor);
+@@ -338,6 +352,7 @@ cs_start_render(struct kk_cmd_buffer *cmd)
  
+    kk_cmd_flush_pending_barriers(cmd, cmd->metal.render);
     kk_encoder_update_debug(cmd, cmd->metal.render);
 +   kk_encoder_wait_for_sparse_binds(cmd, cmd->metal.render);
     /* Starting a new render pass means we already flushed and no barrier is
      * needed. */
     state->render.write_available = false;
-@@ -327,6 +341,7 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
+@@ -398,13 +413,13 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
        cmd->metal.compute = mtl_new_compute_command_encoder(cmd->metal.cmd_buf);
        mtl_compute_set_argument_table(cmd->metal.compute, cmd->argument_table);
        kk_encoder_update_debug(cmd, cmd->metal.compute);
+-
+       for (uint i = 0u; i < ARRAY_SIZE(cmd->barrier.needs_consumer_barrier);
+            i++) {
+          cmd->barrier.needs_consumer_barrier[i] = MTL_STAGE_ALL;
+       }
+ 
+       kk_cmd_flush_pending_barriers(cmd, cmd->metal.compute);
 +      kk_encoder_wait_for_sparse_binds(cmd, cmd->metal.compute);
     }
  
-    return cmd->metal.compute;
+    assert(cmd->barrier.pending.after == 0u);
 diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
-index 17e9f10..5791cd4 100644
+index 356c748..f3e8a11 100644
 --- a/src/kosmickrisp/vulkan/kk_device.c
 +++ b/src/kosmickrisp/vulkan/kk_device.c
 @@ -457,6 +457,24 @@ kk_device_remove_buffer_from_residency_set(struct kk_device *dev,
@@ -622,7 +632,7 @@ index 17e9f10..5791cd4 100644
  kk_device_make_resources_resident(struct kk_device *dev)
  {
 diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
-index 5c964f9..bd717e3 100644
+index 926e690..bd94b59 100644
 --- a/src/kosmickrisp/vulkan/kk_device.h
 +++ b/src/kosmickrisp/vulkan/kk_device.h
 @@ -127,6 +127,11 @@ void kk_device_add_buffer_to_residency_set(struct kk_device *dev,
@@ -636,7 +646,7 @@ index 5c964f9..bd717e3 100644
 +   struct kk_device *dev, mtl_allocation *allocation);
  void kk_device_make_resources_resident(struct kk_device *dev);
  
- /* Required to create a sampler */
+ enum mtl_stages kk_enabled_stages(struct kk_device *dev);
 diff --git a/src/kosmickrisp/vulkan/kk_device_memory.c b/src/kosmickrisp/vulkan/kk_device_memory.c
 index 5b06b84..e70fbc9 100644
 --- a/src/kosmickrisp/vulkan/kk_device_memory.c
@@ -2162,7 +2172,7 @@ index e31bd92..8dcb151 100644
  }
  
 diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
-index bf0c8b3..04d60d2 100644
+index dd07421..f037516 100644
 --- a/src/kosmickrisp/vulkan/kk_physical_device.c
 +++ b/src/kosmickrisp/vulkan/kk_physical_device.c
 @@ -254,6 +254,12 @@ kk_get_device_features(
@@ -2194,7 +2204,7 @@ index bf0c8b3..04d60d2 100644
        .sparseResidencyStandard2DMultisampleBlockShape = false,
        .sparseResidencyStandard3DBlockShape = false,
  
-@@ -1069,6 +1079,8 @@ get_metal_limits(struct kk_physical_device *pdev)
+@@ -1073,6 +1083,8 @@ get_metal_limits(struct kk_physical_device *pdev)
        mtl_device_supports_32_bit_float_filtering(pdev->mtl_dev_handle);
     pdev->info.gpu_apple_family =
        mtl_device_get_gpu_apple_family(pdev->mtl_dev_handle);
@@ -2203,7 +2213,7 @@ index bf0c8b3..04d60d2 100644
  
     /* Determine the supported MSL version based on the OS. The version used to
      * compile determines what features are available. */
-@@ -1232,12 +1244,19 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
+@@ -1239,12 +1251,19 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
     };
     pdev->host_visible_mem_types = BITFIELD_BIT(host_visible_idx);
  
@@ -4259,7 +4269,7 @@ index 0000000..ec35b6f
 +
 +#endif /* KK_SPARSE_H */
 diff --git a/src/kosmickrisp/vulkan/meson.build b/src/kosmickrisp/vulkan/meson.build
-index 421b671..cca03bd 100644
+index 6f848f9..f8a4b2c 100644
 --- a/src/kosmickrisp/vulkan/meson.build
 +++ b/src/kosmickrisp/vulkan/meson.build
 @@ -108,6 +108,8 @@ kk_files = files(

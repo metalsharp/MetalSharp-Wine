@@ -1,7 +1,7 @@
-From 36884b41ddb24b769986dc5f188679ff9c83b2b8 Mon Sep 17 00:00:00 2001
+From 0220d2e5d28b5536b401f6aa9608c1099c082773 Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Fri, 11 Dec 2026 01:01:18 +0200
-Subject: [PATCH] kk: remove .orig patch debris accidentally committed
+Subject: [PATCH 36/41] kk: remove .orig patch debris accidentally committed
 
 Patches 0016/0018 (mesa-kk 253c629/77539b4 era) swept .orig editor backups
 into the tree; mesa-kk 81c6623 removed them but was never exported. Delete

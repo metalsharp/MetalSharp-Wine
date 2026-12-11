@@ -1,8 +1,8 @@
-From 892dc46e88de9befc24536eaf637cdb77efdf618 Mon Sep 17 00:00:00 2001
+From 31728c7aa6088c462678f7b962a14075e25af92b Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 15:17:14 +0200
-Subject: [PATCH] kk: leave draws/dispatches out while their program compiles
- (steamac 0106+0107)
+Subject: [PATCH 31/41] kk: leave draws/dispatches out while their program
+ compiles (steamac 0106+0107)
 
 Hand-ported onto 3c253c7f adapted to November structure (waits at flush, not kk_cmd_shader_pipeline; no replay field): per-command-buffer 2ms budget (MESA_KK_COMPILE_WAIT_MS, MESA_KK_ASYNC_DRAWS/DISPATCHES=0 disables), push-to-front priority, counted compile activity export. Draws/dispatches of one-time-submit frame buffers skip instead of freezing the submitting thread; correctness-critical compute-only submissions still wait.
 ---
@@ -16,10 +16,10 @@ Hand-ported onto 3c253c7f adapted to November structure (waits at flush, not kk_
  7 files changed, 165 insertions(+), 5 deletions(-)
 
 diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
-index 63b9a49..b739464 100644
+index aff8746..500f619 100644
 --- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
 +++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
-@@ -216,6 +216,8 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+@@ -252,6 +252,8 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
     vk_command_buffer_begin(&cmd->vk, pBeginInfo);
     cmd->one_time_submit =
        pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -29,7 +29,7 @@ index 63b9a49..b739464 100644
     /* vk_command_buffer_begin will reset the command buffer meaning the
      * allocator may be returned to the pool. Request a new one. */
 diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
-index 6238283..6beb71a 100644
+index f1ef53d..2a2cf69 100644
 --- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
 +++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
 @@ -291,6 +291,13 @@ struct kk_cmd_buffer {
@@ -47,7 +47,7 @@ index 6238283..6beb71a 100644
      * by replaying the enqueued commands (see rerecord_cmd_buffer). */
     bool submitted;
 diff --git a/src/kosmickrisp/vulkan/kk_cmd_dispatch.c b/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
-index 7c7f09a..dcd216c 100644
+index 8006b22..441f7f8 100644
 --- a/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
 +++ b/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
 @@ -37,7 +37,22 @@ kk_flush_compute_state(struct kk_cmd_buffer *cmd)
@@ -75,10 +75,10 @@ index 7c7f09a..dcd216c 100644
  
     mtl_compute_set_pipeline_state(encoder, shader->pipeline.cs);
 diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
-index cb137c7..9294cb6 100644
+index a3eece0..50ed39e 100644
 --- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
 +++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
-@@ -259,6 +259,7 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+@@ -260,6 +260,7 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
     struct kk_rendering_state *render = &cmd->state.gfx.render;
  
     memset(render, 0, sizeof(*render));
@@ -86,7 +86,7 @@ index cb137c7..9294cb6 100644
  
     render->flags = pRenderingInfo->flags;
     render->area = pRenderingInfo->renderArea;
-@@ -999,7 +1000,23 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
+@@ -1047,7 +1048,23 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
     struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
  
     struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
@@ -112,7 +112,7 @@ index cb137c7..9294cb6 100644
  
     /* Depth/stencil state may be dynamic, handle it as part of the pipeline. */
 diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
-index 38e5d4a..1be755f 100644
+index 2223ff6..13573c2 100644
 --- a/src/kosmickrisp/vulkan/kk_device.h
 +++ b/src/kosmickrisp/vulkan/kk_device.h
 @@ -117,6 +117,14 @@ struct kk_device {
@@ -131,10 +131,10 @@ index 38e5d4a..1be755f 100644
     /* Serializes the compiled-library table (msl_libraries) and the Metal
      * pipeline tables, which the compile pool shares. Not held across a
 diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
-index aa8092c..990e91c 100644
+index 399044a..2724d9a 100644
 --- a/src/kosmickrisp/vulkan/kk_shader.c
 +++ b/src/kosmickrisp/vulkan/kk_shader.c
-@@ -2292,6 +2292,34 @@ kk_compile_program(struct kk_device *dev, struct kk_shader *s,
+@@ -2297,6 +2297,34 @@ kk_compile_program(struct kk_device *dev, struct kk_shader *s,
   * creating thread. The first use of a program, and its destruction, wait for
   * its compile. The pool shares the Metal compiler (safe to use concurrently)
   * and the device's compiled-library table (`msl_libraries_lock`). */
@@ -169,7 +169,7 @@ index aa8092c..990e91c 100644
  static int
  kk_compile_worker(void *data)
  {
-@@ -2325,7 +2353,7 @@ kk_compile_worker(void *data)
+@@ -2330,7 +2358,7 @@ kk_compile_worker(void *data)
        s->compile_result = result;
        s->compile_running = false;
        s->compile_done = true;
@@ -178,7 +178,7 @@ index aa8092c..990e91c 100644
        cnd_broadcast(&dev->compile_cnd);
        if (s->compile_orphaned) {
           /* Destroyed while it was queued or compiling (kk_shader_destroy) */
-@@ -2366,6 +2394,23 @@ kk_compile_pool_init(struct kk_device *dev)
+@@ -2371,6 +2399,23 @@ kk_compile_pool_init(struct kk_device *dev)
           break;
        dev->compile_thread_count++;
     }
@@ -202,7 +202,7 @@ index aa8092c..990e91c 100644
  }
  
  void
-@@ -2399,12 +2444,68 @@ kk_compile_enqueue(struct kk_device *dev, struct kk_shader *s)
+@@ -2404,12 +2449,68 @@ kk_compile_enqueue(struct kk_device *dev, struct kk_shader *s)
        else
           dev->compile_head = s;
        dev->compile_tail = s;
@@ -272,7 +272,7 @@ index aa8092c..990e91c 100644
  VkResult
  kk_compile_wait(struct kk_device *dev, struct kk_shader *s)
  {
-@@ -2435,7 +2536,7 @@ kk_compile_wait(struct kk_device *dev, struct kk_shader *s)
+@@ -2440,7 +2541,7 @@ kk_compile_wait(struct kk_device *dev, struct kk_shader *s)
        mtx_lock(&dev->compile_mtx);
        s->compile_result = result;
        s->compile_done = true;
@@ -281,7 +281,7 @@ index aa8092c..990e91c 100644
        cnd_broadcast(&dev->compile_cnd);
        const bool orphaned = s->compile_orphaned;
        mtx_unlock(&dev->compile_mtx);
-@@ -2463,6 +2564,7 @@ kk_compile_wait(struct kk_device *dev, struct kk_shader *s)
+@@ -2468,6 +2569,7 @@ kk_compile_wait(struct kk_device *dev, struct kk_shader *s)
     s->compile_result = result;
     s->compile_running = false;
     s->compile_done = true;

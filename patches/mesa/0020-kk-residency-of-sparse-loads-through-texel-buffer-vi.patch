@@ -1,8 +1,8 @@
-From 77539b438bae9dc1c34edebd703ff849f22f58b5 Mon Sep 17 00:00:00 2001
+From fc315e8c5f6a14534e57313830866ebc0d28a029 Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 14:15:48 +0200
-Subject: [PATCH] kk: residency of sparse loads through texel buffer views
- (steamac 0034)
+Subject: [PATCH 20/41] kk: residency of sparse loads through texel buffer
+ views (steamac 0034)
 
 Hand-ported onto 3c253c7f: descriptor expanded 16->32B with residency fields (offsets stable for existing fields), descriptor_set fills them, NIR texel fetch applies residency. Also restores steamac 0042's sparse-RGB32 exclusion in kk_buffer_view (sparse buffers now exist via 0028/0031; their interaction with the RGB32 fetch rewrite is intentionally avoided upstream).
 ---
@@ -17,10 +17,10 @@ Hand-ported onto 3c253c7f: descriptor expanded 16->32B with residency fields (of
  8 files changed, 392 insertions(+), 52 deletions(-)
 
 diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
-index e53e7e9..77df7c9 100644
+index 7ab363c..b78692a 100644
 --- a/src/kosmickrisp/compiler/nir_to_msl.c
 +++ b/src/kosmickrisp/compiler/nir_to_msl.c
-@@ -2444,9 +2444,11 @@ static bool
+@@ -2446,9 +2446,11 @@ static bool
  msl_split_sparse_fetch(nir_builder *b, nir_instr *instr, void *data)
  {
     nir_def *def;

@@ -1,7 +1,7 @@
-From 946e8bdb9fa373ebbbae7b3f98fa2e7ced52289c Mon Sep 17 00:00:00 2001
+From 300e689c526bcac88cf7ecff11cf2521dc1ce0e6 Mon Sep 17 00:00:00 2001
 From: steamac <steamac@local>
 Date: Tue, 6 Oct 2026 13:35:48 +0300
-Subject: [PATCH 3/5] kk: single texel alignment for texel buffer views
+Subject: [PATCH 06/41] kk: single texel alignment for texel buffer views
 
 vkd3d-proton requires storage/uniformTexelBufferOffsetSingleTexelAlignment
 (D3D12CreateDevice fails without it), and its descriptor heaps put texel
@@ -220,7 +220,7 @@ index 3b54ffd..80b055c 100644
  
     if (sampler != NULL) {
 diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
-index eaebd30..293d247 100644
+index cabded5..d1c6a80 100644
 --- a/src/kosmickrisp/vulkan/kk_physical_device.c
 +++ b/src/kosmickrisp/vulkan/kk_physical_device.c
 @@ -769,9 +769,9 @@ kk_get_device_properties(

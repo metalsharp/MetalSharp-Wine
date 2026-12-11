@@ -1,7 +1,7 @@
-From 54d9259591c7b7fb8cb9a2f238cc27d109c27288 Mon Sep 17 00:00:00 2001
+From 4096ecd9cf2c63885356fd00d3ed7a905a33b312 Mon Sep 17 00:00:00 2001
 From: steamac <steamac@local>
 Date: Tue, 6 Oct 2026 00:00:00 +0000
-Subject: [PATCH 2/5] kk: honor the explicit row pitch of LINEAR images
+Subject: [PATCH 05/41] kk: honor the explicit row pitch of LINEAR images
 
 virglrenderer's Venus on macOS emulates dma-bufs with LINEAR host images
 and keeps the importer's VkImageDrmFormatModifierExplicitCreateInfoEXT

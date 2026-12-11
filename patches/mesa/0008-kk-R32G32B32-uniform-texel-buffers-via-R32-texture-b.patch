@@ -1,7 +1,7 @@
-From f3dc5ddec95dae24dba4e27fbb949175c346adbb Mon Sep 17 00:00:00 2001
+From 0e5bebcc0403277af913d06ecf171c0f059988f0 Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 13:41:21 +0200
-Subject: [PATCH 5/5] kk: R32G32B32 uniform texel buffers via R32 texture
+Subject: [PATCH 08/41] kk: R32G32B32 uniform texel buffers via R32 texture
  buffers (steamac 0042)
 
 Metal has no 3-component pixel formats: R32G32B32 texel buffer views (vkd3d-proton structured buffers) now create R32 texture buffers of three texels per element, texel_offset flagged KK_TEXEL_BUFFER_RGB32; NIR texel fetch reads texels 3x+offset+{0,1,2} (alpha 1) and txs divides by 3. Formats no texture buffer can back (no Metal format, no texel read support) still create textureless views reading as null descriptors instead of dereferencing the missing format.
@@ -304,7 +304,7 @@ index 80b055c..61ae85e 100644
        }
     }
 diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
-index 39d2e33..9f8813c 100644
+index d172126..1008268 100644
 --- a/src/kosmickrisp/vulkan/kk_physical_device.c
 +++ b/src/kosmickrisp/vulkan/kk_physical_device.c
 @@ -563,7 +563,7 @@ kk_get_device_properties(

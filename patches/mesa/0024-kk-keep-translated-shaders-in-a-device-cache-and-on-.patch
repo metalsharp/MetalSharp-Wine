@@ -1,18 +1,18 @@
-From 89af69996ef5de1eceb21974ddb5bf821cdccc0a Mon Sep 17 00:00:00 2001
+From c4349e26e97cc913882ccb554fdc8a3e4314688b Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 14:28:22 +0200
-Subject: [PATCH] kk: keep translated shaders in a device cache and on disk
- (steamac 0055)
+Subject: [PATCH 24/41] kk: keep translated shaders in a device cache and on
+ disk (steamac 0055)
 
 Ported onto 3c253c7f (0050 state, without 0051 pool): mem_cache weak-ref device cache + disk cache via kk_shader_serialize; cache UUID/disk key include GPU family, MSL version, workarounds, force_robustness. kk_device.c fail-chain adapted via patch fuzz (fail_queue label). 0051 thread pool not yet ported - cache alone skips SPIR-V->MSL translation on repeat pipelines/runs.
 ---
  src/kosmickrisp/vulkan/kk_device.c          | 17 +++++++++++
- src/kosmickrisp/vulkan/kk_physical_device.c | 34 +++++++++++++++++++++
+ src/kosmickrisp/vulkan/kk_physical_device.c | 33 +++++++++++++++++++++
  src/kosmickrisp/vulkan/kk_shader.c          |  3 ++
- 3 files changed, 54 insertions(+)
+ 3 files changed, 53 insertions(+)
 
 diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
-index efc681b..ce5851a 100644
+index d51837b..6c14618 100644
 --- a/src/kosmickrisp/vulkan/kk_device.c
 +++ b/src/kosmickrisp/vulkan/kk_device.c
 @@ -324,6 +324,18 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
@@ -54,7 +54,7 @@ index efc681b..ce5851a 100644
     if (dev->heap)
        kk_destroy_bo(dev, dev->heap);
 diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
-index 8408925..3683a54 100644
+index 1d876a6..3cd4a76 100644
 --- a/src/kosmickrisp/vulkan/kk_physical_device.c
 +++ b/src/kosmickrisp/vulkan/kk_physical_device.c
 @@ -982,6 +982,13 @@ kk_get_device_properties(
@@ -71,10 +71,10 @@ index 8408925..3683a54 100644
  static void
  kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
  {
-@@ -993,12 +1000,39 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
-    _mesa_blake3_update(&blake3_ctx, instance->driver_build_sha,
-                        sizeof(instance->driver_build_sha));
- 
+@@ -996,6 +1003,18 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
+    _mesa_blake3_update(&blake3_ctx,
+                        &instance->drirc.misc.position_always_invariant,
+                        sizeof(instance->drirc.misc.position_always_invariant));
 +   /* The MSL a shader translates to depends on the GPU family, the MSL
 +    * version and the workarounds in effect (MESA_KK_DISABLE_WORKAROUNDS and
 +    * the OS version), so a cached shader is only valid for the same ones */
@@ -87,10 +87,10 @@ index 8408925..3683a54 100644
 +   const bool force_robustness = KK_DEBUG(FORCE_ROBUSTNESS);
 +   _mesa_blake3_update(&blake3_ctx, &force_robustness,
 +                       sizeof(force_robustness));
-+
+ 
     unsigned char blake3[BLAKE3_KEY_LEN];
     _mesa_blake3_final(&blake3_ctx, blake3);
- 
+@@ -1003,6 +1022,20 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
     STATIC_ASSERT(BLAKE3_KEY_LEN >= VK_UUID_SIZE);
     memcpy(pdev->vk.properties.pipelineCacheUUID, blake3, VK_UUID_SIZE);
     memcpy(pdev->vk.properties.shaderBinaryUUID, blake3, VK_UUID_SIZE);
@@ -112,10 +112,10 @@ index 8408925..3683a54 100644
  
  static void
 diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
-index 0aca415..0d1d79a 100644
+index fd52751..26e304e 100644
 --- a/src/kosmickrisp/vulkan/kk_shader.c
 +++ b/src/kosmickrisp/vulkan/kk_shader.c
-@@ -226,6 +226,9 @@ kk_hash_graphics_state(struct vk_physical_device *device,
+@@ -234,6 +234,9 @@ kk_hash_graphics_state(struct vk_physical_device *device,
     enum kk_feature_key feature_key =
        kk_make_feature_key(enabled_features, pdev);
     _mesa_blake3_update(&blake3_ctx, &feature_key, sizeof(feature_key));

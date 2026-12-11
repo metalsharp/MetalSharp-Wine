@@ -1,7 +1,7 @@
-From 1da4c9f1895e01e97f0a33ee69f0c15106dcee8c Mon Sep 17 00:00:00 2001
+From b8cbf4f0d42b9f13692f388948b07af476f63702 Mon Sep 17 00:00:00 2001
 From: Avery Felts <averyfelts@aol.com>
 Date: Tue, 17 Nov 2026 17:14:31 -0700
-Subject: [PATCH] util: ARM64EC from clang is aarch64, not x86_64
+Subject: [PATCH 01/41] util: ARM64EC from clang is aarch64, not x86_64
 
 clang's ARM64EC (llvm-mingw's arm64ec-w64-mingw32) defines __x86_64__ and
 __x86_64, as MSVC's defines _M_X64, so DETECT_ARCH_X86_64 was set and x86
@@ -45,5 +45,5 @@ index e32de8d..cdcd41b 100644
  #endif
  
 -- 
-2.54.0 (Apple Git-157)
+2.56.1
 

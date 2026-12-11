@@ -1,8 +1,8 @@
-From ca38c69bd1f0ce8253ab77ff78d6c8e5abdebe21 Mon Sep 17 00:00:00 2001
+From 54cf1cd749e822c05371f3e630999e62c7162d28 Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 17:13:31 +0200
-Subject: [PATCH] kk: split Metal command buffers every 4096 encoders (steamac
- 0104)
+Subject: [PATCH 33/41] kk: split Metal command buffers every 4096 encoders
+ (steamac 0104)
 
 Metal 4 fails a command buffer with too many encoders at commit (OutOfMemory, nothing runs). Record into a fresh buffer on the same allocator once the current one has 4096 encoders, between encoders only (every encoder already ends with a barrier after all stages, so order is kept); submit commits the whole list in order. Adapted from steamac 0104 to the Nov tree, which had a single buffer per command buffer.
 ---
@@ -12,10 +12,10 @@ Metal 4 fails a command buffer with too many encoders at commit (OutOfMemory, no
  3 files changed, 71 insertions(+), 3 deletions(-)
 
 diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
-index b739464..c75d3c6 100644
+index 500f619..11385cd 100644
 --- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
 +++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
-@@ -85,8 +85,15 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
+@@ -115,8 +115,15 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
  
     /* Ensure closed command buffer for safe returns to pool */
     end_recording(cmd);
@@ -33,7 +33,7 @@ index b739464..c75d3c6 100644
     cmd->metal.cmd_buf = NULL;
  
     mtl_release(cmd->argument_table);
-@@ -99,6 +106,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
+@@ -129,6 +136,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
     util_dynarray_fini(&cmd->post_render_writes);
     util_dynarray_fini(&cmd->ts_resolves);
     util_dynarray_fini(&cmd->ts_stage_map);
@@ -41,7 +41,7 @@ index b739464..c75d3c6 100644
  
     vk_free(&pool->vk.alloc, cmd);
  }
-@@ -131,6 +139,7 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
+@@ -161,6 +169,7 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
     cmd->ts_resolves = UTIL_DYNARRAY_INIT;
     cmd->ts_stage_map = UTIL_DYNARRAY_INIT;
     cmd->post_render_writes = UTIL_DYNARRAY_INIT;
@@ -49,7 +49,7 @@ index b739464..c75d3c6 100644
  
     {
        mtl_argument_table_descriptor *desc = mtl_new_argument_table_descriptor();
-@@ -165,6 +174,20 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
+@@ -195,6 +204,20 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
  
     /* Ensure closed command buffer so we can start it again */
     end_recording(cmd);
@@ -70,7 +70,7 @@ index b739464..c75d3c6 100644
     kk_cmd_release_resources(dev, cmd);
  
     cmd->uploader.bo = NULL;
-@@ -211,6 +234,8 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+@@ -247,6 +270,8 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
        if (cmd->vk.base.object_name)
           mtl_command_buffer_set_label(cmd->metal.cmd_buf,
                                        cmd->vk.base.object_name);
@@ -79,7 +79,7 @@ index b739464..c75d3c6 100644
     }
  
     vk_command_buffer_begin(&cmd->vk, pBeginInfo);
-@@ -218,6 +243,7 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+@@ -254,6 +279,7 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
        pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     cmd->compile_budget_ns = kk_cmd_buffer_device(cmd)->draw_compile_budget_ns;
     cmd->rendered = false;
@@ -87,8 +87,8 @@ index b739464..c75d3c6 100644
  
     /* vk_command_buffer_begin will reset the command buffer meaning the
      * allocator may be returned to the pool. Request a new one. */
-@@ -274,6 +300,39 @@ kk_encoder_wait_for_sparse_binds(struct kk_cmd_buffer *cmd,
-                                      MTL_STAGE_ALL);
+@@ -339,6 +365,39 @@ kk_encoder_wait_for_sparse_binds(struct kk_cmd_buffer *cmd,
+                                      MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
  }
  
 +/* The recording goes on in `next`, a new Metal command buffer on the same
@@ -127,7 +127,7 @@ index b739464..c75d3c6 100644
  void
  cs_start_render(struct kk_cmd_buffer *cmd)
  {
-@@ -283,9 +342,11 @@ cs_start_render(struct kk_cmd_buffer *cmd)
+@@ -348,9 +407,11 @@ cs_start_render(struct kk_cmd_buffer *cmd)
  
     /* Ensure no other active encoder, aka compute */
     cs_end(cmd);
@@ -137,9 +137,9 @@ index b739464..c75d3c6 100644
        cmd->metal.cmd_buf, state->render_pass_descriptor);
 +   cmd->metal.encoder_count++;
  
+    kk_cmd_flush_pending_barriers(cmd, cmd->metal.render);
     kk_encoder_update_debug(cmd, cmd->metal.render);
-    kk_encoder_wait_for_sparse_binds(cmd, cmd->metal.render);
-@@ -340,7 +401,9 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
+@@ -412,7 +473,9 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
     }
  
     if (cmd->metal.compute == NULL) {
@@ -148,9 +148,9 @@ index b739464..c75d3c6 100644
 +      cmd->metal.encoder_count++;
        mtl_compute_set_argument_table(cmd->metal.compute, cmd->argument_table);
        kk_encoder_update_debug(cmd, cmd->metal.compute);
-       kk_encoder_wait_for_sparse_binds(cmd, cmd->metal.compute);
+       for (uint i = 0u; i < ARRAY_SIZE(cmd->barrier.needs_consumer_barrier);
 diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
-index 6beb71a..75a4d07 100644
+index 2a2cf69..a83016e 100644
 --- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
 +++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
 @@ -257,6 +257,8 @@ struct kk_cmd_buffer {

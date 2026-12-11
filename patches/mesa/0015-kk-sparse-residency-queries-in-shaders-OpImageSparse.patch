@@ -1,7 +1,8 @@
-From abf36315f505b5d2a4a07ad3afa95b3f68b7903a Mon Sep 17 00:00:00 2001
+From dece40d854f78021471f019f87b15c433fe4518c Mon Sep 17 00:00:00 2001
 From: steamac <steamac@local>
 Date: Wed, 7 Oct 2026 12:10:32 +0300
-Subject: [PATCH] kk: sparse residency queries in shaders (OpImageSparse*)
+Subject: [PATCH 15/41] kk: sparse residency queries in shaders
+ (OpImageSparse*)
 
 MSL returns sparse fetches as sparse_color<T> (sparse_sample,
 sparse_sample_compare, sparse_gather, sparse_read; min_lod_clamp for the
@@ -27,10 +28,10 @@ and ANDs their residency codes instead of lerping a vec5.
  6 files changed, 234 insertions(+), 13 deletions(-)
 
 diff --git a/src/compiler/nir/nir_divergence_analysis.c b/src/compiler/nir/nir_divergence_analysis.c
-index c1502e8..7696a13 100644
+index 3e4db16..68e38f4 100644
 --- a/src/compiler/nir/nir_divergence_analysis.c
 +++ b/src/compiler/nir/nir_divergence_analysis.c
-@@ -865,6 +865,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
+@@ -886,6 +886,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
     case nir_intrinsic_is_sparse_texels_resident:
     case nir_intrinsic_is_sparse_resident_zink:
     case nir_intrinsic_sparse_residency_code_and:
@@ -39,10 +40,10 @@ index c1502e8..7696a13 100644
     case nir_intrinsic_bvh8_intersect_ray_amd:
     case nir_intrinsic_load_sample_positions_amd:
 diff --git a/src/compiler/nir/nir_intrinsics.py b/src/compiler/nir/nir_intrinsics.py
-index e7f9b03..5093ca8 100644
+index ad887f4..63e6d6c 100644
 --- a/src/compiler/nir/nir_intrinsics.py
 +++ b/src/compiler/nir/nir_intrinsics.py
-@@ -3350,6 +3350,12 @@ load("depth_texture_kk", [1], [IMAGE_DIM, IMAGE_ARRAY], [CAN_ELIMINATE])
+@@ -3447,6 +3447,12 @@ load("depth_texture_kk", [1], [IMAGE_DIM, IMAGE_ARRAY], [CAN_ELIMINATE])
  intrinsic("load_sampler_handle_kk", [1], 1, [],
            flags=[CAN_ELIMINATE, CAN_REORDER],
            bit_sizes=[16])
@@ -56,7 +57,7 @@ index e7f9b03..5093ca8 100644
  image("fence_kk")
  # Store clip distance to vertex output.
 diff --git a/src/kosmickrisp/compiler/msl_type_inference.c b/src/kosmickrisp/compiler/msl_type_inference.c
-index 12e46d5..9d40472 100644
+index 783ae14..059faa1 100644
 --- a/src/kosmickrisp/compiler/msl_type_inference.c
 +++ b/src/kosmickrisp/compiler/msl_type_inference.c
 @@ -423,11 +423,15 @@ infer_types_from_intrinsic(struct hash_table *types, nir_intrinsic_instr *instr)
@@ -76,10 +77,10 @@ index 12e46d5..9d40472 100644
        set_type(types, &instr->def, TYPE_UINT);
        break;
 diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
-index 98ff1e4..063c7b8 100644
+index 0753339..f0499fa 100644
 --- a/src/kosmickrisp/compiler/nir_to_msl.c
 +++ b/src/kosmickrisp/compiler/nir_to_msl.c
-@@ -1588,8 +1588,15 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+@@ -1589,8 +1589,15 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
        P(ctx, ".get_num_mip_levels();\n");
        break;
     case nir_intrinsic_bindless_image_load:
@@ -96,7 +97,7 @@ index 98ff1e4..063c7b8 100644
        image_coord_swizzle(ctx, instr);
        if (nir_intrinsic_image_dim(instr) != GLSL_SAMPLER_DIM_BUF) {
           P(ctx, ", ");
-@@ -1597,12 +1604,16 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+@@ -1598,12 +1605,16 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
        }
        /* read will always return vec4 and we may try to assign that to an uint
         * which is illegal. */
@@ -114,7 +115,7 @@ index 98ff1e4..063c7b8 100644
     case nir_intrinsic_bindless_image_store:
        P_INDENT(ctx);
        src_to_msl(ctx, &instr->src[0]);
-@@ -1815,7 +1826,15 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+@@ -1819,7 +1830,15 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
     // Projectors have to be lowered away to regular arithmetic
     assert(!nir_tex_get_src(tex, nir_tex_src_projector));
  
@@ -130,7 +131,7 @@ index 98ff1e4..063c7b8 100644
  
     switch (tex->op) {
     case nir_texop_tex:
-@@ -1831,9 +1850,9 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+@@ -1835,9 +1854,9 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
        nir_src *comparator = nir_tex_get_src(tex, nir_tex_src_comparator);
        src_to_msl(ctx, texhandle);
        if (comparator) {
@@ -142,7 +143,7 @@ index 98ff1e4..063c7b8 100644
        }
        src_to_msl(ctx, sampler);
        P(ctx, ", ");
-@@ -1868,19 +1887,19 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+@@ -1872,19 +1891,19 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
           P(ctx, ", ");
           src_to_msl(ctx, offset);
        }
@@ -165,7 +166,7 @@ index 98ff1e4..063c7b8 100644
        break;
     }
     case nir_texop_txf_ms:
-@@ -1940,9 +1959,9 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+@@ -1944,9 +1963,9 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
        nir_src *comparator = nir_tex_get_src(tex, nir_tex_src_comparator);
        src_to_msl(ctx, texhandle);
        if (comparator) {
@@ -177,7 +178,7 @@ index 98ff1e4..063c7b8 100644
        }
        src_to_msl(ctx, sampler);
        P(ctx, ", ");
-@@ -1967,7 +1986,7 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+@@ -1971,7 +1990,7 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
           P(ctx, ", component::%c", "xyzw"[tex->component]);
        }
  
@@ -186,7 +187,7 @@ index 98ff1e4..063c7b8 100644
        break;
     }
  
-@@ -2291,6 +2310,138 @@ msl_preprocess_nir(struct nir_shader *nir)
+@@ -2293,6 +2312,138 @@ msl_preprocess_nir(struct nir_shader *nir)
     msl_nir_lower_subgroups(nir);
  }
  
@@ -325,7 +326,7 @@ index 98ff1e4..063c7b8 100644
  bool
  msl_optimize_nir(struct nir_shader *nir)
  {
-@@ -2333,6 +2484,7 @@ msl_optimize_nir(struct nir_shader *nir)
+@@ -2334,6 +2485,7 @@ msl_optimize_nir(struct nir_shader *nir)
     NIR_PASS(_, nir, nir_opt_shrink_stores, false);
     NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
     NIR_PASS(_, nir, msl_nir_lower_algebraic_late);
@@ -333,7 +334,7 @@ index 98ff1e4..063c7b8 100644
     NIR_PASS(_, nir, nir_convert_from_ssa, true, false);
     NIR_PASS(_, nir, nir_trivialize_registers);
     NIR_PASS(_, nir, nir_opt_copy_prop);
-@@ -2424,6 +2576,29 @@ msl_gather_info(struct nir_to_msl_ctx *ctx, struct nir_to_msl_options *options)
+@@ -2425,6 +2577,29 @@ msl_gather_info(struct nir_to_msl_ctx *ctx, struct nir_to_msl_options *options)
     }
  }
  
@@ -363,16 +364,16 @@ index 98ff1e4..063c7b8 100644
  static void
  predeclare_ssa_values(struct nir_to_msl_ctx *ctx, nir_function_impl *impl)
  {
-@@ -2463,6 +2638,8 @@ predeclare_ssa_values(struct nir_to_msl_ctx *ctx, nir_function_impl *impl)
-                P_IND(ctx, "%s t%u;\n", type, def->index);
-             } else
-                P_IND(ctx, "%s t%u = %s(0);\n", type, def->index, type);
+@@ -2461,6 +2636,8 @@ predeclare_ssa_values(struct nir_to_msl_ctx *ctx, nir_function_impl *impl)
+             if (!type)
+                continue;
+             P_IND(ctx, "%s t%u;\n", type, def->index);
 +            if (msl_instr_is_sparse_fetch(instr))
 +               P_IND(ctx, "uint tr%u = 0u;\n", def->index);
           }
        }
     }
-@@ -2513,6 +2690,16 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
+@@ -2511,6 +2688,16 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
     P(&ctx, "#include <metal_stdlib>\n");
     P(&ctx, "using namespace metal;\n");
  

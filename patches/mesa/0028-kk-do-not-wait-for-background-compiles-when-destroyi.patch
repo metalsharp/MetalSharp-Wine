@@ -1,20 +1,20 @@
-From 984257928ab1934e1b7cabe236f80a0046460819 Mon Sep 17 00:00:00 2001
+From d864a8aa794ea5bb2e84e64a0b1117b1d02bd746 Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 14:57:18 +0200
-Subject: [PATCH] kk: do not wait for background compiles when destroying a
- shader (steamac 0053)
+Subject: [PATCH 28/41] kk: do not wait for background compiles when destroying
+ a shader (steamac 0053)
 
 Hand-ported onto 3c253c7f: destroy marks orphaned (device allocator only) and the compiling thread frees via kk_shader_free split; workers skip orphans at shutdown. kk_shader_free takes dev directly (Nov destroy had vk_dev param only).
 ---
- src/kosmickrisp/vulkan/kk_shader.c | 43 +++++++++++++++++++++++++++---
+ src/kosmickrisp/vulkan/kk_shader.c | 42 +++++++++++++++++++++++++++---
  src/kosmickrisp/vulkan/kk_shader.h |  3 +++
- 2 files changed, 43 insertions(+), 3 deletions(-)
+ 2 files changed, 42 insertions(+), 3 deletions(-)
 
 diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
-index a959b23..db805c9 100644
+index 011a72c..0e48281 100644
 --- a/src/kosmickrisp/vulkan/kk_shader.c
 +++ b/src/kosmickrisp/vulkan/kk_shader.c
-@@ -888,20 +888,45 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
+@@ -896,20 +896,44 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
  
  static const struct vk_shader_ops kk_shader_ops;
  
@@ -57,11 +57,10 @@ index a959b23..db805c9 100644
 +kk_shader_free(struct kk_device *dev, struct kk_shader *shader,
 +               const VkAllocationCallbacks *pAllocator)
 +{
-+   struct vk_device *vk_dev = &dev->vk;
     struct kk_pipeline_handles *pipe = &shader->pipeline;
  
     if (shader->info.stage == MESA_SHADER_COMPUTE) {
-@@ -2279,12 +2304,15 @@ kk_compile_worker(void *data)
+@@ -2285,12 +2309,15 @@ kk_compile_worker(void *data)
        s->compile_next = NULL;
        s->compile_queued = false;
        s->compile_running = true;
@@ -79,7 +78,7 @@ index a959b23..db805c9 100644
  
        mtx_lock(&dev->compile_mtx);
        s->compile_result = result;
-@@ -2292,6 +2320,12 @@ kk_compile_worker(void *data)
+@@ -2298,6 +2325,12 @@ kk_compile_worker(void *data)
        s->compile_done = true;
        dev->compile_pending--;
        cnd_broadcast(&dev->compile_cnd);
@@ -92,7 +91,7 @@ index a959b23..db805c9 100644
     }
     mtx_unlock(&dev->compile_mtx);
     return 0;
-@@ -2390,7 +2424,10 @@ kk_compile_wait(struct kk_device *dev, struct kk_shader *s)
+@@ -2396,7 +2429,10 @@ kk_compile_wait(struct kk_device *dev, struct kk_shader *s)
     s->compile_running = false;
     s->compile_done = true;
     cnd_broadcast(&dev->compile_cnd);

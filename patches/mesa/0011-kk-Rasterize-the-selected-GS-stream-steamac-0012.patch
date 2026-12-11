@@ -1,7 +1,7 @@
-From 183dbf3db418d0cdee9be1afe9d225a1fc348fb1 Mon Sep 17 00:00:00 2001
+From b6744e518677a97432ee61c29b3d6c6d755b3017 Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 13:53:46 +0200
-Subject: [PATCH 3/6] kk: Rasterize the selected GS stream (steamac 0012)
+Subject: [PATCH 11/41] kk: Rasterize the selected GS stream (steamac 0012)
 
 Hand-ported onto 3c253c7f: cmd_buffer.h/nir hunks applied clean; cmd_draw flush block adapted (kk_gs_info added in 0011 port matches steamac's helper signature).
 ---
@@ -11,7 +11,7 @@ Hand-ported onto 3c253c7f: cmd_buffer.h/nir hunks applied clean; cmd_draw flush 
  3 files changed, 16 insertions(+), 3 deletions(-)
 
 diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
-index aed3656..6238283 100644
+index 7fd1f1d..f1ef53d 100644
 --- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
 +++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
 @@ -93,6 +93,9 @@ struct kk_per_draw_data {
@@ -25,10 +25,10 @@ index aed3656..6238283 100644
  
  struct kk_attachment {
 diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
-index dcfd2b6..13513c1 100644
+index 156691b..392f057 100644
 --- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
 +++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
-@@ -1411,8 +1411,15 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+@@ -1475,8 +1475,15 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
        desc->root_dirty = true;
     }
  
@@ -46,7 +46,7 @@ index dcfd2b6..13513c1 100644
           set_empty_scissor(enc);
        } else {
           /* Enforce setting the correct scissors */
-@@ -1441,7 +1448,7 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+@@ -1505,7 +1512,7 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
           enc, vk_polygon_mode_to_mtl_triangle_fill_mode(dyn->rs.polygon_mode));
  
     /* We enable raster discard by setting scissor to size (0, 0) */
@@ -55,7 +55,7 @@ index dcfd2b6..13513c1 100644
         (IS_DIRTY(VP_VIEWPORT_COUNT) || IS_DIRTY(VP_VIEWPORTS) ||
          IS_DIRTY(VP_SCISSOR_COUNT) || IS_DIRTY(VP_SCISSORS) ||
          IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) || IS_DIRTY(RS_DEPTH_CLIP_ENABLE)))
-@@ -2125,6 +2132,7 @@ kk_upload_per_draw_data(struct kk_cmd_buffer *cmd, uint32_t upload_mask,
+@@ -2208,6 +2215,7 @@ kk_upload_per_draw_data(struct kk_cmd_buffer *cmd, uint32_t upload_mask,
           &cmd->vk.dynamic_graphics_state;
        gfx->per_draw_data.provoking_last =
           dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
