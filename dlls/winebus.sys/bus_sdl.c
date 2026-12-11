@@ -1167,20 +1167,21 @@ NTSTATUS sdl_bus_init(void *args)
     pSDL_JoystickEventState(SDL_ENABLE);
     pSDL_GameControllerEventState(SDL_ENABLE);
 
-    /* Process mappings */
+    /* Process mappings: the registry ones, then the environment, which wins
+     * for a device that both map. */
     if (pSDL_GameControllerAddMapping)
     {
+        for (i = 0; i < options->mappings_count; ++i)
+        {
+            TRACE("Setting registry mapping %s\n", debugstr_a(options->mappings[i]));
+            if (pSDL_GameControllerAddMapping(options->mappings[i]) < 0)
+                WARN("Failed to add registry mapping %s\n", pSDL_GetError());
+        }
         if ((mapping = getenv("SDL_GAMECONTROLLERCONFIG")))
         {
             TRACE("Setting environment mapping %s\n", debugstr_a(mapping));
             if (pSDL_GameControllerAddMapping(mapping) < 0)
                 WARN("Failed to add environment mapping %s\n", pSDL_GetError());
-        }
-        else for (i = 0; i < options->mappings_count; ++i)
-        {
-            TRACE("Setting registry mapping %s\n", debugstr_a(options->mappings[i]));
-            if (pSDL_GameControllerAddMapping(options->mappings[i]) < 0)
-                WARN("Failed to add registry mapping %s\n", pSDL_GetError());
         }
     }
 
