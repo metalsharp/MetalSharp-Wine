@@ -630,6 +630,8 @@ void RevokeArm64ECFastLeavesInRangeLocked(uint64_t Address, uint64_t Size) {
   }
 
   if (AnyRevoked) {
+    // `ThreadsLock` is taken last, after the code invalidation above (which takes it itself), as where threads are added.
+    std::unique_lock ThreadsMapLock(InvalidationTracker->ThreadsLock);
     for (auto& [TID, Thread] : Threads) {
       ApplyFastLeafPointersToFrame(Thread->CurrentFrame);
     }
@@ -1298,7 +1300,6 @@ void NotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After, 
     const ULONG BaseProt = NewProt & 0xFF;
     if (BaseProt == PAGE_READWRITE || BaseProt == PAGE_WRITECOPY || BaseProt == PAGE_EXECUTE_READWRITE ||
         BaseProt == PAGE_EXECUTE_WRITECOPY) {
-      std::unique_lock Lock(InvalidationTracker->ThreadsLock);
       RevokeArm64ECFastLeavesInRangeLocked(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
     }
     InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt);
