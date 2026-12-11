@@ -1218,12 +1218,35 @@ DWORD WINAPI DECLSPEC_HOTPATCH XInputGetBatteryInformation(DWORD index, BYTE typ
     static int once;
     DWORD ret;
 
-    if (!once++) FIXME("index %lu, type %u, battery %p.\n", index, type, battery);
+    if (!once++) FIXME("index %lu, type %u, battery %p semi-stub!\n", index, type, battery);
 
     if (index >= XUSER_MAX_COUNT) return ERROR_BAD_ARGUMENTS;
 
+    start_update_thread();
+
     EnterCriticalSection(&xinput_cs);
-    ret = controllers[index].device ? ERROR_NOT_SUPPORTED : ERROR_DEVICE_NOT_CONNECTED;
+    if (!controllers[index].device) update_controller_list();
+    if (!controllers[index].device)
+    {
+        battery->BatteryType = BATTERY_TYPE_DISCONNECTED;
+        battery->BatteryLevel = BATTERY_LEVEL_EMPTY;
+        ret = ERROR_DEVICE_NOT_CONNECTED;
+    }
+    else if (type == BATTERY_DEVTYPE_GAMEPAD)
+    {
+        /* the HID devices don't report a battery state: answer as Windows does
+         * for a wired pad, so that games don't show a low battery warning */
+        battery->BatteryType = BATTERY_TYPE_WIRED;
+        battery->BatteryLevel = BATTERY_LEVEL_FULL;
+        ret = ERROR_SUCCESS;
+    }
+    else
+    {
+        /* no headset is ever attached */
+        battery->BatteryType = BATTERY_TYPE_DISCONNECTED;
+        battery->BatteryLevel = BATTERY_LEVEL_EMPTY;
+        ret = ERROR_SUCCESS;
+    }
     LeaveCriticalSection(&xinput_cs);
 
     return ret;
