@@ -630,16 +630,18 @@ bool Surface::swap(CommandStream& stream) {
     }
     encodePresent(stream.commandBuffer(), direct ? direct : resolvedColor(), drawable.texture);
     // Swap interval N shows each frame for N refreshes (wined3d passes D3D's
-    // PRESENT_INTERVAL_TWO to FOUR through as 2 to 4). The present waits
-    // until the previous frame has been on screen for N - 1/2 refreshes, so
-    // it lands on the N-th vblank after that one, locked to the display, with
-    // half a refresh to spare for vblank jitter or a period slightly off.
-    // Without the screen's refresh period (an older Wine module; iOS hosts
-    // that do not set it) every interval above 0 behaves as 1.
+    // PRESENT_INTERVAL_TWO to FOUR through as 2 to 4), and so does a frame
+    // rate limit that divides the refresh rate (see presentRefreshes). The
+    // present waits until the previous frame has been on screen for N - 1/2
+    // refreshes, so it lands on the N-th vblank after that one, locked to the
+    // display, with half a refresh to spare for vblank jitter or a period
+    // slightly off.
+    bool timed = true;
+    const int refreshes = presentRefreshes(timed);
     const double period = refreshPeriod_.load(std::memory_order_relaxed);
-    stream.present(drawable, interval_ > 1 && period > 0.0 ? (interval_ - 0.5) * period : 0.0);
+    stream.present(drawable, refreshes > 1 ? (refreshes - 0.5) * period : 0.0);
     stream.flush();
-    limitFrameRate();
+    if (timed) limitFrameRate();
     return true;
 }
 
@@ -689,18 +691,56 @@ bool Surface::presentToBytes(CommandStream& stream, void* bytes, size_t length, 
 // WINEMETALGL_MAX_FRAME_RATE=<fps> caps how often SwapBuffers returns, as
 // DXVK's and DXMT's frame rate limits do: older games tie their physics to
 // the frame rate and have no limit of their own but vsync, which runs them at
-// 120 fps on a 120 Hz display. The frame's work is on the GPU before the wait,
-// and a frame later than one interval starts the schedule again rather than
-// letting the next ones hurry to catch up.
-void Surface::limitFrameRate() {
+// 120 fps on a 120 Hz display. 0: no limit.
+static double maxFrameRate() {
     static const double fps = [] {
         const char* value = std::getenv("WINEMETALGL_MAX_FRAME_RATE");
         const double rate = value && *value ? std::strtod(value, nullptr) : 0.0;
         if (rate > 0.0) WMGL_INFO(Surface, "frame rate limited to %g fps (WINEMETALGL_MAX_FRAME_RATE)", rate);
         return rate > 0.0 ? rate : 0.0;
     }();
+    return fps;
+}
+
+// With vsync, the refreshes each frame stays on screen: the swap interval,
+// or more for a frame rate limit that divides the screen's refresh rate
+// within 1% (30 or 40 fps at 120 Hz, 30 at 59.94 Hz). Such a limit is then
+// kept by the display, and nextDrawable's back-pressure, alone: a CPU timer
+// beside it beats against the vblanks (a wake-up near one slips a frame to
+// the next). A limit at or above the refresh rate is kept by vsync alone.
+// `timed`: whether limitFrameRate still has to keep the limit. A limit that
+// does not divide the refresh rate (45 fps at 120 Hz, 50 at 60 Hz) keeps
+// its average rate with uneven frames (3/3/2 refreshes at 45 fps), rather
+// than an even cadence above the limit (60) or well below it (40, 30):
+// the games it is for run at the speed of their frame rate. Without the
+// screen's refresh period (an older Wine module; iOS hosts that do not set
+// it) every interval behaves as 1 and the timer keeps the limit.
+int Surface::presentRefreshes(bool& timed) const {
+    const double fps = maxFrameRate();
+    const double period = refreshPeriod_.load(std::memory_order_relaxed);
+    timed = fps > 0.0;
+    if (period <= 0.0) return 1;
+    int refreshes = std::max(1, interval_);
+    if (fps > 0.0) {
+        const double perFrame = 1.0 / (fps * period);  // refreshes a frame at the limit
+        const double whole = std::max(1.0, std::round(perFrame));
+        if (perFrame <= 1.01 || std::fabs(perFrame - whole) <= 0.01 * whole) {
+            refreshes = std::max(refreshes, static_cast<int>(whole));
+            timed = false;
+        }
+    }
+    return refreshes;
+}
+
+// The CPU side of WINEMETALGL_MAX_FRAME_RATE, for presents the display
+// does not pace (interval 0, presentToBytes) and limits that do not divide
+// the refresh rate. The frame's work is on the GPU before the wait, and a
+// frame later than one interval starts the schedule again rather than
+// letting the next ones hurry to catch up.
+void Surface::limitFrameRate() {
+    const double fps = maxFrameRate();
     if (fps <= 0.0) return;
-    static const uint64_t interval = [] {
+    static const uint64_t interval = [fps] {
         mach_timebase_info_data_t timebase;
         mach_timebase_info(&timebase);
         return static_cast<uint64_t>(1e9 / fps * timebase.denom / timebase.numer);

@@ -112,6 +112,10 @@ private:
     void stopMailbox();
     // WINEMETALGL_MAX_FRAME_RATE: waits until the next frame's time (see surface.mm).
     void limitFrameRate();
+    // With vsync: the refreshes a frame stays on screen, from the swap
+    // interval and the frame rate limit; `timed`: whether limitFrameRate
+    // must still keep the limit (see surface.mm).
+    int presentRefreshes(bool& timed) const;
     uint64_t nextFrameTime_ = 0;  // mach_absolute_time units; 0 before the first frame
     void ensurePresentPipeline();
     // Encodes the full-screen copy of `source` into `drawable`.
