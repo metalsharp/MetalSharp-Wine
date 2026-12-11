@@ -2,7 +2,8 @@
 # Zink, Mesa's OpenGL on Vulkan, as the alternative to WineMetalGL: with SharpGL_Switch=1 ntdll serves its
 # opengl32.dll and libgallium_wgl.dll from lib/zink instead of WineMetalGL's forwarder. It runs on Wine's Vulkan, so on
 # MoltenVK, or on KosmicKrisp with SharpVK_Switch=1. Installs
-#   install/lib/zink/aarch64-windows/{opengl32,libgallium_wgl}.dll   ARM64EC, for FEX's x86_64 programs
+#   install/lib/zink/aarch64-windows/{opengl32,libgallium_wgl}.dll   ARM64X: ARM64 code for native arm64 programs and
+#                                                                     ARM64EC code for FEX's x86_64 programs, as DXVK's
 #   install/lib/zink/i386-windows/{opengl32,libgallium_wgl}.dll      for 32-bit programs
 # or, with the argument x86_64, for MetalSharp-Wine-x86_64.app (package-x86_64.sh ZINK=install-x86_64/zink):
 #   install-x86_64/zink/{x86_64,i386}-windows/{opengl32,libgallium_wgl}.dll
@@ -27,11 +28,25 @@ mkdir -p $W
 
 for lane in $lanes; do
   name=${lane%%:*}; rest=${lane#*:}; triple=${rest%%:*}; rest=${rest#*:}; family=${rest%%:*}; dir=${rest#*:}
+  cc=$MINGW/bin/$triple-w64-mingw32-clang; cxx=$cc++
+  # The arm64 lane is ARM64X, as DXVK's build-arm64x.txt: ntdll serves lib/zink/aarch64-windows to native arm64
+  # programs as well as to x86_64 ones, and an arm64 process cannot load a plain ARM64EC module. llvm-mingw's
+  # -marm64x compiles and links ARM64X but is refused with -E, which meson's checks use: wrappers add it except there.
+  if [[ $name == aarch64 ]]; then
+    name=arm64x
+    for c in $cc $cxx; do
+      print -r -- "#!/bin/zsh
+(( \${argv[(Ie)-E]} )) && exec $c \"\$@\"
+exec $c -marm64x \"\$@\"" > $W/${c:t:s/arm64ec/arm64x/}
+      chmod +x $W/${c:t:s/arm64ec/arm64x/}
+    done
+    cc=$W/${cc:t:s/arm64ec/arm64x/}; cxx=$W/${cxx:t:s/arm64ec/arm64x/}
+  fi
   cross=$W/cross-$name.ini
   cat > $cross <<EOF
 [binaries]
-c = '$MINGW/bin/$triple-w64-mingw32-clang'
-cpp = '$MINGW/bin/$triple-w64-mingw32-clang++'
+c = '$cc'
+cpp = '$cxx'
 ar = '$MINGW/bin/llvm-ar'
 strip = '$MINGW/bin/llvm-strip'
 windres = '$MINGW/bin/$triple-w64-mingw32-windres'
