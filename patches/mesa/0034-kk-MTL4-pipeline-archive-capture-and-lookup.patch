@@ -1,7 +1,7 @@
 From 21d6211f45b1f7d819ca6629ae26fe1ae896cfbc Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 17:18:04 +0200
-Subject: [PATCH 34/50] kk: MTL4 pipeline archive capture and lookup
+Subject: [PATCH 34/52] kk: MTL4 pipeline archive capture and lookup
 
 Pipelines a compiler creates are captured by an MTL4PipelineDataSetSerializer (CaptureBinaries) attached at compiler creation; on release the compiler is let go first, then the serializer flushes a binary archive to ~/.cache/kosmickrisp/archive-v1/pipelines.metallib4. Later sessions load it and pass it as lookupArchives on pipeline creation, skipping recompilation of pipeline states already in it (MoltenVK #1765 measured ~1ms vs seconds). MESA_KK_ARCHIVE=0 disables. Library (MSL->AIR) compiles are not accelerated yet.
 ---

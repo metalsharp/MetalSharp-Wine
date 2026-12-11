@@ -1,7 +1,7 @@
 From 730bff5774aeba9114414d3efe177b6c4cd18acd Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 14:28:22 +0200
-Subject: [PATCH 24/50] kk: keep translated shaders in a device cache and on
+Subject: [PATCH 24/52] kk: keep translated shaders in a device cache and on
  disk (steamac 0055)
 
 Ported onto 3c253c7f (0050 state, without 0051 pool): mem_cache weak-ref device cache + disk cache via kk_shader_serialize; cache UUID/disk key include GPU family, MSL version, workarounds, force_robustness. kk_device.c fail-chain adapted via patch fuzz (fail_queue label). 0051 thread pool not yet ported - cache alone skips SPIR-V->MSL translation on repeat pipelines/runs.

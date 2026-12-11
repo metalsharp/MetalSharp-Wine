@@ -1,7 +1,7 @@
 From 044202254eb0a0a126e66e55e2470db8c5a1b6dd Mon Sep 17 00:00:00 2001
 From: Brian Misiak <bmisiak@me.com>
 Date: Thu, 3 Sep 2026 15:56:20 -0700
-Subject: [PATCH 04/50] kk: Add a device-local-only memory type
+Subject: [PATCH 04/52] kk: Add a device-local-only memory type
 
 KosmicKrisp only advertises one memory type, DEVICE_LOCAL | HOST_VISIBLE
 | HOST_COHERENT | HOST_CACHED. That's fine natively, but under Venus every

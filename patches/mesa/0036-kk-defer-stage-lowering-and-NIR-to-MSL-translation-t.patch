@@ -1,7 +1,7 @@
 From 03f3d5738b760562043bab217c935b30cd52a15b Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Fri, 11 Dec 2026 01:57:47 +0200
-Subject: [PATCH 36/50] kk: defer stage lowering and NIR-to-MSL translation to
+Subject: [PATCH 36/52] kk: defer stage lowering and NIR-to-MSL translation to
  the compile pool
 
 kk_compile_shaders now only allocates stage shells, snapshots the create state (vk_graphics_pipeline_state sub-structs are values), ref-counts set layouts, snapshots robustness, builds the depth/stencil state binding reads, and queues the program; lowering, passthrough-GS build, varyings linking, translation and gather run in kk_run_program_job. Pool workers run stage jobs inline (pipeline-level parallelism only; spawning per-stage threads from every worker oversubscribes the cores under burst load), first-use steals keep nested stage jobs. Deferral is adaptive: only while the pool queue is shallow (pending <= 2x workers); under a creation burst (level load) translation runs in-create as before, keeping the first-draw unready window to the Metal compile. Serial translation on the creating thread was the remaining multi-second freeze source while streaming.

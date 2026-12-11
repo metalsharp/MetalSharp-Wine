@@ -1,7 +1,7 @@
 From 5bd2f24213a785267851516c164b895074c5fc33 Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 14:13:12 +0200
-Subject: [PATCH 16/50] kk: sparse binding and residency with Metal 4 placement
+Subject: [PATCH 16/52] kk: sparse binding and residency with Metal 4 placement
  sparse resources (steamac 0028)
 
 Hand-ported onto 3c253c7f: 27/30 files applied clean; kk_image.c/kk_physical_device.c/.h via patch+fuzz with 3 small adaptations (Nov all_usage sample-count condition, heap hunk obsolete upstream - kk_bo.c already sparse-aware, info->placement_sparse in features fn). Bridge sparse placement APIs mostly upstream already.

@@ -1,7 +1,7 @@
 From 5b229d792587aafbb3ee46c5927fedddd056f588 Mon Sep 17 00:00:00 2001
 From: Avery Felts <averyfelts@aol.com>
 Date: Fri, 11 Dec 2026 07:28:18 -0700
-Subject: [PATCH 49/50] kk: start compile threads with signals blocked, and
+Subject: [PATCH 49/52] kk: start compile threads with signals blocked, and
  wake every waiter on enqueue
 
 Compile threads were created with the caller's signal mask, so a

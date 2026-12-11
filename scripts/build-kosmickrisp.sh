@@ -40,10 +40,11 @@ fetch() {  # fetch <url> <rev> <dir>: a shallow checkout of one commit or tag, f
 fetch https://gitlab.freedesktop.org/mesa/mesa.git $MESA_REV $M
 # MetalSharp's patches (patches/mesa) over a clean MESA_REV, again whenever the series changes. A patch can't be
 # checked for on its own: one that a later patch changes no longer reverses. The stamp is in the checkout, so a new
-# checkout gets them too.
+# checkout gets them too. The clean keeps what meson downloaded for a wrap (subprojects/zlib-1.3.1, its package
+# cache and lock): build-zink.sh's configured build reads its sources, and ninja can't make them again.
 series=$(cat $ROOT/patches/mesa/*.patch(N) | shasum -a 256)
 if [[ ! -f $M/.git/metalsharp-patches || $(<$M/.git/metalsharp-patches) != $series ]]; then
-  git -C $M reset -q --hard && git -C $M clean -qfdx
+  git -C $M reset -q --hard && git -C $M clean -qfdx -e '/subprojects/*/' -e /subprojects/.wraplock
   for p in $ROOT/patches/mesa/*.patch(N); do
     git -C $M apply $p
   done

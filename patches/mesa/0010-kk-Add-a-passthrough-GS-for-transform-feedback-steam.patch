@@ -1,7 +1,7 @@
 From b5ebc2f32bb76d5d4898a335b79c46dfded6a465 Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 13:53:08 +0200
-Subject: [PATCH 10/50] kk: Add a passthrough GS for transform feedback
+Subject: [PATCH 10/52] kk: Add a passthrough GS for transform feedback
  (steamac 0011)
 
 Hand-ported onto 3c253c7f. Adaptations vs steamac: November cmd_draw has no kk_gs_info() (GS info via GEOMETRY shader state), so pipeline GS info is stored on the VS kk_shader (info.gs_pipeline, set in gather) and kk_gs_info() added in cmd_draw; upload/launch use it. kk_compile_msl apply_wa19 handled in 0010. kk_vs_key gains reduced_prim (unused by Nov's key consumers yet, kept for parity).

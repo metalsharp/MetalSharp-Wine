@@ -1,7 +1,7 @@
 From d1560a83a7fb013ebd26b7c9986e2db79e6399b4 Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 14:13:47 +0200
-Subject: [PATCH 18/50] kk: texel buffer views of sparse buffers (steamac 0031)
+Subject: [PATCH 18/52] kk: texel buffer views of sparse buffers (steamac 0031)
 
 Hand-ported onto 3c253c7f: kk_buffer_view.c via patch+fuzz (destroy sparse_finish adapted to the RGB32-aware destroy from the 0042 port).
 ---

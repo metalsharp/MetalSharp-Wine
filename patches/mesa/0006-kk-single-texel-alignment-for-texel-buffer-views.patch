@@ -1,7 +1,7 @@
 From 257abf61c943d385f08c8c99bbb52b439286bb50 Mon Sep 17 00:00:00 2001
 From: steamac <steamac@fxgam.es>
 Date: Tue, 6 Oct 2026 13:35:48 +0300
-Subject: [PATCH 06/50] kk: single texel alignment for texel buffer views
+Subject: [PATCH 06/52] kk: single texel alignment for texel buffer views
 
 vkd3d-proton requires storage/uniformTexelBufferOffsetSingleTexelAlignment
 (D3D12CreateDevice fails without it), and its descriptor heaps put texel

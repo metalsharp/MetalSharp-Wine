@@ -1,7 +1,7 @@
 From 48aae2621ead54736c0b842743deb1cc7e590dba Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Fri, 11 Dec 2026 01:01:55 +0200
-Subject: [PATCH 32/50] kk: translate pipeline stages in parallel inside
+Subject: [PATCH 32/52] kk: translate pipeline stages in parallel inside
  kk_compile_shaders, with large compile stacks
 
 Ported from steamac's parallel-translation work via mesa-kk 3ab5adf plus

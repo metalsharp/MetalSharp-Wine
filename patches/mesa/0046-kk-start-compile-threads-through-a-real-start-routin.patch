@@ -1,7 +1,7 @@
 From 209ba139eab8a120db1aa0a135ba7dc8a5f52327 Mon Sep 17 00:00:00 2001
 From: Avery Felts <averyfelts@aol.com>
 Date: Fri, 11 Dec 2026 07:26:49 -0700
-Subject: [PATCH 46/50] kk: start compile threads through a real start routine,
+Subject: [PATCH 46/52] kk: start compile threads through a real start routine,
  with 8 MiB stacks
 
 kk_thread_create passed the thrd_start_t (int (*)(void *)) straight to

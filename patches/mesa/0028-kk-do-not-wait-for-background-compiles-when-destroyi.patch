@@ -1,7 +1,7 @@
 From 70da005849e03365b71b91608dd13f566edd0dff Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 14:57:18 +0200
-Subject: [PATCH 28/50] kk: do not wait for background compiles when destroying
+Subject: [PATCH 28/52] kk: do not wait for background compiles when destroying
  a shader (steamac 0053)
 
 Hand-ported onto 3c253c7f: destroy marks orphaned (device allocator only) and the compiling thread frees via kk_shader_free split; workers skip orphans at shutdown. kk_shader_free takes dev directly (Nov destroy had vk_dev param only).

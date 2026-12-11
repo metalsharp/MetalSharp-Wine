@@ -1,7 +1,7 @@
 From 60e731e8df1e996bd1ea57a058b5e02bfb551f69 Mon Sep 17 00:00:00 2001
 From: Avery Felts <averyfelts@aol.com>
 Date: Fri, 11 Dec 2026 07:26:49 -0700
-Subject: [PATCH 47/50] kk: flush the MTL4 pipeline archive atomically
+Subject: [PATCH 47/52] kk: flush the MTL4 pipeline archive atomically
 
 Every device that owns its compiler flushes its captured pipelines to
 the one archive, ~/.cache/kosmickrisp/archive-v1/pipelines.metallib4,

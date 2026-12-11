@@ -1,7 +1,7 @@
 From e4c94c5ee98551198da95be22dc6bdbd85d21bdf Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 14:45:41 +0200
-Subject: [PATCH 26/50] kk: hash all graphics state a pipeline's shaders are
+Subject: [PATCH 26/52] kk: hash all graphics state a pipeline's shaders are
  built from (steamac 0054)
 
 Hand-ported onto 3c253c7f: clip_clamp hunk adapted around the 0055 force_robustness insert. Correctness for the device/disk shader caches: depth/stencil formats, color attachment count+map, alpha states and clip/clamp now key the shader hash.

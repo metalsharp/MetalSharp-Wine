@@ -1,7 +1,7 @@
 From eb9081eb0702dfca75e4b97b4101a674bba2141f Mon Sep 17 00:00:00 2001
 From: Avery Felts <averyfelts@aol.com>
 Date: Fri, 11 Dec 2026 07:26:49 -0700
-Subject: [PATCH 48/50] util: correct the comment on the fallback
+Subject: [PATCH 48/52] util: correct the comment on the fallback
  util_barrier_wait
 
 The comment added with the "last thread returns true" change says that

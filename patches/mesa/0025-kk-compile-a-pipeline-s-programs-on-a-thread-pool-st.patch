@@ -1,7 +1,7 @@
 From 9bfc42f7a6a32716c2a691be215bcd0c1383f3a2 Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 14:37:02 +0200
-Subject: [PATCH 25/50] kk: compile a pipeline's programs on a thread pool
+Subject: [PATCH 25/52] kk: compile a pipeline's programs on a thread pool
  (steamac 0051)
 
 Hand-ported onto 3c253c7f adapted to November structure (no minmax variant program, no kk_cmd_shader_pipeline): gather stays synchronous in kk_compile_shaders, Metal pipeline creation extracted to kk_compile_program and queued; deserialize queues too; first use waits at bind (graphics VS + compute), flush paths return bool with null-pipe guards; destroy waits for in-flight compiles; msl_libraries_lock guards the shared table (short critical sections, dedup race handled). 0050/0055 already in tree; pool init early in CreateDevice so fail paths are safe.

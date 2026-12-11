@@ -1,7 +1,7 @@
 From 12958724de197d0a3e3d14b42b132966401b3ff6 Mon Sep 17 00:00:00 2001
 From: steamac <steamac@fxgam.es>
 Date: Wed, 7 Oct 2026 12:10:32 +0300
-Subject: [PATCH 15/50] kk: sparse residency queries in shaders
+Subject: [PATCH 15/52] kk: sparse residency queries in shaders
  (OpImageSparse*)
 
 MSL returns sparse fetches as sparse_color<T> (sparse_sample,

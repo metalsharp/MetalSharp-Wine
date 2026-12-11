@@ -1,7 +1,7 @@
 From 1201009e4eae5759ecf80fcfed0dc6a944fe427f Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 13:00:39 +0200
-Subject: [PATCH 07/50] kk: advertise fillModeNonSolid (polygonMode LINE
+Subject: [PATCH 07/52] kk: advertise fillModeNonSolid (polygonMode LINE
  through Metal's line fill)
 
 DXVK refuses devices without fillModeNonSolid, so no D3D11 game started on KosmicKrisp. Metal rasterizes triangles as lines with setTriangleFillMode: set it from the rasterization polygon mode whenever it is dirty, like the cull mode. VK_POLYGON_MODE_POINT has no Metal equivalent and is drawn as lines, as MoltenVK does.

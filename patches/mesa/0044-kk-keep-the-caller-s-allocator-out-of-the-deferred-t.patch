@@ -1,7 +1,7 @@
 From b0372e1f258298a9e86bb7ff5c474ce8653cc6a9 Mon Sep 17 00:00:00 2001
 From: Avery Felts <averyfelts@aol.com>
 Date: Fri, 11 Dec 2026 07:26:49 -0700
-Subject: [PATCH 44/50] kk: keep the caller's allocator out of the deferred
+Subject: [PATCH 44/52] kk: keep the caller's allocator out of the deferred
  translation job
 
 kk_compile_shaders_deferred stored the pAllocator of the compile call in

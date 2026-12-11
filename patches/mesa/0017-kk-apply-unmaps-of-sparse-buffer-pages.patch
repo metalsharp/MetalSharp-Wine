@@ -1,7 +1,7 @@
 From c4ee3c8e5043bace5b65ad3a590269d591c4a52b Mon Sep 17 00:00:00 2001
 From: steamac <steamac@fxgam.es>
 Date: Wed, 7 Oct 2026 12:48:43 +0300
-Subject: [PATCH 17/50] kk: apply unmaps of sparse buffer pages
+Subject: [PATCH 17/52] kk: apply unmaps of sparse buffer pages
 
 Metal holds back MTL4CommandQueue updateBufferMappings unmaps (and
 unmaps of placement sparse texture buffers) until the queue maps a page
