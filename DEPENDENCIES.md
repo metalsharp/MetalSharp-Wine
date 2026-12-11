@@ -221,7 +221,16 @@ Local changes to vendored sources (each marked `WineMetalGL:` in the code):
   later, `native_atomic64_min_max`); other operations take one of 65536 spin
   locks in a zeroed device buffer (`atomic64_lock_buffer_index`), or are split
   into two 32-bit atomics where that is exact (`analyze_atomic64_mode`,
-  `SPVFuncImplAtomic64`, `SPVFuncImplAtomic64Split`).
+  `SPVFuncImplAtomic64`, `SPVFuncImplAtomic64Split`). An atomic's result
+  counts as used where a return, branch condition or phi reads it, and
+  `atomic64_locks_only` makes every operation take the locks (programs whose
+  stages share 64-bit atomics). Of the lanes waiting for the same lock, one
+  at a time tries for it, so a contended compare-and-swap loop progresses.
+- SPIRV-Cross `spirv_msl.{hpp,cpp}`, `emit_subgroup_op`: subgroup scans of min,
+  max and the bitwise and logical operations, and clustered reductions of
+  sizes other than 1, 4 and 32, which have no Metal function, combine the
+  active lanes' values through shuffles (`SPVFuncImplSubgroupEmulated`,
+  `spvSubgroupScanEmulated`, `spvSubgroupClusteredEmulated`); they threw.
 - SPIRV-Cross `spirv_msl.cpp`, `emit_atomic_func_op` and
   `emit_native_texture_atomic`: float atomics (`GL_NV_shader_atomic_float`).
   Metal has no float atomics in threadgroup memory, so an add there is a
