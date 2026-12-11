@@ -112,6 +112,24 @@ TEST(shader_uniform_block_interface) {
     CHECK(light && light->offset == 64);
 }
 
+// A std140 block's size includes the padding to a multiple of 16 bytes. Unity
+// looks its single-pass stereo block up by name and size 16.
+TEST(shader_uniform_block_size_padded) {
+    LinkInput in;
+    in.shaders.push_back({Stage::Vertex,
+                          "#version 330 core\nlayout(std140) uniform UnityStereoEyeIndex { int unity_StereoEyeIndex; };\n"
+                          "layout(std140) uniform Tail { vec4 a; float b; };\n"
+                          "void main() { gl_Position = vec4(float(unity_StereoEyeIndex)) + a * b; }\n"});
+    in.shaders.push_back({Stage::Fragment, kFs});
+    LinkResult r = link(in);
+    CHECK(r.ok);
+    CHECK_EQ(r.blocks.size(), size_t(2));
+    for (const auto& b : r.blocks) {
+        if (b.name == "UnityStereoEyeIndex") CHECK_EQ(b.dataSize, 16);
+        if (b.name == "Tail") CHECK_EQ(b.dataSize, 32);
+    }
+}
+
 TEST(shader_legacy_glsl_110) {
     LinkInput in;
     in.shaders.push_back({Stage::Vertex,

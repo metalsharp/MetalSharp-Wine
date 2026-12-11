@@ -3534,7 +3534,12 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
                     blockIndexByName[name] = index;
                     UniformBlockInfo block;
                     block.name = name;
-                    block.dataSize = static_cast<GLint>(compiler.get_declared_struct_size(compiler.get_type(ubo.base_type_id)));
+                    // The declared size ends at the last member; a block's size includes
+                    // std140's padding to a multiple of 16 bytes (a vec4). Unity looks its
+                    // stereo eye index blocks up by name and size 16, and a 4-byte
+                    // UnityStereoEyeIndex never matched: both eyes rendered the left eye.
+                    block.dataSize = static_cast<GLint>(
+                        (compiler.get_declared_struct_size(compiler.get_type(ubo.base_type_id)) + 15) & ~size_t(15));
                     // An array of blocks binds consecutive points from its layout(binding).
                     if (auto b = explicitBindings.find("block:" + blockName); b != explicitBindings.end())
                         block.explicitBinding = b->second + static_cast<GLint>(element);

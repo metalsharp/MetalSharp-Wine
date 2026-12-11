@@ -37,7 +37,7 @@ static_assert(sizeof(UniformInfo) == 80 && sizeof(AtomicCounterBufferInfo) == 64
               sizeof(SamplerSlotInfo) == 40,
               "serialize the new reflection field");
 
-constexpr uint32_t kFormat = 2;
+constexpr uint32_t kFormat = 3;  // 3: uniform block sizes padded to 16 bytes
 constexpr char kMagic[8] = {'W', 'M', 'G', 'L', 'L', 'N', 'K', '1'};
 
 // ------------------------------------------------------------ the format
