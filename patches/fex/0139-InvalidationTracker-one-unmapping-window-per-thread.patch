@@ -1,0 +1,79 @@
+From 0bf1d976cc75681c8dcb9d179bd11cb851ee37c2 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 07:09:24 -0700
+Subject: [PATCH 139/142] InvalidationTracker: one unmapping window per thread
+
+ARM64EC drops ThreadCreationMutex before NtUnmapViewOfSection, so two
+threads can be unmapping sections at once, but the view being unmapped
+was one global interval: the second unmap replaced the first, whose view
+QueryExecutableRange could then learn again while it was still mapped,
+and the first EndSectionUnmap ended the second's window and invalidated
+the wrong range. Keep each thread's window until its own EndSectionUnmap.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Source/Windows/Common/InvalidationTracker.cpp | 15 ++++++++++-----
+ Source/Windows/Common/InvalidationTracker.h   |  5 +++--
+ 2 files changed, 13 insertions(+), 7 deletions(-)
+
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index a2ad10963dc..7a2dd43d542 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -226,7 +226,7 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
+     RWXIntervals.Remove({SectionBase, SectionBase + SectionSize});
+     InlineSMCIntervals.Remove({SectionBase, SectionBase + SectionSize});
+     DEPPromotedIntervals.Remove({SectionBase, SectionBase + SectionSize});
+-    UnmappingSection = {SectionBase, SectionBase + SectionSize};
++    UnmappingSections[GetCurrentThreadId()] = {SectionBase, SectionBase + SectionSize};
+   }
+   InvalidateIntervalInternalLocked(SectionBase, SectionSize);
+ 
+@@ -235,10 +235,13 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
+ 
+ void InvalidationTracker::EndSectionUnmap() {
+   std::scoped_lock CodeLock(CTX.GetCodeInvalidationMutex());
+-  FEXCore::IntervalList<uint64_t>::Interval Section;
++  FEXCore::IntervalList<uint64_t>::Interval Section {};
+   {
+     std::unique_lock Lock(IntervalsLock);
+-    Section = std::exchange(UnmappingSection, {});
++    if (auto It = UnmappingSections.find(GetCurrentThreadId()); It != UnmappingSections.end()) {
++      Section = It->second;
++      UnmappingSections.erase(It);
++    }
+   }
+   // Drop the NoExec blocks compiled while the view was refused: they are wrong for whatever is mapped here next,
+   // and for the view itself if the unmap failed.
+@@ -340,8 +343,10 @@ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint
+   if (XIntervals.Query(Address).Enclosed) {
+     return QueryExecutableRangeLocked(Address);
+   }
+-  if (Address >= UnmappingSection.Offset && Address < UnmappingSection.End) {
+-    return {};
++  for (const auto& [TID, Section] : UnmappingSections) {
++    if (Address >= Section.Offset && Address < Section.End) {
++      return {};
++    }
+   }
+   MEMORY_BASIC_INFORMATION Info;
+   if (!VirtualQuery(reinterpret_cast<LPCVOID>(Address), &Info, sizeof(Info)) || Info.State != MEM_COMMIT || Info.Type != MEM_MAPPED ||
+diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
+index 01f498c8b74..47712ec13cd 100644
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -95,8 +95,9 @@ private:
+   bool SMCDetectionDisabled {false};                    // Protected by IntervalsLock
+   bool DEPDisabled {false};                             // Protected by IntervalsLock
+   FEXCore::IntervalList<uint64_t> DEPPromotedIntervals; // Protected by IntervalsLock
+-  // The section an in-flight NtUnmapViewOfSection removes; callers serialise unmaps. Protected by IntervalsLock
+-  FEXCore::IntervalList<uint64_t>::Interval UnmappingSection {};
++  // The sections in-flight NtUnmapViewOfSection calls remove, by the thread unmapping each: ARM64EC doesn't serialise
++  // unmaps, so two threads may each be between InvalidateContainingSection and EndSectionUnmap. Protected by IntervalsLock
++  std::unordered_map<DWORD, FEXCore::IntervalList<uint64_t>::Interval> UnmappingSections;
+ 
+   struct SectionView {
+     uint64_t Base;
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,7 +1,7 @@
-From 118bd0dad1a7cfc703e84ede0efa6365c5ad7408 Mon Sep 17 00:00:00 2001
+From 592a4ba24776c99c654c991fd4c34eb021469719 Mon Sep 17 00:00:00 2001
 From: DjDeveloperr <hey@djdev.me>
 Date: Tue, 3 Nov 2026 05:28:43 -0500
-Subject: [PATCH 08/33] FEXCore: Keep inserted APFLG PF/AF out of NZCV until
+Subject: [PATCH 073/142] FEXCore: Keep inserted APFLG PF/AF out of NZCV until
  needed
 
 With APFLG, PF/AF values the host does not compute (COMIS/UCOMIS, x87
@@ -45,7 +45,7 @@ Assisted-by: Claude Opus 5.5
  7 files changed, 191 insertions(+), 28 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
-index 1708bc350..ab9000041 100644
+index 1708bc35002..ab900004136 100644
 --- a/FEXCore/Source/Interface/Core/Core.cpp
 +++ b/FEXCore/Source/Interface/Core/Core.cpp
 @@ -698,9 +698,12 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
@@ -64,7 +64,7 @@ index 1708bc350..ab9000041 100644
          }
  
 diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
-index 20b700629..1629da775 100644
+index 20b700629f2..1629da77509 100644
 --- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
 @@ -552,12 +552,35 @@ DEF_OP(LoadNZCV) {
@@ -104,7 +104,7 @@ index 20b700629..1629da775 100644
    auto Dst = GetReg(Node);
    auto Flag = X86State::RFLAG_DF_RAW_LOC;
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
-index 7fc6c2d8d..216f38135 100644
+index 7fc6c2d8d3d..216f3813526 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 @@ -308,7 +308,7 @@ void OpDispatchBuilder::SBBOp(OpcodeArgs, uint32_t SrcIndex, bool DestRAX) {
@@ -174,7 +174,7 @@ index 7fc6c2d8d..216f38135 100644
    } else {
      // For either operation, insert the new flag into the old NZCV.
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
-index 1ef83c744..67ddbf4cd 100644
+index 1ef83c74483..67ddbf4cd06 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
 @@ -148,6 +148,7 @@ public:
@@ -342,7 +342,7 @@ index 1ef83c744..67ddbf4cd 100644
    void ZeroShiftResult(FEXCore::X86Tables::DecodedOp Op) {
      // In the case of zero-rotate, we need to store the destination still to deal with 32-bit semantics.
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp
-index 42773e3da..264b37f6f 100644
+index 42773e3da5f..264b37f6f5d 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp
 @@ -28,7 +28,7 @@ constexpr std::array<uint32_t, 17> FlagOffsets = {
@@ -442,7 +442,7 @@ index 42773e3da..264b37f6f 100644
    if (UpdateCF) {
      // Adds match between x86 and arm64.
 diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
-index 1fd9130bc..cf14eab21 100644
+index 1fd9130bc32..cf14eab2170 100644
 --- a/FEXCore/Source/Interface/IR/IR.json
 +++ b/FEXCore/Source/Interface/IR/IR.json
 @@ -516,12 +516,32 @@
@@ -479,7 +479,7 @@ index 1fd9130bc..cf14eab21 100644
          "Desc": ["Loads the decimal flag from the context object in -1/1",
                    "representation for easy consumption"
 diff --git a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
-index a34063845..40b2bf12b 100644
+index a3406384584..40b2bf12b3d 100644
 --- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
 +++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
 @@ -310,7 +310,8 @@ static constexpr FlagInfo ClassifyConst(IROps Op) {
@@ -525,5 +525,5 @@ index a34063845..40b2bf12b 100644
    }
  
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

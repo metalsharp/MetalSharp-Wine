@@ -1,7 +1,7 @@
-From ddcbb787ad009f54234ec7df80d526d3a907a4cb Mon Sep 17 00:00:00 2001
+From bda8b71fe890caedaee2a922f84836b4ace8ea64 Mon Sep 17 00:00:00 2001
 From: Diljit Singh <hey@djdev.me>
 Date: Wed, 21 Oct 2026 16:01:52 -0400
-Subject: [PATCH 03/33] Windows: validate Themida section code inline instead
+Subject: [PATCH 068/142] Windows: validate Themida section code inline instead
  of trapping it
 
 Themida keeps data in the same RWX section (.themida) as code it runs,
@@ -40,7 +40,7 @@ same per-test results before and after.
  5 files changed, 75 insertions(+), 4 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
-index 57b1ab3f6..a6da65a55 100644
+index 57b1ab3f675..a6da65a55a2 100644
 --- a/FEXCore/Source/Interface/Core/Frontend.cpp
 +++ b/FEXCore/Source/Interface/Core/Frontend.cpp
 @@ -100,6 +100,7 @@ bool Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
@@ -95,7 +95,7 @@ index 57b1ab3f6..a6da65a55 100644
    MaxCondBranchBackwards = ~0ULL;
  
 diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
-index da6562bfc..329519b4e 100644
+index da6562bfcde..329519b4e68 100644
 --- a/FEXCore/Source/Interface/Core/Frontend.h
 +++ b/FEXCore/Source/Interface/Core/Frontend.h
 @@ -156,6 +156,9 @@ private:
@@ -109,7 +109,7 @@ index da6562bfc..329519b4e 100644
    bool HitBadRelocation {};
  
 diff --git a/FEXCore/include/FEXCore/HLE/SyscallHandler.h b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
-index fb63a8197..d52c5090e 100644
+index fb63a8197a1..d52c5090e96 100644
 --- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
 +++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
 @@ -24,6 +24,8 @@ struct ExecutableRangeInfo {
@@ -122,7 +122,7 @@ index fb63a8197..d52c5090e 100644
  
  class SyscallHandler;
 diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
-index 05097c75a..3070dad94 100644
+index 05097c75aad..3070dad94e1 100644
 --- a/Source/Windows/Common/InvalidationTracker.cpp
 +++ b/Source/Windows/Common/InvalidationTracker.cpp
 @@ -1,6 +1,7 @@
@@ -239,7 +239,7 @@ index 05097c75a..3070dad94 100644
        // No more regions past `Address` in the interval list
        break;
 diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
-index ede7c0d94..67fcad243 100644
+index ede7c0d943b..67fcad243f5 100644
 --- a/Source/Windows/Common/InvalidationTracker.h
 +++ b/Source/Windows/Common/InvalidationTracker.h
 @@ -72,8 +72,14 @@ private:
@@ -258,5 +258,5 @@ index ede7c0d94..67fcad243 100644
    FEXCore::Context::Context& CTX;
    const std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*>& Threads;
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

@@ -1,8 +1,8 @@
-From 0dc322e477d0e1862b07e9fcd9bc3e5ca74cf104 Mon Sep 17 00:00:00 2001
+From 884a75d23f6b8980f382a4e1fae3dd8b472cfd40 Mon Sep 17 00:00:00 2001
 From: Erik Bourget <erik@ebourget.net>
 Date: Sun, 22 Nov 2026 02:14:46 -0500
-Subject: [PATCH 14/33] FEXCore: reclaim REG_AF and REG_PF for ARM64EC RA when
- APFLG is active
+Subject: [PATCH 079/142] FEXCore: reclaim REG_AF and REG_PF for ARM64EC RA
+ when APFLG is active
 
 When Apple APFLG keeps x86 PF and AF in host NZCV bits 26 and 27,
 REG_AF (r24, callee-saved) and REG_PF (r9, preserved across preserve_all
@@ -38,7 +38,7 @@ Signed-off-by: Erik Bourget <erik@ebourget.net>
  create mode 100644 unittests/ASM/Flags/APFLG_repe_cmps.asm
 
 diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
-index 5a35f689c..ad7d57679 100644
+index 5a35f689caf..ad7d5767926 100644
 --- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
 +++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
 @@ -147,6 +147,13 @@ namespace x64 {
@@ -128,7 +128,7 @@ index 5a35f689c..ad7d57679 100644
  
      ldp<ARMEmitter::IndexType::OFFSET>(REG_PF.W(), REG_AF.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.pf_raw));
 diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
-index ab9000041..6cd7dd6a4 100644
+index ab900004136..6cd7dd6a465 100644
 --- a/FEXCore/Source/Interface/Core/Core.cpp
 +++ b/FEXCore/Source/Interface/Core/Core.cpp
 @@ -218,10 +218,12 @@ uint32_t ContextImpl::ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadSt
@@ -149,7 +149,7 @@ index ab9000041..6cd7dd6a4 100644
      // If we were not in the JIT then the NZCV state is stored in the CPUState RFLAG_NZCV_LOC.
      // SF/ZF/CF/OF are packed in a 32-bit value in RFLAG_NZCV_LOC.
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
-index 216f38135..7a5710d23 100644
+index 216f3813526..7a5710d239f 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 @@ -3502,9 +3502,16 @@ void OpDispatchBuilder::CMPSOp(OpcodeArgs) {
@@ -190,7 +190,7 @@ index 216f38135..7a5710d23 100644
      }
      auto Jump_ = Jump();
 diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
-index c105fa1ef..a64403cfc 100644
+index 53b5d13dcc3..fdc907173a2 100644
 --- a/FEXCore/include/FEXCore/Core/CoreState.h
 +++ b/FEXCore/include/FEXCore/Core/CoreState.h
 @@ -208,6 +208,9 @@ struct alignas(64) CPUState {
@@ -213,7 +213,7 @@ index c105fa1ef..a64403cfc 100644
  
 diff --git a/unittests/ASM/Flags/APFLG_repe_cmps.asm b/unittests/ASM/Flags/APFLG_repe_cmps.asm
 new file mode 100644
-index 000000000..6fd937072
+index 00000000000..6fd937072f7
 --- /dev/null
 +++ b/unittests/ASM/Flags/APFLG_repe_cmps.asm
 @@ -0,0 +1,212 @@
@@ -430,5 +430,5 @@ index 000000000..6fd937072
 +xor rdx, rdx
 +hlt
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

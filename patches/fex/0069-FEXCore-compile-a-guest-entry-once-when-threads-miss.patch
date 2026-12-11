@@ -1,7 +1,7 @@
-From 43b1a4de0a9d527bce1417b73a0e7b3d4ab3792d Mon Sep 17 00:00:00 2001
+From a454f832743036a2e50d98345afd888908194a79 Mon Sep 17 00:00:00 2001
 From: jgoyvaerts <1125884+jgoyvaerts@users.noreply.github.com>
 Date: Sun, 1 Nov 2026 19:18:50 -0300
-Subject: [PATCH 04/33] FEXCore: compile a guest entry once when threads miss
+Subject: [PATCH 069/142] FEXCore: compile a guest entry once when threads miss
  on it together
 
 Threads running the same code miss on the same entry at the same time.
@@ -41,7 +41,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 unittests/FEXLinuxTests/tests/cpu/concurrent_compile.64.cpp
 
 diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
-index 9f427da20..6a204d951 100644
+index 9f427da2002..6a204d95197 100644
 --- a/FEXCore/Source/Interface/Context/Context.h
 +++ b/FEXCore/Source/Interface/Context/Context.h
 @@ -20,6 +20,7 @@
@@ -62,7 +62,7 @@ index 9f427da20..6a204d951 100644
    uint32_t StrictSplitLockMutex {};
  
 diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
-index ee3e87cc5..44e02d509 100644
+index ee3e87cc5e9..44e02d509d8 100644
 --- a/FEXCore/Source/Interface/Core/Core.cpp
 +++ b/FEXCore/Source/Interface/Core/Core.cpp
 @@ -948,6 +948,14 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
@@ -81,7 +81,7 @@ index ee3e87cc5..44e02d509 100644
  
    std::optional<ExecutableFileSectionInfo> Region = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
 diff --git a/unittests/FEXLinuxTests/CMakeLists.txt b/unittests/FEXLinuxTests/CMakeLists.txt
-index 770d59029..64bb44d42 100644
+index 770d590290e..64bb44d421b 100644
 --- a/unittests/FEXLinuxTests/CMakeLists.txt
 +++ b/unittests/FEXLinuxTests/CMakeLists.txt
 @@ -58,6 +58,9 @@ function(AddTests Tests BinDirectory Bitness)
@@ -95,7 +95,7 @@ index 770d59029..64bb44d42 100644
      if(TEST_NAME STREQUAL "thunk_testlib")
        set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_THUNKCONFIG=${CMAKE_SOURCE_DIR}/Data/CI/FEXLinuxTestsThunks.json")
 diff --git a/unittests/FEXLinuxTests/tests/CMakeLists.txt b/unittests/FEXLinuxTests/tests/CMakeLists.txt
-index 77e7f9e5a..94cb27353 100644
+index 77e7f9e5ad6..94cb2735336 100644
 --- a/unittests/FEXLinuxTests/tests/CMakeLists.txt
 +++ b/unittests/FEXLinuxTests/tests/CMakeLists.txt
 @@ -35,6 +35,10 @@ target_link_libraries(pthread_cancel.${BITNESS} PRIVATE pthread)
@@ -111,7 +111,7 @@ index 77e7f9e5a..94cb27353 100644
  target_link_libraries(smc-mt-2.${BITNESS} PRIVATE pthread)
 diff --git a/unittests/FEXLinuxTests/tests/cpu/concurrent_compile.64.cpp b/unittests/FEXLinuxTests/tests/cpu/concurrent_compile.64.cpp
 new file mode 100644
-index 000000000..c19eb575e
+index 00000000000..c19eb575e8c
 --- /dev/null
 +++ b/unittests/FEXLinuxTests/tests/cpu/concurrent_compile.64.cpp
 @@ -0,0 +1,142 @@
@@ -258,5 +258,5 @@ index 000000000..c19eb575e
 +  CHECK(Compiles < (FUNCTIONS - 1) * 3 / 2);
 +}
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

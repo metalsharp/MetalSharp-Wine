@@ -1,0 +1,38 @@
+From 4a6bd232ff84a5bcd222208eb02a0fe0385c4324 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 07:10:16 -0700
+Subject: [PATCH 141/142] Frontend: don't inline a tiny leaf that has an
+ instruction breakpoint
+
+The build fixes took the leaf inliner's HitBreakpoint check out, as this
+decoder doesn't report breakpoints, but breakpoints here are checked in
+GenerateIR before each of the block's own instructions and not in an
+inlined leaf body: a breakpoint on a leaf was never hit once its caller
+was recompiled. Stop inlining at an address with a breakpoint, as
+upstream's check did.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ FEXCore/Source/Interface/Core/Frontend.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 6ef5af21a90..dc0139f8d54 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1410,6 +1410,12 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
+       ProtectCodePage(LeafMaxPage);
+     }
+ 
++    // An instruction breakpoint is checked before each instruction of the block (GenerateIR), but not inside an inlined
++    // leaf, so a leaf with a breakpoint on it stays a call.
++    if (CTX->SyscallHandler->HasGuestBreakpoints() && CTX->SyscallHandler->IsGuestBreakpointAddress(LeafPC)) [[unlikely]] {
++      break;
++    }
++
+     InstStream = AdjustAddrForSpecialRegion(BaseInstStream, EntryPoint, LeafPC);
+     const auto Status = DecodeInstruction(LeafPC);
+     if (Status != DecodedBlockStatus::SUCCESS || HitInlineSMCCheckRange || HitNonExecutableRange || HitBadRelocation ||
+-- 
+2.54.0 (Apple Git-157)
+

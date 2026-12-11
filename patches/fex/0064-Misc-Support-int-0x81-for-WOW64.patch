@@ -1,0 +1,46 @@
+From 487dc6198d65cfea82071b83ab1857e0650caaaf Mon Sep 17 00:00:00 2001
+From: Justin Becker <jubecker@nvidia.com>
+Date: Tue, 1 Dec 2026 11:58:45 -0800
+Subject: [PATCH 064/142] Misc: Support int 0x81 for WOW64
+
+FEX-Emu/FEX#6191, ported to MetalSharp's FEX by Catalin.
+
+Co-authored-by: Catalin <catalinb13@gmail.com>
+---
+ .../Interface/Core/OpcodeDispatcher.cpp       | 19 +++++++++++++------
+ 1 file changed, 13 insertions(+), 6 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index ee405268584..2679395516f 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -4905,13 +4905,20 @@ void OpDispatchBuilder::INTOp(OpcodeArgs) {
+         return;
+       }
+ 
+-      if (CTX->HostFeatures.HostType == FEXCore::HostFeatures::HostTypeEnum::Arm64ec) {
+-        // This is used when QueryPerformanceCounter is called on recent Windows versions, it causes CNTVCT to be written into RAX.
+-        constexpr uint8_t GET_CNTVCT_LITERAL = 0x81;
+-        if (Literal == GET_CNTVCT_LITERAL) {
+-          StoreGPRRegister(X86State::REG_RAX, _CycleCounter(false));
+-          return;
++      // This is used when QueryPerformanceCounter is called on recent Windows versions, it causes CNTVCT to be written into RAX,
++      // or EDX:EAX for 32-bit processes.
++      constexpr uint8_t GET_CNTVCT_LITERAL = 0x81;
++      if (Literal == GET_CNTVCT_LITERAL) {
++        auto Counter = _CycleCounter(false);
++        if (Is64BitMode) {
++          StoreGPRRegister(X86State::REG_RAX, Counter);
++
++        } else {
++          StoreGPRRegister(X86State::REG_RAX, _Bfe(OpSize::i64Bit, 32, 0, Counter));
++          StoreGPRRegister(X86State::REG_RDX, _Bfe(OpSize::i64Bit, 32, 32, Counter));
+         }
++
++        return;
+       }
+     }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,59 @@
+From 2a5277cb9ee5179aff98e267762dd0e0323bbaab Mon Sep 17 00:00:00 2001
+From: Catalin <catalinb13@gmail.com>
+Date: Thu, 10 Dec 2026 13:54:41 +0200
+Subject: [PATCH 14/52] kk: Advertise VK_EXT_transform_feedback (steamac 0015)
+
+Hand-ported onto 3c253c7f. TF limits/properties already present upstream; enables ext + transformFeedback/geometryStreams features, StreamsLinesTriangles=true (poly handles multistream lines/triangles).
+---
+ docs/features.txt                           | 2 +-
+ src/kosmickrisp/vulkan/kk_physical_device.c | 7 ++++++-
+ 2 files changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/docs/features.txt b/docs/features.txt
+index 3b0d516..826ce8a 100644
+--- a/docs/features.txt
++++ b/docs/features.txt
+@@ -712,7 +712,7 @@ Khronos extensions that are not part of any Vulkan version:
+   VK_EXT_surface_maintenance1                           DONE (anv, hk, kk, lvp, nvk, panvk, pvr, radv, tu, v3dv, vn)
+   VK_EXT_swapchain_colorspace                           DONE (anv, hk, kk, lvp, nvk, panvk, pvr, radv, tu, v3dv, vn)
+   VK_EXT_swapchain_maintenance1                         DONE (anv, hk, kk, lvp, nvk, panvk, pvr, radv, tu, v3dv, vn)
+-  VK_EXT_transform_feedback                             DONE (anv, hasvk, hk, lvp, nvk, pvr, radv, tu, vn)
++  VK_EXT_transform_feedback                             DONE (anv, hasvk, hk, kk, lvp, nvk, pvr, radv, tu, vn)
+   VK_EXT_vertex_address_binding_unrestricted            DONE (radv)
+   VK_EXT_vertex_attribute_divisor                       DONE (anv, dzn, hasvk, hk, kk, lvp, nvk, panvk, pvr, radv, tu, v3dv, vn)
+   VK_EXT_vertex_attribute_robustness                    DONE (kk, panvk, vn)
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 1008268..dd07421 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -205,6 +205,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
+ #ifdef KK_USE_WSI_PLATFORM
+       .EXT_swapchain_maintenance1 = true,
+ #endif
++      .EXT_transform_feedback = true,
+       .EXT_vertex_attribute_robustness = true,
+ 
+       .GOOGLE_decorate_string = true,
+@@ -515,6 +516,10 @@ kk_get_device_features(
+          info->msl_version >= MTL_LANGUAGE_VERSION_4_1,
+ 
+       /* VK_EXT_vertex_attribute_robustness */
++
++      /* VK_EXT_transform_feedback */
++      .transformFeedback = true,
++      .geometryStreams = true,
+       .vertexAttributeRobustness = true,
+ 
+       /* EXT_ycbcr_2plane_444_formats */
+@@ -890,7 +895,7 @@ kk_get_device_properties(
+       .maxTransformFeedbackBufferDataSize = 512,
+       .maxTransformFeedbackBufferDataStride = 2048,
+       .transformFeedbackQueries = true,
+-      .transformFeedbackStreamsLinesTriangles = false,
++      .transformFeedbackStreamsLinesTriangles = true,
+       .transformFeedbackRasterizationStreamSelect = true,
+       .transformFeedbackDraw = true,
+ 
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,39 @@
+From fd2b2e339d7b68d5d34b4bf1d759315de652d870 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 09:02:24 -0700
+Subject: [PATCH 52/52] kk: a device goes on without the pipeline archive when
+ its compiler fails
+
+With an archive serializer, a Metal compiler that records into it is
+made for the device; when that failed, device creation failed. The
+device now drops the archive and takes the process's compiler, as when
+the archive could not be opened.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kosmickrisp/vulkan/kk_device.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 97bff7c..5bb869b 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -431,9 +431,13 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+          mtl_new_compiler_with_serializer(dev->mtl_handle,
+                                           dev->mtl_archive_serializer_handle);
+       dev->own_compiler = dev->mtl_compiler_handle != NULL;
+-   } else {
+-      dev->mtl_compiler_handle = kk_acquire_compiler(dev);
++      /* No compiler that records into the archive: the device goes on
++       * without the archive, as when it could not be opened */
++      if (!dev->own_compiler)
++         kk_archive_finish(dev, false);
+    }
++   if (dev->mtl_compiler_handle == NULL)
++      dev->mtl_compiler_handle = kk_acquire_compiler(dev);
+    if (dev->mtl_compiler_handle == NULL) {
+       result = VK_ERROR_INITIALIZATION_FAILED;
+       goto fail_init;
+-- 
+2.54.0 (Apple Git-157)
+

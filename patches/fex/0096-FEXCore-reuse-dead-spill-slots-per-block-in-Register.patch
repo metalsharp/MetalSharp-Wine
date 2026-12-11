@@ -1,7 +1,7 @@
-From 98bfddd218a3b857becd6022f5ced93e6fef0a8b Mon Sep 17 00:00:00 2001
+From 65070faaef3ba6e779a8692e8891966edf29be06 Mon Sep 17 00:00:00 2001
 From: Erik Bourget <erik@ebourget.net>
 Date: Fri, 20 Nov 2026 20:25:20 -0500
-Subject: [PATCH 31/33] FEXCore: reuse dead spill slots per block in
+Subject: [PATCH 096/142] FEXCore: reuse dead spill slots per block in
  RegisterAllocationPass
 
 ConstrainedRAPass previously incremented IR->GetHeader()->SpillSlots
@@ -20,7 +20,7 @@ Signed-off-by: Erik Bourget <erik@ebourget.net>
  1 file changed, 19 insertions(+), 3 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp b/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
-index d461bda77..ce7d21643 100644
+index d461bda776e..ce7d21643c7 100644
 --- a/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
 +++ b/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
 @@ -80,6 +80,8 @@ private:
@@ -82,5 +82,5 @@ index d461bda77..ce7d21643 100644
    Seen.clear();
  
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

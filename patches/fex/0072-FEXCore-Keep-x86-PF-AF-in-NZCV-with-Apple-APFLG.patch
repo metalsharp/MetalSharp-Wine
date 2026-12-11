@@ -1,7 +1,7 @@
-From b208c324efb6f7dd795cffb195702a710b0a1b9d Mon Sep 17 00:00:00 2001
+From 8621f742b720e414cd023f1fabb9ac7e4d9a2c65 Mon Sep 17 00:00:00 2001
 From: DjDeveloperr <hey@djdev.me>
 Date: Mon, 2 Nov 2026 21:00:56 -0500
-Subject: [PATCH 07/33] FEXCore: Keep x86 PF/AF in NZCV with Apple APFLG
+Subject: [PATCH 072/142] FEXCore: Keep x86 PF/AF in NZCV with Apple APFLG
 
 Apple cores have an x86 flag extension (APFLG, ACTLR_EL1 bit 4):
 flag-setting integer instructions also compute x86 PF into NZCV bit 26
@@ -60,7 +60,7 @@ Assisted-by: Claude Opus 5.5
  create mode 100644 unittests/ASM/Flags/AF_negative_imm.asm
 
 diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
-index 1a14b85dd..63a9ca01c 100644
+index 1a14b85ddb7..63a9ca01caa 100644
 --- a/FEXCore/Source/Interface/Config/Config.json.in
 +++ b/FEXCore/Source/Interface/Config/Config.json.in
 @@ -105,7 +105,9 @@
@@ -85,7 +85,7 @@ index 1a14b85dd..63a9ca01c 100644
        },
        "SmallTSCScale": {
 diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
-index b1541cf2b..1708bc350 100644
+index b1541cf2b88..1708bc35002 100644
 --- a/FEXCore/Source/Interface/Core/Core.cpp
 +++ b/FEXCore/Source/Interface/Core/Core.cpp
 @@ -242,15 +242,23 @@ uint32_t ContextImpl::ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadSt
@@ -133,7 +133,7 @@ index b1541cf2b..1708bc350 100644
  
    // Reserved, Read-As-1, Write-as-1
 diff --git a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
-index 9417a9c6f..fcc1b56df 100644
+index 9417a9c6f9f..fcc1b56df7f 100644
 --- a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
 @@ -109,6 +109,24 @@ DEF_OP(AddShift) {
@@ -241,7 +241,7 @@ index 9417a9c6f..fcc1b56df 100644
      }
  
 diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-index 116190a00..d57c76806 100644
+index 116190a0097..d57c76806f9 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 @@ -683,6 +683,7 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
@@ -253,7 +253,7 @@ index 116190a00..d57c76806 100644
    , TempCodeBufferAllocator(ctx->CPUBackendAllocator, 0) {
  
 diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
-index 3fc468978..810ea8d70 100644
+index 3fc468978fd..810ea8d704e 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
 +++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
 @@ -69,6 +69,16 @@ private:
@@ -274,7 +274,7 @@ index 3fc468978..810ea8d70 100644
    struct RestartOptions {
      enum class Control : uint64_t {
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
-index 267939551..7fc6c2d8d 100644
+index 2679395516f..7fc6c2d8d3d 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 @@ -258,8 +258,12 @@ void OpDispatchBuilder::ADCOp(OpcodeArgs, uint32_t SrcIndex, bool DestRAX) {
@@ -434,7 +434,7 @@ index 267939551..7fc6c2d8d 100644
    }
    default: break;
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
-index 65e3180f2..1ef83c744 100644
+index 65e3180f2ac..1ef83c74483 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
 @@ -1146,6 +1146,11 @@ public:
@@ -575,7 +575,7 @@ index 65e3180f2..1ef83c744 100644
  
    Ref IncrementByCarry(OpSize OpSize, Ref Src);
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp
-index 97ae63749..42773e3da 100644
+index 97ae63749ba..42773e3da5f 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp
 @@ -27,6 +27,11 @@ constexpr std::array<uint32_t, 17> FlagOffsets = {
@@ -854,7 +854,7 @@ index 97ae63749..42773e3da 100644
  
  void OpDispatchBuilder::CalculateFlags_ShiftRightImmediate(IR::OpSize SrcSize, Ref Res, Ref Src1, uint64_t Shift) {
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
-index 4112c2893..aedac34ef 100644
+index 4112c28936e..aedac34ef0a 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
 @@ -677,16 +677,20 @@ void OpDispatchBuilder::FCOMI(OpcodeArgs, IR::OpSize Width, bool Integer, OpDisp
@@ -885,7 +885,7 @@ index 4112c2893..aedac34ef 100644
  
    // Set Invalid Operation flag when unordered (NaN comparison)
 diff --git a/FEXCore/Source/Interface/IR/PassManager.cpp b/FEXCore/Source/Interface/IR/PassManager.cpp
-index 5d3bcec8b..41341d4bc 100644
+index 5d3bcec8bc6..41341d4bceb 100644
 --- a/FEXCore/Source/Interface/IR/PassManager.cpp
 +++ b/FEXCore/Source/Interface/IR/PassManager.cpp
 @@ -74,7 +74,7 @@ void PassManager::AddDefaultPasses(Context::ContextImpl* ctx) {
@@ -898,7 +898,7 @@ index 5d3bcec8b..41341d4bc 100644
  
    InsertPass(IR::CreateRegisterAllocationPass(&ctx->CPUID), "RA");
 diff --git a/FEXCore/Source/Interface/IR/Passes.h b/FEXCore/Source/Interface/IR/Passes.h
-index 213967a09..a50367ad9 100644
+index 213967a092d..a50367ad9c6 100644
 --- a/FEXCore/Source/Interface/IR/Passes.h
 +++ b/FEXCore/Source/Interface/IR/Passes.h
 @@ -11,7 +11,7 @@ struct HostFeatures;
@@ -911,7 +911,7 @@ index 213967a09..a50367ad9 100644
  fextl::unique_ptr<Pass> CreateX87StackOptimizationPass(const HostFeatures&, OpSize GPROpSize);
  
 diff --git a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
-index dc44f1606..a34063845 100644
+index dc44f1606b4..a3406384584 100644
 --- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
 +++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
 @@ -150,6 +150,9 @@ struct ControlFlowGraph {
@@ -1026,7 +1026,7 @@ index dc44f1606..a34063845 100644
  
  } // namespace FEXCore::IR
 diff --git a/FEXCore/include/FEXCore/Core/HostFeatures.h b/FEXCore/include/FEXCore/Core/HostFeatures.h
-index c3bb169a1..1dd350c1c 100644
+index c3bb169a191..1dd350c1c15 100644
 --- a/FEXCore/include/FEXCore/Core/HostFeatures.h
 +++ b/FEXCore/include/FEXCore/Core/HostFeatures.h
 @@ -100,9 +100,13 @@ struct HostFeatures {
@@ -1045,7 +1045,7 @@ index c3bb169a1..1dd350c1c 100644
    // This affects codegen, but it isn't machine state
    HostTypeEnum HostType {};
 diff --git a/Source/Common/HostFeatures.cpp b/Source/Common/HostFeatures.cpp
-index 3961dfad7..eac1a25bb 100644
+index 3961dfad77c..eac1a25bb20 100644
 --- a/Source/Common/HostFeatures.cpp
 +++ b/Source/Common/HostFeatures.cpp
 @@ -17,6 +17,11 @@
@@ -1099,7 +1099,7 @@ index 3961dfad7..eac1a25bb 100644
  FEXCore::HostFeatures FetchHostFeatures() {
 diff --git a/unittests/ASM/Flags/AF_negative_imm.asm b/unittests/ASM/Flags/AF_negative_imm.asm
 new file mode 100644
-index 000000000..e1a4c476e
+index 00000000000..e1a4c476eaa
 --- /dev/null
 +++ b/unittests/ASM/Flags/AF_negative_imm.asm
 @@ -0,0 +1,42 @@
@@ -1146,5 +1146,5 @@ index 000000000..e1a4c476e
 +
 +hlt
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

@@ -1,7 +1,7 @@
-From d68e164e1eed9b548a5f38261a8e99ec6fe3ed05 Mon Sep 17 00:00:00 2001
+From 7638b0bd062d58d24ffd4b0fdbe9687f3e449a34 Mon Sep 17 00:00:00 2001
 From: DjDeveloperr <hey@djdev.me>
 Date: Tue, 3 Nov 2026 08:28:12 -0500
-Subject: [PATCH 09/33] FEXCore: Write APFLG PF/AF without MSR, and only when
+Subject: [PATCH 074/142] FEXCore: Write APFLG PF/AF without MSR, and only when
  they are read
 
 Two costs remained in ADCX/ADOX code such as OpenSSL's mulx Montgomery
@@ -29,7 +29,7 @@ Assisted-by: Claude Opus 5.5
  2 files changed, 30 insertions(+), 3 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
-index 1629da775..fd3753c96 100644
+index 1629da77509..fd3753c965d 100644
 --- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
 @@ -571,14 +571,28 @@ DEF_OP(StoreNZCV) {
@@ -65,7 +65,7 @@ index 1629da775..fd3753c96 100644
  
  DEF_OP(LoadDF) {
 diff --git a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
-index 40b2bf12b..050dc92c3 100644
+index 40b2bf12b3d..050dc92c3a8 100644
 --- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
 +++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
 @@ -640,6 +640,19 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
@@ -89,5 +89,5 @@ index 40b2bf12b..050dc92c3 100644
          bool Eliminated = false;
  
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

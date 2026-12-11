@@ -1,8 +1,8 @@
-From f9ea7834af4694ddf3e820eca6c2382de8837151 Mon Sep 17 00:00:00 2001
+From 5e0a24b5ac0dc6f5001ac7332d8bd646a12d3ba3 Mon Sep 17 00:00:00 2001
 From: AxxzyWasTaken <axxzytte@gmail.com>
 Date: Sun, 6 Dec 2026 19:03:42 +0000
-Subject: [PATCH 30/33] JIT/ARM64EC: inline FastLeaf_QPC fast path directly at
- JIT call and tail-jmp sites
+Subject: [PATCH 095/142] JIT/ARM64EC: inline FastLeaf_QPC fast path directly
+ at JIT call and tail-jmp sites
 
 Inline the FEAT_ECV / shift64 FastLeaf_QPC fast path directly into ARM64EC
 JIT call and tail-jmp sites (BranchOps.cpp / Arm64ECFastLeaves.h):
@@ -36,7 +36,7 @@ Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
  7 files changed, 656 insertions(+), 3 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Arm64ECFastLeaves.h b/FEXCore/Source/Interface/Core/Dispatcher/Arm64ECFastLeaves.h
-index ed2e14f0d..fa6f11f0c 100644
+index ed2e14f0db0..fa6f11f0c6d 100644
 --- a/FEXCore/Source/Interface/Core/Dispatcher/Arm64ECFastLeaves.h
 +++ b/FEXCore/Source/Interface/Core/Dispatcher/Arm64ECFastLeaves.h
 @@ -4,12 +4,44 @@
@@ -169,7 +169,7 @@ index ed2e14f0d..fa6f11f0c 100644
 +
  } // namespace FEXCore::CPU
 diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
-index 081923a6a..39bf713f2 100644
+index 081923a6a58..39bf713f2f1 100644
 --- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
 @@ -9,7 +9,11 @@ $end_info$
@@ -233,7 +233,7 @@ index 081923a6a..39bf713f2 100644
          // Fast-leaf path stays in InSimulation == 1 (sp = EmulatorStackBase, REG_CALLRET_SP live,
          // no FPCR msr, no $ientry_thunk, no RetToEntryThunk).
 diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-index e38ef72cd..9be5eca7f 100644
+index e38ef72cdf9..9be5eca7f44 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 @@ -1045,6 +1045,9 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
@@ -284,7 +284,7 @@ index e38ef72cd..9be5eca7f 100644
    for (auto& PendingJumpThunk : PendingJumpThunks) {
      // Align as 64-bit atomics are used on the HostCode field.
 diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
-index 425ff633e..e0986ea7a 100644
+index 425ff633eac..e0986ea7a5f 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
 +++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
 @@ -141,6 +141,16 @@ private:
@@ -305,7 +305,7 @@ index 425ff633e..e0986ea7a 100644
  
    static uint64_t ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record);
 diff --git a/FEXCore/include/FEXCore/Core/SignalDelegator.h b/FEXCore/include/FEXCore/Core/SignalDelegator.h
-index b93fb71d4..8468e5c96 100644
+index b93fb71d4ca..8468e5c9659 100644
 --- a/FEXCore/include/FEXCore/Core/SignalDelegator.h
 +++ b/FEXCore/include/FEXCore/Core/SignalDelegator.h
 @@ -338,6 +338,26 @@ inline bool TryReplayArm64ECFastLeafFault(const Arm64ECFastLeafAddresses& Addrs,
@@ -336,7 +336,7 @@ index b93fb71d4..8468e5c96 100644
    using SRAIndexMapping = std::array<uint8_t, 16>;
  
 diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
-index 497a25c60..28df6b5c3 100644
+index 497a25c6069..28df6b5c3de 100644
 --- a/Source/Windows/ARM64EC/Module.cpp
 +++ b/Source/Windows/ARM64EC/Module.cpp
 @@ -404,6 +404,7 @@ constexpr size_t MAX_ARM64EC_FAST_LEAVES = 32;
@@ -382,7 +382,7 @@ index 497a25c60..28df6b5c3 100644
      // isn't touched here; holding the mutex while invalidation waited for a compile in progress stalled every thread
      // that needed it (a thread starting, say), and taking it for every access violation inverted the lock order with
 diff --git a/unittests/APITests/Arm64ECFastLeaves.cpp b/unittests/APITests/Arm64ECFastLeaves.cpp
-index 3a5a2d7a0..aadfbb0db 100644
+index 3a5a2d7a0f8..aadfbb0db1c 100644
 --- a/unittests/APITests/Arm64ECFastLeaves.cpp
 +++ b/unittests/APITests/Arm64ECFastLeaves.cpp
 @@ -267,6 +267,85 @@ TEST_CASE("Arm64ECFastLeaves - WineQpcArm64Info layout matches ntdll/time.c") {
@@ -831,5 +831,5 @@ index 3a5a2d7a0..aadfbb0db 100644
 +}
  #endif
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

@@ -1,7 +1,7 @@
-From 54d650beb99fcc097ecc3ef8f3afd189916cf26d Mon Sep 17 00:00:00 2001
+From f0493e1e42f6eccbddab5b036d2803a596bc3e37 Mon Sep 17 00:00:00 2001
 From: Diljit Singh <hey@djdev.me>
 Date: Tue, 20 Oct 2026 01:32:57 -0400
-Subject: [PATCH 01/33] Windows: stop tracking writes after executable pages
+Subject: [PATCH 066/142] Windows: stop tracking writes after executable pages
  become read-only
 
 Remove an interval from writable-code tracking when a successful protection
@@ -30,7 +30,7 @@ five-minute startup test and remains unqualified.
  create mode 100644 unittests/FEXWindowsTests/protect-rx.c
 
 diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
-index 181f0bc48..f512ea3f6 100644
+index 181f0bc4893..f512ea3f64d 100644
 --- a/Source/Windows/Common/InvalidationTracker.cpp
 +++ b/Source/Windows/Common/InvalidationTracker.cpp
 @@ -63,6 +63,8 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
@@ -44,7 +44,7 @@ index 181f0bc48..f512ea3f6 100644
          DEPPromotedIntervals.Insert(ProtInterval);
 diff --git a/unittests/FEXWindowsTests/protect-rx.c b/unittests/FEXWindowsTests/protect-rx.c
 new file mode 100644
-index 000000000..35b09c74e
+index 00000000000..35b09c74e1e
 --- /dev/null
 +++ b/unittests/FEXWindowsTests/protect-rx.c
 @@ -0,0 +1,40 @@
@@ -89,5 +89,5 @@ index 000000000..35b09c74e
 +  return faults == 1 ? 0 : 1;
 +}
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

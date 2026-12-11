@@ -1,0 +1,45 @@
+From b6bf25c7fda4e22ee2cbd755a99e3465f2161994 Mon Sep 17 00:00:00 2001
+From: Utkarsh Dalal <dalal.utkarsh@gmail.com>
+Date: Wed, 28 Oct 2026 20:02:49 +0530
+Subject: [PATCH 122/142] WOW64: Handle exceptions raised before the first
+ thread is set up
+
+Code caches for the main executable are loaded from BTCpuProcessInit,
+before any thread state exists. With cache validation enabled, the
+validation context touches its reserved LookupCache, and the resulting
+access violation should be resolved by the OvercommitTracker. Instead,
+BTCpuResetToConsistentStateImpl dereferences the null thread state in
+FEXCORE_PROFILE_ACCUMULATION and the process dies without any output.
+
+Without a thread state, only resolve overcommit faults and leave
+everything else to regular dispatch.
+
+(cherry picked from commit 1ef7be37d05095434ed4fb9b9662dade21473b6a)
+---
+ Source/Windows/WOW64/Module.cpp | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 1c0a02294da..21bbbacee40 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -839,6 +839,16 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+   auto* Context = Ptrs->ContextRecord;
+   auto* Exception = Ptrs->ExceptionRecord;
+   auto Thread = GetTLS().ThreadState();
++
++  if (!Thread) {
++    // BTCpuProcessInit runs before any thread state exists, and loading code caches there can touch overcommitted memory
++    if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && OvercommitTracker &&
++        OvercommitTracker->HandleAccessViolation(static_cast<uint64_t>(Exception->ExceptionInformation[1]))) {
++      return true;
++    }
++    return false;
++  }
++
+   FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedSignalTime);
+ 
+   if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+-- 
+2.54.0 (Apple Git-157)
+

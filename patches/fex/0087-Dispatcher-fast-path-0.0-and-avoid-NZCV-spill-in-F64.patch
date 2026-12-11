@@ -1,7 +1,7 @@
-From b4d5eaaedf3abe853b3c5b8a3b6c0bc9974a9e2e Mon Sep 17 00:00:00 2001
+From cc30fd1ae829c27e2ef44ea2a9c3d77767e1a6ba Mon Sep 17 00:00:00 2001
 From: AxxzyWasTaken <axxzytte@gmail.com>
 Date: Fri, 27 Nov 2026 15:32:09 +0000
-Subject: [PATCH 22/33] Dispatcher: fast-path +0.0 and avoid NZCV spill in
+Subject: [PATCH 087/142] Dispatcher: fast-path +0.0 and avoid NZCV spill in
  F64/F32<->ExtF80 helpers
 
 Add a +0.0 early-out in EmitF32ToExtF80 and EmitF64ToExtF80 (leaving
@@ -23,7 +23,7 @@ Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
  1 file changed, 27 insertions(+), 13 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
-index e1351d55b..5f04f29bf 100644
+index e1351d55b03..5f04f29bf2c 100644
 --- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 @@ -846,15 +846,17 @@ void Dispatcher::EmitF32ToExtF80() {
@@ -130,5 +130,5 @@ index e1351d55b..5f04f29bf 100644
  
      ldrh(ARMEmitter::WReg::w0, STATE, offsetof(FEXCore::Core::CPUState, FCW));
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

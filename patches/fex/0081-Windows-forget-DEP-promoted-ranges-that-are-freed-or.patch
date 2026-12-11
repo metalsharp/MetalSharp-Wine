@@ -1,7 +1,7 @@
-From c25e5c279954a0cb9f6454a5d3a9136dc316c20c Mon Sep 17 00:00:00 2001
+From 0e75c93b72cb3487732914ffab630b19a992f3c6 Mon Sep 17 00:00:00 2001
 From: Jonathan Goyvaerts <jonathan.goyvaerts@gmail.com>
 Date: Sun, 22 Nov 2026 11:47:14 -0300
-Subject: [PATCH 16/33] Windows: forget DEP-promoted ranges that are freed or
+Subject: [PATCH 081/142] Windows: forget DEP-promoted ranges that are freed or
  become executable
 
 With DEP disabled, readable memory is executable too. Such ranges are
@@ -24,7 +24,7 @@ Signed-off-by: Jonathan Goyvaerts <jonathan.goyvaerts@gmail.com>
  2 files changed, 48 insertions(+), 9 deletions(-)
 
 diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
-index 1630addbb..2baffd6e6 100644
+index 1630addbb2a..2baffd6e6c1 100644
 --- a/Source/Windows/Common/InvalidationTracker.cpp
 +++ b/Source/Windows/Common/InvalidationTracker.cpp
 @@ -225,6 +225,7 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
@@ -36,7 +36,7 @@ index 1630addbb..2baffd6e6 100644
    }
    InvalidateIntervalInternalLocked(SectionBase, SectionSize);
 diff --git a/unittests/FEXMingwTests/tests/smc/section_views_dep.32.cpp b/unittests/FEXMingwTests/tests/smc/section_views_dep.32.cpp
-index f59377d6a..7f0fd1192 100644
+index f59377d6a95..7f0fd1192a0 100644
 --- a/unittests/FEXMingwTests/tests/smc/section_views_dep.32.cpp
 +++ b/unittests/FEXMingwTests/tests/smc/section_views_dep.32.cpp
 @@ -4,28 +4,66 @@
@@ -116,5 +116,5 @@ index f59377d6a..7f0fd1192 100644
 +  CloseHandle(Section);
 +}
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

@@ -1,0 +1,393 @@
+From 21d6211f45b1f7d819ca6629ae26fe1ae896cfbc Mon Sep 17 00:00:00 2001
+From: Catalin <catalinb13@gmail.com>
+Date: Thu, 10 Dec 2026 17:18:04 +0200
+Subject: [PATCH 34/52] kk: MTL4 pipeline archive capture and lookup
+
+Pipelines a compiler creates are captured by an MTL4PipelineDataSetSerializer (CaptureBinaries) attached at compiler creation; on release the compiler is let go first, then the serializer flushes a binary archive to ~/.cache/kosmickrisp/archive-v1/pipelines.metallib4. Later sessions load it and pass it as lookupArchives on pipeline creation, skipping recompilation of pipeline states already in it (MoltenVK #1765 measured ~1ms vs seconds). MESA_KK_ARCHIVE=0 disables. Library (MSL->AIR) compiles are not accelerated yet.
+---
+ src/kosmickrisp/bridge/mtl_compiler.h       | 14 +++-
+ src/kosmickrisp/bridge/mtl_compiler.m       | 87 +++++++++++++++++++--
+ src/kosmickrisp/bridge/mtl_types.h          |  2 +
+ src/kosmickrisp/bridge/stubs/mtl_compiler.c | 30 ++++++-
+ src/kosmickrisp/vulkan/kk_device.c          | 56 ++++++++++++-
+ src/kosmickrisp/vulkan/kk_device.h          |  7 ++
+ src/kosmickrisp/vulkan/kk_device_lib.c      |  2 +-
+ src/kosmickrisp/vulkan/kk_shader.c          |  4 +-
+ 8 files changed, 188 insertions(+), 14 deletions(-)
+
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.h b/src/kosmickrisp/bridge/mtl_compiler.h
+index d097653..b3d7986 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.h
++++ b/src/kosmickrisp/bridge/mtl_compiler.h
+@@ -18,6 +18,16 @@ enum mtl_pixel_format;
+ /* Compiler */
+ mtl_compiler *mtl_new_compiler(mtl_device *device);
+ 
++/* MTL4 pipeline archives: pipelines a compiler creates are captured into a
++ * serializer that can be flushed to a binary archive file; later sessions
++ * load the archive and pass it to pipeline creation to skip recompiling
++ * pipeline states that are already in it. */
++mtl_archive_serializer *mtl_new_archive_serializer(mtl_device *device);
++mtl_compiler *mtl_new_compiler_with_serializer(mtl_device *device,
++                                               mtl_archive_serializer *serializer);
++mtl_archive *mtl_load_archive(mtl_device *device, const char *path);
++bool mtl_archive_flush(mtl_archive_serializer *serializer, const char *path);
++
+ /* Library */
+ mtl_library *
+ mtl_new_library(mtl_compiler *compiler, const char *src,
+@@ -30,7 +40,7 @@ mtl_new_library_function_descriptor(mtl_library *library,
+ 
+ /* Compute pipeline */
+ mtl_compute_pipeline_state *
+-mtl_new_compute_pipeline_state(mtl_compiler *compiler,
++mtl_new_compute_pipeline_state(mtl_compiler *compiler, mtl_archive *archive,
+                                mtl_function_descriptor *function,
+                                uint64_t max_total_threads_per_threadgroup);
+ 
+@@ -62,7 +72,7 @@ void mtl_render_pipeline_descriptor_set_max_vertex_amplification_count(
+ 
+ /* Render pipeline */
+ mtl_render_pipeline_state *
+-mtl_new_render_pipeline(mtl_compiler *compiler,
++mtl_new_render_pipeline(mtl_compiler *compiler, mtl_archive *archive,
+                         mtl_render_pass_descriptor *descriptor);
+ 
+ #endif /* MTL_COMPILER_H */
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index f0f6a61..0af6285 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -12,6 +12,9 @@
+ #include <Metal/MTL4LibraryFunctionDescriptor.h>
+ #include <Metal/MTL4RenderPipeline.h>
+ #include <Metal/MTLDevice.h>
++#include <Metal/MTL4Archive.h>
++#include <Metal/MTL4Compiler.h>
++#include <Metal/MTL4PipelineDataSetSerializer.h>
+ 
+ /* Compiler */
+ mtl_compiler *
+@@ -33,6 +36,81 @@
+    }
+ }
+ 
++/* MTL4 pipeline archives */
++static id
++kk_archive_options(mtl_archive *archive)
++{
++   if (archive == NULL)
++      return nil;
++   MTL4CompilerTaskOptions *options = [[MTL4CompilerTaskOptions new] autorelease];
++   options.lookupArchives = @[(id)archive];
++   return options;
++}
++
++mtl_archive_serializer *
++mtl_new_archive_serializer(mtl_device *device)
++{
++   @autoreleasepool {
++      id dev = (id)device;
++      MTL4PipelineDataSetSerializerDescriptor *desc =
++         [[MTL4PipelineDataSetSerializerDescriptor new] autorelease];
++      desc.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
++                           
++      id serializer = [dev newPipelineDataSetSerializerWithDescriptor:desc];
++      if (serializer == nil)
++         fprintf(stderr, "Failed to create MTL4PipelineDataSetSerializer\n");
++      return serializer;
++   }
++}
++
++mtl_compiler *
++mtl_new_compiler_with_serializer(mtl_device *device,
++                                 mtl_archive_serializer *serializer)
++{
++   @autoreleasepool {
++      id dev = (id)device;
++      MTL4CompilerDescriptor *desc = [[MTL4CompilerDescriptor new] autorelease];
++      if (serializer != NULL)
++         desc.pipelineDataSetSerializer = (id)serializer;
++      NSError *error;
++      id compiler = [dev newCompilerWithDescriptor:desc error:&error];
++      if (compiler == nil)
++         fprintf(stderr, "Failed to create MTL4Compiler: %s\n", [error.localizedDescription UTF8String]);
++      return compiler;
++   }
++}
++
++mtl_archive *
++mtl_load_archive(mtl_device *device, const char *path)
++{
++   @autoreleasepool {
++      id dev = (id)device;
++      NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
++      NSError *error;
++      id archive = [dev newArchiveWithURL:url error:&error];
++      if (archive == nil)
++         fprintf(stderr, "Failed to load MTL4Archive %s: %s\n", path, [error.localizedDescription UTF8String]);
++      return archive;
++   }
++}
++
++bool
++mtl_archive_flush(mtl_archive_serializer *serializer, const char *path)
++{
++   @autoreleasepool {
++      id ser = (id)serializer;
++      NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
++
++      if (ser == nil || url == nil)
++         return false;
++      NSError *error;
++      BOOL ok = [ser serializeAsArchiveAndFlushToURL:url error:&error];
++      if (!ok)
++         fprintf(stderr, "Failed to flush MTL4Archive %s: %s\n", path, [error.localizedDescription UTF8String]);
++      return ok;
++   }
++}
++
+ /* Library */
+ mtl_library *
+ mtl_new_library(mtl_compiler *compiler, const char *src,
+@@ -80,7 +158,7 @@
+ 
+ /* Compute pipeline */
+ mtl_compute_pipeline_state *
+-mtl_new_compute_pipeline_state(mtl_compiler *compiler,
++mtl_new_compute_pipeline_state(mtl_compiler *compiler, mtl_archive *archive,
+                                mtl_function_descriptor *function,
+                                uint64_t max_total_threads_per_threadgroup)
+ {
+@@ -92,7 +170,7 @@
+       desc.maxTotalThreadsPerThreadgroup = max_total_threads_per_threadgroup;
+ 
+       NSError *error;
+-      id<MTLComputePipelineState> pipeline = [comp newComputePipelineStateWithDescriptor:desc compilerTaskOptions:nil
++      id<MTLComputePipelineState> pipeline = [comp newComputePipelineStateWithDescriptor:desc compilerTaskOptions:kk_archive_options(archive)
+                                                                                    error:&error];
+ 
+       if (pipeline == nil) {
+@@ -185,16 +263,15 @@
+ 
+ /* Render pipeline */
+ mtl_render_pipeline_state *
+-mtl_new_render_pipeline(mtl_compiler *compiler, mtl_render_pass_descriptor *descriptor)
++mtl_new_render_pipeline(mtl_compiler *compiler, mtl_archive *archive, mtl_render_pass_descriptor *descriptor)
+ {
+    @autoreleasepool {
+       id<MTL4Compiler> comp = (id<MTL4Compiler>)compiler;
+       MTL4RenderPipelineDescriptor *desc = (MTL4RenderPipelineDescriptor *)descriptor;
+ 
+       NSError *error = nil;
+-      id<MTLRenderPipelineState> pipeline = [comp newRenderPipelineStateWithDescriptor:desc compilerTaskOptions:nil
++      id pipeline = [comp newRenderPipelineStateWithDescriptor:desc compilerTaskOptions:kk_archive_options(archive)
+                                                                                  error:&error];
+-
+       if (pipeline == nil) {
+          fprintf(stderr, "Failed to create MTLRenderPipelineState: %s\n", [error.localizedDescription UTF8String]);
+       }
+diff --git a/src/kosmickrisp/bridge/mtl_types.h b/src/kosmickrisp/bridge/mtl_types.h
+index 54e4f31..2fc3005 100644
+--- a/src/kosmickrisp/bridge/mtl_types.h
++++ b/src/kosmickrisp/bridge/mtl_types.h
+@@ -45,6 +45,8 @@ typedef void mtl_render_pass_attachment_descriptor;
+ typedef void mtl_residency_set;
+ typedef void mtl_allocation;
+ typedef void mtl_compiler;
++typedef void mtl_archive;
++typedef void mtl_archive_serializer;
+ typedef void mtl_argument_table_descriptor;
+ typedef void mtl_argument_table;
+ typedef void mtl_commit_options;
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_compiler.c b/src/kosmickrisp/bridge/stubs/mtl_compiler.c
+index 11af4e7..a4bbe57 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_compiler.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_compiler.c
+@@ -34,7 +34,7 @@ mtl_new_library_function_descriptor(mtl_library *library,
+ 
+ /* Compute pipeline */
+ mtl_compute_pipeline_state *
+-mtl_new_compute_pipeline_state(mtl_compiler *compiler,
++mtl_new_compute_pipeline_state(mtl_compiler *compiler, mtl_archive *archive,
+                                mtl_function_descriptor *function,
+                                uint64_t max_total_threads_per_threadgroup)
+ {
+@@ -94,8 +94,34 @@ mtl_render_pipeline_descriptor_set_max_vertex_amplification_count(
+ 
+ /* Render pipeline */
+ mtl_render_pipeline_state *
+-mtl_new_render_pipeline(mtl_compiler *compiler,
++mtl_new_render_pipeline(mtl_compiler *compiler, mtl_archive *archive,
+                         mtl_render_pass_descriptor *descriptor)
+ {
+    return NULL;
+ }
++
++/* MTL4 pipeline archives */
++mtl_archive_serializer *
++mtl_new_archive_serializer(mtl_device *device)
++{
++   return NULL;
++}
++
++mtl_compiler *
++mtl_new_compiler_with_serializer(mtl_device *device,
++                                 mtl_archive_serializer *serializer)
++{
++   return mtl_new_compiler(device);
++}
++
++mtl_archive *
++mtl_load_archive(mtl_device *device, const char *path)
++{
++   return NULL;
++}
++
++bool
++mtl_archive_flush(mtl_archive_serializer *serializer, const char *path)
++{
++   return false;
++}
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 619e38a..2d47717 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -28,6 +28,7 @@
+ 
+ #include "vulkan/wsi/wsi_common.h"
+ #include "vk_pipeline_cache.h"
++#include "git_sha1.h"
+ 
+ #include <time.h>
+ 
+@@ -88,11 +89,41 @@ kk_acquire_compiler(struct kk_device *dev)
+    return compiler->handle;
+ }
+ 
++static char *
++kk_make_archive_path(void)
++{
++   const char *home = getenv("HOME");
++   if (home == NULL)
++      return NULL;
++   char p1[512], p2[512], dir[512];
++   snprintf(p1, sizeof(p1), "%s/.cache", home);
++   mkdir(p1, 0700);
++   snprintf(p2, sizeof(p2), "%s/.cache/kosmickrisp", home);
++   mkdir(p2, 0700);
++   snprintf(dir, sizeof(dir), "%s/archive-v1", p2);
++   mkdir(dir, 0700);
++   char *path = malloc(strlen(dir) + 32);
++   if (path != NULL)
++      snprintf(path, strlen(dir) + 32, "%s/pipelines.metallib4", dir);
++   return path;
++}
++
+ static void
+ kk_release_compiler(struct kk_device *dev)
+ {
+    /* KK_WORKAROUND_11 */
+    struct kk_physical_device *pdev = kk_device_physical(dev);
++   if (dev->own_compiler) {
++      mtl_release(dev->mtl_compiler_handle);
++      if (dev->mtl_archive_serializer_handle != NULL &&
++          dev->mtl_archive_path != NULL)
++         mtl_archive_flush(dev->mtl_archive_serializer_handle,
++                           dev->mtl_archive_path);
++      mtl_release(dev->mtl_archive_serializer_handle);
++      mtl_release(dev->mtl_archive_handle);
++      free(dev->mtl_archive_path);
++      return;
++   }
+    if (pdev->settings.disabled_workarounds & BITFIELD64_BIT(11)) {
+       mtl_release(dev->mtl_compiler_handle);
+       return;
+@@ -309,8 +340,29 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+    /* Programs are compiled by a pool of threads, not on the ring thread */
+    kk_compile_pool_init(dev);
+ 
+-   /* Create a new Metal pipeline compiler for the device */
+-   dev->mtl_compiler_handle = kk_acquire_compiler(dev);
++   /* Create a new Metal pipeline compiler for the device. With the archive
++    * enabled (default; MESA_KK_ARCHIVE=0 disables) the compiler captures its
++    * pipelines into a serializer flushed to disk on release, and pipeline
++    * creation looks up the archive loaded from the previous run. */
++   {
++      const char *arch_env = getenv("MESA_KK_ARCHIVE");
++      if (arch_env == NULL || strcmp(arch_env, "0") != 0) {
++         dev->mtl_archive_path = kk_make_archive_path();
++         dev->mtl_archive_serializer_handle =
++            mtl_new_archive_serializer(dev->mtl_handle);
++         if (dev->mtl_archive_path != NULL)
++            dev->mtl_archive_handle =
++               mtl_load_archive(dev->mtl_handle, dev->mtl_archive_path);
++      }
++   }
++   if (dev->mtl_archive_serializer_handle != NULL) {
++      dev->mtl_compiler_handle =
++         mtl_new_compiler_with_serializer(dev->mtl_handle,
++                                          dev->mtl_archive_serializer_handle);
++      dev->own_compiler = dev->mtl_compiler_handle != NULL;
++   } else {
++      dev->mtl_compiler_handle = kk_acquire_compiler(dev);
++   }
+    if (dev->mtl_compiler_handle == NULL) {
+       result = VK_ERROR_INITIALIZATION_FAILED;
+       goto fail_init;
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index 13573c2..e93486d 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -84,6 +84,13 @@ struct kk_device {
+ 
+    mtl_device *mtl_handle;
+    mtl_compiler *mtl_compiler_handle;
++   /* MTL4 pipeline archive (MESA_KK_ARCHIVE, default on): lookup archive
++    * loaded at device creation, and the serializer capturing this process's
++    * pipeline compiles into it (flushed on compiler release). */
++   mtl_archive *mtl_archive_handle;
++   mtl_archive_serializer *mtl_archive_serializer_handle;
++   char *mtl_archive_path;
++   bool own_compiler;
+ 
+    /* Compiled MSL libraries by source string. A title asks for the same program
+     * once per pipeline (Dragon's Dogma 2: ~100 times per program), and every
+diff --git a/src/kosmickrisp/vulkan/kk_device_lib.c b/src/kosmickrisp/vulkan/kk_device_lib.c
+index 8651af3..0ada2b9 100644
+--- a/src/kosmickrisp/vulkan/kk_device_lib.c
++++ b/src/kosmickrisp/vulkan/kk_device_lib.c
+@@ -43,7 +43,7 @@ build_precompiled_shaders(struct kk_device *dev)
+                                     info->workgroup_size[1] *
+                                     info->workgroup_size[2];
+       shader->pipeline = mtl_new_compute_pipeline_state(
+-         dev->mtl_compiler_handle, function, local_size_threads);
++         dev->mtl_compiler_handle, NULL, function, local_size_threads);
+       mtl_release(function);
+       mtl_release(library);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 493a8a3..a32a80f 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -1759,7 +1759,7 @@ kk_compile_compute_pipeline(struct kk_device *device, mtl_compiler *compiler,
+    if (pipeline == NULL) {
+       mtl_function_descriptor *function =
+          mtl_new_library_function_descriptor(library, data->entrypoint_name);
+-      pipeline = mtl_new_compute_pipeline_state(compiler, function,
++      pipeline = mtl_new_compute_pipeline_state(compiler, device->mtl_archive_handle, function,
+                                                 local_size_threads);
+       mtl_release(function);
+       /* Takes the key, which this caller no longer owns */
+@@ -2122,7 +2122,7 @@ kk_compile_graphics_pipeline(struct kk_device *device, mtl_compiler *compiler,
+             pipeline_descriptor, vs->info.vs.sample_count);
+       }
+ 
+-      render = mtl_new_render_pipeline(compiler, pipeline_descriptor);
++      render = mtl_new_render_pipeline(compiler, device->mtl_archive_handle, pipeline_descriptor);
+ 
+       mtl_release(pipeline_descriptor);
+       mtl_release(fragment_function);
+-- 
+2.54.0 (Apple Git-157)
+

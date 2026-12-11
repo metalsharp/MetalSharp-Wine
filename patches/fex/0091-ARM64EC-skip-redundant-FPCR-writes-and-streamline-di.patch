@@ -1,7 +1,7 @@
-From c89dacbfcbd1676856d7a2d5e531a4fb648abf58 Mon Sep 17 00:00:00 2001
+From 6ae9af6f1641eb6a5136e4c7eaff703f61086e13 Mon Sep 17 00:00:00 2001
 From: AxxzyWasTaken <axxzytte@gmail.com>
 Date: Sat, 28 Nov 2026 17:39:31 +0000
-Subject: [PATCH 26/33] ARM64EC: skip redundant FPCR writes and streamline
+Subject: [PATCH 091/142] ARM64EC: skip redundant FPCR writes and streamline
  dispatcher transitions
 
 Reduce overhead on ARM64EC JIT<->native transitions and avoid leaking
@@ -42,7 +42,7 @@ Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
  5 files changed, 64 insertions(+), 20 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
-index ad7d57679..aa860482e 100644
+index ad7d5767926..aa860482e8a 100644
 --- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
 +++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
 @@ -659,26 +659,42 @@ void Arm64Emitter::PopCalleeSavedRegisters() {
@@ -126,7 +126,7 @@ index ad7d57679..aa860482e 100644
  #endif
  
 diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
-index 5f04f29bf..1933b9c0b 100644
+index 5f04f29bf2c..1933b9c0b23 100644
 --- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 @@ -130,6 +130,7 @@ void Dispatcher::EmitDispatcher() {
@@ -167,7 +167,7 @@ index 5f04f29bf..1933b9c0b 100644
    // Check the EC code bitmap incase we need to exit the JIT to call into native code.
    ARMEmitter::ForwardLabel l_NotECCode;
 diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
-index cd8b3f6ef..4c76e4d6d 100644
+index cd8b3f6ef63..4c76e4d6df1 100644
 --- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
 @@ -94,6 +94,17 @@ DEF_OP(ExitFunction) {
@@ -199,7 +199,7 @@ index cd8b3f6ef..4c76e4d6d 100644
  #endif
        // In order to support direct branches without constantly hitting the L1 cache, we emit a call to a block linker,
 diff --git a/Source/Windows/ARM64EC/Module.S b/Source/Windows/ARM64EC/Module.S
-index 1ea2c8bfe..0d6805261 100644
+index 1ea2c8bfeba..0d680526171 100644
 --- a/Source/Windows/ARM64EC/Module.S
 +++ b/Source/Windows/ARM64EC/Module.S
 @@ -22,7 +22,7 @@ check_target_ec:
@@ -222,7 +222,7 @@ index 1ea2c8bfe..0d6805261 100644
  
  .global ExitFunctionSuspendResumePoint
 diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
-index 7bfac39cc..28a81fae2 100644
+index 7bfac39ccf6..28a81fae20a 100644
 --- a/Source/Windows/ARM64EC/Module.cpp
 +++ b/Source/Windows/ARM64EC/Module.cpp
 @@ -81,6 +81,8 @@ extern void* ExitFunctionSuspendResumePoint;
@@ -246,5 +246,5 @@ index 7bfac39cc..28a81fae2 100644
  
    return ECContext;
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

@@ -1,7 +1,7 @@
-From 82083f194698a0db98ce8b1cd87b1b2b68c69a9d Mon Sep 17 00:00:00 2001
+From 3a70ba2eb1ad728cb36524e945b1b9cd8662d224 Mon Sep 17 00:00:00 2001
 From: DjDeveloperr <hey@djdev.me>
 Date: Wed, 2 Dec 2026 05:06:02 -0500
-Subject: [PATCH 24/33] InstcountCI: set FlagOpts_APFLG BinaryCacheVersion to
+Subject: [PATCH 089/142] InstcountCI: set FlagOpts_APFLG BinaryCacheVersion to
  48
 
 main moved DiskCache::FormatVersion to 48 after this branch was cut,
@@ -13,7 +13,7 @@ Signed-off-by: DjDeveloperr <hey@djdev.me>
  1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/unittests/InstructionCountCI/FlagM/FlagOpts_APFLG.json b/unittests/InstructionCountCI/FlagM/FlagOpts_APFLG.json
-index d5695a12e..48927ee23 100644
+index d5695a12e15..48927ee2378 100644
 --- a/unittests/InstructionCountCI/FlagM/FlagOpts_APFLG.json
 +++ b/unittests/InstructionCountCI/FlagM/FlagOpts_APFLG.json
 @@ -11,7 +11,7 @@
@@ -26,5 +26,5 @@ index d5695a12e..48927ee23 100644
    "Instructions": {
      "APFLG cmp -1; je": {
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

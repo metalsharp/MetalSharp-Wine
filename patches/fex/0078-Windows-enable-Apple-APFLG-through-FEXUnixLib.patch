@@ -1,7 +1,7 @@
-From b60278b4d4f17980def314f5d05a00dafeb5646c Mon Sep 17 00:00:00 2001
+From 049cf84ef6503fc2dff892bccb148d86b4d135ed Mon Sep 17 00:00:00 2001
 From: Erik Bourget <erik@ebourget.net>
 Date: Sun, 22 Nov 2026 02:14:46 -0500
-Subject: [PATCH 13/33] Windows: enable Apple APFLG through FEXUnixLib
+Subject: [PATCH 078/142] Windows: enable Apple APFLG through FEXUnixLib
 
 On Windows/Wine builds (_WIN32), Source/Common/HostFeatures.cpp skips
 the Linux getauxval(AT_HWCAP3) / prctl(PR_AURORA_SET_X86_FLAGS) probe,
@@ -24,7 +24,7 @@ Signed-off-by: Erik Bourget <erik@ebourget.net>
  5 files changed, 43 insertions(+)
 
 diff --git a/Source/Windows/Common/CPUFeatures.cpp b/Source/Windows/Common/CPUFeatures.cpp
-index 53b1a3508..93001f9f5 100644
+index 010dde50fc9..581fdc4b7b4 100644
 --- a/Source/Windows/Common/CPUFeatures.cpp
 +++ b/Source/Windows/Common/CPUFeatures.cpp
 @@ -129,6 +129,13 @@ FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostF
@@ -42,7 +42,7 @@ index 53b1a3508..93001f9f5 100644
  
    if (IsWine) {
 diff --git a/Source/Windows/Common/FEXUnixLib.cpp b/Source/Windows/Common/FEXUnixLib.cpp
-index e2239b748..a4c7dd29a 100644
+index e2239b748f0..a4c7dd29a7e 100644
 --- a/Source/Windows/Common/FEXUnixLib.cpp
 +++ b/Source/Windows/Common/FEXUnixLib.cpp
 @@ -233,4 +233,12 @@ bool ProbeCPUIndexInTPIDR(uint32_t NumCPUs) {
@@ -59,7 +59,7 @@ index e2239b748..a4c7dd29a 100644
 +
  } // namespace FEX::Windows::UnixLib
 diff --git a/Source/Windows/Common/FEXUnixLib.h b/Source/Windows/Common/FEXUnixLib.h
-index 22134e7b9..0d8c95cde 100644
+index 22134e7b9f7..0d8c95cdec9 100644
 --- a/Source/Windows/Common/FEXUnixLib.h
 +++ b/Source/Windows/Common/FEXUnixLib.h
 @@ -60,4 +60,7 @@ void JITWriteProtect(bool Enable);
@@ -71,7 +71,7 @@ index 22134e7b9..0d8c95cde 100644
 +
  } // namespace FEX::Windows::UnixLib
 diff --git a/Source/Windows/UnixLib/FEXUnixLib.cpp b/Source/Windows/UnixLib/FEXUnixLib.cpp
-index 0a2571a3b..0a98b480e 100644
+index 0a2571a3bc2..0a98b480ec6 100644
 --- a/Source/Windows/UnixLib/FEXUnixLib.cpp
 +++ b/Source/Windows/UnixLib/FEXUnixLib.cpp
 @@ -11,6 +11,9 @@ static inline int prctl(int, ...) {
@@ -127,7 +127,7 @@ index 0a2571a3b..0a98b480e 100644
  
  static_assert(sizeof(__wine_unix_call_funcs) / sizeof(__wine_unix_call_funcs[0]) == ToUnderlying(FEXUnixLibFunctions::MAX));
 diff --git a/Source/Windows/UnixLib/FEXUnixLib.h b/Source/Windows/UnixLib/FEXUnixLib.h
-index 16fc05538..83d63b4c3 100644
+index 16fc055380c..83d63b4c31d 100644
 --- a/Source/Windows/UnixLib/FEXUnixLib.h
 +++ b/Source/Windows/UnixLib/FEXUnixLib.h
 @@ -15,6 +15,7 @@ enum class FEXUnixLibFunctions : uint32_t {
@@ -139,5 +139,5 @@ index 16fc05538..83d63b4c3 100644
  };
  
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

@@ -1,0 +1,122 @@
+From f4a94f085f8e14b4bb0c6eb065e12fc051c53d92 Mon Sep 17 00:00:00 2001
+From: Ryan Houdek <Sonicadvance1@gmail.com>
+Date: Tue, 13 Oct 2026 18:22:40 -0700
+Subject: [PATCH 137/142] FEXCore: Wire up the fault free synchronous fault
+ handling
+
+Changes the code generation on arm64ec so the version needs to bump.
+
+(cherry picked from commit 27cfd41bf9c6de68e02257164cf3e157496098a5)
+
+MetalSharp: on for WOW64 too, whose SynchronousExceptionHandler the
+FEX-Emu/FEX#6154 port installs (upstream turns it on there in
+5b5ac681f98); until now nothing jumped to it. DiskCache version 43 to
+44: Break's code changes on both frontends.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ FEXCore/Source/Interface/Core/DiskCache.h     |  2 +-
+ FEXCore/Source/Interface/Core/JIT/MiscOps.cpp | 37 +++++++++++--------
+ FEXCore/include/FEXCore/Core/HostFeatures.h   |  4 +-
+ Source/Windows/Common/CPUFeatures.cpp         |  4 ++
+ 4 files changed, 29 insertions(+), 18 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index b3916b0b49a..5771c7c1814 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -266,7 +266,7 @@ namespace DiskCache {
+   // The current version of the diskcache.
+   // This must be changed any time codegen changes occur!
+   // Be aware of the impact of changing this frequently!
+-  static constexpr uint16_t FormatVersion = 43;
++  static constexpr uint16_t FormatVersion = 44;
+ 
+   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+index 40521b7e492..37cb517ff6f 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -76,23 +76,28 @@ DEF_OP(Break) {
+   LoadConstant(ARMEmitter::Size::i64Bit, TMP1, Constant);
+   str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, SynchronousFaultData));
+ 
+-  switch (Op->Reason.Signal) {
+-  case Core::FAULT_SIGILL:
+-    ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSignal_SIGILL));
++  if (CTX->HostFeatures.SupportsFaultFreeSynchronousFaults) {
++    ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSignal_SynchronousFault));
+     br(TMP1);
+-    break;
+-  case Core::FAULT_SIGTRAP:
+-    ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSignal_SIGTRAP));
+-    br(TMP1);
+-    break;
+-  case Core::FAULT_SIGSEGV:
+-    ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSignal_SIGSEGV));
+-    br(TMP1);
+-    break;
+-  default:
+-    ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSignal_SIGTRAP));
+-    br(TMP1);
+-    break;
++  } else {
++    switch (Op->Reason.Signal) {
++    case Core::FAULT_SIGILL:
++      ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSignal_SIGILL));
++      br(TMP1);
++      break;
++    case Core::FAULT_SIGTRAP:
++      ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSignal_SIGTRAP));
++      br(TMP1);
++      break;
++    case Core::FAULT_SIGSEGV:
++      ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSignal_SIGSEGV));
++      br(TMP1);
++      break;
++    default:
++      ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSignal_SIGTRAP));
++      br(TMP1);
++      break;
++    }
+   }
+ }
+ 
+diff --git a/FEXCore/include/FEXCore/Core/HostFeatures.h b/FEXCore/include/FEXCore/Core/HostFeatures.h
+index be06f4f8d71..e9b2661d1de 100644
+--- a/FEXCore/include/FEXCore/Core/HostFeatures.h
++++ b/FEXCore/include/FEXCore/Core/HostFeatures.h
+@@ -106,11 +106,13 @@ struct HostFeatures {
+   uint32_t SupportsAPFLG : 1 {};
+   // ARM64EC lazy FEAT_AFP codegen (blocks guard FPCR.NEP|AH on demand).
+   uint32_t LazyAFP : 1 {};
++  // The frontend handles a synchronous fault from the JIT without faulting first (Pointers.SynchronousExceptionHandler).
++  uint32_t SupportsFaultFreeSynchronousFaults : 1 {};
+   // Flag if this is InstCountCI
+   uint32_t IsInstCountCI : 1 {};  // [36]
+   uint32_t SupportsSHA3        : 1 {};  // [37]
+   uint32_t SupportsHardwareTSO : 1 {};  // [38]
+-  uint32_t pad                 : 21 {}; // [63:43]
++  uint32_t pad                 : 20 {}; // [63:44]
+ 
+   // This affects codegen, but it isn't machine state
+   HostTypeEnum HostType {};
+diff --git a/Source/Windows/Common/CPUFeatures.cpp b/Source/Windows/Common/CPUFeatures.cpp
+index ab62d0ebaa6..327a4b85047 100644
+--- a/Source/Windows/Common/CPUFeatures.cpp
++++ b/Source/Windows/Common/CPUFeatures.cpp
+@@ -197,6 +197,10 @@ CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostFeatures::HostTypeEnum
+       HostFeatures.KUSERSharedDataDelta = reinterpret_cast<uint64_t>(*SharedData) - 0x7ffe0000;
+     }
+   }
++  // Both frontends raise a synchronous fault from the JIT without a double-fault dance: ARM64EC, and WOW64 since
++  // FEX-Emu/FEX#6154 (upstream's 5b5ac681f98).
++  HostFeatures.SupportsFaultFreeSynchronousFaults = true;
++
+   return HostFeatures;
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+
