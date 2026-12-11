@@ -555,6 +555,10 @@ bool TIntermediate::isConversionAllowed(TOperator op, TIntermTyped* node) const
         if (node->getBasicType() == EbtSampler && op == EOpAssign &&
             node->getAsOperator() != nullptr && node->getAsOperator()->getOp() == EOpConstructTextureSampler)
             break;
+        // WineMetalGL: GL_ARB_bindless_texture samplers and images are values,
+        // assigned like any other (sampler2D s = sampler2D(handle); s = other;).
+        if (node->getBasicType() == EbtSampler && op == EOpAssign && (getBindlessTextureMode() || getBindlessImageMode()))
+            break;
 
         // otherwise, opaque types can't even be operated on, let alone converted
         return false;

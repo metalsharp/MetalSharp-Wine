@@ -63,6 +63,7 @@ float windowUpscale() {
     static const float factor = [] {
         MetalFxSettings settings;
         settings.winemetalgl = std::getenv("WINEMETALGL_METALFX");
+#if TARGET_OS_OSX  // (Wine runs on macOS; iOS has no CGDisplay.)
         using MetalFxScale = double (*)();
         using MetalFxSize = int (*)(unsigned, unsigned, unsigned*, unsigned*);
         if (auto wine = reinterpret_cast<MetalFxScale>(dlsym(RTLD_DEFAULT, "ntdll_get_metalfx_scale"))) {
@@ -80,6 +81,7 @@ float windowUpscale() {
                 CGDisplayModeRelease(mode);
             }
         }
+#endif
         settings.swapchain = std::getenv("DXMT_METALFX_SPATIAL_SWAPCHAIN");
         settings.config = std::getenv("DXMT_CONFIG");
         if (const char* file = std::getenv("DXMT_CONFIG_FILE")) {
@@ -195,6 +197,8 @@ struct Surface::Mailbox {
     enum State { Free, Pending, Ready, Presenting };
     std::mutex mutex;
     std::condition_variable changed;
+    NSUInteger width = 0, height = 0;
+    MTLPixelFormat pixelFormat = MTLPixelFormatInvalid;
     id<MTLTexture> slots[kSlots] = {};
     State state[kSlots] = {Free, Free, Free};
     uint64_t sequence[kSlots] = {};
@@ -204,7 +208,14 @@ struct Surface::Mailbox {
     std::thread thread;
 };
 
-Surface::~Surface() { stopMailbox(); }
+Surface::~Surface() {
+    if (pendingBlitStream_) {
+        pendingBlitStream_->clearSurfaceBlit();
+        pendingBlitStream_ = nullptr;
+        pendingBlit_ = nil;
+    }
+    stopMailbox();
+}
 
 void Surface::stopMailbox() {
     if (!mailbox_) return;
@@ -250,6 +261,7 @@ void Surface::allocate() {
     }
     color_.label = @"default framebuffer";
     depthStencil_ = depthResolve_ = nil;
+    freshDepthStencil_ = true;
     if (pf.depth_bits || pf.stencil_bits) {
         MTLPixelFormat dsFormat = pf.stencil_bits ? MTLPixelFormatDepth32Float_Stencil8
                                   : pf.depth_bits == 16 ? MTLPixelFormatDepth16Unorm
@@ -276,7 +288,12 @@ void Surface::resize(int width, int height, CommandStream* stream) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (width == width_ && height == height_) return;
     id<MTLTexture> oldColor = color_;
-    const int oldWidth = width_, oldHeight = height_;
+    if (pendingBlit_) {
+        if (pendingBlitStream_) pendingBlitStream_->clearSurfaceBlit();
+        oldColor = pendingBlit_;
+        pendingBlit_ = nil;
+        pendingBlitStream_ = nullptr;
+    }
     width_ = width;
     height_ = height;
     sizeDrawable();
@@ -284,10 +301,12 @@ void Surface::resize(int width, int height, CommandStream* stream) {
     // Keep the overlapping contents: Wine reports a resize right before the
     // swap that presents the frame drawn at the old size.
     if (!oldColor || oldColor.sampleCount != color_.sampleCount) return;
-    const MTLSize size = MTLSizeMake(std::min(oldWidth, width_), std::min(oldHeight, height_), 1);
+    id<MTLTexture> dstColor = oldColor.pixelFormat == color_.pixelFormat ? color_ : linearColor();
+    const MTLSize size = MTLSizeMake(std::min<NSUInteger>(oldColor.width, dstColor.width),
+                                     std::min<NSUInteger>(oldColor.height, dstColor.height), 1);
     auto copy = [&](id<MTLBlitCommandEncoder> blit) {
         [blit copyFromTexture:oldColor sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:size
-                    toTexture:color_ destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                    toTexture:dstColor destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
     };
     if (stream) {
         copy(stream->blit());
@@ -324,9 +343,54 @@ void Surface::describe(RenderTargetDesc& target) const {
     target.height = height_;
     target.samples = samples_;
     target.colorResolve = resolve_;
+    target.freshDepthStencil = &freshDepthStencil_;
+}
+
+void Surface::deferBlit(CommandStream& stream, id<MTLTexture> source) {
+    if (!source) return;
+    if (pendingBlit_ && pendingBlitStream_ && pendingBlitStream_ != &stream) {
+        materializeBlit(*pendingBlitStream_);
+    } else if (pendingBlitStream_) {
+        pendingBlitStream_->clearSurfaceBlit();
+        pendingBlitStream_ = nullptr;
+        pendingBlit_ = nil;
+    }
+    stream.prepareSurfaceBlit(color_);
+    pendingBlit_ = source;
+    pendingBlitStream_ = &stream;
+    stream.setSurfaceBlit([this, &stream] { materializeBlit(stream); });
+}
+
+void Surface::materializeBlit(CommandStream& stream) {
+    if (!pendingBlit_) return;
+    id<MTLTexture> src = pendingBlit_;
+    CommandStream* owner = pendingBlitStream_;
+    pendingBlit_ = nil;
+    pendingBlitStream_ = nullptr;
+    if (owner) owner->clearSurfaceBlit();
+    id<MTLTexture> dst = src.pixelFormat == color_.pixelFormat ? color_ : linearColor();
+    const NSUInteger w = std::min(src.width, dst.width), h = std::min(src.height, dst.height);
+    if (!w || !h) return;
+    [stream.blit() copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                        sourceSize:MTLSizeMake(w, h, 1) toTexture:dst destinationSlice:0
+                  destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+}
+
+id<MTLTexture> Surface::consumePendingBlit(CommandStream& stream) {
+    if (!pendingBlit_) return nil;
+    if (pendingBlitStream_ && pendingBlitStream_ != &stream) {
+        materializeBlit(*pendingBlitStream_);
+        return nil;
+    }
+    id<MTLTexture> src = pendingBlit_;
+    pendingBlit_ = nil;
+    pendingBlitStream_ = nullptr;
+    stream.clearSurfaceBlit();
+    return src;
 }
 
 void Surface::resolveForRead(CommandStream& stream) {
+    if (pendingBlit_) materializeBlit(stream);
     if (!resolve_) return;
     // The pass drawing the frame resolves as it ends; else (nothing drawn
     // since: a clear, or an earlier read) an empty pass whose store action
@@ -431,6 +495,13 @@ id<MTLTexture> Surface::upscale(id<MTLCommandBuffer> commandBuffer, id<MTLTextur
         return source;
     }
 #if WMGL_METALFX
+    if (source.mipmapLevelCount > 1) {
+        id<MTLTexture> level0 = [source newTextureViewWithPixelFormat:source.pixelFormat
+                                                          textureType:MTLTextureType2D
+                                                               levels:NSMakeRange(0, 1)
+                                                               slices:NSMakeRange(0, 1)];
+        if (level0) source = level0;
+    }
     id<MTLFXSpatialScaler> scaler = upscaler_;
     if (!scaler || scaler.inputWidth != source.width || scaler.inputHeight != source.height ||
         scaler.colorTextureFormat != source.pixelFormat || scaler.outputWidth != outWidth ||
@@ -540,8 +611,14 @@ void Surface::encodePresent(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> s
 
 bool Surface::swap(CommandStream& stream) {
     stats::Timer presentTimer(&stats::Frame::presentNanos);
-    resolveForRead(stream);
-    dumpFrame(stream, resolvedColor(), width_, height_);
+    static const bool dumping = std::getenv("WINEMETALGL_DUMP_FRAMES") != nullptr;
+    id<MTLTexture> direct = (!dumping && layer_) ? consumePendingBlit(stream) : nil;
+    stream.discardOpenDepthStencil(depthStencil_);
+    if (!direct) {
+        resolveForRead(stream);
+        dumpFrame(stream, resolvedColor(), width_, height_);
+    }
+    freshDepthStencil_ = true;
     if (!layer_) {
         stream.flush();
         return true;
@@ -550,7 +627,7 @@ bool Surface::swap(CommandStream& stream) {
     stream.endEncoder();
     ensurePresentPipeline();
     if (interval_ == 0) {
-        const bool presented = swapMailbox(stream);
+        const bool presented = swapMailbox(stream, direct);
         limitFrameRate();
         return presented;
     }
@@ -569,7 +646,7 @@ bool Surface::swap(CommandStream& stream) {
         stream.flush();
         return false;
     }
-    encodePresent(stream.commandBuffer(), resolvedColor(), drawable.texture);
+    encodePresent(stream.commandBuffer(), direct ? direct : resolvedColor(), drawable.texture);
     stream.present(drawable);
     stream.flush();
     limitFrameRate();
@@ -646,21 +723,28 @@ void Surface::limitFrameRate() {
     nextFrameTime_ += interval;
 }
 
-bool Surface::swapMailbox(CommandStream& stream) {
-    id<MTLTexture> source = resolvedColor();
-    if (mailbox_ && (mailbox_->slots[0].width != source.width || mailbox_->slots[0].height != source.height ||
-                     mailbox_->slots[0].pixelFormat != source.pixelFormat))
+bool Surface::swapMailbox(CommandStream& stream, id<MTLTexture> directSource) {
+    id<MTLTexture> back = resolvedColor();
+    if (mailbox_ && (mailbox_->width != back.width || mailbox_->height != back.height ||
+                     mailbox_->pixelFormat != back.pixelFormat))
         stopMailbox();
     if (!mailbox_) {
         mailbox_ = std::make_unique<Mailbox>();
         Mailbox* box = mailbox_.get();
-        MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:source.pixelFormat
-                                                                                         width:source.width
-                                                                                        height:source.height
+        box->width = back.width;
+        box->height = back.height;
+        box->pixelFormat = back.pixelFormat;
+        MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:back.pixelFormat
+                                                                                         width:back.width
+                                                                                        height:back.height
                                                                                      mipmapped:NO];
         desc.storageMode = MTLStorageModePrivate;
-        desc.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
-        for (int i = 0; i < Mailbox::kSlots; ++i) box->slots[i] = [Device::get().mtl() newTextureWithDescriptor:desc];
+        // Same usage as Surface::allocate (no PixelFormatView, keeping lossless compression).
+        desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        for (int i = 0; i < Mailbox::kSlots; ++i) {
+            box->slots[i] = [Device::get().mtl() newTextureWithDescriptor:desc];
+            box->slots[i].label = @"default framebuffer (mailbox)";
+        }
         box->queue = [Device::get().mtl() newCommandQueue];
         CAMetalLayer* layer = layer_;
         box->thread = std::thread([this, box, layer] {
@@ -722,11 +806,20 @@ bool Surface::swapMailbox(CommandStream& stream) {
         box->state[slot] = Mailbox::Pending;
         box->sequence[slot] = box->nextSequence++;
     }
-    id<MTLBlitCommandEncoder> blit = stream.blit();
-    [blit copyFromTexture:source sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-               sourceSize:MTLSizeMake(source.width, source.height, 1) toTexture:box->slots[slot] destinationSlice:0
-         destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-    stream.endEncoder();
+    if (directSource) {
+        id<MTLTexture> dst = box->slots[slot];
+        if (directSource.pixelFormat != dst.pixelFormat)
+            dst = [dst newTextureViewWithPixelFormat:directSource.pixelFormat];
+        id<MTLBlitCommandEncoder> blit = stream.blit();
+        [blit copyFromTexture:directSource sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(box->width, box->height, 1) toTexture:dst destinationSlice:0
+             destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        stream.endEncoder();
+    } else if (resolve_) {
+        std::swap(resolve_, box->slots[slot]);
+    } else {
+        std::swap(color_, box->slots[slot]);
+    }
     [stream.commandBuffer() addCompletedHandler:^(id<MTLCommandBuffer>) {
         // Notify under the lock (see the present handler).
         std::lock_guard<std::mutex> lock(box->mutex);

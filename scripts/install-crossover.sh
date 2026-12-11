@@ -170,19 +170,25 @@ for f in "$MODULE/$WIN_DIR/winemetalgl.dll" "$MODULE/i386-windows/winemetalgl.dl
     test -e "$f" || { echo "missing: $f" >&2; exit 1; }
 done
 
+# Copied next to the destination and renamed over it, never rewritten in place:
+# a game running in a bottle keeps the files it has loaded.
+replace() {
+    cp "$1" "$2.winemetalgl-new" && mv -f "$2.winemetalgl-new" "$2" || { rm -f "$2.winemetalgl-new"; return 1; }
+}
+
 DEST=${WINEMETALGL_HOME:-$HOME/Library/Application Support/WineMetalGL}
 LIB="$DEST/lib/wine"
 mkdir -p "$LIB/$WIN_DIR" "$LIB/i386-windows" "$LIB/$UNIX_DIR"
-cp "$MODULE/$WIN_DIR/winemetalgl.dll" "$LIB/$WIN_DIR/winemetalgl.dll"
-cp "$MODULE/i386-windows/winemetalgl.dll" "$LIB/i386-windows/winemetalgl.dll"
-cp "$MODULE/$UNIX_DIR/winemetalgl.so" "$LIB/$UNIX_DIR/winemetalgl.so"
-cp "$CORE" "$LIB/$UNIX_DIR/libwinemetalgl.dylib"
+replace "$MODULE/$WIN_DIR/winemetalgl.dll" "$LIB/$WIN_DIR/winemetalgl.dll"
+replace "$MODULE/i386-windows/winemetalgl.dll" "$LIB/i386-windows/winemetalgl.dll"
+replace "$MODULE/$UNIX_DIR/winemetalgl.so" "$LIB/$UNIX_DIR/winemetalgl.so"
+replace "$CORE" "$LIB/$UNIX_DIR/libwinemetalgl.dylib"
 # The x87 acceleration helper (WINEMETALGL_X87), when the module has one. It hooks Rosetta's
 # x87 path, so an arm64 bottle (whose Wine emulates x86 itself) has none.
 if test "$ARCH" = arm64; then
     :
 elif test -e "$MODULE/x86_64-unix/x87sidecar"; then
-    cp "$MODULE/x86_64-unix/x87sidecar" "$LIB/x86_64-unix/x87sidecar"
+    replace "$MODULE/x86_64-unix/x87sidecar" "$LIB/x86_64-unix/x87sidecar"
 else
     rm -f "$LIB/x86_64-unix/x87sidecar"
     echo "This module has no x87sidecar: x87 acceleration (WINEMETALGL_X87) stays off."
@@ -299,12 +305,12 @@ elif test -z "$into_app"; then
 fi
 if test "$into_app" = 1; then
     CXLIB=$CX/lib/wine
-    if cp "$LIB/$WIN_DIR/winemetalgl.dll" "$CXLIB/$WIN_DIR/winemetalgl.dll" &&
-        cp "$LIB/i386-windows/winemetalgl.dll" "$CXLIB/i386-windows/winemetalgl.dll" &&
-        cp "$LIB/$UNIX_DIR/winemetalgl.so" "$CXLIB/$UNIX_DIR/winemetalgl.so" &&
-        cp "$LIB/$UNIX_DIR/libwinemetalgl.dylib" "$CXLIB/$UNIX_DIR/libwinemetalgl.dylib" &&
+    if replace "$LIB/$WIN_DIR/winemetalgl.dll" "$CXLIB/$WIN_DIR/winemetalgl.dll" &&
+        replace "$LIB/i386-windows/winemetalgl.dll" "$CXLIB/i386-windows/winemetalgl.dll" &&
+        replace "$LIB/$UNIX_DIR/winemetalgl.so" "$CXLIB/$UNIX_DIR/winemetalgl.so" &&
+        replace "$LIB/$UNIX_DIR/libwinemetalgl.dylib" "$CXLIB/$UNIX_DIR/libwinemetalgl.dylib" &&
         { test "$ARCH" = arm64 || ! test -e "$LIB/x86_64-unix/x87sidecar" ||
-          cp "$LIB/x86_64-unix/x87sidecar" "$CXLIB/x86_64-unix/x87sidecar"; }; then
+          replace "$LIB/x86_64-unix/x87sidecar" "$CXLIB/x86_64-unix/x87sidecar"; }; then
         echo "Installed winemetalgl into $CXLIB"
         echo "This changes CrossOver.app: updating CrossOver removes the module, and this has to run again."
     else

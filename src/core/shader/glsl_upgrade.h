@@ -100,12 +100,13 @@ std::string checkReservedWords(const std::string& source);
 
 // Built-in uniforms (gl_DepthRange, and gl_NumSamples in fragment shaders)
 // exist only in GL-rules parses; the code generator's SPIR-V rules lack
-// them. Vertex shaders' draw parameters (gl_BaseVertex, gl_BaseInstance,
-// gl_DrawID, or with the ARB suffix) have no MSL equivalent: Metal's base
-// vertex is not GL's after WineMetalGL's index rewrites, and draws have no
-// index. All become hidden default-block uniforms, kBuiltinUniformPrefix +
-// the name without "gl_" (and "ARB"), that the draw path fills
-// (applyBuiltinUniforms).
+// them. Vertex shaders' gl_BaseVertex and gl_DrawID (and their ARB forms)
+// have no direct MSL equivalent: Metal's [[base_vertex]] is not GL's after
+// WineMetalGL's index rewrites (and is non-zero for array draws with first > 0),
+// and draws have no index. (gl_BaseInstance maps directly to Metal's
+// [[base_instance]] via SPIR-V.) All lowered built-ins become hidden
+// default-block uniforms, kBuiltinUniformPrefix + the name without "gl_"
+// (and "ARB"), that the draw path fills (applyBuiltinUniforms).
 inline constexpr const char* kBuiltinUniformPrefix = "wmgl_bi_";
 std::string lowerBuiltinUniforms(Stage stage, const std::string& source);
 

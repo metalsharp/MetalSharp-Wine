@@ -504,6 +504,22 @@ void BlitFramebuffer(Context& ctx, GLint srcX0, GLint srcY0, GLint srcX1, GLint 
     };
     const BlitParams params = paramsFor(srcW, srcH);
 
+    Surface* winSurface = doColor && !ctx.state.drawFramebuffer && ctx.state.readFramebuffer ? ctx.drawSurface() : nullptr;
+    if (winSurface && winSurface->isWindow() && winSurface->samples() == 1 &&
+        !(dstFormats.alphaIsOne[0] && !(colorInfo && colorInfo->storedAlphaIsOne)) &&
+        dst.color[0].texture && srcColor.texture && srcColor.texture.sampleCount == 1 &&
+        srcColor.texture.textureType == MTLTextureType2D && srcColor.level == 0 && srcColor.slice == 0 &&
+        srcColor.texture.pixelFormat == dst.color[0].texture.pixelFormat &&
+        (srcColor.texture.pixelFormat == MTLPixelFormatRGBA8Unorm ||
+         srcColor.texture.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB) &&
+        srcX0 == 0 && srcY0 == 0 && dstX0 == 0 && dstY0 == 0 &&
+        srcX1 == winSurface->width() && srcY1 == winSurface->height() &&
+        dstX1 == winSurface->width() && dstY1 == winSurface->height() &&
+        scissor.x0 == 0 && scissor.y0 == 0 &&
+        scissor.x1 == winSurface->width() && scissor.y1 == winSurface->height()) {
+        winSurface->deferBlit(ctx.stream(), srcColor.texture);
+        doColor = false;
+    }
     if (doColor) {
         id<MTLTexture> view = nil;
         for (int i = 0; i < 8; ++i) {

@@ -398,7 +398,8 @@ void TParseVersions::initializeExtensionBehavior()
     extensionBehavior[E_GL_EXT_shader_atomic_float2]                   = EBhDisable;
 
     // Record extensions not for spv.
-    spvUnsupportedExt.push_back(E_GL_ARB_bindless_texture);
+    // WineMetalGL: GL_ARB_bindless_texture compiles to SPIR-V; the driver lowers
+    // its handles (spirv_passes.h bindlessHandlesAsIndices) before SPIRV-Cross.
 }
 
 // Get code that is not part of a shared symbol table, is specific to this shader,
@@ -1142,7 +1143,10 @@ void TParseVersions::extensionRequires(const TSourceLoc &loc, const char * const
         auto iter = extensionMinSpv.find(TString(extension));
         if (iter != extensionMinSpv.end())
             minSpvVersion = iter->second;
-        requireSpv(loc, extension, minSpvVersion);
+        // WineMetalGL: GL_EXT_mesh_shader is an OpenGL extension too
+        // (GLSL_EXT_mesh_shader): its SPIR-V version applies to SPIR-V only.
+        if (spvVersion.spv != 0 || strcmp(extension, E_GL_EXT_mesh_shader) != 0)
+            requireSpv(loc, extension, minSpvVersion);
     }
 
     if (spvVersion.spv != 0){

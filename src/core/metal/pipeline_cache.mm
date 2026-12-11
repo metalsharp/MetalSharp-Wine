@@ -553,7 +553,53 @@ id<MTLRenderPipelineState> PipelineCache::build(const PipelineKey& key, LinkedPr
         }
         NSError* error = nil;
         MTLRenderPipelineDescriptor* desc = describe(key, program);
-        if (desc && key.geometryPass >= 5) {
+        if (desc && key.geometryPass == 7) {
+            // GL_EXT_mesh_shader: the task stage as the object function, the
+            // mesh stage as the mesh function.
+            const shader::LinkResult::MeshLayout& layout = program.link.mesh;
+            MTLMeshRenderPipelineDescriptor* mesh = [MTLMeshRenderPipelineDescriptor new];
+            const bool task = program.hasStage(shader::Stage::Task);
+            // Without a task stage, the driver's object function may launch
+            // the mesh work groups (shader::meshLaunched).
+            const bool launched = !task && (key.meshStatistics & 8);
+            const unsigned meshCounters = ((key.meshStatistics & 2) ? shader::kMeshCountInvocations : 0u) |
+                                          ((key.meshStatistics & 4) ? shader::kMeshCountPrimitives : 0u) |
+                                          (launched ? shader::kMeshLaunched : 0u);
+            mesh.meshFunction = program.meshStageFunction(shader::Stage::Mesh, key.borders[0], meshCounters);
+            mesh.objectFunction = task ? program.meshStageFunction(shader::Stage::Task, static_cast<uint16_t>(key.vertexSignFlip),
+                                                                   (key.meshStatistics & 1) ? shader::kMeshCountInvocations : 0u)
+                                  : launched ? meshLauncherFunction()
+                                             : nil;
+            if (mesh.meshFunction && ((!task && !launched) || mesh.objectFunction)) {
+                mesh.fragmentFunction = desc.fragmentFunction;
+                auto threads = [](const uint32_t* size) {
+                    return std::max<NSUInteger>(1, NSUInteger{size[0]} * NSUInteger{size[1]} * NSUInteger{size[2]});
+                };
+                mesh.maxTotalThreadsPerMeshThreadgroup = threads(layout.meshLocalSize);
+                if (task) {
+                    mesh.maxTotalThreadsPerObjectThreadgroup = threads(layout.taskLocalSize);
+                    mesh.payloadMemoryLength = std::max<NSUInteger>(16, (layout.payloadSize + 15) & ~NSUInteger{15});
+                    mesh.maxTotalThreadgroupsPerMeshGrid = Device::get().caps().meshGridThreadgroups;
+                } else if (launched) {
+                    mesh.maxTotalThreadsPerObjectThreadgroup = 1;
+                    mesh.payloadMemoryLength = shader::kMeshLaunchPayloadBytes;
+                    mesh.maxTotalThreadgroupsPerMeshGrid = Device::get().caps().meshGridThreadgroups;
+                }
+                mesh.rasterSampleCount = desc.rasterSampleCount;
+                mesh.alphaToCoverageEnabled = desc.alphaToCoverageEnabled;
+                mesh.alphaToOneEnabled = desc.alphaToOneEnabled;
+                mesh.rasterizationEnabled = desc.rasterizationEnabled;
+                for (NSUInteger i = 0; i < 8; ++i) mesh.colorAttachments[i] = [desc.colorAttachments[i] copy];
+                mesh.depthAttachmentPixelFormat = desc.depthAttachmentPixelFormat;
+                mesh.stencilAttachmentPixelFormat = desc.stencilAttachmentPixelFormat;
+                state = [Device::get().mtl() newRenderPipelineStateWithMeshDescriptor:mesh
+                                                                               options:MTLPipelineOptionNone
+                                                                            reflection:nil
+                                                                                 error:&error];
+            } else {
+                desc = nil;  // (the function's compile error was reported)
+            }
+        } else if (desc && key.geometryPass >= 5) {
             // The geometry shader as a mesh function (shader/geometry_mesh.h)
             // in place of the pass-through vertex function, the rest as
             // described for the draw.
@@ -609,7 +655,8 @@ MTLRenderPipelineDescriptor* PipelineCache::describe(const PipelineKey& key, Lin
     static id<MTLFunction> expandVertex = [Device::get().utilityLibrary() newFunctionWithName:@"wmgl_gs_expand_vertex"];
     static id<MTLFunction> rotateVertex =
         [Device::get().utilityLibrary() newFunctionWithName:@"wmgl_strips_provoking_last_vertex"];
-    id<MTLFunction> vertex = key.geometryPass == 2 ? program.geometryKernelVertex(key.borders[0])
+    id<MTLFunction> vertex = key.geometryPass == 7 ? nil  // GL_EXT_mesh_shader: no vertex function
+                             : key.geometryPass == 2 ? program.geometryKernelVertex(key.borders[0])
                              : key.geometryPass == 3 ? expandVertex
                              : key.geometryPass == 4 ? rotateVertex
                              : key.tessellation ? program.postTessellationVertex(key.tessellation & 2, key.borders[0])
@@ -627,7 +674,9 @@ MTLRenderPipelineDescriptor* PipelineCache::describe(const PipelineKey& key, Lin
             ? program.fragmentVariant(key.sampleMask, key.logicOp, key.colorFormats, key.sampleShading, key.ignoreSampleMask,
                                       key.cull, key.borders[1], key.countFragments)
             : program.function(shader::Stage::Fragment);
-    if (!vertex) return nil;
+    // (GL_EXT_mesh_shader pipelines have no vertex function: render() takes
+    // the rest from the description.)
+    if (!vertex && key.geometryPass != 7) return nil;
     MTLRenderPipelineDescriptor* desc = [MTLRenderPipelineDescriptor new];
     desc.vertexFunction = vertex;
     desc.fragmentFunction = key.rasterization ? fragment : nil;
@@ -849,6 +898,10 @@ id<MTLSamplerState> PipelineCache::sampler(const SamplerKey& key) {
     static const SEL setLodBias = NSSelectorFromString(@"setLodBias:");
     if (key.lodBias != 0.0f && Device::get().caps().samplerLodBias)
         reinterpret_cast<void (*)(id, SEL, float)>(objc_msgSend)(desc, setLodBias, key.lodBias);
+    // reductionMode is macOS 26 API too (DeviceCaps::samplerReduction).
+    static const SEL setReductionMode = NSSelectorFromString(@"setReductionMode:");
+    if (key.reduction && [desc respondsToSelector:setReductionMode])
+        reinterpret_cast<void (*)(id, SEL, NSUInteger)>(objc_msgSend)(desc, setReductionMode, key.reduction);
     desc.supportArgumentBuffers = key.argument ? YES : NO;
     id<MTLSamplerState> state = [Device::get().mtl() newSamplerStateWithDescriptor:desc];
     samplers_.emplace(key, state);

@@ -27,6 +27,8 @@ const StageBit kStageBits[] = {
     {GL_GEOMETRY_SHADER_BIT, Stage::Geometry, GL_GEOMETRY_SHADER},
     {GL_FRAGMENT_SHADER_BIT, Stage::Fragment, GL_FRAGMENT_SHADER},
     {GL_COMPUTE_SHADER_BIT, Stage::Compute, GL_COMPUTE_SHADER},
+    {GL_TASK_SHADER_BIT_EXT, Stage::Task, GL_TASK_SHADER_EXT},
+    {GL_MESH_SHADER_BIT_EXT, Stage::Mesh, GL_MESH_SHADER_EXT},
 };
 
 // The pipeline object for `name`, created on first use of a generated name.
@@ -123,11 +125,12 @@ bool validate(ProgramPipeline& pp, std::string& log, bool es) {
         if (!p) continue;
         // A failed relink keeps the program's previous executable active.
         if (!p->linked) log += "error: a stage program is not linked\n";
-        else if (!p->separable) log += "error: program " + std::to_string(p->name) + " is not separable\n";
+        else if (!p->separable && !pp.extSeparate) log += "error: program " + std::to_string(p->name) + " is not separable\n";
     }
     // A program must be active for every stage it was linked with (GL 4.1
     // section 11.1.3.11), compute aside.
     for (const StageBit& s : kStageBits) {
+        if (pp.extSeparate) break;
         const Program* p = pp.stages[static_cast<int>(s.stage)].get();
         if (!p || !p->linked || s.stage == Stage::Compute) continue;
         for (const StageBit& other : kStageBits)
@@ -136,6 +139,16 @@ bool validate(ProgramPipeline& pp, std::string& log, bool es) {
                 break;
             }
         if (!log.empty()) break;
+    }
+    // EXT_mesh_shader: task and mesh stages replace the vertex processing
+    // stages, and a task stage needs a mesh stage.
+    if (log.empty()) {
+        auto bound = [&](Stage s) { return pp.stages[static_cast<int>(s)] != nullptr; };
+        const bool mesh = bound(Stage::Mesh), task = bound(Stage::Task);
+        if ((mesh || task) && (bound(Stage::Vertex) || bound(Stage::TessControl) || bound(Stage::TessEval) || bound(Stage::Geometry)))
+            log += "error: task and mesh stages cannot be used with vertex, tessellation or geometry stages\n";
+        else if (task && !mesh)
+            log += "error: a task stage needs a mesh stage\n";
     }
     if (log.empty() && es) log += esInterfaceMismatch(pp);
     // Stages from several programs are assembled when the pipeline draws
@@ -174,7 +187,7 @@ void DeleteProgramPipelines(Context& ctx, GLsizei n, const GLuint* pipelines) {
         RefPtr<ProgramPipeline> pp = ctx.programPipelines.remove(pipelines[i]);
         if (pp && ctx.state.programPipeline == pp) ctx.state.programPipeline.reset();
         // Programs deleted while they were its stages go now.
-        for (int stage = 0; pp && stage < 6; ++stage) {
+        for (int stage = 0; pp && stage < shader::kStageCount; ++stage) {
             RefPtr<Program> previous = pp->stages[stage];
             pp->setStage(stage, RefPtr<Program>());
             if (previous) maybeDeleteProgram(ctx, previous.get());
@@ -190,6 +203,7 @@ GLboolean IsProgramPipeline(Context& ctx, GLuint pipeline) {
 void BindProgramPipeline(Context& ctx, GLuint pipeline) {
     const TransformFeedback& xfb = *ctx.state.transformFeedback;
     if (xfb.active && !xfb.paused) return ctx.setError(GL_INVALID_OPERATION);
+    endExtSeparateShaderObjects(ctx);
     resetSubroutineSelections(ctx);
     if (!pipeline) {
         ctx.state.programPipeline.reset();
@@ -204,6 +218,7 @@ void UseProgramStages(Context& ctx, GLuint pipeline, GLbitfield stages, GLuint p
     GLbitfield known = GL_VERTEX_SHADER_BIT | GL_GEOMETRY_SHADER_BIT | GL_FRAGMENT_SHADER_BIT;
     if (ctx.computeShaders()) known |= GL_COMPUTE_SHADER_BIT;
     if (ctx.tessellationShaders()) known |= GL_TESS_CONTROL_SHADER_BIT | GL_TESS_EVALUATION_SHADER_BIT;
+    if (ctx.meshShaders()) known |= GL_TASK_SHADER_BIT_EXT | GL_MESH_SHADER_BIT_EXT;
     if (stages != GL_ALL_SHADER_BITS && (stages & ~known)) return ctx.setError(GL_INVALID_VALUE);
     ProgramPipeline* pp = pipelineOrError(ctx, pipeline);
     if (!pp) return;
@@ -257,6 +272,10 @@ void GetProgramPipelineiv(Context& ctx, GLuint pipeline, GLenum pname, GLint* pa
         if (!ctx.computeShaders()) break;
         *params = stageName(Stage::Compute);
         return;
+    case GL_TASK_SHADER_EXT: case GL_MESH_SHADER_EXT:
+        if (!ctx.meshShaders()) break;
+        *params = stageName(pname == GL_TASK_SHADER_EXT ? Stage::Task : Stage::Mesh);
+        return;
     case GL_VALIDATE_STATUS: *params = pp->validateStatus; return;
     case GL_INFO_LOG_LENGTH: *params = pp->infoLog.empty() ? 0 : static_cast<GLint>(pp->infoLog.size() + 1); return;
     default: break;
@@ -280,6 +299,110 @@ void GetProgramPipelineInfoLog(Context& ctx, GLuint pipeline, GLsizei bufSize, G
         infoLog[n] = 0;
     }
     if (length) *length = n;
+}
+
+// ------------------------------------------- GL_EXT_separate_shader_objects
+//
+// The desktop extension (2010): glUseShaderProgramEXT installs a linked
+// program for one stage, glActiveProgramEXT names the program glUniform*
+// changes, and glUseProgram(p) is both for every stage. Its stages are a
+// pipeline of the context (Context::extSeparatePipeline) bound in place of
+// the current program while they are in use.
+
+namespace {
+
+// Starts using the per-stage programs: every stage the current program's
+// (as glUseProgram made it, also the active program).
+ProgramPipeline& beginExtSeparateShaderObjects(Context& ctx) {
+    if (!ctx.extSeparatePipeline) {
+        ctx.extSeparatePipeline = makeRef<ProgramPipeline>(0);
+        ctx.extSeparatePipeline->extSeparate = true;
+    }
+    ProgramPipeline& pp = *ctx.extSeparatePipeline;
+    if (ctx.extSeparateActive) return pp;
+    RefPtr<Program> current = ctx.state.program;
+    for (const StageBit& s : kStageBits)
+        pp.setStage(static_cast<int>(s.stage), current && hasStage(*current, s.stage) ? current : RefPtr<Program>());
+    pp.activeProgram = current;
+    pp.executable.reset();
+    ctx.extSavedPipeline = ctx.state.programPipeline;
+    ctx.state.programPipeline = ctx.extSeparatePipeline;
+    if (current) {
+        // The stages hold it now (Program::stageUses).
+        ctx.state.program.reset();
+        --current->useCount;
+        maybeDeleteProgram(ctx, current.get());
+    }
+    ctx.extSeparateActive = true;
+    ctx.markDirty(kDirtyProgram | kDirtyUniforms | kDirtyTextures | kDirtyVertexInput);
+    return pp;
+}
+
+// A program glUseShaderProgramEXT or glActiveProgramEXT may name: linked.
+bool extProgram(Context& ctx, GLuint name, RefPtr<Program>& out) {
+    if (!name) return true;
+    Program* p = programObject(ctx, name);
+    if (!p) return false;
+    if (!p->linkStatus) return ctx.setError(GL_INVALID_OPERATION), false;
+    out = RefPtr<Program>(p);
+    return true;
+}
+
+}  // namespace
+
+void endExtSeparateShaderObjects(Context& ctx) {
+    if (!ctx.extSeparateActive) return;
+    ctx.extSeparateActive = false;
+    ProgramPipeline& pp = *ctx.extSeparatePipeline;
+    if (ctx.state.programPipeline == ctx.extSeparatePipeline) ctx.state.programPipeline = std::move(ctx.extSavedPipeline);
+    ctx.extSavedPipeline.reset();
+    pp.activeProgram.reset();
+    for (int stage = 0; stage < 6; ++stage) {
+        RefPtr<Program> previous = pp.stages[stage];
+        pp.setStage(stage, RefPtr<Program>());
+        if (previous) maybeDeleteProgram(ctx, previous.get());
+    }
+    pp.executable.reset();
+    ctx.markDirty(kDirtyProgram | kDirtyUniforms | kDirtyTextures | kDirtyVertexInput);
+}
+
+void UseShaderProgramEXT(Context& ctx, GLenum type, GLuint program) {
+    if (!ctx.hasExtension("GL_EXT_separate_shader_objects")) return ctx.unimplemented("glUseShaderProgramEXT");
+    Stage stage;
+    switch (type) {
+    case GL_VERTEX_SHADER: stage = Stage::Vertex; break;
+    case GL_GEOMETRY_SHADER: stage = Stage::Geometry; break;
+    case GL_FRAGMENT_SHADER: stage = Stage::Fragment; break;
+    default: return ctx.setError(GL_INVALID_ENUM);
+    }
+    const TransformFeedback& xfb = *ctx.state.transformFeedback;
+    if (xfb.active && !xfb.paused) return ctx.setError(GL_INVALID_OPERATION);
+    RefPtr<Program> p;
+    if (!extProgram(ctx, program, p)) return;
+    resetSubroutineSelections(ctx);
+    ProgramPipeline& pp = beginExtSeparateShaderObjects(ctx);
+    RefPtr<Program> previous = pp.stages[static_cast<int>(stage)];
+    pp.setStage(static_cast<int>(stage), p && hasStage(*p, stage) ? p : RefPtr<Program>());
+    if (previous) maybeDeleteProgram(ctx, previous.get());
+    pp.executable.reset();
+    ctx.markDirty(kDirtyProgram | kDirtyUniforms | kDirtyTextures | kDirtyVertexInput);
+}
+
+void ActiveProgramEXT(Context& ctx, GLuint program) {
+    if (!ctx.hasExtension("GL_EXT_separate_shader_objects")) return ctx.unimplemented("glActiveProgramEXT");
+    RefPtr<Program> p;
+    if (!extProgram(ctx, program, p)) return;
+    beginExtSeparateShaderObjects(ctx).activeProgram = p;
+}
+
+// glCreateShaderProgramv's program of one shader, linked to serve its stage
+// alone (separable: a vertex or fragment shader by itself links).
+GLuint CreateShaderProgramEXT(Context& ctx, GLenum type, const GLchar* string) {
+    if (!ctx.hasExtension("GL_EXT_separate_shader_objects")) {
+        ctx.unimplemented("glCreateShaderProgramEXT");
+        return 0;
+    }
+    return CreateShaderProgramv(ctx, type, 1, &string);
 }
 
 GLuint CreateShaderProgramv(Context& ctx, GLenum type, GLsizei count, const GLchar* const* strings) {

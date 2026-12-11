@@ -150,10 +150,14 @@ Applications.
   `builtin`). A NotProton game is its prefix, `compatdata/<appid>/pfx` in any
   Steam library, run by the NotProton runner (a copy of CrossOver in
   `~/Library/Application Support/notproton/runners`) it last ran with; its
-  **Install** puts WineMetalGL into that runner's `lib/wine` and into the
-  prefix, set up with the Wine loader NotProton runs it with. NotProton
-  replacing the runner, or rebuilding the prefix, removes it again: the game
-  then shows **Install** once more. Three buttons always show:
+  **Install** puts WineMetalGL into that runner's `lib/wine`, into the
+  runner's variants (`runners/crossover-<build>+<name>@<hash>`, which
+  NotProton builds from it), and into the prefix, set up with the Wine loader
+  NotProton runs it with. Each game runs a clone of its runner
+  (`notproton/launchers/<appid>/runner`), which NotProton makes again on the
+  next launch because the install changes `lib/wine`. NotProton replacing the
+  runner, or rebuilding the prefix, removes it again: the game then shows
+  **Install** once more. Three buttons always show:
   - **CrossOver** (Install into CrossOver): a bottle found anywhere on the Mac
     (CrossOver's Bottles folder, the bottles installed into from the app, any
     other `cxbottle.conf` Spotlight finds), grouped by copy of CrossOver when

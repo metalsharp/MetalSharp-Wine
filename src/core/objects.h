@@ -177,6 +177,23 @@ public:
         ~RotatedTriangles() { clear(); }
     };
     RotatedTriangles rotatedTriangles[2];
+    // DrawState::drawIndirect's 16-bit copy of a GL_UNSIGNED_BYTE element
+    // buffer (Metal has no 8-bit index type), valid while `version` matches.
+    struct ExpandedByteIndices {
+        id<MTLBuffer> mtl = nil;
+        size_t bytes = 0;
+        uint64_t version = ~0ull;
+        void clear() {
+            if (bytes) {
+                convertedBytes() -= bytes;
+                bytes = 0;
+            }
+            mtl = nil;
+            version = ~0ull;
+        }
+        ~ExpandedByteIndices() { clear(); }
+    };
+    ExpandedByteIndices expandedByteIndices;
 
     uint8_t* contents() const { return mtl ? static_cast<uint8_t*>(mtl.contents) : nullptr; }
     // Mapped in a way that forbids GPU use (persistent mappings allow it).
@@ -200,13 +217,16 @@ struct SamplerParams {
     GLenum compareFunc = GL_LEQUAL;
     GLfloat maxAnisotropy = 1.0f;
     GLenum srgbDecode = GL_DECODE_EXT;  // GL_EXT_texture_sRGB_decode
+    GLenum reductionMode = GL_WEIGHTED_AVERAGE_ARB;  // GL_ARB_texture_filter_minmax
     union {
         GLfloat f[4];
         GLint i[4];
         GLuint u[4];
     } borderColor = {{0, 0, 0, 0}};
     bool borderIsInteger = false;
-    bool seamlessCubeMap = true;  // per-texture in ARB_seamless_cubemap_per_texture; GL 3.2 global
+    // GL_ARB_seamless_cubemap_per_texture (FALSE at first). Kept for queries:
+    // Metal samples every cube map seamlessly.
+    bool seamlessCubeMap = false;
     bool operator==(const SamplerParams& o) const;
 };
 
@@ -215,6 +235,9 @@ public:
     explicit Sampler(GLuint name) : name(name) {}
     GLuint name;
     SamplerParams params;
+    // GL_ARB_bindless_texture handles made with it (core/bindless.h): its
+    // parameters may not change then.
+    int handleRefs = 0;
 };
 
 // --------------------------------------------------------------- textures
@@ -271,6 +294,9 @@ public:
     GLenum pendingMipmapTarget = 0;
     bool immutable = false;
     GLsizei immutableLevels = 0;
+    // GL_ARB_bindless_texture texture and image handles of it (core/bindless.h):
+    // its parameters, images' sizes and formats, and buffer may not change then.
+    int handleRefs = 0;
     // GL 4.3 texture views: GL_TEXTURE_VIEW_* (TexStorage sets the levels
     // and layers; a view's minimums are relative to its root). A view's
     // storage is a Metal view of the root texture's storage (`viewOf`, never
@@ -365,6 +391,19 @@ struct Attachment {
     bool attached() const { return type != GL_NONE; }
 };
 
+// GL_ARB_sample_locations: a framebuffer's programmable sample locations,
+// a grid of one pixel (each location in [0, 1], quantized to 1/16).
+struct SampleLocations {
+    static constexpr int kTableSize = 16;
+    bool programmable = false;  // FRAMEBUFFER_PROGRAMMABLE_SAMPLE_LOCATIONS_ARB
+    bool pixelGrid = false;     // FRAMEBUFFER_SAMPLE_LOCATION_PIXEL_GRID_ARB (a grid of 1x1 either way)
+    std::array<GLfloat, 2 * kTableSize> table = [] {
+        std::array<GLfloat, 2 * kTableSize> t{};
+        t.fill(0.5f);
+        return t;
+    }();
+};
+
 class Framebuffer : public RefCounted, public Labeled {
 public:
     explicit Framebuffer(GLuint name) : name(name) {}
@@ -378,6 +417,7 @@ public:
     // GL 4.3 framebuffers without attachments: GL_FRAMEBUFFER_DEFAULT_*.
     GLint defaultWidth = 0, defaultHeight = 0, defaultLayers = 0, defaultSamples = 0;
     bool defaultFixedSampleLocations = false;
+    SampleLocations sampleLocations;
     // GL_EXT_fragment_shading_rate_attachment (glFramebufferShadingRateEXT).
     // Kept for the state; the 1x1 rate, the only one, ignores the texels.
     RefPtr<Texture> shadingRateTexture;
@@ -501,6 +541,17 @@ public:
     std::vector<GLuint> storageBlockBindings;   // per storage block index (GL 4.3)
     std::vector<GLint> samplerUnits;            // per sampler slot
     std::vector<GLint> imageUnits;              // per image slot (GL 4.2)
+    // GL_ARB_bindless_texture handle uniforms, per LinkResult::handles slot:
+    // the value last given, a handle (glUniformHandleui64ARB) or a texture or
+    // image unit (glUniform1i: bound mode, the default), and in bound mode the
+    // implicit handle the last draw wrote into uniformData.
+    struct HandleValue {
+        bool bound = true;
+        GLint unit = 0;
+        uint64_t handle = 0;
+        uint32_t implicit = 0;
+    };
+    std::vector<HandleValue> handleValues;
     uint64_t uniformVersion = 0;
     bool deletePending = false;
     int useCount = 0;  // contexts with this program current
@@ -516,24 +567,27 @@ public:
             if (stage) --stage->stageUses;
     }
     GLuint name;
-    RefPtr<Program> stages[6];   // indexed by shader::Stage (set through setStage)
+    RefPtr<Program> stages[shader::kStageCount];   // indexed by shader::Stage (set through setStage)
     void setStage(int stage, RefPtr<Program> program) {
         if (stages[stage]) --stages[stage]->stageUses;
         if (program) ++program->stageUses;
         stages[stage] = std::move(program);
     }
     RefPtr<Program> activeProgram;
+    // GL_EXT_separate_shader_objects' pipeline (Context::extSeparatePipeline):
+    // any linked program serves a stage, separable or not.
+    bool extSeparate = false;
     bool validateStatus = false;
     std::string infoLog;
     // The executable built from the stage programs (DrawState::executable).
     std::shared_ptr<LinkedProgram> executable;
-    std::shared_ptr<LinkedProgram> builtFrom[6];  // the stage programs' executables it was built from
+    std::shared_ptr<LinkedProgram> builtFrom[shader::kStageCount];  // the stage programs' executables it was built from
     // Executables built for earlier stage combinations, most recent first:
     // switching back to one (glUseProgramStages per draw) reuses it, and with
     // it the pipeline states keyed by its uid (program.mm pipelineExecutable).
     struct BuiltExecutable {
-        std::shared_ptr<LinkedProgram> from[6];
-        const Program* owner[6];
+        std::shared_ptr<LinkedProgram> from[shader::kStageCount];
+        const Program* owner[shader::kStageCount];
         std::shared_ptr<LinkedProgram> executable;
     };
     static constexpr size_t kMaxBuiltExecutables = 32;

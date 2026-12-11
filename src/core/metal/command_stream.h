@@ -39,10 +39,16 @@ struct RenderTargetDesc {
     // renderbuffer or texture of one sample, which Metal renders single-sample.
     bool multisampled = false;
     uint32_t layers = 0;           // renderTargetArrayLength for layered rendering (0 = not layered)
+    // Programmable sample positions, one per sample (GL_ARB_sample_locations; 0: the default ones).
+    uint32_t samplePositionCount = 0;
+    std::array<MTLSamplePosition, 8> samplePositions{};
     // A multisampled default framebuffer's resolve texture for colour 0
     // (Surface): passes carry it, so a read of the resolved image while
     // the pass is open resolves as the pass ends (CommandStream::resolveOpenPass).
     id<MTLTexture> colorResolve = nil;
+    // Default framebuffer depth/stencil after allocation or SwapBuffers:
+    // the first pass targeting it uses MTLLoadActionDontCare and clears the flag.
+    bool* freshDepthStencil = nullptr;
     bool operator==(const RenderTargetDesc& o) const;
     bool operator!=(const RenderTargetDesc& o) const { return !(*this == o); }
     bool hasAnyAttachment() const;
@@ -94,6 +100,24 @@ public:
     // Ends a pass open on `color` (colour 0) that carries a resolve texture,
     // resolving into it; false if no such pass is open (the caller resolves).
     bool resolveOpenPass(id<MTLTexture> color);
+    // Marks `depthStencil` on the currently open render pass (if it matches) to
+    // end with MTLStoreActionDontCare at SwapBuffers.
+    void discardOpenDepthStencil(id<MTLTexture> depthStencil);
+    // Prepares `stream` for a full-surface deferred blit into `surfaceColor`
+    // (cancelling redundant colour clears/stores on `surfaceColor` and flushing
+    // any pending clear on the source FBO).
+    void prepareSurfaceBlit(id<MTLTexture> surfaceColor);
+    void setSurfaceBlit(std::function<void()> work) {
+        flushSurfaceBlit();
+        surfaceBlit_ = std::move(work);
+    }
+    void clearSurfaceBlit() { surfaceBlit_ = nullptr; }
+    void flushSurfaceBlit() {
+        if (!surfaceBlit_) return;
+        std::function<void()> work = std::move(surfaceBlit_);
+        surfaceBlit_ = nullptr;
+        work();
+    }
     // glInvalidateFramebuffer of the target's attachments (colour slots in
     // colorMask, depth, stencil): while a pass on the target is open, it
     // ends without storing them unless a draw follows in it; otherwise the
@@ -262,6 +286,7 @@ private:
 
     Queue& queue_;
     std::function<void()> deferred_;
+    std::function<void()> surfaceBlit_;
     bool runningDeferred_ = false;
     bool flushDeferred_ = false;
     bool resolveAtEnd_ = false;  // resolveOpenPass: the open pass's colour 0 resolves

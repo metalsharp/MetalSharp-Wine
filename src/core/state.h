@@ -134,6 +134,10 @@ struct ContextState {
     bool polygonOffsetFill = false, polygonOffsetLine = false, polygonOffsetPoint = false;
     GLfloat polygonOffsetFactor = 0.0f, polygonOffsetUnits = 0.0f, polygonOffsetClamp = 0.0f;
     bool depthClamp = false;
+    // GL_EXT_depth_bounds_test: fragments whose stored depth is outside the
+    // bounds are discarded (Metal 4's setDepthTestMinBound:maxBound:).
+    bool depthBoundsTest = false;
+    GLdouble depthBounds[2] = {0.0, 1.0};
     bool rasterizerDiscard = false;
     GLfloat lineWidth = 1.0f;
     GLfloat pointSize = 1.0f;
@@ -225,6 +229,7 @@ struct ContextState {
     GLuint activeTexture = 0;
     RefPtr<VertexArray> vertexArray;      // never null (default VAO in compatibility profile)
     RefPtr<Framebuffer> drawFramebuffer;  // null = default framebuffer
+    SampleLocations defaultSampleLocations;  // the default framebuffer's (GL_ARB_sample_locations)
     RefPtr<Framebuffer> readFramebuffer;
     RefPtr<Renderbuffer> renderbuffer;
     RefPtr<Program> program;
@@ -235,7 +240,7 @@ struct ContextState {
     GLenum defaultReadBuffer = GL_BACK;
 
     // Active queries by target index.
-    std::array<RefPtr<Query>, 28> activeQueries;  // by QueryIndex slot (core/query.h: kQuerySlotCount)
+    std::array<RefPtr<Query>, 31> activeQueries;  // by QueryIndex slot (core/query.h: kQuerySlotCount)
     struct {
         RefPtr<Query> query;
         GLenum mode = 0;

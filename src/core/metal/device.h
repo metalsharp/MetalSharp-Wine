@@ -15,6 +15,12 @@ struct DeviceCaps {
     int bcAstcDifference = 3;            // how far (of 255) BC2 and BC3 kept as ASTC may be off (WINEMETALGL_BC_ASTC_DIFFERENCE)
     bool depth24Stencil8 = false;       // never on Apple GPUs; emulated with D32F_S8
     bool meshShaders = false;           // Metal 3 mesh pipelines (geometry-shader emulation)
+    // A Metal 3 GPU: resource IDs (bindless handles) and MSL 3.2's device
+    // fences (64-bit atomics). Not the GPU of macOS 15 virtual machines.
+    bool metal3 = false;
+    // Threadgroups an object function may launch in one mesh grid
+    // (maxTotalThreadgroupsPerMeshGrid; GL_EXT_mesh_shader's mesh work groups per task work group).
+    uint32_t meshGridThreadgroups = 1024;
     bool framebufferFetch = false;      // programmable blending (logic op emulation)
     // What every GPU the driver runs on has but the iOS simulator's, which
     // aborts the process where one is used: without one the driver refuses
@@ -42,6 +48,10 @@ struct DeviceCaps {
     // WINEMETALGL_VERTEX_OFFSETS16=1 turns it on, to test that path.
     bool drawOffsets16 = false;
     bool primitiveId = false;
+    bool rasterOrderGroups = false;
+    bool samplerReduction = false;      // MTLSamplerDescriptor.reductionMode (macOS 26)
+    bool depthBounds = false;           // setDepthTestMinBound:maxBound: (macOS 26)
+    bool programmableSamplePositions = false;  // render passes' setSamplePositions:count: (GL_ARB_sample_locations)     // fragment shader interlock (GL_ARB_fragment_shader_interlock)
     uint32_t maxTextureSize2D = 16384;
     uint32_t maxTextureSize3D = 2048;
     uint32_t maxTextureLayers = 2048;

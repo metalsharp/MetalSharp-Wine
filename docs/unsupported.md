@@ -44,8 +44,10 @@ CPU instead.
 
 That GPU is not a Metal 3 device either. A fragment or compute shader is
 limited to 16 samplers there, not 32 (the samplers past the 16th are
-textures in an argument buffer), and geometry shaders run as passes, not as
-mesh functions.
+textures in an argument buffer), geometry shaders run as passes, not as
+mesh functions, and `GL_EXT_mesh_shader`, `GL_ARB_bindless_texture` and
+`GL_NV_shader_atomic_int64` are not offered (they take Metal 3's resource
+IDs, mesh functions and device fences).
 
 ### Double precision
 
@@ -68,6 +70,76 @@ GPU with hardware doubles:
 
 Only shaders that declare doubles pay for this: each double operation is a
 library call several times slower than a float operation.
+
+### Extensions past OpenGL 4.6
+
+Where the extensions beyond 4.6 that WineMetalGL advertises differ from a
+desktop driver:
+
+- `GL_EXT_mesh_shader` (macOS GPUs with Metal mesh shaders, in 4.5 and 4.6
+  contexts): task and mesh shaders run as Metal object and mesh functions.
+  - A Metal mesh grid holds at most 1024 work groups on Apple7 and Apple8
+    GPUs (M1, M2), 2^20 - 1 on Apple9 (M3, M4) and 2^22 - 1 on Apple10, below
+    the extension's minimums of 65535 per dimension and 2^22 in all. Draws
+    without a task stage get the minimums: past the GPU's grid, an object
+    function of WineMetalGL's own launches their mesh work groups. Indirect
+    ones are launched that way on M1 and M2 only, as it makes small draws
+    about twice as slow; on later GPUs an indirect draw past the GPU's grid
+    is undefined. The mesh work groups one task work group launches with
+    `EmitMeshTasksEXT` are bounded by the GPU's grid.
+  - A mesh shader's outputs and shared variables share Metal's 32 KB of
+    threadgroup memory: `MAX_MESH_SHARED_MEMORY_SIZE_EXT` and
+    `MAX_MESH_OUTPUT_MEMORY_SIZE_EXT` are about 12 KB each, below the
+    extension's minimums of 28 KB and 32 KB, and the task stage's shared
+    variables get 16 bytes less than 32 KB. A Metal mesh vertex takes 124
+    components, gl_Position and the per-primitive outputs among them:
+    `MAX_MESH_OUTPUT_COMPONENTS_EXT` is 120, below the minimum of 128.
+    Programs past what Metal takes fail to link, with the bytes or
+    components they need in the info log.
+  - Multiview is not supported (`MAX_MESH_MULTIVIEW_VIEW_COUNT_EXT` is 1),
+    nor `gl_PrimitiveShadingRateEXT`, which is ignored.
+  - Cull distances cull a primitive in the mesh function; clip distances,
+    `gl_Layer`, `gl_ViewportIndex`, `gl_PrimitiveID` and
+    `gl_CullPrimitiveEXT` are Metal's own.
+  - The NV variant (`GL_NV_mesh_shader`) is not advertised.
+- `GL_ARB_bindless_texture`: handles index a heap of Metal resource IDs. A
+  handle stays valid until its texture or sampler is deleted, and the
+  resources of resident handles are made resident on every draw and dispatch
+  that uses handles, so programs with very many resident handles pay for
+  each of them.
+- `GL_NV_shader_atomic_int64`: Metal has only non-returning unsigned 64-bit
+  `min` and `max` on device memory (Apple8 and later). Other 64-bit atomics
+  take one of 65536 spin locks, or two 32-bit atomics where that is exact,
+  and are slower than on GPUs with native 64-bit atomics. When more than one
+  stage of a program uses 64-bit atomics, all of them take the locks. Many
+  invocations contending for the same few words (a compare-and-swap loop on
+  one counter from every fragment, say) serialise on one lock: a large enough
+  draw or dispatch runs into Metal's GPU timeout and is lost.
+- `GL_KHR_shader_subgroup`: inclusive and exclusive scans other than sums and
+  products, and clustered reductions over clusters other than 4 lanes (or
+  the whole subgroup), have no Metal function: each lane combines its
+  subgroup's values one lane at a time, which costs up to 32 shuffles.
+- `GL_NV_shader_atomic_float`: adds to shared variables and to `r32f`
+  images are compare-and-swap loops.
+- `GL_ARB_sparse_buffer`: buffers are allocated whole; committing and
+  uncommitting pages changes nothing (`SPARSE_BUFFER_PAGE_SIZE_ARB` is 64 KB).
+  A sparse buffer is therefore no larger than a Metal buffer can be (the
+  device's `maxBufferLength`): `glBufferStorage` of a larger one fails with
+  `GL_OUT_OF_MEMORY`, and its whole size counts against the GPU's memory
+  budget although pages Metal never touches take no memory.
+- `GL_ARB_fragment_shader_interlock`: critical sections are Metal raster
+  order groups, which order per pixel: the unordered and sample-interlock
+  forms are ordered per pixel too.
+- `GL_ARB_sample_locations`: Metal positions samples in sixteenths of a
+  pixel, the same in every pixel (the pixel grid is 1 x 1).
+- `GL_ARB_texture_filter_minmax` and `GL_EXT_depth_bounds_test` need
+  macOS 26 and are not advertised before it.
+- `GL_EXT_raster_multisample` is not advertised. It rasterizes with several
+  samples into a single-sample framebuffer, writing each fragment that covers
+  any sample. Metal rasterizes with the sample count of the attachments, and
+  rendering into a multisample copy cannot give the single-sample result when
+  several primitives cover one pixel. It would take passes without
+  attachments that blend in the shader into the real attachments.
 
 ## Compatibility profile (OpenGL 1.0 to 2.1)
 

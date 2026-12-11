@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <vector>
 
 #include "gpu.h"
@@ -635,4 +636,95 @@ void main() { o = color; })";
     glDeleteVertexArrays(1, &vao);
     glDeleteProgram(p);
     CHECK_GL();
+}
+
+TEST(gpu_window_surface_direct_blit_and_mailbox) {
+    gpu::Fixture fixture(64, 64, true, 45);
+    CHECK(fixture.ok);
+    if (!fixture.ok) return;
+
+    // Create a headless CAMetalLayer for a window surface via the already-loaded ObjC runtime.
+    auto getClass = reinterpret_cast<void* (*)(const char*)>(dlsym(RTLD_DEFAULT, "objc_getClass"));
+    auto selName = reinterpret_cast<void* (*)(const char*)>(dlsym(RTLD_DEFAULT, "sel_registerName"));
+    void* msgSend = dlsym(RTLD_DEFAULT, "objc_msgSend");
+    CHECK(getClass && selName && msgSend);
+    if (!getClass || !selName || !msgSend) return;
+
+    void* layer = reinterpret_cast<void* (*)(void*, void*)>(msgSend)(getClass("CAMetalLayer"), selName("layer"));
+    CHECK(layer != nullptr);
+    if (!layer) return;
+
+    wmgl_surface* win = wmgl_surface_create_window(layer, 1, 64, 64);
+    CHECK(win != nullptr);
+    if (!win) return;
+
+    CHECK(wmgl_make_current(fixture.context, win, win) != 0);
+
+    GLuint tex = colorTexture(GL_RGBA8, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE);
+    GLuint fb = framebuffer(tex);
+    CHECK_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), static_cast<GLenum>(GL_FRAMEBUFFER_COMPLETE));
+
+    // 1. Deferred full-surface blit materializes cleanly if read back before SwapBuffers.
+    glBindFramebuffer(GL_FRAMEBUFFER, fb);
+    glClearColor(0, 1, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fb);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glBlitFramebuffer(0, 0, 64, 64, 0, 0, 64, 64, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    const uint8_t green[4] = {0, 255, 0, 255};
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    CHECK(gpu::near(gpu::readRGBA8(16, 16, 1, 1).data(), green));
+
+    // 2. Deferred blit materializes BEFORE the source FBO is overwritten prior to SwapBuffers.
+    glBindFramebuffer(GL_FRAMEBUFFER, fb);
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fb);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glBlitFramebuffer(0, 0, 64, 64, 0, 0, 64, 64, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    // Overwrite source FBO with red before reading FBO 0: FBO 0 must still hold blue.
+    glBindFramebuffer(GL_FRAMEBUFFER, fb);
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    const uint8_t blue[4] = {0, 0, 255, 255};
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    CHECK(gpu::near(gpu::readRGBA8(16, 16, 1, 1).data(), blue));
+
+    // 3. Interval 0 mailbox slot rotation + deferred blit presentation across multiple swaps.
+    wmgl_surface_flush(win, WMGL_FLUSH_INTERVAL, 64, 64, 0);
+    for (int frame = 0; frame < 5; ++frame) {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glClearColor(static_cast<float>(frame * 40) / 255.0f, 0.5f, 0.25f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        const uint8_t want[4] = {static_cast<uint8_t>(frame * 40), 128, 64, 255};
+        CHECK(gpu::near(gpu::readRGBA8(8, 8, 1, 1).data(), want));
+        CHECK(wmgl_surface_swap(win) != 0);
+    }
+
+    // 4. Full-surface FBO -> FBO 0 blit (including non-immutable mipmapped glTexImage2D FBOs)
+    //    cancels any pending clear on FBO 0 and defers presentation to SwapBuffers without
+    //    opening a render pass on Surface::color_.
+    glBindFramebuffer(GL_FRAMEBUFFER, fb);
+    glClearColor(0.2f, 0.8f, 0.4f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glFinish();
+    {
+        gpu::Counters counters;
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, fb);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        glBlitFramebuffer(0, 0, 64, 64, 0, 0, 64, 64, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        // Deferred blit cancels the pending FBO 0 clear; fallback tryCopy would resolve it into a pass.
+        CHECK_EQ(counters["passes"], 0ull);
+        CHECK(wmgl_surface_swap(win) != 0);
+        CHECK_EQ(counters["passes"], 0ull);
+    }
+
+    glDeleteFramebuffers(1, &fb);
+    glDeleteTextures(1, &tex);
+    CHECK_GL();
+    wmgl_make_current(fixture.context, fixture.surface, fixture.surface);
+    wmgl_surface_destroy(win);
 }

@@ -1,5 +1,7 @@
 #include "core/context.h"
 
+#include "core/bindless.h"
+
 #include "core/metal/pipeline_cache.h"
 
 #include <cstdarg>
@@ -102,6 +104,7 @@ Context::Context(RefPtr<ShareGroup> share, const ContextConfig& config, int pixe
 
 Context::~Context() {
     stream_.finish();
+    share_->bindless().contextGone(*this);
     if (current) --share_->currentContexts;
     {
         ShareLock lock(*this);
@@ -198,6 +201,17 @@ void Context::initStrings() {
     if (Device::get().caps().hostMemoryBuffers) extensions_.push_back("GL_AMD_pinned_memory");
     extensions_.push_back("GL_KHR_debug");
     extensions_.push_back("GL_ARB_debug_output");
+    // The EXT forms of core entry points (issue #139): glMultiDrawArraysEXT,
+    // glProvokingVertexEXT.
+    for (const char* name : {"GL_EXT_multi_draw_arrays", "GL_EXT_provoking_vertex"}) extensions_.push_back(name);
+    // The desktop extension's per-stage programs (glUseShaderProgramEXT),
+    // over a pipeline of the context (api/pipeline.mm; issue #139).
+    extensions_.push_back("GL_EXT_separate_shader_objects");
+    // GLSL 1.10/1.20's explicit LOD and gradient lookups in every stage
+    // (texture2DLod, texture2DGradARB; issue #139).
+    extensions_.push_back("GL_ARB_shader_texture_lod");
+    // Discarding fragments by the depth already stored (macOS 26).
+    if (Device::get().caps().depthBounds) extensions_.push_back("GL_EXT_depth_bounds_test");
     extensions_.push_back("GL_ARB_separate_shader_objects");
     for (const char* name : {"GL_KHR_robustness", "GL_ARB_robustness", "GL_ARB_internalformat_query",
                              "GL_ARB_invalidate_subdata", "GL_ARB_copy_image", "GL_NVX_gpu_memory_info", "GL_ATI_meminfo"})
@@ -213,11 +227,13 @@ void Context::initStrings() {
               "GL_ARB_transform_feedback2", "GL_ARB_transform_feedback3"})
             extensions_.push_back(name);
     if (version >= 41)
-        for (const char* name : {"GL_ARB_shader_precision", "GL_ARB_vertex_attrib_64bit", "GL_ARB_viewport_array"})
+        for (const char* name : {"GL_ARB_shader_precision", "GL_ARB_vertex_attrib_64bit", "GL_EXT_vertex_attrib_64bit",
+                                 "GL_ARB_viewport_array"})
             extensions_.push_back(name);
     if (version >= 42)
         for (const char* name :
              {"GL_ARB_conservative_depth", "GL_ARB_shader_atomic_counters", "GL_ARB_shader_image_load_store",
+              "GL_EXT_shader_image_load_store",
               "GL_ARB_shading_language_420pack", "GL_ARB_shading_language_packing",
               "GL_ARB_transform_feedback_instanced"})
             extensions_.push_back(name);
@@ -248,22 +264,58 @@ void Context::initStrings() {
         for (const char* name : {"GL_ARB_gl_spirv", "GL_ARB_spirv_extensions", "GL_ARB_indirect_parameters",
                                  "GL_ARB_pipeline_statistics_query", "GL_ARB_shader_atomic_counter_ops",
                                  "GL_ARB_shader_draw_parameters", "GL_ARB_shader_group_vote",
-                                 "GL_ARB_transform_feedback_overflow_query", "GL_ARB_parallel_shader_compile",
-                                 "GL_KHR_parallel_shader_compile", "GL_KHR_no_error"})
+                                 "GL_ARB_transform_feedback_overflow_query"})
             extensions_.push_back(name);
     // Later extensions the core implements, in 4.x contexts: wined3d reads
     // EXT_shader_integer_mix and polygon_offset_clamp for its feature level.
     if (version >= 40)
         for (const char* name : {"GL_EXT_shader_integer_mix", "GL_ARB_polygon_offset_clamp", "GL_EXT_polygon_offset_clamp"})
             extensions_.push_back(name);
+    // 64-bit integers and SIMD-group operations (issue #137): Metal's long and
+    // ulong, and its 32-wide SIMD-group functions in compute and fragment
+    // functions. GL_ARB_shader_group_vote is core in 4.6 (above).
+    if (version >= 40)
+        for (const char* name : {"GL_ARB_gpu_shader_int64", "GL_ARB_shader_ballot"}) extensions_.push_back(name);
+    if (version >= 40 && version < 46) extensions_.push_back("GL_ARB_shader_group_vote");
+    if (version >= 43)
+        for (const char* name : {"GL_KHR_shader_subgroup", "GL_NV_shader_atomic_float"}) extensions_.push_back(name);
+    // (Their emulation takes MSL 3.2's device fences: Metal 3 GPUs.)
+    if (version >= 43 && Device::get().caps().metal3) extensions_.push_back("GL_NV_shader_atomic_int64");
+    // Sparse buffers (issue #137), allocated whole (api/buffer.mm).
+    if (version >= 44) extensions_.push_back("GL_ARB_sparse_buffer");
+    // Compute group sizes chosen per dispatch (issue #139): Metal takes the
+    // threads per threadgroup with each dispatch.
+    if (version >= 43) extensions_.push_back("GL_ARB_compute_variable_group_size");
+    // Programmable sample positions of render passes (issue #139).
+    if (version >= 45 && Device::get().caps().programmableSamplePositions) extensions_.push_back("GL_ARB_sample_locations");
+    // Critical sections of overlapping fragments (issue #139): Metal raster order groups.
+    if (version >= 42 && Device::get().caps().rasterOrderGroups) extensions_.push_back("GL_ARB_fragment_shader_interlock");
     // gl_Layer and gl_ViewportIndex from vertex and tessellation evaluation
     // shaders, which Metal vertex functions write natively (the geometry
     // emulation's pass-through vertex function already does).
     if (version >= 41) extensions_.push_back("GL_ARB_shader_viewport_layer_array");
+    // Texture and image handles (issues #137 and #139): Metal resource IDs in
+    // a heap shaders index (core/bindless.h).
+    if (version >= 40 && Device::get().caps().metal3) extensions_.push_back("GL_ARB_bindless_texture");
+    // Task and mesh shaders (issue #138): Metal's object and mesh functions.
+    if (version >= 45 && Device::get().caps().meshShaders) extensions_.push_back("GL_EXT_mesh_shader");
     // Sampling sRGB textures without decoding: wined3d renders to sRGB
     // targets (GL_ARB_framebuffer_sRGB) only with it.
     extensions_.push_back("GL_EXT_texture_sRGB_decode");
     if (version >= 40) extensions_.push_back("GL_EXT_texture_shadow_lod");
+    // Extensions of the 2010s offered at every version (issue #139), last:
+    // legacy contexts' GL_EXTENSIONS keeps the oldest ones (below).
+    // Shader compilation is asynchronous at every version, and errorless
+    // contexts (WGL_CONTEXT_OPENGL_NO_ERROR_ARB) can be made at any.
+    for (const char* name : {"GL_ARB_parallel_shader_compile", "GL_KHR_parallel_shader_compile", "GL_KHR_no_error"})
+        extensions_.push_back(name);
+    // #include of named strings (glNamedStringARB).
+    extensions_.push_back("GL_ARB_shading_language_include");
+    // Metal samples every cube map seamlessly: the per-texture switch is
+    // kept for queries.
+    extensions_.push_back("GL_ARB_seamless_cubemap_per_texture");
+    // Minimum and maximum filtering: MTLSamplerReductionMode (macOS 26).
+    if (Device::get().caps().samplerReduction) extensions_.push_back("GL_ARB_texture_filter_minmax");
     // Features gate on the desktop names (hasExtension); ES contexts
     // advertise the OpenGL ES names instead.
     featureExtensions_ = extensions_;

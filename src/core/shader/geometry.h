@@ -70,6 +70,7 @@ struct GeometryShaderInfo {
     // EmitStreamVertex (only with points output). Emitted vertices then carry
     // their stream; only stream 0 is rasterized.
     bool streams = false;
+    std::string extensions;   // the shader-feature #extension lines (featureExtension), for the generated sources
     std::string globals;      // other global declarations (uniforms, constants, structs)
     std::string structs;      // struct definitions (also in globals), for the pass-through vertex shader
     std::string functions;    // function definitions, built-ins renamed

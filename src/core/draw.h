@@ -125,7 +125,18 @@ public:
 
     // glDispatchCompute / glDispatchComputeIndirect (validated by the caller);
     // `indirect` is the DISPATCH_INDIRECT_BUFFER, or null.
-    void dispatch(GLuint x, GLuint y, GLuint z, Buffer* indirect, GLintptr offset);
+    // `groupSize`: glDispatchComputeGroupSizeARB's, for a variable-size program.
+    void dispatch(GLuint x, GLuint y, GLuint z, Buffer* indirect, GLintptr offset, const GLuint* groupSize = nullptr);
+    // GL_EXT_mesh_shader: glDrawMeshTasksEXT's work groups (x, y, z), or with
+    // `indirect`, `draws` DrawMeshTasksIndirectCommandEXTs `stride` bytes
+    // apart from `offset` in it (the caller checked they fit), each with its
+    // gl_DrawID. The task stage, if any, runs as Metal's object function and
+    // the mesh stage as its mesh function.
+    void drawMeshTasks(GLuint x, GLuint y, GLuint z, Buffer* indirect = nullptr, uintptr_t offset = 0, GLsizei draws = 1,
+                       uintptr_t stride = 12);
+    // The errors of a mesh draw with the current state (GL_EXT_mesh_shader):
+    // false with the GL error set, or false without one when nothing can draw.
+    bool validateMeshDraw();
 
     TransientAllocator& transient() { return transient_; }
 
@@ -169,6 +180,8 @@ public:
 
 private:
     bool validateDraw(GLenum mode);
+    // validateDraw's checks of the draw buffers and framebuffer, after the program's.
+    bool validateDrawTarget();
     // A draw that samples a texture its framebuffer renders to (a feedback
     // loop, which GL defines for disjoint texels and after glTextureBarrier)
     // reads stale texels from losslessly compressed storage: such a texture
@@ -212,10 +225,14 @@ private:
     // rotated (e.g. budget exceeded or pending unshadowed GPU write).
     id<MTLBuffer> rotatedTriangleIndices(Buffer& elements, GLenum type, size_t minByte, size_t maxByte);
     void markRotatedTrianglesUsed(Buffer& elements, GLenum type, size_t minByte, size_t maxByte, uint64_t serial);
+    // Returns a cached UInt16 copy of a static GL_UNSIGNED_BYTE element buffer
+    // for GPU indirect draws (Metal has no 8-bit index type), or nil if the
+    // buffer cannot be cached (writable-mapped, pinned, GPU-writing, or over budget).
+    id<MTLBuffer> expandedByteIndices(Buffer& elements);
     // Why a draw of `mode` (`type`: of indices, or GL_NONE) with the current
     // state cannot take its command from the GPU: something needs the
     // command's values on the CPU (vertex ranges to convert, indices to
-    // rewrite, emulated stages, counting queries, gl_BaseVertex/BaseInstance).
+    // rewrite, emulated stages, counting queries, gl_BaseVertex).
     // stats::kIndirectCpuReasons when it can.
     stats::IndirectCpu indirectCpuReason(GLenum mode, GLenum type, LinkedProgram& program);
     // WINEMETALGL_STATS: counts and describes `reason` for the draw.
@@ -341,6 +358,7 @@ private:
     // (none converted on the CPU).
     bool fetchedInPlace(LinkedProgram& lp);
     bool bindingMeshStage_ = false;  // bindKernelResources binds the mesh stage's tables
+    bool bindingObjectStage_ = false;  // bindStorageBlocks binds the object (task) stage's tables
     void bindKernelResources(id<MTLComputeCommandEncoder> encoder, LinkedProgram& program, bool usesDefaultUniforms,
                              int stage = static_cast<int>(shader::Stage::Compute), const shader::StageOutput* kernel = nullptr);
     // The same resources for the vertex stage of a render encoder: a kernel
@@ -370,12 +388,14 @@ private:
         NSUInteger offset = 0;
         std::vector<std::pair<id<MTLBuffer>, bool>> resources;  // buffer, written
         std::vector<id<MTLTexture>> textures;  // of the samplers in the argument buffer
+        std::vector<id<MTLTexture>> written;   // bindless image handles' views the shader may write
     };
     // `stage`'s storage block arguments index `owner`'s storage blocks. The
     // samplers of `program`'s stage `s` that are argument buffer entries
     // (shader::kArgumentSamplerBase) are written too.
     bool storageArguments(const shader::StageOutput& stage, const Program* owner, StorageArguments& out,
                           LinkedProgram* program = nullptr, int s = -1);
+    static id<MTLBuffer> atomic64Locks();
     void bindStorageBlocks(id<MTLRenderCommandEncoder> encoder, LinkedProgram& program, int s);
     void bindStorageBlocks(id<MTLComputeCommandEncoder> encoder, const shader::StageOutput& stage, const Program* owner,
                            LinkedProgram* program = nullptr, int s = -1);
@@ -463,6 +483,9 @@ private:
     };
     std::vector<PendingShadow> imageShadows_;
     void prepareImageShadows(LinkedProgram& program);
+    // A shadow the draw reads (and writes, `write`): copied in now, back
+    // after the draw (finishImageShadows) if any binding writes it.
+    void pendImageShadow(const ImageShadow& shadow, bool write);
     void finishImageShadows();
     struct ImageShadowScope {
         DrawState& draw;
@@ -488,6 +511,13 @@ private:
     };
     std::vector<PreparedSampler> preparedSamplers_;
     const LinkedProgram* preparedProgram_ = nullptr;
+    // GL_ARB_bindless_texture: the handle heap prepareSamplerStorage found
+    // for the draw (nil: the program uses no handles), and the views of the
+    // handles it may use (core/bindless.h).
+    void prepareBindless(LinkedProgram& program);
+    void resolveHandleUniforms(Program& program, std::vector<std::pair<uint32_t, GLenum>>& units);
+    id<MTLBuffer> bindlessHeap_ = nil;
+    std::vector<id<MTLTexture>> bindlessRead_, bindlessWritten_;
     void applyDynamicState(id<MTLRenderCommandEncoder> encoder, const RenderTargetDesc& target);
 
     Context& ctx_;
@@ -565,6 +595,7 @@ private:
         MTLWinding winding;
         MTLTriangleFillMode fill;
         float bias[3];
+        float depthBounds[2];
         MTLDepthClipMode clip;
         uint32_t stencil[2];
         float blend[4];

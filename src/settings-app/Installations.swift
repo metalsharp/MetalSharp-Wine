@@ -473,10 +473,44 @@ final class Installations: ObservableObject {
         }
     }
 
+    /// The install: into the runner and the prefix, then into each variant of the
+    /// runner (below), all for the prefix's architecture.
     private func notProtonInstall(_ installer: URL, _ target: WineTarget, _ runner: URL) -> ([String], [String: String])? {
         guard let tools = Self.notProtonLoader(runner: runner, prefix: target.prefix) else { return nil }
-        return ([installer.appendingPathComponent("install-wine-module.sh").path, runner.path, target.prefix.path],
-                ["WINEMETALGL_WINE_LOADER": tools.loader.path, "WINESERVER": tools.server.path])
+        let arch = tools.loader.path.contains("/aarch64-unix/") ? "arm64" : "x86_64"
+        let script = """
+            installer=$1; runner=$2; prefix=$3; shift 3
+            /bin/sh "$installer" "$runner" "$prefix" || exit 1
+            for variant in "$@"; do /bin/sh "$installer" "$variant" || exit 1; done
+            """
+        return (["-c", script, "sh", installer.appendingPathComponent("install-wine-module.sh").path, runner.path,
+                 target.prefix.path] + Self.notProtonVariants(of: runner).map(\.path),
+                ["WINEMETALGL_WINE_LOADER": tools.loader.path, "WINESERVER": tools.server.path, "WINEMETALGL_ARCH": arch])
+    }
+
+    /// The variants NotProton has built of a runner (runners/crossover-<build>/CrossOver):
+    /// runners/crossover-<build>+<name>[+<name>…]@<hash>/CrossOver, copies of it with some of its
+    /// files replaced, which a game with a variant runs instead. NotProton builds them
+    /// again only when the runner's own ntdll, lsteamclient or wine.inf change, so they
+    /// keep the WineMetalGL they were built with unless it is installed into them too.
+    nonisolated static func notProtonVariants(of runner: URL) -> [URL] {
+        let base = runner.deletingLastPathComponent()  // runners/crossover-<build>
+        let runners = base.deletingLastPathComponent()
+        let stem = base.lastPathComponent
+        let fm = FileManager.default
+        let entries = (try? fm.contentsOfDirectory(at: runners, includingPropertiesForKeys: nil)) ?? []
+        return entries
+            .filter { entry in
+                let name = entry.lastPathComponent
+                // Hidden ones are NotProton's scratch (builds in progress, old builds being removed).
+                guard !name.hasPrefix("."), name.hasPrefix(stem), let at = name.firstIndex(of: "@") else { return false }
+                // crossover-<build>+<name>…@…, not another build whose name starts with this one's.
+                let rest = name[name.index(name.startIndex, offsetBy: stem.count)..<at]
+                return rest.hasPrefix("+")
+            }
+            .map { $0.appendingPathComponent("CrossOver") }
+            .filter { fm.fileExists(atPath: $0.appendingPathComponent("lib/wine").path) }
+            .sorted { $0.path < $1.path }
     }
 
     /// After an update (Updater.swift): this app's release, installed again

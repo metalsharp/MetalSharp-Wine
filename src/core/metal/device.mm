@@ -48,7 +48,15 @@ Device::Device() {
 #else
     caps_.depth24Stencil8 = false;  // iOS has no Depth24Unorm_Stencil8
 #endif
-    caps_.meshShaders = [device_ supportsFamily:MTLGPUFamilyMetal3];
+    caps_.metal3 = [device_ supportsFamily:MTLGPUFamilyMetal3];
+    limits::metal3().store(caps_.metal3);
+    caps_.meshShaders = caps_.metal3;
+    // Metal feature set tables: Apple9 GPUs take 2^20 - 1 threadgroups to a
+    // mesh grid, Apple10 2^22 - 1, earlier ones 1024 (MTLGPUFamilyApple9 and
+    // Apple10 by value: older SDKs lack the names).
+    caps_.meshGridThreadgroups = [device_ supportsFamily:static_cast<MTLGPUFamily>(1010)]  ? (1u << 22) - 1
+                                 : [device_ supportsFamily:static_cast<MTLGPUFamily>(1009)] ? (1u << 20) - 1
+                                                                                           : 1024u;
 #if TARGET_OS_OSX
     caps_.uint32Multisample = true;
 #endif
@@ -67,6 +75,7 @@ Device::Device() {
         const char* v = std::getenv("WINEMETALGL_ARGUMENT_SAMPLERS");
         limits::argumentSamplers().store([device_ supportsFamily:MTLGPUFamilyMetal3] && !(v && v[0] == '0'));
     }
+    limits::nativeAtomic64MinMax().store([device_ supportsFamily:MTLGPUFamilyApple8]);
     caps_.samplerBorderColor = true;
     {
         // macOS 15 has the setter, but its samplers ignore the bias (measured
@@ -80,10 +89,20 @@ Device::Device() {
 #if TARGET_OS_SIMULATOR
         caps_.samplerLodBias = false;  // the simulator's samplers ignore the bias
 #endif
+        caps_.samplerReduction = [NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){16, 0, 0}] &&
+                                 [sampler respondsToSelector:NSSelectorFromString(@"setReductionMode:")];
+        // Depth bounds (GL_EXT_depth_bounds_test): render command encoders have
+        // setDepthTestMinBound:maxBound: from macOS 26.
+        caps_.depthBounds = [NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){16, 0, 0}];
         const char* offsets = std::getenv("WINEMETALGL_VERTEX_OFFSETS16");
         caps_.drawOffsets16 = std::strstr(name_, "Paravirtual") != nullptr || (offsets && std::strcmp(offsets, "1") == 0);
     }
     caps_.primitiveId = [device_ supportsFamily:MTLGPUFamilyApple7] || [device_ supportsFamily:MTLGPUFamilyMac2];
+    caps_.rasterOrderGroups = device_.rasterOrderGroupsSupported;
+    caps_.programmableSamplePositions = device_.programmableSamplePositionsSupported;
+#if TARGET_OS_SIMULATOR
+    caps_.rasterOrderGroups = false;
+#endif
     caps_.workingSetBytes = device_.recommendedMaxWorkingSetSize;
     // A device that recommends nothing (the iOS simulator) is taken to have
     // half the memory there is, so no program is told the GPU has none.
