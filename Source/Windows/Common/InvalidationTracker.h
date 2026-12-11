@@ -95,8 +95,9 @@ private:
   bool SMCDetectionDisabled {false};                    // Protected by IntervalsLock
   bool DEPDisabled {false};                             // Protected by IntervalsLock
   FEXCore::IntervalList<uint64_t> DEPPromotedIntervals; // Protected by IntervalsLock
-  // The section an in-flight NtUnmapViewOfSection removes; callers serialise unmaps. Protected by IntervalsLock
-  FEXCore::IntervalList<uint64_t>::Interval UnmappingSection {};
+  // The sections in-flight NtUnmapViewOfSection calls remove, by the thread unmapping each: ARM64EC doesn't serialise
+  // unmaps, so two threads may each be between InvalidateContainingSection and EndSectionUnmap. Protected by IntervalsLock
+  std::unordered_map<DWORD, FEXCore::IntervalList<uint64_t>::Interval> UnmappingSections;
 
   struct SectionView {
     uint64_t Base;

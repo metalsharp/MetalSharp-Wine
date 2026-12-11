@@ -226,7 +226,7 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
     RWXIntervals.Remove({SectionBase, SectionBase + SectionSize});
     InlineSMCIntervals.Remove({SectionBase, SectionBase + SectionSize});
     DEPPromotedIntervals.Remove({SectionBase, SectionBase + SectionSize});
-    UnmappingSection = {SectionBase, SectionBase + SectionSize};
+    UnmappingSections[GetCurrentThreadId()] = {SectionBase, SectionBase + SectionSize};
   }
   InvalidateIntervalInternalLocked(SectionBase, SectionSize);
 
@@ -235,10 +235,13 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
 
 void InvalidationTracker::EndSectionUnmap() {
   std::scoped_lock CodeLock(CTX.GetCodeInvalidationMutex());
-  FEXCore::IntervalList<uint64_t>::Interval Section;
+  FEXCore::IntervalList<uint64_t>::Interval Section {};
   {
     std::unique_lock Lock(IntervalsLock);
-    Section = std::exchange(UnmappingSection, {});
+    if (auto It = UnmappingSections.find(GetCurrentThreadId()); It != UnmappingSections.end()) {
+      Section = It->second;
+      UnmappingSections.erase(It);
+    }
   }
   // Drop the NoExec blocks compiled while the view was refused: they are wrong for whatever is mapped here next,
   // and for the view itself if the unmap failed.
@@ -340,8 +343,10 @@ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint
   if (XIntervals.Query(Address).Enclosed) {
     return QueryExecutableRangeLocked(Address);
   }
-  if (Address >= UnmappingSection.Offset && Address < UnmappingSection.End) {
-    return {};
+  for (const auto& [TID, Section] : UnmappingSections) {
+    if (Address >= Section.Offset && Address < Section.End) {
+      return {};
+    }
   }
   MEMORY_BASIC_INFORMATION Info;
   if (!VirtualQuery(reinterpret_cast<LPCVOID>(Address), &Info, sizeof(Info)) || Info.State != MEM_COMMIT || Info.Type != MEM_MAPPED ||
