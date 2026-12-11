@@ -82,7 +82,7 @@ struct SamplerKey {
     uint8_t minFilter, magFilter, mipFilter, sAddress, tAddress, rAddress, compare, border;
     uint8_t maxAnisotropy, normalized;
     uint8_t argument;  // usable from an argument buffer (supportArgumentBuffers)
-    uint8_t pad;
+    uint8_t reduction;  // MTLSamplerReductionMode (GL_ARB_texture_filter_minmax)
     float lodMin, lodMax;
     float lodBias;  // TEXTURE_LOD_BIAS (macOS 26+)
 };

@@ -111,6 +111,11 @@ bool setCapability(Context& ctx, GLenum cap, bool on) {
     }
     if (cap == GL_DEBUG_OUTPUT) { s.debugOutput = on; return true; }
     if (cap == GL_DEBUG_OUTPUT_SYNCHRONOUS) { s.debugOutputSynchronous = on; return true; }
+    if (cap == GL_DEPTH_BOUNDS_TEST_EXT && ctx.hasExtension("GL_EXT_depth_bounds_test")) {
+        s.depthBoundsTest = on;
+        ctx.markDirty(kDirtyRaster);
+        return true;
+    }
     return setFixedCapability(ctx, cap, on);
 }
 
@@ -156,6 +161,10 @@ bool getCapability(Context& ctx, GLenum cap, bool& value) {
     }
     if (ctx.sampleShading() && cap == GL_SAMPLE_SHADING) {
         value = s.sampleShading;
+        return true;
+    }
+    if (cap == GL_DEPTH_BOUNDS_TEST_EXT && ctx.hasExtension("GL_EXT_depth_bounds_test")) {
+        value = s.depthBoundsTest;
         return true;
     }
     return getFixedCapability(ctx, cap, value) || getClientCapability(ctx, cap, value);
@@ -291,6 +300,15 @@ void DepthRange(Context& ctx, GLdouble n, GLdouble f) {
 }
 
 void DepthRangef(Context& ctx, GLfloat n, GLfloat f) { DepthRange(ctx, n, f); }
+
+// GL_EXT_depth_bounds_test.
+void DepthBoundsEXT(Context& ctx, GLclampd zmin, GLclampd zmax) {
+    if (!ctx.hasExtension("GL_EXT_depth_bounds_test")) return ctx.setError(GL_INVALID_OPERATION);
+    if (zmin > zmax) return ctx.setError(GL_INVALID_VALUE);
+    ctx.state.depthBounds[0] = std::clamp(zmin, 0.0, 1.0);
+    ctx.state.depthBounds[1] = std::clamp(zmax, 0.0, 1.0);
+    ctx.markDirty(kDirtyRaster);
+}
 
 void DepthRangeArrayv(Context& ctx, GLuint first, GLsizei count, const GLdouble* v) {
     if (!viewportArrays(ctx, "glDepthRangeArrayv")) return;

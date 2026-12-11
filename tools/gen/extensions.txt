@@ -22,6 +22,19 @@ GL_EXT_blend_equation_separate
 GL_ARB_color_buffer_float
 GL_EXT_draw_instanced
 GL_ARB_draw_instanced
+
+# Desktop extensions of issues #137, #138 and #139 (src/core/context.mm says which are advertised).
+GL_ARB_gpu_shader_int64
+GL_ARB_compute_variable_group_size
+GL_ARB_sparse_buffer
+GL_ARB_shading_language_include
+GL_ARB_bindless_texture
+GL_ARB_sample_locations
+GL_EXT_shader_image_load_store
+GL_EXT_depth_bounds_test
+GL_EXT_provoking_vertex
+GL_EXT_vertex_attrib_64bit
+GL_EXT_mesh_shader
 # OpenGL ES extensions: their commands, under the names ES programs load
 # (most alias the desktop commands). Advertised in ES contexts (src/core/es_context.mm).
 GL_KHR_debug

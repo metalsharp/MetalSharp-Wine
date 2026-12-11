@@ -386,3 +386,61 @@ void main() { a = v[0] * 3.0lf; b[0] = dvec2(v[0]); b[1] = dvec2(-v[0], 7.0); Em
     glDeleteProgram(p);
     CHECK_GL();
 }
+
+// GL_EXT_vertex_attrib_64bit: its entry points and GLSL extension in a GLSL
+// 1.30 shader (the version it requires; glslang has doubles from 1.50).
+TEST(gpu_ext_vertex_attrib_64bit) {
+    gpu::Fixture fixture(64, 64, true, 42);
+    CHECK(fixture.ok);
+    if (!fixture.ok) return;
+    const auto pointer = reinterpret_cast<void (*)(GLuint, GLint, GLenum, GLsizei, const void*)>(
+        wmgl_get_proc_address("glVertexAttribLPointerEXT"));
+    const auto constant = reinterpret_cast<void (*)(GLuint, GLdouble, GLdouble)>(wmgl_get_proc_address("glVertexAttribL2dEXT"));
+    CHECK(pointer && constant);
+    if (!pointer || !constant) return;
+    const char* vs = R"(#version 130
+#extension GL_EXT_vertex_attrib_64bit : require
+in dvec2 a;
+in dvec2 c;
+flat out dvec2 ra;
+flat out dvec2 rc;
+void main() { ra = a; rc = c; gl_Position = vec4(0.0); })";
+    GLuint p = glCreateProgram();
+    GLuint s = glCreateShader(GL_VERTEX_SHADER);
+    glShaderSource(s, 1, &vs, nullptr);
+    glCompileShader(s);
+    GLint ok = 0;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    CHECK(ok);
+    if (!ok) {
+        char log[2048] = {};
+        glGetShaderInfoLog(s, sizeof(log), nullptr, log);
+        std::fprintf(stderr, "%s\n", log);
+    }
+    glDeleteProgram(p);
+    glDeleteShader(s);
+    p = linkCapture(vs, nullptr, nullptr, {"ra", "rc"});
+    const double vertices[3][2] = {{1.0 / 3.0, 1e-300}, {-2.5, 1e300}, {0.1, 0.2}};
+    GLuint vao = 0, vbo = 0;
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
+    const GLint a = glGetAttribLocation(p, "a"), c = glGetAttribLocation(p, "c");
+    CHECK(a >= 0 && c >= 0);
+    pointer(static_cast<GLuint>(a), 2, GL_DOUBLE, 0, nullptr);
+    glEnableVertexAttribArray(static_cast<GLuint>(a));
+    constant(static_cast<GLuint>(c), 1.0 / 7.0, -0.0);
+    const std::vector<double> got = capture(p, 3, 3 * 4);
+    int bad = 0;
+    for (int v = 0; v < 3; ++v) {
+        bad += !sameBits(got[static_cast<size_t>(v * 4)], vertices[v][0]) + !sameBits(got[static_cast<size_t>(v * 4 + 1)], vertices[v][1]);
+        bad += !sameBits(got[static_cast<size_t>(v * 4 + 2)], 1.0 / 7.0) + !sameBits(got[static_cast<size_t>(v * 4 + 3)], -0.0);
+    }
+    CHECK_EQ(bad, 0);
+    glDeleteBuffers(1, &vbo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(p);
+    CHECK_GL();
+}

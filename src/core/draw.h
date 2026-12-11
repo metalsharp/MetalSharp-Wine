@@ -125,7 +125,8 @@ public:
 
     // glDispatchCompute / glDispatchComputeIndirect (validated by the caller);
     // `indirect` is the DISPATCH_INDIRECT_BUFFER, or null.
-    void dispatch(GLuint x, GLuint y, GLuint z, Buffer* indirect, GLintptr offset);
+    // `groupSize`: glDispatchComputeGroupSizeARB's, for a variable-size program.
+    void dispatch(GLuint x, GLuint y, GLuint z, Buffer* indirect, GLintptr offset, const GLuint* groupSize = nullptr);
 
     TransientAllocator& transient() { return transient_; }
 
@@ -374,12 +375,14 @@ private:
         NSUInteger offset = 0;
         std::vector<std::pair<id<MTLBuffer>, bool>> resources;  // buffer, written
         std::vector<id<MTLTexture>> textures;  // of the samplers in the argument buffer
+        std::vector<id<MTLTexture>> written;   // bindless image handles' views the shader may write
     };
     // `stage`'s storage block arguments index `owner`'s storage blocks. The
     // samplers of `program`'s stage `s` that are argument buffer entries
     // (shader::kArgumentSamplerBase) are written too.
     bool storageArguments(const shader::StageOutput& stage, const Program* owner, StorageArguments& out,
                           LinkedProgram* program = nullptr, int s = -1);
+    static id<MTLBuffer> atomic64Locks();
     void bindStorageBlocks(id<MTLRenderCommandEncoder> encoder, LinkedProgram& program, int s);
     void bindStorageBlocks(id<MTLComputeCommandEncoder> encoder, const shader::StageOutput& stage, const Program* owner,
                            LinkedProgram* program = nullptr, int s = -1);
@@ -492,6 +495,13 @@ private:
     };
     std::vector<PreparedSampler> preparedSamplers_;
     const LinkedProgram* preparedProgram_ = nullptr;
+    // GL_ARB_bindless_texture: the handle heap prepareSamplerStorage found
+    // for the draw (nil: the program uses no handles), and the views of the
+    // handles it may use (core/bindless.h).
+    void prepareBindless(LinkedProgram& program);
+    void resolveHandleUniforms(Program& program, std::vector<std::pair<uint32_t, GLenum>>& units);
+    id<MTLBuffer> bindlessHeap_ = nil;
+    std::vector<id<MTLTexture>> bindlessRead_, bindlessWritten_;
     void applyDynamicState(id<MTLRenderCommandEncoder> encoder, const RenderTargetDesc& target);
 
     Context& ctx_;
@@ -569,6 +579,7 @@ private:
         MTLWinding winding;
         MTLTriangleFillMode fill;
         float bias[3];
+        float depthBounds[2];
         MTLDepthClipMode clip;
         uint32_t stencil[2];
         float blend[4];

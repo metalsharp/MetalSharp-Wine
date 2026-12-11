@@ -123,11 +123,12 @@ bool validate(ProgramPipeline& pp, std::string& log, bool es) {
         if (!p) continue;
         // A failed relink keeps the program's previous executable active.
         if (!p->linked) log += "error: a stage program is not linked\n";
-        else if (!p->separable) log += "error: program " + std::to_string(p->name) + " is not separable\n";
+        else if (!p->separable && !pp.extSeparate) log += "error: program " + std::to_string(p->name) + " is not separable\n";
     }
     // A program must be active for every stage it was linked with (GL 4.1
     // section 11.1.3.11), compute aside.
     for (const StageBit& s : kStageBits) {
+        if (pp.extSeparate) break;
         const Program* p = pp.stages[static_cast<int>(s.stage)].get();
         if (!p || !p->linked || s.stage == Stage::Compute) continue;
         for (const StageBit& other : kStageBits)
@@ -190,6 +191,7 @@ GLboolean IsProgramPipeline(Context& ctx, GLuint pipeline) {
 void BindProgramPipeline(Context& ctx, GLuint pipeline) {
     const TransformFeedback& xfb = *ctx.state.transformFeedback;
     if (xfb.active && !xfb.paused) return ctx.setError(GL_INVALID_OPERATION);
+    endExtSeparateShaderObjects(ctx);
     resetSubroutineSelections(ctx);
     if (!pipeline) {
         ctx.state.programPipeline.reset();
@@ -280,6 +282,110 @@ void GetProgramPipelineInfoLog(Context& ctx, GLuint pipeline, GLsizei bufSize, G
         infoLog[n] = 0;
     }
     if (length) *length = n;
+}
+
+// ------------------------------------------- GL_EXT_separate_shader_objects
+//
+// The desktop extension (2010): glUseShaderProgramEXT installs a linked
+// program for one stage, glActiveProgramEXT names the program glUniform*
+// changes, and glUseProgram(p) is both for every stage. Its stages are a
+// pipeline of the context (Context::extSeparatePipeline) bound in place of
+// the current program while they are in use.
+
+namespace {
+
+// Starts using the per-stage programs: every stage the current program's
+// (as glUseProgram made it, also the active program).
+ProgramPipeline& beginExtSeparateShaderObjects(Context& ctx) {
+    if (!ctx.extSeparatePipeline) {
+        ctx.extSeparatePipeline = makeRef<ProgramPipeline>(0);
+        ctx.extSeparatePipeline->extSeparate = true;
+    }
+    ProgramPipeline& pp = *ctx.extSeparatePipeline;
+    if (ctx.extSeparateActive) return pp;
+    RefPtr<Program> current = ctx.state.program;
+    for (const StageBit& s : kStageBits)
+        pp.setStage(static_cast<int>(s.stage), current && hasStage(*current, s.stage) ? current : RefPtr<Program>());
+    pp.activeProgram = current;
+    pp.executable.reset();
+    ctx.extSavedPipeline = ctx.state.programPipeline;
+    ctx.state.programPipeline = ctx.extSeparatePipeline;
+    if (current) {
+        // The stages hold it now (Program::stageUses).
+        ctx.state.program.reset();
+        --current->useCount;
+        maybeDeleteProgram(ctx, current.get());
+    }
+    ctx.extSeparateActive = true;
+    ctx.markDirty(kDirtyProgram | kDirtyUniforms | kDirtyTextures | kDirtyVertexInput);
+    return pp;
+}
+
+// A program glUseShaderProgramEXT or glActiveProgramEXT may name: linked.
+bool extProgram(Context& ctx, GLuint name, RefPtr<Program>& out) {
+    if (!name) return true;
+    Program* p = programObject(ctx, name);
+    if (!p) return false;
+    if (!p->linkStatus) return ctx.setError(GL_INVALID_OPERATION), false;
+    out = RefPtr<Program>(p);
+    return true;
+}
+
+}  // namespace
+
+void endExtSeparateShaderObjects(Context& ctx) {
+    if (!ctx.extSeparateActive) return;
+    ctx.extSeparateActive = false;
+    ProgramPipeline& pp = *ctx.extSeparatePipeline;
+    if (ctx.state.programPipeline == ctx.extSeparatePipeline) ctx.state.programPipeline = std::move(ctx.extSavedPipeline);
+    ctx.extSavedPipeline.reset();
+    pp.activeProgram.reset();
+    for (int stage = 0; stage < 6; ++stage) {
+        RefPtr<Program> previous = pp.stages[stage];
+        pp.setStage(stage, RefPtr<Program>());
+        if (previous) maybeDeleteProgram(ctx, previous.get());
+    }
+    pp.executable.reset();
+    ctx.markDirty(kDirtyProgram | kDirtyUniforms | kDirtyTextures | kDirtyVertexInput);
+}
+
+void UseShaderProgramEXT(Context& ctx, GLenum type, GLuint program) {
+    if (!ctx.hasExtension("GL_EXT_separate_shader_objects")) return ctx.unimplemented("glUseShaderProgramEXT");
+    Stage stage;
+    switch (type) {
+    case GL_VERTEX_SHADER: stage = Stage::Vertex; break;
+    case GL_GEOMETRY_SHADER: stage = Stage::Geometry; break;
+    case GL_FRAGMENT_SHADER: stage = Stage::Fragment; break;
+    default: return ctx.setError(GL_INVALID_ENUM);
+    }
+    const TransformFeedback& xfb = *ctx.state.transformFeedback;
+    if (xfb.active && !xfb.paused) return ctx.setError(GL_INVALID_OPERATION);
+    RefPtr<Program> p;
+    if (!extProgram(ctx, program, p)) return;
+    resetSubroutineSelections(ctx);
+    ProgramPipeline& pp = beginExtSeparateShaderObjects(ctx);
+    RefPtr<Program> previous = pp.stages[static_cast<int>(stage)];
+    pp.setStage(static_cast<int>(stage), p && hasStage(*p, stage) ? p : RefPtr<Program>());
+    if (previous) maybeDeleteProgram(ctx, previous.get());
+    pp.executable.reset();
+    ctx.markDirty(kDirtyProgram | kDirtyUniforms | kDirtyTextures | kDirtyVertexInput);
+}
+
+void ActiveProgramEXT(Context& ctx, GLuint program) {
+    if (!ctx.hasExtension("GL_EXT_separate_shader_objects")) return ctx.unimplemented("glActiveProgramEXT");
+    RefPtr<Program> p;
+    if (!extProgram(ctx, program, p)) return;
+    beginExtSeparateShaderObjects(ctx).activeProgram = p;
+}
+
+// glCreateShaderProgramv's program of one shader, linked to serve its stage
+// alone (separable: a vertex or fragment shader by itself links).
+GLuint CreateShaderProgramEXT(Context& ctx, GLenum type, const GLchar* string) {
+    if (!ctx.hasExtension("GL_EXT_separate_shader_objects")) {
+        ctx.unimplemented("glCreateShaderProgramEXT");
+        return 0;
+    }
+    return CreateShaderProgramv(ctx, type, 1, &string);
 }
 
 GLuint CreateShaderProgramv(Context& ctx, GLenum type, GLsizei count, const GLchar* const* strings) {

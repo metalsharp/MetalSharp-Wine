@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -32,6 +33,40 @@ std::vector<uint32_t> flattenArraysOfArrays(std::vector<uint32_t> spirv);
 // textures: a Metal function takes only 8 read_write textures. Atomics,
 // images passed to functions and any other use keep both accesses.
 std::vector<uint32_t> inferStorageImageAccess(std::vector<uint32_t> spirv);
+
+// GL_NV_shader_atomic_float on images: Metal's texture atomics are on
+// integer textures only. An r32f image a float atomic uses becomes an r32ui
+// one, read and written through bit casts (the float atomics keep their
+// float operands; the MSL backend casts their bits and loops a
+// compare-exchange for the add). Its slot binds an R32Uint view of the
+// texture (floatAtomicImageVariables names the variables).
+std::vector<uint32_t> retypeFloatAtomicImages(std::vector<uint32_t> spirv);
+std::set<uint32_t> floatAtomicImageVariables(const std::vector<uint32_t>& spirv);
+
+// GL_ARB_gpu_shader_int64 varyings: Metal's stage inputs and outputs have no
+// 64-bit integers. A vertex output or fragment input holding them becomes a
+// private copy, passed between the stages as uints (an int64 as a uvec2, a
+// 2-vector as a uvec4, 3- and 4-vectors as two uvec4s: the locations GL
+// gives each), converted at the vertex shader's return and the fragment
+// shader's start.
+std::vector<uint32_t> int64VaryingsAsWords(std::vector<uint32_t> spirv);
+
+// GL_ARB_bindless_texture: samplers and images that are values (uniform
+// and storage block members, the default block's handle uniforms, inputs,
+// outputs, locals, parameters) become uvec2 handles, as GL defines them
+// (low word in x). A texture or image instruction converts the handle it
+// takes right before it (OpConvertUToSampledImageNV, OpConvertUToImageNV,
+// with the added heap variable `wmgl_bindless` as a 4th operand, which the
+// MSL backend reads); sampler2D(uvec2) and uvec2(sampler2D) become copies.
+// An image converted for a read only is NonWritable, for a write only
+// NonReadable. kBindlessHeapBlock names the heap's block type.
+constexpr const char* kBindlessHeapBlock = "wmgl_BindlessHeap";
+std::vector<uint32_t> lowerBindlessHandles(std::vector<uint32_t> spirv);
+
+// GL_ARB_compute_variable_group_size: reads of the uniform `name` (the
+// stand-in for gl_LocalGroupSizeARB) read the WorkgroupSize built-in input
+// instead, MSL's [[threads_per_threadgroup]]: each dispatch's group size.
+std::vector<uint32_t> variableGroupSizeAsBuiltin(std::vector<uint32_t> spirv, const std::string& name);
 
 // Vertex inputs that alias, at the same location (GL allows it for vertex
 // shader inputs: each reads the same generic attribute), become one: Metal

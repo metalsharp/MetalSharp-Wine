@@ -83,11 +83,21 @@ public:
     NameTable<Query> queries;
     NameTable<TransformFeedback> transformFeedbacks;
     NameTable<ProgramPipeline> programPipelines;
+    // GL_EXT_separate_shader_objects (glUseShaderProgramEXT): the stages'
+    // programs as a pipeline of no name, bound while that API is in use
+    // (extSeparateActive; glUseProgram ends it), and the pipeline bound
+    // before, bound again then.
+    RefPtr<ProgramPipeline> extSeparatePipeline, extSavedPipeline;
+    bool extSeparateActive = false;
     RefPtr<VertexArray> defaultVertexArray;
     RefPtr<TransformFeedback> defaultTransformFeedback;
     // Texture object 0 of each target, and the proxy texture of each target.
     std::array<RefPtr<Texture>, kTexTargetCount> defaultTextures;
     std::array<RefPtr<Texture>, kTexTargetCount> proxyTextures;
+    // GL_ARB_bindless_texture: the handles resident in this context, with the
+    // access image handles were made resident for (core/bindless.h).
+    std::unordered_map<uint32_t, GLenum> residentHandles;
+    uint64_t residentVersion = 0;
 
     // Lookup helpers that apply the share-group lock.
     Buffer* buffer(GLuint name);

@@ -36,13 +36,17 @@ GLenum scalarKind(GLenum type) {
 
 std::vector<std::string> captureWords(const std::string& e, GLenum type) {
     const GLenum kind = scalarKind(type);
-    const bool isDouble = glTypeIsDouble(type);
+    const bool isDouble = glTypeIsDouble(type), isInt64 = glTypeIsInt64(type);
     std::vector<std::string> words;
-    // A double is captured as two words, low word first (unpackDouble2x32).
+    // A double is captured as two words, low word first (unpackDouble2x32);
+    // a 64-bit integer too (unpackUint2x32).
     auto add = [&](const std::string& x) {
         if (isDouble) {
             words.push_back("unpackDouble2x32(" + x + ").x");
             words.push_back("unpackDouble2x32(" + x + ").y");
+        } else if (isInt64) {
+            words.push_back("unpackUint2x32(uint64_t(" + x + ")).x");
+            words.push_back("unpackUint2x32(uint64_t(" + x + ")).y");
         } else {
             words.push_back(kind == GL_FLOAT ? "floatBitsToUint(" + x + ")" : kind == GL_INT ? "uint(" + x + ")" : x);
         }

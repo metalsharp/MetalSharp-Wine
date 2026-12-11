@@ -1,5 +1,7 @@
 #include "core/shader/link_file_cache.h"
 
+#include "core/limits.h"
+
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -30,14 +32,16 @@ static_assert(sizeof(GeometryEmulation) == 432 && sizeof(GeometryEmulation::Fiel
 static_assert(sizeof(TessellationEmulation) == 248, "serialize the new TessellationEmulation field");
 static_assert(sizeof(SubroutineStageInfo) == 80 && sizeof(SubroutineStageInfo::Function) == 56 &&
               sizeof(SubroutineStageInfo::Uniform) == 112, "serialize the new SubroutineStageInfo field");
-static_assert(sizeof(LinkResult) == 2760 && sizeof(LinkResult::BuiltinUniforms) == 28, "serialize the new LinkResult field");
+static_assert(sizeof(LinkResult) == 2792 && sizeof(LinkResult::BuiltinUniforms) == 28, "serialize the new LinkResult field");
 static_assert(sizeof(UniformInfo) == 80 && sizeof(AtomicCounterBufferInfo) == 64 && sizeof(StorageBlockInfo) == 64 &&
               sizeof(BufferVariableInfo) == 64 && sizeof(UniformBlockInfo) == 88 && sizeof(AttribInfo) == 48 &&
               sizeof(FragOutputInfo) == 40 && sizeof(InterfaceVariableInfo) == 56 && sizeof(ImageSlotInfo) == 32 &&
-              sizeof(SamplerSlotInfo) == 40,
+              sizeof(SamplerSlotInfo) == 40 && sizeof(HandleSlotInfo) == 16,
               "serialize the new reflection field");
 
-constexpr uint32_t kFormat = 3;  // 3: uniform block sizes padded to 16 bytes
+// 3: uniform block sizes padded to 16 bytes; 4: StageOutput::atomic64Locks;
+// 5: LinkResult::computeVariableGroupSize; 6: GL_ARB_bindless_texture handles
+constexpr uint32_t kFormat = 6;
 constexpr char kMagic[8] = {'W', 'M', 'G', 'L', 'L', 'N', 'K', '1'};
 
 // ------------------------------------------------------------ the format
@@ -163,9 +167,9 @@ using BuiltinUniforms = LinkResult::BuiltinUniforms;
 
 WMGL_IO(VertexInput, s.location, s.components, s.kind, s.attrib, s.part, s.byteOffset)
 WMGL_IO(FragOutput, s.location, s.index, s.kind)
-WMGL_IO(StorageArg, s.block, s.writes, s.counterBinding)
+WMGL_IO(StorageArg, s.block, s.writes, s.bindlessHeap, s.counterBinding)
 WMGL_IO(UniformInfo, s.name, s.type, s.size, s.location, s.blockIndex, s.offset, s.arrayStride, s.matrixStride, s.rowMajor,
-        s.samplerSlot, s.atomicBufferIndex, s.imageSlot, s.explicitBinding, s.stageMask)
+        s.samplerSlot, s.atomicBufferIndex, s.imageSlot, s.explicitBinding, s.stageMask, s.handleSlot)
 WMGL_IO(AtomicCounterBufferInfo, s.binding, s.dataSize, s.activeUniforms, s.stageMask, s.stageSlot)
 WMGL_IO(StorageBlockInfo, s.name, s.dataSize, s.activeVariables, s.stageMask, s.explicitBinding)
 WMGL_IO(BufferVariableInfo, s.name, s.type, s.size, s.offset, s.arrayStride, s.matrixStride, s.rowMajor, s.blockIndex,
@@ -176,9 +180,10 @@ WMGL_IO(FragOutputInfo, s.name, s.type, s.location, s.index, s.size)
 WMGL_IO(InterfaceVariableInfo, s.name, s.type, s.size, s.location, s.locationIndex, s.component, s.perPatch, s.stageMask)
 WMGL_IO(ImageSlotInfo, s.type, s.format, s.stageTexture)
 WMGL_IO(SamplerSlotInfo, s.type, s.textureTarget, s.shadow, s.stageTexture, s.sampled)
+WMGL_IO(HandleSlotInfo, s.type, s.textureTarget, s.image, s.shadow, s.bindless, s.offset)
 WMGL_IO(StageOutput, s.present, s.msl, s.mslNoRaster, s.entryPoint, s.spirv, s.usesDefaultUniforms, s.usesDriverUniforms,
-        s.writesPointSize, s.discards, s.usesPointCoord, s.flatInputs, s.sharedMemoryBlocks, s.vertexInputs, s.fragOutputs,
-        s.storageArgs)
+        s.writesPointSize, s.discards, s.usesPointCoord, s.flatInputs, s.sharedMemoryBlocks, s.atomic64Locks, s.vertexInputs,
+        s.fragOutputs, s.storageArgs)
 WMGL_IO(TransformFeedbackVarying, s.name, s.type, s.size, s.components, s.buffer, s.offset, s.expression, s.array, s.source,
         s.stream, s.sourceOffset)
 WMGL_IO(GeometryField, s.name, s.type, s.size, s.offset, s.stream)
@@ -209,11 +214,11 @@ void f(Reader& r, std::shared_ptr<LinkResult>& p) {
 WMGL_IO(TessellationEmulation, s.active, s.hasControl, s.verticesOut, s.mode, s.spacing, s.order, s.pointMode, s.inputStride,
         s.vertexWords, s.patchWords, s.patchesPerGroup, s.readsPrimitiveId, s.readsInstanceId, s.control, s.evaluation)
 WMGL_IO(LinkResult, s.ok, s.log, s.blendSupport, s.uniforms, s.locations, s.blocks, s.attribs, s.fragOutputs, s.samplers, s.images,
-        s.atomicBuffers, s.storageBlocks, s.programInputs, s.programOutputs, s.bufferVariables, s.subroutines,
+        s.handles, s.atomicBuffers, s.storageBlocks, s.programInputs, s.programOutputs, s.bufferVariables, s.subroutines,
         s.builtinUniforms, s.transformFeedback, s.xfbStride, s.xfbStream, s.xfbBufferCount, s.xfbVertexCapture, s.spirv,
         s.spirvUnnamed, s.defaultBlockSize, s.defaultBlockInit, s.stages, s.flatPerVertex, s.flatAttribs,
         s.geometryInputType, s.geometryOutputType, s.geometryVerticesOut, s.geometryInvocations, s.geometry, s.tess,
-        s.computeLocalSize, s.fixedFunctionBlock)
+        s.computeLocalSize, s.computeVariableGroupSize, s.fixedFunctionBlock)
 
 template <typename T>
 void f(Writer& w, const std::vector<T>& v) {
@@ -277,6 +282,7 @@ const std::string& buildIdentity() {
                   std::to_string(st.st_mtimespec.tv_sec) + "." + std::to_string(st.st_mtimespec.tv_nsec);
         else
             id += " " __DATE__ " " __TIME__;
+        id += limits::nativeAtomic64MinMax().load() ? " atomic64-minmax" : "";
         for (const char* name : {"WINEMETALGL_TCS_LAZY_INPUTS", "WINEMETALGL_TCS_PATCHES_PER_GROUP"}) {
             const char* v = std::getenv(name);
             id += std::string(" ") + name + "=" + (v ? v : "");

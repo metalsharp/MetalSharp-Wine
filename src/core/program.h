@@ -263,6 +263,9 @@ bool validateProgramPipeline(ProgramPipeline& pipeline, bool es = false);
 // Drops a destroyed context's use of its current program (which may then be
 // deleted, if deletion was pending).
 void releaseCurrentProgram(Context& ctx);
+// glUseProgram and glBindProgramPipeline end GL_EXT_separate_shader_objects'
+// per-stage programs (pipeline.mm).
+void endExtSeparateShaderObjects(Context& ctx);
 // Deletes a program flagged by glDeleteProgram once nothing uses it (current
 // program or program pipeline stage).
 void maybeDeleteProgram(Context& ctx, Program* program);

@@ -132,6 +132,10 @@ const EShMessages kMessages = static_cast<EShMessages>(EShMsgSpvRules | EShMsgVu
 constexpr const char* kPreamble =
     "#define GL_ARB_cull_distance 1\n"
     "#define GL_EXT_gpu_shader4 1\n"
+    "#define GL_NV_shader_atomic_float 1\n"
+    "#define GL_ARB_compute_variable_group_size 1\n"
+    "#define GL_EXT_vertex_attrib_64bit 1\n"
+    "#define GL_EXT_shader_image_load_store 1\n"
     "#undef VULKAN\n";
 
 // Configures a shader for codegen: relaxed Vulkan rules, one default block.
@@ -1168,6 +1172,9 @@ GLenum glTypeOf(const spirv_cross::SPIRType& type) {
         return n == 2 ? GL_DOUBLE_MAT4x2 : n == 3 ? GL_DOUBLE_MAT4x3 : GL_DOUBLE_MAT4;
     case BT::Int: return pick(GL_INT, GL_INT_VEC2, GL_INT_VEC3, GL_INT_VEC4);
     case BT::UInt: return pick(GL_UNSIGNED_INT, GL_UNSIGNED_INT_VEC2, GL_UNSIGNED_INT_VEC3, GL_UNSIGNED_INT_VEC4);
+    case BT::Int64: return pick(GL_INT64_ARB, GL_INT64_VEC2_ARB, GL_INT64_VEC3_ARB, GL_INT64_VEC4_ARB);
+    case BT::UInt64:
+        return pick(GL_UNSIGNED_INT64_ARB, GL_UNSIGNED_INT64_VEC2_ARB, GL_UNSIGNED_INT64_VEC3_ARB, GL_UNSIGNED_INT64_VEC4_ARB);
     case BT::Boolean: return pick(GL_BOOL, GL_BOOL_VEC2, GL_BOOL_VEC3, GL_BOOL_VEC4);
     default: return 0;
     }
@@ -1335,10 +1342,41 @@ GLenum boolType(const glslang::TType& type) {
 
 // Records the GL bool type of every bool member under `prefix` (names without
 // array subscripts, see arrayBaseName). With `self`, `type` itself is named `prefix`.
+// The GL type of a combined sampler or storage image in the AST (0: other
+// types). GL_ARB_bindless_texture handles are uvec2 in SPIR-V
+// (lowerBindlessHandles), so their GL types come from here.
+GLenum opaqueGlType(const glslang::TType& type) {
+    if (type.getBasicType() != glslang::EbtSampler) return 0;
+    const glslang::TSampler& s = type.getSampler();
+    if (!s.isCombined() && !s.isImage()) return 0;
+    spirv_cross::SPIRType t;
+    t.basetype = spirv_cross::SPIRType::Image;
+    switch (s.dim) {
+    case glslang::Esd1D: t.image.dim = spv::Dim1D; break;
+    case glslang::Esd2D: t.image.dim = spv::Dim2D; break;
+    case glslang::Esd3D: t.image.dim = spv::Dim3D; break;
+    case glslang::EsdCube: t.image.dim = spv::DimCube; break;
+    case glslang::EsdRect: t.image.dim = spv::DimRect; break;
+    case glslang::EsdBuffer: t.image.dim = spv::DimBuffer; break;
+    default: return 0;
+    }
+    t.image.arrayed = s.isArrayed();
+    t.image.ms = s.isMultiSample();
+    t.image.depth = s.isShadow();
+    using BT = spirv_cross::SPIRType::BaseType;
+    const BT component = s.type == glslang::EbtInt ? BT::Int : s.type == glslang::EbtUint ? BT::UInt : BT::Float;
+    if (s.isImage()) return imageTypeOf(t, component);
+    t.basetype = BT::SampledImage;
+    return samplerTypeWithComponent(glTypeOf(t), component);
+}
+
+// The GL types SPIR-V loses, by uniform or buffer variable name: bools
+// (stored as uint in blocks) and bindless handles (uvec2).
 void collectBoolMembers(const glslang::TType& type, const std::string& prefix, std::map<std::string, GLenum>& out,
                         bool self = false) {
     if (self) {
         if (type.getBasicType() == glslang::EbtBool) out[prefix] = boolType(type);
+        else if (GLenum opaque = opaqueGlType(type)) out[prefix] = opaque;
         else if (type.isStruct()) collectBoolMembers(type, prefix + ".", out);
         return;
     }
@@ -1348,6 +1386,7 @@ void collectBoolMembers(const glslang::TType& type, const std::string& prefix, s
         const std::string name = prefix + unescapeName(m.getFieldName().c_str());
         if (m.isStruct()) collectBoolMembers(m, name + ".", out);
         else if (m.getBasicType() == glslang::EbtBool) out[name] = boolType(m);
+        else if (GLenum opaque = opaqueGlType(m)) out[name] = opaque;
     }
 }
 
@@ -1540,10 +1579,14 @@ int atomicCounterBlockBinding(const std::string& blockName) {
 
 int glTypeComponents(GLenum type) {
     switch (type) {
-    case GL_FLOAT: case GL_INT: case GL_UNSIGNED_INT: case GL_BOOL: case GL_DOUBLE: return 1;
-    case GL_FLOAT_VEC2: case GL_INT_VEC2: case GL_UNSIGNED_INT_VEC2: case GL_BOOL_VEC2: case GL_DOUBLE_VEC2: return 2;
-    case GL_FLOAT_VEC3: case GL_INT_VEC3: case GL_UNSIGNED_INT_VEC3: case GL_BOOL_VEC3: case GL_DOUBLE_VEC3: return 3;
-    case GL_FLOAT_VEC4: case GL_INT_VEC4: case GL_UNSIGNED_INT_VEC4: case GL_BOOL_VEC4: case GL_DOUBLE_VEC4: return 4;
+    case GL_FLOAT: case GL_INT: case GL_UNSIGNED_INT: case GL_BOOL: case GL_DOUBLE: case GL_INT64_ARB:
+    case GL_UNSIGNED_INT64_ARB: return 1;
+    case GL_FLOAT_VEC2: case GL_INT_VEC2: case GL_UNSIGNED_INT_VEC2: case GL_BOOL_VEC2: case GL_DOUBLE_VEC2:
+    case GL_INT64_VEC2_ARB: case GL_UNSIGNED_INT64_VEC2_ARB: return 2;
+    case GL_FLOAT_VEC3: case GL_INT_VEC3: case GL_UNSIGNED_INT_VEC3: case GL_BOOL_VEC3: case GL_DOUBLE_VEC3:
+    case GL_INT64_VEC3_ARB: case GL_UNSIGNED_INT64_VEC3_ARB: return 3;
+    case GL_FLOAT_VEC4: case GL_INT_VEC4: case GL_UNSIGNED_INT_VEC4: case GL_BOOL_VEC4: case GL_DOUBLE_VEC4:
+    case GL_INT64_VEC4_ARB: case GL_UNSIGNED_INT64_VEC4_ARB: return 4;
     case GL_FLOAT_MAT2: case GL_DOUBLE_MAT2: return 4;
     case GL_FLOAT_MAT3: case GL_DOUBLE_MAT3: return 9;
     case GL_FLOAT_MAT4: case GL_DOUBLE_MAT4: return 16;
@@ -1608,7 +1651,28 @@ bool glTypeIsDouble(GLenum type) {
     }
 }
 
-int glTypeWords(GLenum type) { return glTypeComponents(type) * (glTypeIsDouble(type) ? 2 : 1); }
+std::string featureExtension(const std::string& directive) {
+    static const std::regex kDirective(R"(^\s*#\s*extension\s+(\w+)\s*:\s*(\w+))");
+    std::smatch m;
+    if (!std::regex_search(directive, m, kDirective) || m[2] == "disable") return "";
+    const std::string name = m[1];
+    for (const char* prefix : {"GL_ARB_gpu_shader_int64", "GL_ARB_shader_ballot", "GL_ARB_shader_group_vote", "GL_KHR_shader_subgroup",
+                               "GL_NV_shader_atomic_int64", "GL_NV_shader_atomic_float", "GL_EXT_shader_atomic_float",
+                               "GL_EXT_shader_explicit_arithmetic_types", "GL_ARB_shader_clock", "GL_EXT_shader_realtime_clock",
+                               "GL_ARB_bindless_texture", "GL_EXT_shader_image_load_formatted", "GL_ARB_shader_texture_lod"})
+        if (name.compare(0, std::strlen(prefix), prefix) == 0) return "#extension " + name + " : enable\n";
+    return "";
+}
+
+bool glTypeIsInt64(GLenum type) {
+    switch (type) {
+    case GL_INT64_ARB: case GL_INT64_VEC2_ARB: case GL_INT64_VEC3_ARB: case GL_INT64_VEC4_ARB: case GL_UNSIGNED_INT64_ARB:
+    case GL_UNSIGNED_INT64_VEC2_ARB: case GL_UNSIGNED_INT64_VEC3_ARB: case GL_UNSIGNED_INT64_VEC4_ARB: return true;
+    default: return false;
+    }
+}
+
+int glTypeWords(GLenum type) { return glTypeComponents(type) * (glTypeIsDouble(type) || glTypeIsInt64(type) ? 2 : 1); }
 
 bool glTypeIsSampler(GLenum type) { return textureTargetForSampler(type) >= 0; }
 
@@ -1873,6 +1937,50 @@ std::string legacyTextureFunctions(Stage stage, const std::string& source) {
     return out;
 }
 
+// GL_EXT_shader_image_load_store's size qualifiers (size1x8 ... size4x32):
+// integer images take the integer format of the size (r32i for size1x32,
+// which atomics need); floating-point images none, so they are read in the
+// image unit's format, as the extension reads them.
+std::string imageSizeQualifiersAsFormats(const std::string& source) {
+    static const std::regex kLayout(R"(layout\s*\(([^)]*)\))");
+    static const std::regex kSize(R"(\bsize(1x8|1x16|1x32|2x32|4x32)\b)");
+    static const std::regex kImage(R"(\b([iu]?)image(1D|2D|3D|Cube|2DRect|Buffer|1DArray|2DArray|CubeArray|2DMS|2DMSArray)\b)");
+    std::string out;
+    size_t from = 0;
+    for (auto it = std::sregex_iterator(source.begin(), source.end(), kLayout); it != std::sregex_iterator(); ++it) {
+        const std::smatch& m = *it;
+        std::string list = m[1];
+        std::smatch size;
+        if (!std::regex_search(list, size, kSize)) continue;
+        // The declaration's image type, before its end.
+        const size_t after = static_cast<size_t>(m.position(0) + m.length(0));
+        const size_t end = source.find_first_of(";{", after);
+        const std::string rest = source.substr(after, end == std::string::npos ? std::string::npos : end - after);
+        std::smatch image;
+        if (!std::regex_search(rest, image, kImage)) continue;
+        const std::string kind = image[1];
+        std::string format;
+        if (!kind.empty()) {
+            const std::string s = size[1];
+            const std::string base = s == "1x8" ? "r8" : s == "1x16" ? "r16" : s == "1x32" ? "r32" : s == "2x32" ? "rg32" : "rgba32";
+            format = base + (kind == "u" ? "ui" : "i");
+        }
+        std::string replaced = list.substr(0, static_cast<size_t>(size.position(0))) + format +
+                               list.substr(static_cast<size_t>(size.position(0) + size.length(0)));
+        if (format.empty()) {
+            // Without the qualifier: its comma goes too.
+            static const std::regex kCommas(R"(^\s*,|,\s*(?=,)|,\s*$)");
+            replaced = std::regex_replace(replaced, kCommas, "");
+        }
+        const bool empty = replaced.find_first_not_of(" \t\r\n,") == std::string::npos;
+        out += source.substr(from, static_cast<size_t>(m.position(0)) - from);
+        out += empty ? std::string() : "layout(" + replaced + ")";
+        from = after;
+    }
+    out += source.substr(from);
+    return out;
+}
+
 std::string raiseComputeVersion(Stage stage, const std::string& source) {
     // Redeclared built-ins and profile-less GLSL 1.50 with compatibility
     // built-ins, as desktop drivers accept them (issue #25).
@@ -1881,7 +1989,7 @@ std::string raiseComputeVersion(Stage stage, const std::string& source) {
     // GLSL 4.50 only and no such extension, so the #extension line goes
     // (kPreamble defines the macro) and the shader becomes GLSL 4.50.
     const GlslVersion version = parseGlslVersion(raised);
-    bool cull = false, gpuShader4 = false;
+    bool cull = false, gpuShader4 = false, variableGroupSize = false, attrib64 = false, imageExt = false;
     for (size_t at = raised.find("#extension"); at != std::string::npos; at = raised.find("#extension", at + 1)) {
         const size_t end = raised.find('\n', at);
         const std::string line = raised.substr(at, end == std::string::npos ? std::string::npos : end - at);
@@ -1889,6 +1997,41 @@ std::string raiseComputeVersion(Stage stage, const std::string& source) {
         std::string name;
         words >> name;
         if (!name.empty() && name.back() == ':') name.pop_back();
+        // GL_NV_shader_atomic_float is glslang's GL_EXT_shader_atomic_float
+        // (its atomicAdd and atomicExchange of floats, and more).
+        if (name == "GL_NV_shader_atomic_float") {
+            raised.replace(at + line.find(name), name.size(), "GL_EXT_shader_atomic_float");
+            continue;
+        }
+        // GL_ARB_compute_variable_group_size: glslang does not know it (below).
+        if (name == "GL_ARB_compute_variable_group_size" && stage == Stage::Compute && !version.es) {
+            raised.replace(at, line.size(), "");
+            variableGroupSize = true;
+            continue;
+        }
+        // GL_EXT_vertex_attrib_64bit: double inputs, as GL_ARB_vertex_attrib_64bit
+        // has them over GL_ARB_gpu_shader_fp64 (which glslang knows).
+        if (name == "GL_EXT_vertex_attrib_64bit" && !version.es) {
+            const std::string behavior = line.find("require") != std::string::npos ? "require" : "enable";
+            const std::string replacement = "#extension GL_ARB_gpu_shader_fp64 : " + behavior +
+                                            "\n#extension GL_ARB_vertex_attrib_64bit : " + behavior;
+            raised.replace(at, line.size(), replacement);
+            at += replacement.size() - 1;
+            attrib64 = true;
+            continue;
+        }
+        // GL_EXT_shader_image_load_store: GL_ARB_shader_image_load_store's
+        // images, with size qualifiers (below), and loads in the image unit's
+        // format (GL_EXT_shader_image_load_formatted).
+        if (name == "GL_EXT_shader_image_load_store" && !version.es) {
+            const std::string behavior = line.find("require") != std::string::npos ? "require" : "enable";
+            const std::string replacement = "#extension GL_ARB_shader_image_load_store : " + behavior +
+                                            "\n#extension GL_EXT_shader_image_load_formatted : enable";
+            raised.replace(at, line.size(), replacement);
+            at += replacement.size() - 1;
+            imageExt = true;
+            continue;
+        }
         if (name == "GL_EXT_gpu_shader4" && !version.es) {
             raised.replace(at, line.size(), "");
             gpuShader4 = version.number < 130;
@@ -1922,12 +2065,37 @@ std::string raiseComputeVersion(Stage stage, const std::string& source) {
         const std::string legacy = legacyTextureFunctions(stage, raised);
         if (!legacy.empty()) raised = insertAfterDirectives(raised, legacy, version.number);
     }
+    if (imageExt) raised = imageSizeQualifiersAsFormats(raised);
+    // Doubles and images without formats need a profile in glslang: GLSL
+    // 1.30 and 1.40 shaders of GL_EXT_vertex_attrib_64bit or
+    // GL_EXT_shader_image_load_store (which require GLSL 1.30) become GLSL
+    // 1.50's compatibility profile, which has all of theirs.
+    if ((attrib64 || imageExt) && (version.number < 150 || gpuShader4)) {
+        const size_t at = raised.find("#version");
+        if (at != std::string::npos) {
+            const size_t end = raised.find('\n', at);
+            raised.replace(at, end == std::string::npos ? std::string::npos : end - at, "#version 150 compatibility");
+        }
+    }
     if (cull && version.number < 450 && !version.es) {
         const size_t at = raised.find("#version");
         if (at != std::string::npos) {
             const size_t end = raised.find('\n', at);
             raised.replace(at, end == std::string::npos ? std::string::npos : end - at,
                            version.compatibility ? "#version 450 compatibility" : "#version 450");
+        }
+    }
+    // layout(local_size_variable): a fixed size of 1 for glslang, and
+    // gl_LocalGroupSizeARB a hidden uniform that becomes the kernel's
+    // threads-per-threadgroup (variableGroupSizeAsBuiltin), each dispatch's
+    // group size. Its declaration marks the program (kLocalGroupSizeDeclaration).
+    if (variableGroupSize) {
+        static const std::regex kVariable(R"(layout\s*\(\s*local_size_variable\s*\)\s*in\s*;)");
+        if (std::regex_search(raised, kVariable)) {
+            raised = std::regex_replace(raised, kVariable, std::string("layout(local_size_x = 1) in; ") + kLocalGroupSizeDeclaration,
+                                        std::regex_constants::format_first_only);
+            static const std::regex kUse(R"(\bgl_LocalGroupSizeARB\b)");
+            raised = std::regex_replace(raised, kUse, kLocalGroupSizeName);
         }
     }
     if (stage != Stage::Compute || version.number >= 420 || cull) return raised;
@@ -2635,6 +2803,9 @@ GLenum glTypeOfAst(const glslang::TType& t) {
     case glslang::EbtDouble: return pick(GL_DOUBLE, GL_DOUBLE_VEC2, GL_DOUBLE_VEC3, GL_DOUBLE_VEC4);
     case glslang::EbtInt: return pick(GL_INT, GL_INT_VEC2, GL_INT_VEC3, GL_INT_VEC4);
     case glslang::EbtUint: return pick(GL_UNSIGNED_INT, GL_UNSIGNED_INT_VEC2, GL_UNSIGNED_INT_VEC3, GL_UNSIGNED_INT_VEC4);
+    case glslang::EbtInt64: return pick(GL_INT64_ARB, GL_INT64_VEC2_ARB, GL_INT64_VEC3_ARB, GL_INT64_VEC4_ARB);
+    case glslang::EbtUint64:
+        return pick(GL_UNSIGNED_INT64_ARB, GL_UNSIGNED_INT64_VEC2_ARB, GL_UNSIGNED_INT64_VEC3_ARB, GL_UNSIGNED_INT64_VEC4_ARB);
     case glslang::EbtBool: return pick(GL_BOOL, GL_BOOL_VEC2, GL_BOOL_VEC3, GL_BOOL_VEC4);
     default: return pick(GL_FLOAT, GL_FLOAT_VEC2, GL_FLOAT_VEC3, GL_FLOAT_VEC4);
     }
@@ -2948,14 +3119,17 @@ void applyUniformInitializers(const std::vector<ShaderSource>& shaders, LinkResu
         default: break;
         }
         const int rows = components / columns;
-        const bool isDouble = glTypeWords(u.type) == 2 * components;
+        const bool isDouble = glTypeIsDouble(u.type);
+        const bool isInt64 = glTypeIsInt64(u.type);
         const char kind = isDouble ? 'd'
+                          : isInt64 ? (u.type == GL_INT64_ARB || u.type == GL_INT64_VEC2_ARB || u.type == GL_INT64_VEC3_ARB ||
+                                       u.type == GL_INT64_VEC4_ARB ? 'l' : 'L')
                           : (u.type == GL_INT || u.type == GL_INT_VEC2 || u.type == GL_INT_VEC3 || u.type == GL_INT_VEC4) ? 'i'
                           : (u.type == GL_UNSIGNED_INT || u.type == GL_UNSIGNED_INT_VEC2 || u.type == GL_UNSIGNED_INT_VEC3 ||
                              u.type == GL_UNSIGNED_INT_VEC4) ? 'u'
                           : (u.type == GL_BOOL || u.type == GL_BOOL_VEC2 || u.type == GL_BOOL_VEC3 || u.type == GL_BOOL_VEC4) ? 'b'
                                                                                                                         : 'f';
-        const size_t scalar = isDouble ? 8 : 4;
+        const size_t scalar = isDouble || isInt64 ? 8 : 4;
         const size_t matrixStride = u.matrixStride ? static_cast<size_t>(u.matrixStride) : 16;
         const size_t stride = u.arrayStride ? static_cast<size_t>(u.arrayStride) : 0;
         for (GLint e = 0; e < u.size; ++e)
@@ -2969,6 +3143,8 @@ void applyUniformInitializers(const std::vector<ShaderSource>& shaders, LinkResu
                 uint8_t* dst = result.defaultBlockInit.data() + at;
                 const double v = values[index];
                 if (kind == 'd') std::memcpy(dst, &v, 8);
+                else if (kind == 'l') { const int64_t i = static_cast<int64_t>(v); std::memcpy(dst, &i, 8); }
+                else if (kind == 'L') { const uint64_t i = static_cast<uint64_t>(v); std::memcpy(dst, &i, 8); }
                 else if (kind == 'f') { const float f = static_cast<float>(v); std::memcpy(dst, &f, 4); }
                 else if (kind == 'i') { const int32_t i = static_cast<int32_t>(v); std::memcpy(dst, &i, 4); }
                 else { const uint32_t i = static_cast<uint32_t>(v); std::memcpy(dst, &i, 4); }
@@ -3114,6 +3290,27 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
             return result;
         }
         for (int d = 0; d < 3; ++d) result.computeLocalSize[d] = cs->getLocalSize(d);
+        for (const ParsedShader& p : parsed)
+            if (p.shader->getStage() == EShLangCompute && p.source.find(kLocalGroupSizeDeclaration) != std::string::npos) {
+                result.computeVariableGroupSize = true;
+                // "gl_WorkGroupSize" is no constant then (a compile-time error).
+                static const std::regex kWorkGroupSize(R"(\bgl_WorkGroupSize\b)");
+                if (std::regex_search(p.source, kWorkGroupSize)) {
+                    result.log += "ERROR: 'gl_WorkGroupSize' : undefined with a variable local group size (local_size_variable)\n";
+                    return result;
+                }
+            }
+        if (result.computeVariableGroupSize)
+            for (const ParsedShader& p : parsed)
+                if (p.shader->getStage() == EShLangCompute && p.source.find(kLocalGroupSizeDeclaration) == std::string::npos) {
+                    // Every compute shader of the program declares it, or none.
+                    static const std::regex kFixed(R"(\blocal_size_[xyz]\s*=)");
+                    if (std::regex_search(p.source, kFixed)) {
+                        result.log += "error: compute shaders declare both a fixed and a variable local group size\n";
+                        return result;
+                    }
+                }
+        if (result.computeVariableGroupSize) std::fill(std::begin(result.computeLocalSize), std::end(result.computeLocalSize), 0u);
     }
     const bool tessellated = stagePresent[static_cast<int>(Stage::TessEval)];
     if (tessellated) {
@@ -3375,6 +3572,9 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
         options.disableOptimizer = true;
         options.validate = false;
         glslang::GlslangToSpv(*intermediate, result.stages[s].spirv, &options);
+        if (intermediate->getBindlessMode()) result.stages[s].spirv = lowerBindlessHandles(std::move(result.stages[s].spirv));
+        if (s == static_cast<int>(Stage::Compute) && result.computeVariableGroupSize)
+            result.stages[s].spirv = variableGroupSizeAsBuiltin(std::move(result.stages[s].spirv), kLocalGroupSizeName);
         result.stages[s].present = true;
         if (input.separable && !input.internal)
             hashVaryingLocations(result.stages[s].spirv, static_cast<Stage>(s), explicitVaryings);
@@ -3483,6 +3683,21 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
     // Default uniform block members.
     std::map<std::string, int> blockIndexByName;
     std::map<std::string, int> samplerUniformByName, imageUniformByName;
+    // GL_ARB_bindless_texture handle uniforms by name: whether bindless
+    // qualified (in any stage), and their layout(binding) (-1: none).
+    std::map<std::string, std::pair<bool, int>> handleUniforms;
+    for (int s = 0; s < kStageCount; ++s) {
+        if (!stagePresent[s]) continue;
+        const glslang::TIntermediate* intermediate = program.getIntermediate(language(static_cast<Stage>(s)));
+        if (!intermediate) continue;
+        for (const auto& h : intermediate->getHandleUniforms()) {
+            auto [it, inserted] = handleUniforms.emplace(unescapeName(h.name.c_str()), std::make_pair(h.bindless, h.binding));
+            if (!inserted) {
+                it->second.first = it->second.first || h.bindless;
+                if (it->second.second < 0) it->second.second = h.binding;
+            }
+        }
+    }
     // A sampler variable's element within its uniform (struct sampler arrays, above).
     std::map<std::string, int> samplerElement;
     std::map<std::string, int> samplerUniformCount;  // uniforms per sampler variable (arrays of arrays: several)
@@ -3507,12 +3722,30 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
                     expandMember(compiler, type, m, "", 0, -1, members);
                     const uint32_t stageBit = all || accessed.count(m) ? 1u << s : 0u;
                     for (UniformInfo& u : members) {
-                        if (!liveDefault.count(topLevelName(u.name))) continue;
+                        if (!liveDefault.count(topLevelName(u.name)) || u.name == kLocalGroupSizeName) continue;
                         if (auto b = boolTypes.find(arrayBaseName(u.name)); b != boolTypes.end()) u.type = b->second;
                         auto it = std::find_if(result.uniforms.begin(), result.uniforms.end(),
                                                [&](const UniformInfo& e) { return e.name == u.name && e.blockIndex < 0; });
                         if (it == result.uniforms.end()) {
                             u.stageMask = stageBit;
+                            // GL_ARB_bindless_texture: a sampler or image
+                            // uniform gathered into the default block (glslang
+                            // ParseHelper.cpp) holds a handle per element.
+                            if (glTypeIsSampler(u.type) || glTypeIsImage(u.type)) {
+                                const auto h = handleUniforms.find(arrayBaseName(u.name));
+                                u.handleSlot = static_cast<int>(result.handles.size());
+                                if (h != handleUniforms.end() && h->second.second >= 0) u.explicitBinding = h->second.second;
+                                for (GLint e = 0; e < u.size; ++e) {
+                                    HandleSlotInfo slot;
+                                    slot.type = u.type;
+                                    slot.image = glTypeIsImage(u.type);
+                                    slot.textureTarget = slot.image ? -1 : textureTargetForSampler(u.type);
+                                    slot.shadow = !slot.image && isShadowSampler(u.type);
+                                    slot.bindless = h != handleUniforms.end() && h->second.first;
+                                    slot.offset = static_cast<uint32_t>(u.offset + e * (u.arrayStride ? u.arrayStride : 16));
+                                    result.handles.push_back(slot);
+                                }
+                            }
                             result.uniforms.push_back(u);
                         } else {
                             it->stageMask |= stageBit;
@@ -3686,15 +3919,23 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
             }
         }
         // Images (GL 4.2 image load/store): uniforms whose values are image units.
+        // An r32f image float atomics use binds as r32ui (retypeFloatAtomicImages).
+        const std::set<uint32_t> floatAtomicImages = floatAtomicImageVariables(result.stages[s].spirv);
         for (const auto& image : resources.storage_images) {
             const spirv_cross::SPIRType& type = compiler.get_type(image.type_id);
             const spirv_cross::SPIRType& base = compiler.get_type(image.base_type_id);
             const std::string name = unescapeName(compiler.get_name(image.id));
             if (!liveSamplers.count(topLevelName(name))) continue;
             const GLenum glType = imageTypeOf(base, compiler.get_type(base.image.type).basetype);
+            const bool floatAtomics = floatAtomicImages.count(image.id) != 0;
             auto it = imageUniformByName.find(name);
             if (it != imageUniformByName.end()) {
-                for (int k = 0; k < imageUniformCount[name]; ++k) result.uniforms[it->second + k].stageMask |= 1u << s;
+                for (int k = 0; k < imageUniformCount[name]; ++k) {
+                    UniformInfo& u = result.uniforms[it->second + k];
+                    u.stageMask |= 1u << s;
+                    if (floatAtomics)
+                        for (GLint e = 0; e < u.size; ++e) result.images[static_cast<size_t>(u.imageSlot + e)].format = GL_R32UI;
+                }
                 continue;
             }
             // An array of arrays is a uniform per innermost array, as for
@@ -3727,7 +3968,7 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
                 for (uint32_t e = 0; e < inner; ++e) {
                     ImageSlotInfo slot;
                     slot.type = glType;
-                    slot.format = imageFormatOf(base.image.format);
+                    slot.format = floatAtomics ? GL_R32UI : imageFormatOf(base.image.format);
                     result.images.push_back(slot);
                 }
                 result.uniforms.push_back(u);
@@ -4220,8 +4461,8 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
         try {
             // Doubles become soft-float code (fp64.h); no-op without them.
             std::vector<uint32_t> spirv =
-                inferStorageImageAccess(mergeAliasedVertexInputs(
-                    flattenArraysOfArrays(cubeStorageImagesAs2DArrays(lowerGatherOffsets(rectImagesAs2D(stage.spirv))))));
+                int64VaryingsAsWords(inferStorageImageAccess(mergeAliasedVertexInputs(
+                    retypeFloatAtomicImages(flattenArraysOfArrays(cubeStorageImagesAs2DArrays(lowerGatherOffsets(rectImagesAs2D(stage.spirv))))))));
             if (!lowerFp64(spirv, result.log)) return result;
             BorderMsl msl(std::move(spirv));
             msl.renameMetalFunctionObjects();
@@ -4236,6 +4477,19 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
             mslOptions.enable_base_index_zero = false;
             mslOptions.texture_buffer_native = true;   // samplerBuffer -> texture_buffer
             mslOptions.texture_1D_as_2D = true;        // GL 1D textures are stored as 2D (mipmaps, rendering)
+            // 64-bit atomics (GL_NV_shader_atomic_int64): a lock table at
+            // kSlotAtomic64Locks, whose fences take MSL 3.2, or native
+            // unsigned min and max where the GPU has them.
+            {
+                const auto& capabilities = msl.get_declared_capabilities();
+                if (std::find(capabilities.begin(), capabilities.end(), spv::CapabilityInt64Atomics) != capabilities.end())
+                    mslOptions.set_msl_version(3, 2);
+            }
+            mslOptions.atomic64_lock_buffer_index = kSlotAtomic64Locks;
+            mslOptions.native_atomic64_min_max = limits::nativeAtomic64MinMax().load();
+            // Apple GPUs' SIMD-groups are 32 wide (GL_SUBGROUP_SIZE_KHR):
+            // vertex functions, which have no width attribute, use it too.
+            mslOptions.fixed_subgroup_size = 32;
             msl.set_msl_options(mslOptions);
             spirv_cross::CompilerGLSL::Options common = msl.get_common_options();
             common.vertex.flip_vert_y = true;        // GL row 0 = Metal row 0 (see docs/design/core.md)
@@ -4308,6 +4562,22 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
             for (const auto& ssbo : resources.storage_buffers) {
                 if (!active.count(ssbo.id)) continue;
                 const std::string blockName = msl.get_name(ssbo.base_type_id);
+                if (blockName == kBindlessHeapBlock) {
+                    // GL_ARB_bindless_texture's handle heap: an argument buffer entry.
+                    const uint32_t id = static_cast<uint32_t>(stage.storageArgs.size());
+                    stage.storageArgs.push_back({-1, false, true});
+                    msl.set_decoration(ssbo.id, spv::DecorationDescriptorSet, 1);
+                    msl.set_decoration(ssbo.id, spv::DecorationBinding, uniqueBinding++);
+                    spirv_cross::MSLResourceBinding b;
+                    b.stage = model;
+                    b.desc_set = 1;
+                    b.binding = msl.get_decoration(ssbo.id, spv::DecorationBinding);
+                    b.count = 1;
+                    b.msl_buffer = id;
+                    b.msl_texture = id;
+                    msl.add_msl_resource_binding(b);
+                    continue;
+                }
                 if (isUserStorageBlock(unescapeName(blockName))) {
                     // Shader storage block: the stage's argument buffer (kSlotStorageBlocks).
                     const std::string name = unescapeName(blockName);
@@ -4356,7 +4626,7 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
                         result.log += "error: too many atomic counter buffers in one stage\n";
                         return result;
                     }
-                    stage.storageArgs.push_back({-1, true, counterBinding});
+                    stage.storageArgs.push_back({-1, true, false, counterBinding});
                     msl.set_decoration(ssbo.id, spv::DecorationDescriptorSet, 1);
                     b.desc_set = 1;
                     b.count = 1;
@@ -4590,6 +4860,12 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
             }
             stage.msl = fenceTextureAtomics(finishFp64Msl(msl.compile()));
             addDefaultBorderMacros(stage.msl);
+            stage.atomic64Locks = stage.msl.find("spvAtomic64Locks") != std::string::npos;
+            // A vertex function capturing transform feedback has its control block at the same index.
+            if (stage.atomic64Locks && s == static_cast<int>(Stage::Vertex) && !input.transformFeedbackVaryings.empty()) {
+                result.log = "error: 64-bit atomics in a vertex shader whose outputs transform feedback captures are not supported\n";
+                return result;
+            }
             stage.sharedMemoryBlocks = 0;
             if (s == static_cast<int>(Stage::Compute)) {
                 // Shared variables past Metal's threadgroup memory: in a buffer.

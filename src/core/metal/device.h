@@ -42,6 +42,10 @@ struct DeviceCaps {
     // WINEMETALGL_VERTEX_OFFSETS16=1 turns it on, to test that path.
     bool drawOffsets16 = false;
     bool primitiveId = false;
+    bool rasterOrderGroups = false;
+    bool samplerReduction = false;      // MTLSamplerDescriptor.reductionMode (macOS 26)
+    bool depthBounds = false;           // setDepthTestMinBound:maxBound: (macOS 26)
+    bool programmableSamplePositions = false;  // render passes' setSamplePositions:count: (GL_ARB_sample_locations)     // fragment shader interlock (GL_ARB_fragment_shader_interlock)
     uint32_t maxTextureSize2D = 16384;
     uint32_t maxTextureSize3D = 2048;
     uint32_t maxTextureLayers = 2048;

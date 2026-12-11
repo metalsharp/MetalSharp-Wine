@@ -375,6 +375,16 @@ public:
 		// instead of the emulation through a buffer aliasing the texture.
 		bool native_texture_atomics = false;
 
+		// WineMetalGL: 64-bit buffer and workgroup atomics (Int64Atomics), which Metal lacks apart
+		// from non-returning unsigned min and max, are emulated with a table of 65536 spin locks
+		// in a zeroed device buffer of uints at this index (maybe_emit_atomic64_op()).
+		uint32_t atomic64_lock_buffer_index = 30;
+
+		// WineMetalGL: the GPU has native 64-bit atomic unsigned min and max on device buffers
+		// (Apple8 and later), which return nothing. Used where every 64-bit atomic of the shader
+		// is one of these with an unused result.
+		bool native_atomic64_min_max = false;
+
 		// Enables use of "fma" intrinsic for invariant float math
 		bool invariant_float_math = false;
 
@@ -744,6 +754,8 @@ protected:
 		SPVFuncImplArrayOfArrayCopy6Dim = SPVFuncImplArrayCopyMultidimBase + 6,
 		SPVFuncImplTexelBufferCoords,
 		SPVFuncImplImage2DAtomicCoords, // Emulate texture2D atomic operations
+		SPVFuncImplAtomic64, // WineMetalGL: 64-bit atomics with a lock table
+		SPVFuncImplAtomic64Split, // WineMetalGL: 64-bit atomics as two 32-bit ones
 		SPVFuncImplFMul,
 		SPVFuncImplFAdd,
 		SPVFuncImplFSub,
@@ -973,6 +985,7 @@ protected:
 	bool is_sample_rate() const;
 	bool is_intersection_query() const;
 	bool is_direct_input_builtin(spv::BuiltIn builtin);
+	bool is_vertex_function_for_subgroups() const;
 	std::string builtin_qualifier(spv::BuiltIn builtin);
 	std::string builtin_type_decl(spv::BuiltIn builtin, uint32_t id = 0);
 	std::string built_in_func_arg(spv::BuiltIn builtin, bool prefix_comma);
@@ -1041,6 +1054,18 @@ protected:
 	                     spv::StorageClass lhs_storage, spv::StorageClass rhs_storage) override;
 	void build_implicit_builtins();
 	uint32_t build_constant_uint_array_pointer();
+	uint32_t build_device_uint_array_pointer();
+	// WineMetalGL: 64-bit atomics (see Options::atomic64_lock_buffer_index).
+	bool maybe_emit_atomic64_op(spv::Op opcode, const uint32_t *ops);
+	// How 64-bit buffer atomics are done: with the lock table, or, where every 64-bit atomic of
+	// the shader allows it, natively (unsigned min and max with unused results) or as two 32-bit
+	// atomics (add, sub, and, or, xor with unused results: the final value is exact and nothing
+	// reads a torn one).
+	enum class Atomic64Mode { Locked, NativeMinMax, Split };
+	Atomic64Mode atomic64_buffer_mode = Atomic64Mode::Locked;
+	void analyze_atomic64_mode();
+	bool needs_atomic64_locks = false;
+	uint32_t atomic64_lock_buffer_id = 0;
 	void emit_entry_point_declarations() override;
 	bool uses_explicit_early_fragment_test();
 
@@ -1188,6 +1213,11 @@ protected:
 	std::unordered_set<uint32_t> atomic_image_vars; // Emulate texture2D atomic operations
 	// WineMetalGL: native texture atomics: texel pointer -> (image, coordinate).
 	std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> native_texel_pointers;
+	// WineMetalGL: GL_ARB_bindless_texture handles (OpConvertUToSampledImageNV
+	// and OpConvertUToImageNV, whose 4th operand is the handle heap): the
+	// sampler expression of each sampled image, and the images converted.
+	std::unordered_map<uint32_t, std::string> bindless_sampler_exprs;
+	std::unordered_set<uint32_t> bindless_images;
 	bool emit_native_texture_atomic(uint32_t result_type, uint32_t result_id, const char *op, uint32_t obj, uint32_t op1,
 	                                bool op1_is_literal, uint32_t op2);
 	std::unordered_set<uint32_t> pull_model_inputs;

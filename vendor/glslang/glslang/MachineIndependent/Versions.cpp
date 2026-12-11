@@ -398,7 +398,8 @@ void TParseVersions::initializeExtensionBehavior()
     extensionBehavior[E_GL_EXT_shader_atomic_float2]                   = EBhDisable;
 
     // Record extensions not for spv.
-    spvUnsupportedExt.push_back(E_GL_ARB_bindless_texture);
+    // WineMetalGL: GL_ARB_bindless_texture compiles to SPIR-V; the driver lowers
+    // its handles (spirv_passes.h bindlessHandlesAsIndices) before SPIRV-Cross.
 }
 
 // Get code that is not part of a shared symbol table, is specific to this shader,

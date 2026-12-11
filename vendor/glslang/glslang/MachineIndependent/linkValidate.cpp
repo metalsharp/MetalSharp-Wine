@@ -231,6 +231,8 @@ void TIntermediate::mergeModes(TInfoSink& infoSink, TIntermediate& unit)
     if (language != unit.language)
         error(infoSink, "stages must match when linking into a single stage");
 
+    mergeWineMetalGLState(unit);
+
     if (getSource() == EShSourceNone)
         setSource(unit.getSource());
     if (getSource() != unit.getSource())
@@ -1765,7 +1767,9 @@ int TIntermediate::addUsedLocation(const TQualifier& qualifier, const TType& typ
             usedIoRT[set].push_back(range);
         return collision;
     }
-    if (size == 2 && type.getBasicType() == EbtDouble && type.getVectorSize() == 3 &&
+    // WineMetalGL: 64-bit integer 3-vectors split as dvec3 does (GL_ARB_gpu_shader_int64).
+    if (size == 2 && (type.getBasicType() == EbtDouble || type.getBasicType() == EbtInt64 || type.getBasicType() == EbtUint64) &&
+        type.getVectorSize() == 3 &&
         (qualifier.isPipeInput() || qualifier.isPipeOutput())) {
         // Dealing with dvec3 in/out split across two locations.
         // Need two io-ranges.
@@ -1800,7 +1804,8 @@ int TIntermediate::addUsedLocation(const TQualifier& qualifier, const TType& typ
     TRange locationRange(qualifier.layoutLocation, qualifier.layoutLocation + size - 1);
     TRange componentRange(0, 3);
     if (qualifier.hasComponent() || type.getVectorSize() > 0) {
-        int consumedComponents = type.getVectorSize() * (type.getBasicType() == EbtDouble ? 2 : 1);
+        int consumedComponents = type.getVectorSize() * (type.getBasicType() == EbtDouble || type.getBasicType() == EbtInt64 ||
+                                                         type.getBasicType() == EbtUint64 ? 2 : 1);  // WineMetalGL: int64 too
         if (qualifier.hasComponent())
             componentRange.start = qualifier.layoutComponent;
         componentRange.last  = componentRange.start + consumedComponents - 1;
@@ -1970,7 +1975,10 @@ int TIntermediate::computeTypeLocationSize(const TType& type, EShLanguage stage)
     if (type.isVector()) {
         if (stage == EShLangVertex && type.getQualifier().isPipeInput())
             return 1;
-        if (type.getBasicType() == EbtDouble && type.getVectorSize() > 2)
+        // WineMetalGL: 64-bit integer 3- and 4-vectors take two locations,
+        // as dvec3 and dvec4 do (GL_ARB_gpu_shader_int64).
+        if ((type.getBasicType() == EbtDouble || type.getBasicType() == EbtInt64 || type.getBasicType() == EbtUint64) &&
+            type.getVectorSize() > 2)
             return 2;
         else
             return 1;

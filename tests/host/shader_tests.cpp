@@ -1,10 +1,12 @@
 #include <algorithm>
 #include <cstdio>
+#include <map>
 #include <set>
 
 #include "core/shader/border.h"
 #include "core/shader/compiler.h"
 #include "core/shader/glsl_upgrade.h"
+#include "core/shader/include.h"
 #include "core/shader/link_file_cache.h"
 #include "test.h"
 
@@ -1403,4 +1405,54 @@ void main() {
         }
     }
     CHECK(msl.find("gl_HelperInvocation = true, discard_fragment()") != std::string::npos);
+}
+
+// GL_ARB_shading_language_include's paths: validity and "."/".." resolution.
+TEST(shader_include_paths) {
+    using namespace wmgl::shader;
+    CHECK(validAbsoluteIncludePath("/a/b.glsl"));
+    CHECK(validAbsoluteIncludePath("/foo/.bar"));
+    CHECK(!validAbsoluteIncludePath("a/b"));
+    CHECK(!validAbsoluteIncludePath("/a//b"));
+    CHECK(!validAbsoluteIncludePath("/a/"));
+    CHECK(!validAbsoluteIncludePath("/"));
+    CHECK(!validAbsoluteIncludePath(""));
+    CHECK(!validAbsoluteIncludePath("/a\"b"));
+    CHECK(!validAbsoluteIncludePath("/a<b"));
+    CHECK(!validAbsoluteIncludePath("/a\tb"));
+    CHECK(validAbsoluteIncludePath("/a b"));
+    CHECK_EQ(canonicalIncludePath("/a/./b/../c"), std::string("/a/c"));
+    CHECK_EQ(canonicalIncludePath("/../../a"), std::string("/a"));
+    CHECK_EQ(canonicalIncludePath("../c", "/a/b"), std::string("/a/c"));
+    CHECK_EQ(canonicalIncludePath("c", "/"), std::string("/c"));
+    CHECK_EQ(canonicalIncludePath("a//b"), std::string());
+}
+
+// #include expansion: directives in comments stay, cycles end, and what
+// cannot be resolved is left for the compiler.
+TEST(shader_include_expansion) {
+    using namespace wmgl::shader;
+    const std::map<std::string, std::string> strings = {
+        {"/x/a.h", "A\n#include \"b.h\"\n"}, {"/x/b.h", "B\n#include \"a.h\"\n"}, {"/y/c.h", "C"}};
+    const auto lookup = [&](const std::string& path) -> std::optional<std::string> {
+        auto it = strings.find(path);
+        return it == strings.end() ? std::nullopt : std::optional<std::string>(it->second);
+    };
+    bool expanded = false;
+    const std::string source = "#version 430\n/* #include \"/y/c.h\"\n*/\n// #include \"/y/c.h\"\n#include </x/a.h>\n  #  include \"c.h\"\n#include \"missing.h\"\nend\n";
+    const std::string out = expandIncludes(source, {"/y"}, lookup, &expanded);
+    CHECK(expanded);
+    CHECK(out.find("/* #include \"/y/c.h\"") != std::string::npos);
+    CHECK(out.find("// #include \"/y/c.h\"") != std::string::npos);
+    CHECK(out.find("A\n") != std::string::npos);
+    CHECK(out.find("B\n") != std::string::npos);
+    CHECK(out.find("\nC\n") != std::string::npos);
+    CHECK(out.find("#include \"missing.h\"") != std::string::npos);
+    CHECK(out.find("#include </x/a.h>") == std::string::npos);
+    CHECK(out.find("#line 6\n") != std::string::npos);  // after the include on line 5
+    // "a.h" inside b.h (inside a.h) is a cycle: once only.
+    CHECK_EQ(std::count(out.begin(), out.end(), 'A'), 1);
+    const std::string none = "#version 430\nvoid main() {}\n";
+    CHECK_EQ(expandIncludes(none, {}, lookup, &expanded), none);
+    CHECK(!expanded);
 }

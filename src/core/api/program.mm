@@ -13,6 +13,7 @@
 #include "core/limits.h"
 #include "core/metal/pipeline_cache.h"
 #include "core/program.h"
+#include "core/shader/include.h"
 #include "core/shader/spirv_input.h"
 #include "core/shader/tolerance.h"
 #include "core/stats.h"
@@ -112,7 +113,7 @@ namespace {
 // --- uniform type information
 
 struct TypeInfo {
-    char base;      // 'f', 'i', 'u', 'b', 's' (sampler), 'd'
+    char base;      // 'f', 'i', 'u', 'b', 's' (sampler), 'd', 'l' (int64), 'L' (uint64)
     int columns;
     int rows;
 };
@@ -157,6 +158,14 @@ TypeInfo typeInfo(GLenum type) {
     case GL_DOUBLE_MAT3x4: return {'d', 3, 4};
     case GL_DOUBLE_MAT4x2: return {'d', 4, 2};
     case GL_DOUBLE_MAT4x3: return {'d', 4, 3};
+    case GL_INT64_ARB: return {'l', 1, 1};
+    case GL_INT64_VEC2_ARB: return {'l', 1, 2};
+    case GL_INT64_VEC3_ARB: return {'l', 1, 3};
+    case GL_INT64_VEC4_ARB: return {'l', 1, 4};
+    case GL_UNSIGNED_INT64_ARB: return {'L', 1, 1};
+    case GL_UNSIGNED_INT64_VEC2_ARB: return {'L', 1, 2};
+    case GL_UNSIGNED_INT64_VEC3_ARB: return {'L', 1, 3};
+    case GL_UNSIGNED_INT64_VEC4_ARB: return {'L', 1, 4};
     default: return {shader::glTypeIsSampler(type) ? 's' : shader::glTypeIsImage(type) ? 'g' : 'f', 1, 1};
     }
 }
@@ -168,6 +177,39 @@ const shader::UniformInfo* uniformAt(Program& p, GLint location, int& element) {
     if (index < 0) return nullptr;  // a gap between explicit locations
     element = e;
     return &p.linked->link.uniforms[static_cast<size_t>(index)];
+}
+
+// glUniformHandleui64vARB: handles into sampler or image uniforms declared
+// bindless_sampler or bindless_image.
+void setUniformHandles(Context& ctx, Program* p, GLint location, GLsizei count, const GLuint64* values) {
+    if (!ctx.hasExtension("GL_ARB_bindless_texture")) return ctx.unimplemented("glUniformHandleui64vARB");
+    if (!p) return ctx.setError(GL_INVALID_OPERATION);
+    if (location == -1) return;
+    if (!p->linked) return ctx.setError(GL_INVALID_OPERATION);
+    if (count < 0) return ctx.setError(GL_INVALID_VALUE);
+    int element = 0;
+    const shader::UniformInfo* u = uniformAt(*p, location, element);
+    if (!u || u->handleSlot < 0) return ctx.setError(GL_INVALID_OPERATION);
+    if (count > 1 && u->size == 1) return ctx.setError(GL_INVALID_OPERATION);
+    // Uniforms that are not bindless_sampler or bindless_image take units only.
+    const std::vector<shader::HandleSlotInfo>& slots = p->linked->link.handles;
+    if (!slots[static_cast<size_t>(u->handleSlot)].bindless) return ctx.setError(GL_INVALID_OPERATION);
+    const GLsizei n = std::min<GLsizei>(count, u->size - element);
+    bool changed = false;
+    for (GLsizei i = 0; i < n; ++i) {
+        const size_t slot = static_cast<size_t>(u->handleSlot + element + i);
+        Program::HandleValue& v = p->handleValues[slot];
+        v.bound = false;
+        v.handle = values[i];
+        uint8_t* at = p->uniformData.data() + slots[slot].offset;
+        if (std::memcmp(at, &values[i], 8) == 0) continue;
+        std::memcpy(at, &values[i], 8);
+        changed = true;
+    }
+    ctx.markDirty(kDirtyTextures);
+    if (!changed) return;
+    ++p->uniformVersion;
+    ctx.markDirty(kDirtyUniforms);
 }
 
 // Writes `count` elements of uniform data from `values` (kind f/i/u, `components` per element).
@@ -186,12 +228,26 @@ void setUniform(Context& ctx, Program* p, GLint location, GLsizei count, char ki
     if (info.base == 's' || info.base == 'g') {
         if (kind != 'i' || components != 1) return ctx.setError(GL_INVALID_OPERATION);
     } else if (info.base == 'b') {
-        // bools accept f, i and u variants (not d)
+        // bools accept f, i, u, i64 and ui64 variants (not d; GL_ARB_gpu_shader_int64)
         if (kind == 'd') return ctx.setError(GL_INVALID_OPERATION);
     } else if (info.base != kind) {
         return ctx.setError(GL_INVALID_OPERATION);
     }
     const GLsizei n = std::min<GLsizei>(count, u->size - element);
+    if (u->handleSlot >= 0) {
+        // GL_ARB_bindless_texture handle uniforms: a unit number puts them in
+        // bound mode (the draw writes the unit's implicit handle).
+        const GLint limit = info.base == 'g' ? limits::kMaxImageUnits : kMaxCombinedTextureUnits;
+        for (GLsizei i = 0; i < n; ++i)
+            if (static_cast<GLint>(values[i]) < 0 || static_cast<GLint>(values[i]) >= limit) return ctx.setError(GL_INVALID_VALUE);
+        for (GLsizei i = 0; i < n; ++i) {
+            Program::HandleValue& v = p->handleValues[static_cast<size_t>(u->handleSlot + element + i)];
+            v.bound = true;
+            v.unit = static_cast<GLint>(values[i]);
+        }
+        ctx.markDirty(kDirtyTextures | kDirtyUniforms);
+        return;
+    }
     if (info.base == 'g') {
         // Image uniforms (GL 4.2) hold image unit numbers.
         for (GLsizei i = 0; i < n; ++i)
@@ -247,6 +303,9 @@ void setUniform(Context& ctx, Program* p, GLint location, GLsizei count, char ki
             if (info.base == 'd') {
                 const double d = static_cast<double>(v);
                 store(dst + c * 8, &d, 8);
+            } else if (info.base == 'l' || info.base == 'L') {
+                const uint64_t q = static_cast<uint64_t>(v);
+                store(dst + c * 8, &q, 8);
             } else if (info.base == 'b') {
                 const uint32_t b = v != T(0) ? 1u : 0u;
                 store(dst + c * 4, &b, 4);
@@ -368,7 +427,12 @@ void ShaderSource(Context& ctx, GLuint shader, GLsizei count, const GLchar* cons
     s->spirvGlsl.clear();
 }
 
-void CompileShader(Context& ctx, GLuint shader) {
+namespace {
+
+// glCompileShader and glCompileShaderIncludeARB: the source with its
+// #include directives expanded (GL_ARB_shading_language_include) from the
+// named strings as they are now, against `searchPaths`.
+void compileShader(Context& ctx, GLuint shader, const std::vector<std::string>& searchPaths) {
     Shader* s = shaderOrError(ctx, shader);
     if (!s) return;
     if (s->spirv) return ctx.setError(GL_INVALID_OPERATION);  // SPIR-V is specialized instead
@@ -376,7 +440,17 @@ void CompileShader(Context& ctx, GLuint shader) {
     // (a game's render thread while a loader thread compiles) keep running.
     const RefPtr<Shader> keep(s);
     const shader::Stage stage = s->stage;
-    const std::string source = s->source;
+    bool included = false;
+    std::string source = s->source;
+    if (!ctx.isEs() && ctx.hasExtension("GL_ARB_shading_language_include")) {
+        ShareLock lock(ctx);
+        const auto& strings = ctx.share().namedStrings;
+        source = shader::expandIncludes(s->source, searchPaths, [&](const std::string& path) -> std::optional<std::string> {
+            auto it = strings.find(path);
+            if (it == strings.end()) return std::nullopt;
+            return it->second;
+        }, &included);
+    }
     shader::CompileResult result;
     std::string desktop;
     {
@@ -390,17 +464,107 @@ void CompileShader(Context& ctx, GLuint shader) {
             result = shader::compileTolerant(stage, source, desktop);
         }
     }
-    s->desktopSource = std::move(desktop);
+    const bool tolerated = !desktop.empty();
+    // What programs link: the source with what was tolerated left out, or
+    // its includes expanded.
+    s->desktopSource = tolerated ? std::move(desktop) : included ? source : std::string();
     s->compiled = true;
     s->compileStatus = result.ok;
     s->infoLog = result.log;
-    if (result.ok && !ctx.isEs() && !s->desktopSource.empty())
+    if (result.ok && !ctx.isEs() && tolerated)
         WMGL_WARN(Shader, "shader %u compiled with parts left out:\n%s", shader, result.log.c_str());
     if (!result.ok) {
         WMGL_WARN(Shader, "shader %u failed to compile:\n%s", shader, result.log.c_str());
         // WINEMETALGL_DUMP_SHADERS=1 also prints the source.
         if (const char* v = std::getenv("WINEMETALGL_DUMP_SHADERS"); v && v[0] == '1')
-            std::fprintf(stderr, "winemetalgl: shader %u source:\n%s\n", shader, s->source.c_str());
+            std::fprintf(stderr, "winemetalgl: shader %u source:\n%s\n", shader, source.c_str());
+    }
+}
+
+// A name of GL_ARB_shading_language_include's functions (`namelen` -1: up
+// to its terminator).
+std::string includeName(const GLchar* name, GLint namelen) {
+    if (!name) return {};
+    return namelen < 0 ? std::string(name) : std::string(name, static_cast<size_t>(namelen));
+}
+
+// The named string `name` names, or INVALID_VALUE (not an absolute path) or
+// INVALID_OPERATION (none there).
+const std::string* namedString(Context& ctx, GLint namelen, const GLchar* name) {
+    const std::string path = includeName(name, namelen);
+    if (!name || !shader::validAbsoluteIncludePath(path)) return ctx.setError(GL_INVALID_VALUE), nullptr;
+    auto& strings = ctx.share().namedStrings;
+    auto it = strings.find(shader::canonicalIncludePath(path));
+    if (it == strings.end()) return ctx.setError(GL_INVALID_OPERATION), nullptr;
+    return &it->second;
+}
+
+}  // namespace
+
+void CompileShader(Context& ctx, GLuint shader) { compileShader(ctx, shader, {}); }
+
+// GL_ARB_shading_language_include.
+void CompileShaderIncludeARB(Context& ctx, GLuint shader, GLsizei count, const GLchar* const* path, const GLint* length) {
+    if (!ctx.hasExtension("GL_ARB_shading_language_include")) return ctx.unimplemented("glCompileShaderIncludeARB");
+    std::vector<std::string> searchPaths;
+    if (count > 0 && !path) return ctx.setError(GL_INVALID_VALUE);
+    for (GLsizei i = 0; i < count; ++i) {
+        if (!path[i]) return ctx.setError(GL_INVALID_VALUE);
+        const std::string p = includeName(path[i], length ? length[i] : -1);
+        if (!shader::validAbsoluteIncludePath(p)) return ctx.setError(GL_INVALID_VALUE);
+        searchPaths.push_back(shader::canonicalIncludePath(p));
+    }
+    compileShader(ctx, shader, searchPaths);
+}
+
+void NamedStringARB(Context& ctx, GLenum type, GLint namelen, const GLchar* name, GLint stringlen, const GLchar* string) {
+    if (!ctx.hasExtension("GL_ARB_shading_language_include")) return ctx.unimplemented("glNamedStringARB");
+    if (type != GL_SHADER_INCLUDE_ARB) return ctx.setError(GL_INVALID_ENUM);
+    const std::string path = includeName(name, namelen);
+    if (!name || !string || !shader::validAbsoluteIncludePath(path)) return ctx.setError(GL_INVALID_VALUE);
+    ShareLock lock(ctx);
+    ctx.share().namedStrings[shader::canonicalIncludePath(path)] =
+        stringlen < 0 ? std::string(string) : std::string(string, static_cast<size_t>(stringlen));
+}
+
+void DeleteNamedStringARB(Context& ctx, GLint namelen, const GLchar* name) {
+    if (!ctx.hasExtension("GL_ARB_shading_language_include")) return ctx.unimplemented("glDeleteNamedStringARB");
+    ShareLock lock(ctx);
+    if (!namedString(ctx, namelen, name)) return;
+    ctx.share().namedStrings.erase(shader::canonicalIncludePath(includeName(name, namelen)));
+}
+
+GLboolean IsNamedStringARB(Context& ctx, GLint namelen, const GLchar* name) {
+    if (!ctx.hasExtension("GL_ARB_shading_language_include")) return ctx.unimplemented("glIsNamedStringARB"), GL_FALSE;
+    const std::string path = includeName(name, namelen);
+    if (!name || !shader::validAbsoluteIncludePath(path)) return GL_FALSE;
+    ShareLock lock(ctx);
+    return ctx.share().namedStrings.count(shader::canonicalIncludePath(path)) ? GL_TRUE : GL_FALSE;
+}
+
+void GetNamedStringARB(Context& ctx, GLint namelen, const GLchar* name, GLsizei bufSize, GLint* stringlen, GLchar* string) {
+    if (!ctx.hasExtension("GL_ARB_shading_language_include")) return ctx.unimplemented("glGetNamedStringARB");
+    if (bufSize < 0) return ctx.setError(GL_INVALID_VALUE);
+    ShareLock lock(ctx);
+    const std::string* s = namedString(ctx, namelen, name);
+    if (!s) return;
+    const size_t n = bufSize > 0 ? std::min(s->size(), static_cast<size_t>(bufSize - 1)) : 0;
+    if (string && bufSize > 0) {
+        std::memcpy(string, s->data(), n);
+        string[n] = '\0';
+    }
+    if (stringlen) *stringlen = static_cast<GLint>(n);
+}
+
+void GetNamedStringivARB(Context& ctx, GLint namelen, const GLchar* name, GLenum pname, GLint* params) {
+    if (!ctx.hasExtension("GL_ARB_shading_language_include")) return ctx.unimplemented("glGetNamedStringivARB");
+    ShareLock lock(ctx);
+    const std::string* s = namedString(ctx, namelen, name);
+    if (!s) return;
+    switch (pname) {
+    case GL_NAMED_STRING_LENGTH_ARB: if (params) *params = static_cast<GLint>(s->size() + 1); return;
+    case GL_NAMED_STRING_TYPE_ARB: if (params) *params = GL_SHADER_INCLUDE_ARB; return;
+    default: return ctx.setError(GL_INVALID_ENUM);
     }
 }
 
@@ -658,11 +822,13 @@ void linkFrom(Context& ctx, Program* p, shader::LinkInput input, std::string log
     // array elements take consecutive ones.
     for (size_t b = 0; b < linked->link.blocks.size(); ++b)
         if (linked->link.blocks[b].explicitBinding >= 0) p->uniformBlockBindings[b] = static_cast<GLuint>(linked->link.blocks[b].explicitBinding);
+    p->handleValues.assign(linked->link.handles.size(), Program::HandleValue());
     for (const shader::UniformInfo& u : linked->link.uniforms) {
         if (u.explicitBinding < 0) continue;
         for (GLint e = 0; e < u.size; ++e) {
             if (u.samplerSlot >= 0) p->samplerUnits[static_cast<size_t>(u.samplerSlot + e)] = u.explicitBinding + e;
             if (u.imageSlot >= 0) p->imageUnits[static_cast<size_t>(u.imageSlot + e)] = u.explicitBinding + e;
+            if (u.handleSlot >= 0) p->handleValues[static_cast<size_t>(u.handleSlot + e)].unit = u.explicitBinding + e;
         }
     }
     p->linked = std::move(linked);
@@ -802,6 +968,9 @@ void UseProgram(Context& ctx, GLuint program) {
         if (!p->linkStatus) return ctx.setError(GL_INVALID_OPERATION);
         next = RefPtr<Program>(p);
     }
+    // glUseProgram(p) is glUseShaderProgramEXT(p) for every stage, which the
+    // program alone now gives (GL_EXT_separate_shader_objects).
+    endExtSeparateShaderObjects(ctx);
     resetSubroutineSelections(ctx);
     RefPtr<Program> previous = ctx.state.program;
     if (previous == next) return;
@@ -815,6 +984,7 @@ void UseProgram(Context& ctx, GLuint program) {
 }
 
 void releaseCurrentProgram(Context& ctx) {
+    endExtSeparateShaderObjects(ctx);
     RefPtr<Program> previous = std::move(ctx.state.program);
     if (!previous) return;
     --previous->useCount;
@@ -1059,7 +1229,9 @@ void GetProgramiv(Context& ctx, GLuint program, GLenum pname, GLint* params) {
         return;
     case GL_COMPUTE_WORK_GROUP_SIZE:
         if (!ctx.computeShaders()) break;
-        if (!link || !link->stages[static_cast<int>(shader::Stage::Compute)].present) return ctx.setError(GL_INVALID_OPERATION);
+        // (none for a variable group size, GL_ARB_compute_variable_group_size)
+        if (!link || !link->stages[static_cast<int>(shader::Stage::Compute)].present || link->computeVariableGroupSize)
+            return ctx.setError(GL_INVALID_OPERATION);
         for (int d = 0; d < 3; ++d) params[d] = static_cast<GLint>(link->computeLocalSize[d]);
         return;
     case GL_PROGRAM_BINARY_RETRIEVABLE_HINT:
@@ -1348,7 +1520,43 @@ WMGL_UNIFORM_V(1dv, GLdouble, 'd', 1)
 WMGL_UNIFORM_V(2dv, GLdouble, 'd', 2)
 WMGL_UNIFORM_V(3dv, GLdouble, 'd', 3)
 WMGL_UNIFORM_V(4dv, GLdouble, 'd', 4)
+// GL_ARB_gpu_shader_int64: 64-bit integer uniforms.
+WMGL_UNIFORM_V(1i64vARB, GLint64, 'l', 1)
+WMGL_UNIFORM_V(2i64vARB, GLint64, 'l', 2)
+WMGL_UNIFORM_V(3i64vARB, GLint64, 'l', 3)
+WMGL_UNIFORM_V(4i64vARB, GLint64, 'l', 4)
+WMGL_UNIFORM_V(1ui64vARB, GLuint64, 'L', 1)
+WMGL_UNIFORM_V(2ui64vARB, GLuint64, 'L', 2)
+WMGL_UNIFORM_V(3ui64vARB, GLuint64, 'L', 3)
+WMGL_UNIFORM_V(4ui64vARB, GLuint64, 'L', 4)
 #undef WMGL_UNIFORM_V
+#define WMGL_UNIFORM_64(S, T)                                                                                       \
+    void Uniform1##S##64ARB(Context& ctx, GLint l, T x) { Uniform1##S##64vARB(ctx, l, 1, &x); }                    \
+    void Uniform2##S##64ARB(Context& ctx, GLint l, T x, T y) { const T v[] = {x, y}; Uniform2##S##64vARB(ctx, l, 1, v); } \
+    void Uniform3##S##64ARB(Context& ctx, GLint l, T x, T y, T z) {                                                \
+        const T v[] = {x, y, z};                                                                                   \
+        Uniform3##S##64vARB(ctx, l, 1, v);                                                                         \
+    }                                                                                                              \
+    void Uniform4##S##64ARB(Context& ctx, GLint l, T x, T y, T z, T w) {                                           \
+        const T v[] = {x, y, z, w};                                                                                \
+        Uniform4##S##64vARB(ctx, l, 1, v);                                                                         \
+    }                                                                                                              \
+    void ProgramUniform1##S##64ARB(Context& ctx, GLuint p, GLint l, T x) { ProgramUniform1##S##64vARB(ctx, p, l, 1, &x); } \
+    void ProgramUniform2##S##64ARB(Context& ctx, GLuint p, GLint l, T x, T y) {                                    \
+        const T v[] = {x, y};                                                                                      \
+        ProgramUniform2##S##64vARB(ctx, p, l, 1, v);                                                               \
+    }                                                                                                              \
+    void ProgramUniform3##S##64ARB(Context& ctx, GLuint p, GLint l, T x, T y, T z) {                               \
+        const T v[] = {x, y, z};                                                                                   \
+        ProgramUniform3##S##64vARB(ctx, p, l, 1, v);                                                               \
+    }                                                                                                              \
+    void ProgramUniform4##S##64ARB(Context& ctx, GLuint p, GLint l, T x, T y, T z, T w) {                          \
+        const T v[] = {x, y, z, w};                                                                                \
+        ProgramUniform4##S##64vARB(ctx, p, l, 1, v);                                                               \
+    }
+WMGL_UNIFORM_64(i, GLint64)
+WMGL_UNIFORM_64(ui, GLuint64)
+#undef WMGL_UNIFORM_64
 void Uniform1d(Context& ctx, GLint l, GLdouble x) { Uniform1dv(ctx, l, 1, &x); }
 void Uniform2d(Context& ctx, GLint l, GLdouble x, GLdouble y) { const GLdouble v[] = {x, y}; Uniform2dv(ctx, l, 1, v); }
 void Uniform3d(Context& ctx, GLint l, GLdouble x, GLdouble y, GLdouble z) { const GLdouble v[] = {x, y, z}; Uniform3dv(ctx, l, 1, v); }
@@ -1365,6 +1573,18 @@ void ProgramUniform3d(Context& ctx, GLuint p, GLint l, GLdouble x, GLdouble y, G
 void ProgramUniform4d(Context& ctx, GLuint p, GLint l, GLdouble x, GLdouble y, GLdouble z, GLdouble w) {
     const GLdouble v[] = {x, y, z, w};
     ProgramUniform4dv(ctx, p, l, 1, v);
+}
+
+// GL_ARB_bindless_texture.
+void UniformHandleui64ARB(Context& ctx, GLint location, GLuint64 value) { setUniformHandles(ctx, current(ctx), location, 1, &value); }
+void UniformHandleui64vARB(Context& ctx, GLint location, GLsizei count, const GLuint64* value) {
+    setUniformHandles(ctx, current(ctx), location, count, value);
+}
+void ProgramUniformHandleui64ARB(Context& ctx, GLuint program, GLint location, GLuint64 value) {
+    setUniformHandles(ctx, linkedProgramOrError(ctx, program), location, 1, &value);
+}
+void ProgramUniformHandleui64vARB(Context& ctx, GLuint program, GLint location, GLsizei count, const GLuint64* values) {
+    setUniformHandles(ctx, linkedProgramOrError(ctx, program), location, count, values);
 }
 
 // GL_ARB_separate_shader_objects scalar forms.
@@ -1417,6 +1637,12 @@ void getUniform(Context& ctx, GLuint program, GLint location, T* params) {
     const shader::UniformInfo* u = uniformAt(*p, location, element);
     if (!u) return ctx.setError(GL_INVALID_OPERATION);
     const TypeInfo info = typeInfo(u->type);
+    if (u->handleSlot >= 0) {
+        // The value last set, a unit or a handle (GL_ARB_bindless_texture issue 12).
+        const Program::HandleValue& v = p->handleValues[static_cast<size_t>(u->handleSlot + element)];
+        *params = v.bound ? static_cast<T>(v.unit) : static_cast<T>(v.handle);
+        return;
+    }
     if (info.base == 's') {
         *params = static_cast<T>(p->samplerUnits[static_cast<size_t>(u->samplerSlot + element)]);
         return;
@@ -1429,7 +1655,7 @@ void getUniform(Context& ctx, GLuint program, GLint location, T* params) {
     const size_t stride = u->arrayStride ? static_cast<size_t>(u->arrayStride)
                                          : (info.columns > 1 ? matrixStride * static_cast<size_t>(info.columns) : 16);
     const uint8_t* src = p->uniformData.data() + u->offset + element * stride;
-    const size_t size = info.base == 'd' ? 8 : 4;
+    const size_t size = info.base == 'd' || info.base == 'l' || info.base == 'L' ? 8 : 4;
     int out = 0;
     for (int c = 0; c < info.columns; ++c)
         for (int r = 0; r < info.rows; ++r) {
@@ -1450,6 +1676,8 @@ void getUniform(Context& ctx, GLuint program, GLint location, T* params) {
                 else params[out++] = static_cast<T>(v);
             }
             else if (info.base == 'i') { int32_t v; std::memcpy(&v, at, 4); params[out++] = static_cast<T>(v); }
+            else if (info.base == 'l') { int64_t v; std::memcpy(&v, at, 8); params[out++] = static_cast<T>(v); }
+            else if (info.base == 'L') { uint64_t v; std::memcpy(&v, at, 8); params[out++] = static_cast<T>(v); }
             else { uint32_t v; std::memcpy(&v, at, 4); params[out++] = static_cast<T>(v); }
         }
 }
@@ -1470,6 +1698,8 @@ void GetUniformfv(Context& ctx, GLuint program, GLint location, GLfloat* params)
 void GetUniformiv(Context& ctx, GLuint program, GLint location, GLint* params) { getUniform(ctx, program, location, params); }
 void GetUniformuiv(Context& ctx, GLuint program, GLint location, GLuint* params) { getUniform(ctx, program, location, params); }
 void GetUniformdv(Context& ctx, GLuint program, GLint location, GLdouble* params) { getUniform(ctx, program, location, params); }
+void GetUniformi64vARB(Context& ctx, GLuint program, GLint location, GLint64* params) { getUniform(ctx, program, location, params); }
+void GetUniformui64vARB(Context& ctx, GLuint program, GLint location, GLuint64* params) { getUniform(ctx, program, location, params); }
 
 // ------------------------------------------------- transform feedback setup
 

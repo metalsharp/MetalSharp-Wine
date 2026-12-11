@@ -157,7 +157,7 @@ bool desktopOnlyState(GLenum pname) {
     case GL_TEXTURE_BINDING_RECTANGLE: case GL_MAX_RECTANGLE_TEXTURE_SIZE: case GL_CLAMP_READ_COLOR:
     case GL_TEXTURE_CUBE_MAP_SEAMLESS: case GL_FRAMEBUFFER_SRGB: case GL_MAX_DUAL_SOURCE_DRAW_BUFFERS:
     case GL_NUM_SHADING_LANGUAGE_VERSIONS: case GL_MIN_MAP_BUFFER_ALIGNMENT: case GL_MAX_VERTEX_STREAMS:
-    case GL_MAX_SUBROUTINES: case GL_MAX_SUBROUTINE_UNIFORM_LOCATIONS: case GL_PROVOKING_VERTEX:
+    case GL_MAX_SUBROUTINES: case GL_MAX_SUBROUTINE_UNIFORM_LOCATIONS: case GL_PROVOKING_VERTEX: case GL_QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION:
     case GL_CONTEXT_PROFILE_MASK:
         return true;
     default: return false;
@@ -231,6 +231,24 @@ bool getState(Context& ctx, GLenum pname, Value& out) {
         default: out = ints({ctx.imageLoadStore() ? kMaxImageUniformsPerStage : 0}); break;  // GL_MAX_COMPUTE_IMAGE_UNIFORMS
         }
         return true;
+    // GL_KHR_shader_subgroup: Metal's SIMD-groups, 32 invocations wide, in
+    // compute and fragment functions (vertex and the stages emulated with
+    // compute kernels have none of their own).
+    case GL_SUBGROUP_SIZE_KHR: case GL_SUBGROUP_SUPPORTED_STAGES_KHR: case GL_SUBGROUP_SUPPORTED_FEATURES_KHR:
+    case GL_SUBGROUP_QUAD_ALL_STAGES_KHR:
+        if (!ctx.hasExtension("GL_KHR_shader_subgroup")) return false;
+        switch (pname) {
+        case GL_SUBGROUP_SIZE_KHR: out = ints({32}); break;
+        case GL_SUBGROUP_SUPPORTED_STAGES_KHR: out = ints({GL_COMPUTE_SHADER_BIT | GL_FRAGMENT_SHADER_BIT}); break;
+        case GL_SUBGROUP_SUPPORTED_FEATURES_KHR:
+            out = ints({GL_SUBGROUP_FEATURE_BASIC_BIT_KHR | GL_SUBGROUP_FEATURE_VOTE_BIT_KHR |
+                        GL_SUBGROUP_FEATURE_ARITHMETIC_BIT_KHR | GL_SUBGROUP_FEATURE_BALLOT_BIT_KHR |
+                        GL_SUBGROUP_FEATURE_SHUFFLE_BIT_KHR | GL_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT_KHR |
+                        GL_SUBGROUP_FEATURE_CLUSTERED_BIT_KHR | GL_SUBGROUP_FEATURE_QUAD_BIT_KHR});
+            break;
+        default: out = bools({true}); break;  // GL_SUBGROUP_QUAD_ALL_STAGES_KHR
+        }
+        return true;
     case GL_MAX_VERTEX_ATTRIB_RELATIVE_OFFSET: case GL_MAX_VERTEX_ATTRIB_BINDINGS:
         if (ctx.version() < 43 && !ctx.hasExtension("GL_ARB_vertex_attrib_binding")) return false;
         out = ints({pname == GL_MAX_VERTEX_ATTRIB_BINDINGS ? VertexArray::kMaxBindings : kMaxVertexAttribRelativeOffset});
@@ -288,6 +306,15 @@ bool getState(Context& ctx, GLenum pname, Value& out) {
         out = ints({static_cast<int64_t>(caps.maxSamples)});
         return true;
     case GL_MAX_SAMPLE_MASK_WORDS: out = ints({1}); return true;
+    // GL_ARB_sample_locations: Metal positions samples in sixteenths of a
+    // pixel, the same in every pixel.
+    case GL_SAMPLE_LOCATION_SUBPIXEL_BITS_ARB: case GL_SAMPLE_LOCATION_PIXEL_GRID_WIDTH_ARB:
+    case GL_SAMPLE_LOCATION_PIXEL_GRID_HEIGHT_ARB: case GL_PROGRAMMABLE_SAMPLE_LOCATION_TABLE_SIZE_ARB:
+        if (!ctx.hasExtension("GL_ARB_sample_locations")) return false;
+        out = ints({pname == GL_SAMPLE_LOCATION_SUBPIXEL_BITS_ARB ? 4
+                    : pname == GL_PROGRAMMABLE_SAMPLE_LOCATION_TABLE_SIZE_ARB ? static_cast<int64_t>(caps.maxSamples)
+                                                                              : 1});
+        return true;
     case GL_MAX_ELEMENTS_INDICES: case GL_MAX_ELEMENTS_VERTICES: out = ints({1 << 24}); return true;
     case GL_MAX_VERTEX_ATTRIBS: out = ints({kMaxVertexAttribs}); return true;
     case GL_MAX_VERTEX_UNIFORM_COMPONENTS: case GL_MAX_FRAGMENT_UNIFORM_COMPONENTS: case GL_MAX_GEOMETRY_UNIFORM_COMPONENTS:
@@ -431,6 +458,14 @@ bool getState(Context& ctx, GLenum pname, Value& out) {
         return true;
     case GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT: out = ints({256}); return true;
     case GL_MIN_MAP_BUFFER_ALIGNMENT: out = ints({64}); return true;  // GL_ARB_map_buffer_alignment
+    case GL_MAX_COMPUTE_VARIABLE_GROUP_INVOCATIONS_ARB:
+        if (!ctx.hasExtension("GL_ARB_compute_variable_group_size")) return false;
+        out = ints({limits::kMaxComputeVariableGroupInvocations});
+        return true;
+    case GL_SPARSE_BUFFER_PAGE_SIZE_ARB:
+        if (!ctx.hasExtension("GL_ARB_sparse_buffer")) return false;
+        out = ints({kSparseBufferPageSize});
+        return true;
     case GL_CLIP_ORIGIN: out = ints({s.clipOrigin}); return true;      // GL_ARB_clip_control
     // KHR_debug
     case GL_MAX_DEBUG_MESSAGE_LENGTH: out = ints({static_cast<int64_t>(Context::kMaxDebugMessageLength)}); return true;
@@ -570,6 +605,10 @@ bool getState(Context& ctx, GLenum pname, Value& out) {
         }
         return true;
     case GL_DEPTH_RANGE: out = floats({s.depthRanges[0][0], s.depthRanges[0][1]}, Value::NormFloat); return true;
+    case GL_DEPTH_BOUNDS_EXT:
+        if (!ctx.hasExtension("GL_EXT_depth_bounds_test")) return false;
+        out = floats({s.depthBounds[0], s.depthBounds[1]}, Value::NormFloat);
+        return true;
     case GL_SCISSOR_BOX: out = ints({s.scissors[0][0], s.scissors[0][1], s.scissors[0][2], s.scissors[0][3]}); return true;
     case GL_COLOR_CLEAR_VALUE:
         out = floats({s.clearColor[0], s.clearColor[1], s.clearColor[2], s.clearColor[3]}, Value::NormFloat);
@@ -616,6 +655,8 @@ bool getState(Context& ctx, GLenum pname, Value& out) {
     case GL_POINT_FADE_THRESHOLD_SIZE: out = floats({s.pointFadeThresholdSize}); return true;
     case GL_POINT_SPRITE_COORD_ORIGIN: out = ints({s.pointSpriteCoordOrigin}); return true;
     case GL_PROVOKING_VERTEX: out = ints({s.provokingVertex}); return true;
+    // Quads (compatibility contexts) take the first or last vertex's flat values as triangles do.
+    case GL_QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION: out = bools({true}); return true;
     case GL_PRIMITIVE_RESTART_INDEX: out = uints({s.primitiveRestartIndex}); return true;
     case GL_LOGIC_OP_MODE: out = ints({s.logicOp}); return true;
     case GL_SAMPLE_COVERAGE_VALUE: out = floats({s.sampleCoverageValue}); return true;
@@ -666,7 +707,14 @@ bool getState(Context& ctx, GLenum pname, Value& out) {
     case GL_DRAW_FRAMEBUFFER_BINDING: out = ints({s.drawFramebuffer ? s.drawFramebuffer->name : 0}); return true;
     case GL_READ_FRAMEBUFFER_BINDING: out = ints({s.readFramebuffer ? s.readFramebuffer->name : 0}); return true;
     case GL_RENDERBUFFER_BINDING: out = ints({s.renderbuffer ? s.renderbuffer->name : 0}); return true;
-    case GL_CURRENT_PROGRAM: out = ints({s.program ? s.program->name : 0}); return true;
+    case GL_CURRENT_PROGRAM:  // = GL_ACTIVE_PROGRAM_EXT, the active program of GL_EXT_separate_shader_objects
+        if (ctx.extSeparateActive) {
+            const Program* active = ctx.extSeparatePipeline->activeProgram.get();
+            out = ints({active ? active->name : 0});
+            return true;
+        }
+        out = ints({s.program ? s.program->name : 0});
+        return true;
     case GL_PROGRAM_PIPELINE_BINDING:
         if (ctx.version() < 41 && !ctx.hasExtension("GL_ARB_separate_shader_objects")) return false;
         out = ints({s.programPipeline ? s.programPipeline->name : 0});
@@ -798,6 +846,11 @@ bool getIndexed(Context& ctx, GLenum pname, GLuint index, Value& out, bool& badI
         }
         return true;
     }
+    case GL_MAX_COMPUTE_VARIABLE_GROUP_SIZE_ARB:
+        if (!ctx.hasExtension("GL_ARB_compute_variable_group_size")) return false;
+        if (index >= 3) { badIndex = true; return true; }
+        out = ints({limits::kMaxComputeWorkGroupSize[index]});
+        return true;
     case GL_MAX_COMPUTE_WORK_GROUP_COUNT: case GL_MAX_COMPUTE_WORK_GROUP_SIZE:
         if (!ctx.computeShaders()) return false;
         if (index >= 3) { badIndex = true; return true; }

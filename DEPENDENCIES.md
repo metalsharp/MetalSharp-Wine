@@ -32,6 +32,10 @@ Local changes to vendored sources (each marked `WineMetalGL:` in the code):
 - glslang `glslang/MachineIndependent/linkValidate.cpp`, `addUsedLocation`:
   vertex shader inputs may alias locations under the relaxed Vulkan rules
   WineMetalGL's OpenGL code generation uses, as they may in OpenGL.
+- glslang `glslang/MachineIndependent/linkValidate.cpp`,
+  `computeTypeLocationSize` and `addUsedLocation`: 64-bit integer 3- and
+  4-vectors take two locations, and their components count twice, as for
+  `dvec3` and `dvec4` (GL_ARB_gpu_shader_int64).
 - glslang `glslang/MachineIndependent/linkValidate.cpp`, `isIoResizeArray`:
   per-patch tessellation evaluation inputs (`patch in`) are not arrayed per
   vertex, so `patch` arrays match their control-stage outputs at link time.

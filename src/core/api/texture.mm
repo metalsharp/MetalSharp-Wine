@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "core/bindless.h"
 #include "core/context.h"
 #include "core/draw.h"
 #include "core/format/bc_transcode.h"
@@ -679,6 +680,8 @@ void texImage(Context& ctx, int dims, GLenum target, GLint level, GLint internal
               GLsizei depth, GLint border, GLenum format, GLenum type, const void* pixels) {
     ImageTarget t;
     if (!imageTarget(ctx, target, dims, true, t)) return;
+    // GL_ARB_bindless_texture: the images of a texture with handles are fixed.
+    if (!t.proxy && t.tex->handleRefs) return ctx.setError(GL_INVALID_OPERATION);
     if (!t.proxy && level != t.tex->baseLevel) runPendingMipmapsOf(ctx, t.tex);
     const GLenum requested = static_cast<GLenum>(internalformat);
     const FormatInfo* info = nullptr;
@@ -782,6 +785,8 @@ void compressedTexImage(Context& ctx, int dims, GLenum target, GLint level, GLen
                         GLsizei height, GLsizei depth, GLint border, GLsizei imageSize, const void* data) {
     ImageTarget t;
     if (!imageTarget(ctx, target, dims, true, t)) return;
+    // GL_ARB_bindless_texture: the images of a texture with handles are fixed.
+    if (!t.proxy && t.tex->handleRefs) return ctx.setError(GL_INVALID_OPERATION);
     if (!t.proxy && level != t.tex->baseLevel) runPendingMipmapsOf(ctx, t.tex);
     const FormatInfo* info = formatInfo(internalformat);
     if (!info || !info->compressed || info->internalFormat != internalformat || !compressedFormatSupported(ctx, info))
@@ -1057,6 +1062,8 @@ void copyTexImage(Context& ctx, int dims, GLenum target, GLint level, GLenum int
                   GLsizei width, GLsizei height, GLint border) {
     ImageTarget t;
     if (!imageTarget(ctx, target, dims, false, t)) return;
+    // GL_ARB_bindless_texture: the images of a texture with handles are fixed.
+    if (!t.proxy && t.tex->handleRefs) return ctx.setError(GL_INVALID_OPERATION);
     if (!t.proxy && level != t.tex->baseLevel) runPendingMipmapsOf(ctx, t.tex);
     if (ctx.isEs()) return esCopyTexImage(ctx, t, level, internalformat, x, y, width, height, border);
     if (!isValidTextureInternalFormat(internalformat, ctx.isCompat(), stencilTextures(ctx))) return ctx.setError(GL_INVALID_VALUE);
@@ -1208,6 +1215,15 @@ GLenum setSamplerParam(SamplerParams& p, GLenum pname, const ParamValues& v, GLe
         if (!enumValue(v, e) || (e != GL_DECODE_EXT && e != GL_SKIP_DECODE_EXT)) return GL_INVALID_ENUM;
         p.srgbDecode = e;
         return GL_NO_ERROR;
+    case GL_TEXTURE_REDUCTION_MODE_ARB:  // GL_ARB_texture_filter_minmax
+        if (!enumValue(v, e) || (e != GL_WEIGHTED_AVERAGE_ARB && e != GL_MIN && e != GL_MAX)) return GL_INVALID_ENUM;
+        p.reductionMode = e;
+        return GL_NO_ERROR;
+    case GL_TEXTURE_CUBE_MAP_SEAMLESS:  // GL_ARB_seamless_cubemap_per_texture
+        if (v.kind == ParamValues::Float ? v.f[0] != 0.0 && v.f[0] != 1.0 : v.i[0] != GL_FALSE && v.i[0] != GL_TRUE)
+            return GL_INVALID_VALUE;
+        p.seamlessCubeMap = v.kind == ParamValues::Float ? v.f[0] != 0.0 : v.i[0] != 0;
+        return GL_NO_ERROR;
     case GL_TEXTURE_BORDER_COLOR:
         for (int i = 0; i < 4; ++i) {
             switch (v.kind) {
@@ -1229,9 +1245,20 @@ bool isSamplerParam(GLenum pname) {
     case GL_TEXTURE_MIN_FILTER: case GL_TEXTURE_MAG_FILTER: case GL_TEXTURE_WRAP_S: case GL_TEXTURE_WRAP_T:
     case GL_TEXTURE_WRAP_R: case GL_TEXTURE_MIN_LOD: case GL_TEXTURE_MAX_LOD: case GL_TEXTURE_LOD_BIAS:
     case GL_TEXTURE_COMPARE_MODE: case GL_TEXTURE_COMPARE_FUNC: case GL_TEXTURE_MAX_ANISOTROPY:
-    case GL_TEXTURE_BORDER_COLOR: case GL_TEXTURE_SRGB_DECODE_EXT:
+    case GL_TEXTURE_BORDER_COLOR: case GL_TEXTURE_SRGB_DECODE_EXT: case GL_TEXTURE_REDUCTION_MODE_ARB:
+    case GL_TEXTURE_CUBE_MAP_SEAMLESS:
         return true;
     default: return false;
+    }
+}
+
+// The sampler parameters of extensions: INVALID_ENUM without them.
+bool samplerParamAvailable(Context& ctx, GLenum pname) {
+    switch (pname) {
+    case GL_TEXTURE_MAX_ANISOTROPY: return ctx.hasExtension("GL_EXT_texture_filter_anisotropic") || ctx.version() >= 46;
+    case GL_TEXTURE_REDUCTION_MODE_ARB: return ctx.hasExtension("GL_ARB_texture_filter_minmax");
+    case GL_TEXTURE_CUBE_MAP_SEAMLESS: return ctx.hasExtension("GL_ARB_seamless_cubemap_per_texture");
+    default: return true;
     }
 }
 
@@ -1244,12 +1271,12 @@ void texParameter(Context& ctx, GLenum target, GLenum pname, const ParamValues& 
     if (!vectorCall && isVectorParam(pname)) return ctx.setError(GL_INVALID_ENUM);
     Texture* tex = boundTexture(ctx, target);
     if (!tex) return ctx.setError(GL_INVALID_OPERATION);
+    // GL_ARB_bindless_texture: the parameters of a texture with handles are fixed.
+    if (tex->handleRefs) return ctx.setError(GL_INVALID_OPERATION);
     const bool multisample = target == GL_TEXTURE_2D_MULTISAMPLE || target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY;
     if (isSamplerParam(pname)) {
         if (multisample) return ctx.setError(GL_INVALID_ENUM);
-        if (pname == GL_TEXTURE_MAX_ANISOTROPY && !ctx.hasExtension("GL_EXT_texture_filter_anisotropic") &&
-            ctx.version() < 46)
-            return ctx.setError(GL_INVALID_ENUM);
+        if (!samplerParamAvailable(ctx, pname)) return ctx.setError(GL_INVALID_ENUM);
         const GLenum error = setSamplerParam(tex->sampler, pname, v, target, ctx);
         if (error) return ctx.setError(error);
         ctx.markDirty(kDirtyTextures);
@@ -1332,6 +1359,8 @@ bool getSamplerParam(const SamplerParams& p, GLenum pname, ParamValues& out) {
     case GL_TEXTURE_COMPARE_FUNC: setEnum(p.compareFunc); return true;
     case GL_TEXTURE_MAX_ANISOTROPY: setFloat(p.maxAnisotropy); return true;
     case GL_TEXTURE_SRGB_DECODE_EXT: setEnum(p.srgbDecode); return true;
+    case GL_TEXTURE_REDUCTION_MODE_ARB: setEnum(p.reductionMode); return true;
+    case GL_TEXTURE_CUBE_MAP_SEAMLESS: setEnum(p.seamlessCubeMap ? GL_TRUE : GL_FALSE); return true;
     case GL_TEXTURE_BORDER_COLOR:
         out.count = 4;
         if (p.borderIsInteger) {
@@ -1382,9 +1411,7 @@ void getTexParameter(Context& ctx, GLenum target, GLenum pname, T* params, Param
     ParamValues v;
     if (isSamplerParam(pname)) {
         if (multisample) return ctx.setError(GL_INVALID_ENUM);
-        if (pname == GL_TEXTURE_MAX_ANISOTROPY && !ctx.hasExtension("GL_EXT_texture_filter_anisotropic") &&
-            ctx.version() < 46)
-            return ctx.setError(GL_INVALID_ENUM);
+        if (!samplerParamAvailable(ctx, pname)) return ctx.setError(GL_INVALID_ENUM);
         getSamplerParam(tex->sampler, pname, v);
         return writeParam(v, pname, params, call);
     }
@@ -1546,6 +1573,7 @@ void texImageMultisample(Context& ctx, GLenum target, bool proxy, GLsizei sample
     Texture* tex = proxy ? ctx.proxyTextures[textureTargetIndex(target)].get() : boundTexture(ctx, target);
     if (!tex) return ctx.setError(GL_INVALID_OPERATION);
     if (tex->immutable) return ctx.setError(GL_INVALID_OPERATION);
+    if (tex->handleRefs) return ctx.setError(GL_INVALID_OPERATION);  // GL_ARB_bindless_texture
     // Round up to a sample count Metal supports. Metal multisample
     // textures have at least two samples, so a request for one gets two
     // (GL allows more samples than requested; GL_TEXTURE_SAMPLES says 2),
@@ -1698,7 +1726,10 @@ void DeleteTextures(Context& ctx, GLsizei n, const GLuint* textures) {
             ShareLock lock(ctx);
             tex = ctx.share().textures.remove(textures[i]);
         }
-        if (tex) unbindTextureEverywhere(ctx, tex.get());
+        if (tex) {
+            unbindTextureEverywhere(ctx, tex.get());
+            ctx.share().bindless().deleted(tex.get());
+        }
     }
 }
 
@@ -1865,6 +1896,7 @@ void texBuffer(Context& ctx, GLenum target, GLenum internalformat, GLuint buffer
     }
     Texture* tex = boundTexture(ctx, target);
     if (!tex) return ctx.setError(GL_INVALID_OPERATION);
+    if (tex->handleRefs) return ctx.setError(GL_INVALID_OPERATION);  // GL_ARB_bindless_texture
     RefPtr<Buffer> object;
     if (buffer) {
         ShareLock lock(ctx);
@@ -3002,6 +3034,7 @@ void DeleteSamplers(Context& ctx, GLsizei count, const GLuint* samplers) {
             sampler = ctx.share().samplers.remove(samplers[i]);
         }
         if (!sampler) continue;
+        ctx.share().bindless().deleted(sampler.get());
         for (TextureUnit& unit : ctx.state.textureUnits)
             if (unit.sampler.get() == sampler.get()) unit.sampler = nullptr;
         ctx.markDirty(kDirtyTextures);
@@ -3083,8 +3116,9 @@ void samplerParameter(Context& ctx, GLuint sampler, GLenum pname, const ParamVal
     Sampler* object = samplerObject(ctx, sampler);
     if (!object) return ctx.setError(GL_INVALID_OPERATION);
     if (!isSamplerParam(pname) || (!vectorCall && isVectorParam(pname))) return ctx.setError(GL_INVALID_ENUM);
-    if (pname == GL_TEXTURE_MAX_ANISOTROPY && !ctx.hasExtension("GL_EXT_texture_filter_anisotropic") && ctx.version() < 46)
-        return ctx.setError(GL_INVALID_ENUM);
+    // GL_ARB_bindless_texture: the parameters of a sampler with texture handles are fixed.
+    if (object->handleRefs) return ctx.setError(GL_INVALID_OPERATION);
+    if (!samplerParamAvailable(ctx, pname)) return ctx.setError(GL_INVALID_ENUM);
     const GLenum error = setSamplerParam(object->params, pname, v, 0, ctx);
     if (error) return ctx.setError(error);
     ctx.markDirty(kDirtyTextures);
@@ -3094,8 +3128,7 @@ template <class T>
 void getSamplerParameter(Context& ctx, GLuint sampler, GLenum pname, T* params, ParamValues::Kind call) {
     Sampler* object = samplerObject(ctx, sampler);
     if (!object) return ctx.setError(GL_INVALID_OPERATION);
-    if (pname == GL_TEXTURE_MAX_ANISOTROPY && !ctx.hasExtension("GL_EXT_texture_filter_anisotropic") && ctx.version() < 46)
-        return ctx.setError(GL_INVALID_ENUM);
+    if (!samplerParamAvailable(ctx, pname)) return ctx.setError(GL_INVALID_ENUM);
     ParamValues v;
     if (!getSamplerParam(object->params, pname, v)) return ctx.setError(GL_INVALID_ENUM);
     writeParam(v, pname, params, call);

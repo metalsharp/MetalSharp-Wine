@@ -29,6 +29,16 @@ inline std::atomic<bool>& argumentSamplers() {
     static std::atomic<bool> supported{true};
     return supported;
 }
+// GL_ARB_sparse_buffer's page: the largest the extension allows (sparse
+// storage is allocated whole, see BufferStorage).
+constexpr GLint kSparseBufferPageSize = 65536;
+// 64-bit unsigned atomic min and max on device buffers (Apple8 and later):
+// the shader compiler uses them for 64-bit atomics instead of locks where it
+// can (GL_NV_shader_atomic_int64).
+inline std::atomic<bool>& nativeAtomic64MinMax() {
+    static std::atomic<bool> supported{false};
+    return supported;
+}
 inline GLint maxFragmentTextureUnits() { return argumentSamplers().load() ? kMaxFragmentTextureUnits : kMaxTextureUnitsPerStage; }
 // Varying components per stage interface (GL_MAX_*_INPUT/OUTPUT_COMPONENTS;
 // four per location): the vertex outputs and geometry inputs at GL's
@@ -45,6 +55,9 @@ constexpr GLint kTextureBufferOffsetAlignment = 256;
 // GL_ARB_compute_shader (the values glslang's default resources declare).
 constexpr GLint kMaxComputeWorkGroupCount = 65535, kMaxComputeWorkGroupInvocations = 1024;
 constexpr GLint kMaxComputeWorkGroupSize[3] = {1024, 1024, 64};
+// GL_ARB_compute_variable_group_size: the same bounds (a variable-size
+// kernel's pipeline is made to fit 1024 threads, program.mm).
+constexpr GLint kMaxComputeVariableGroupInvocations = 1024;
 constexpr GLint kMaxComputeSharedMemorySize = 32768;
 // What a compute shader's shared variables may take all the same, as on the
 // desktop drivers that do not enforce the limit: past Metal's 32768 bytes of

@@ -14634,6 +14634,32 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 #undef GLSL_RAY_QUERY_GET_OP
 #undef GLSL_RAY_QUERY_GET_OP2
 
+	// WineMetalGL: GL_ARB_bindless_texture handles, back to GLSL constructors
+	// (sampler2D(handle)); operand 3 is the driver's handle heap.
+	case OpConvertUToSampledImageNV:
+	case OpConvertUToImageNV:
+	{
+		require_extension_internal("GL_ARB_bindless_texture");
+		if (opcode == OpConvertUToImageNV)
+			require_extension_internal("GL_EXT_shader_image_load_formatted");
+		uint32_t result_type = ops[0];
+		uint32_t id = ops[1];
+		bool elide = should_forward(ops[2]) && forced_temporaries.count(id) == 0 && !hoisted_temporaries.count(id);
+		string handle_expr;
+		if (elide)
+			handle_expr = to_unpacked_expression(ops[2]);
+		else
+		{
+			forced_temporaries.insert(id);
+			statement(declare_temporary(expression_type_id(ops[2]), id), to_unpacked_expression(ops[2]), ";");
+			handle_expr = to_name(id);
+		}
+		set<SPIRExpression>(id, join(type_to_glsl(get<SPIRType>(result_type)), "(", handle_expr, ")"), result_type, true);
+		if (elide)
+			inherit_expression_dependencies(id, ops[2]);
+		break;
+	}
+
 	case OpConvertUToAccelerationStructureKHR:
 	{
 		require_extension_internal("GL_EXT_ray_tracing");

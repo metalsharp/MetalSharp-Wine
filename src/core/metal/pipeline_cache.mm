@@ -849,6 +849,10 @@ id<MTLSamplerState> PipelineCache::sampler(const SamplerKey& key) {
     static const SEL setLodBias = NSSelectorFromString(@"setLodBias:");
     if (key.lodBias != 0.0f && Device::get().caps().samplerLodBias)
         reinterpret_cast<void (*)(id, SEL, float)>(objc_msgSend)(desc, setLodBias, key.lodBias);
+    // reductionMode is macOS 26 API too (DeviceCaps::samplerReduction).
+    static const SEL setReductionMode = NSSelectorFromString(@"setReductionMode:");
+    if (key.reduction && [desc respondsToSelector:setReductionMode])
+        reinterpret_cast<void (*)(id, SEL, NSUInteger)>(objc_msgSend)(desc, setReductionMode, key.reduction);
     desc.supportArgumentBuffers = key.argument ? YES : NO;
     id<MTLSamplerState> state = [Device::get().mtl() newSamplerStateWithDescriptor:desc];
     samplers_.emplace(key, state);

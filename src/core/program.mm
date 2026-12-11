@@ -12,6 +12,7 @@
 #include <string>
 #include <unordered_map>
 
+#include "core/limits.h"
 #include "core/metal/device.h"
 #include "core/metal/pipeline_cache.h"
 #include "core/objects.h"
@@ -136,6 +137,9 @@ id<MTLFunction> compileFunction(const std::string& msl, const std::string& entry
 id<MTLFunction> compileFunctionUncached(const std::string& msl, const std::string& entryPoint, int stage) {
     MTLCompileOptions* options = [MTLCompileOptions new];
     options.languageVersion = MTLLanguageVersion3_1;  // texture atomics
+    // Emulated 64-bit atomics (shader::kSlotAtomic64Locks) take MSL 3.2's
+    // device-scope fences.
+    if (msl.find("spvAtomic64Locks") != std::string::npos) options.languageVersion = MTLLanguageVersion3_2;
     // Relaxed math without reassociation: arithmetic in the order the shader
     // writes it, as GL drivers compile GLSL, with relaxed math's other
     // freedoms (fused multiply-adds, reciprocals; infinities and NaN kept).
@@ -770,7 +774,10 @@ id<MTLComputePipelineState> LinkedProgram::computePipeline() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (compute_ || computeFailed_) return compute_;
     const int cs = static_cast<int>(shader::Stage::Compute);
-    const NSUInteger threads = NSUInteger(link.computeLocalSize[0]) * link.computeLocalSize[1] * link.computeLocalSize[2];
+    // A variable group size (GL_ARB_compute_variable_group_size): any up to the limit.
+    const NSUInteger threads = link.computeVariableGroupSize
+                                   ? NSUInteger(limits::kMaxComputeVariableGroupInvocations)
+                                   : NSUInteger(link.computeLocalSize[0]) * link.computeLocalSize[1] * link.computeLocalSize[2];
     if (link.stages[cs].present) compute_ = computePipelineFor(link.stages[cs], cs, threads);
     computeFailed_ = compute_ == nil;
     return compute_;
@@ -784,9 +791,9 @@ id<MTLComputePipelineState> LinkedProgram::kernelWithBorders(const shader::Stage
     const std::string key = std::to_string(reinterpret_cast<uintptr_t>(&output)) + "/" + std::to_string(borders);
     std::lock_guard<std::mutex> lock(mutex_);
     if (auto it = borderKernels_.find(key); it != borderKernels_.end()) return it->second;
-    const NSUInteger threads = stage == static_cast<int>(shader::Stage::Compute) && &output == &link.stages[stage]
-                                   ? NSUInteger(link.computeLocalSize[0]) * link.computeLocalSize[1] * link.computeLocalSize[2]
-                                   : 0;
+    const NSUInteger threads = stage != static_cast<int>(shader::Stage::Compute) || &output != &link.stages[stage] ? 0
+                               : link.computeVariableGroupSize ? NSUInteger(limits::kMaxComputeVariableGroupInvocations)
+                               : NSUInteger(link.computeLocalSize[0]) * link.computeLocalSize[1] * link.computeLocalSize[2];
     id<MTLComputePipelineState> state = computePipelineFor(output, stage, threads, borders);
     borderKernels_[key] = state;
     return state;
@@ -1207,9 +1214,11 @@ std::shared_ptr<LinkedProgram> buildPipelineExecutable(ProgramPipeline& pp) {
         }
     }
     if (Program* f = out->stageOwner[fs]) out->link.fragOutputs = f->linked->link.fragOutputs;
-    if (Program* c = out->stageOwner[cs]) std::copy(std::begin(c->linked->link.computeLocalSize),
-                                                    std::end(c->linked->link.computeLocalSize),
-                                                    std::begin(out->link.computeLocalSize));
+    if (Program* c = out->stageOwner[cs]) {
+        std::copy(std::begin(c->linked->link.computeLocalSize), std::end(c->linked->link.computeLocalSize),
+                  std::begin(out->link.computeLocalSize));
+        out->link.computeVariableGroupSize = c->linked->link.computeVariableGroupSize;
+    }
     // The Stage::Compute slots belong to the compute program, or to the
     // geometry kernel of the vertex program.
     Program* computeOwner = out->stageOwner[cs] ? out->stageOwner[cs] : out->link.geometry.active ? out->stageOwner[vs] : nullptr;
