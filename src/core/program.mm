@@ -493,6 +493,27 @@ id<MTLFunction> LinkedProgram::vertexWithBorders(bool rasterization, bool pointS
     return function;
 }
 
+id<MTLFunction> meshLauncherFunction() {
+    return compileFunction(shader::meshLauncherMsl(), shader::kMeshLauncherEntry, static_cast<int>(shader::Stage::Task));
+}
+
+id<MTLFunction> LinkedProgram::meshStageFunction(shader::Stage stage, uint16_t borders, unsigned counters) {
+    const int index = static_cast<int>(stage);
+    if (pipeline) return stageExecutable[index] ? stageExecutable[index]->meshStageFunction(stage, borders, counters) : nil;
+    if (!borders && !counters) return function(stage);
+    const std::string key = std::to_string(index) + "b" + std::to_string(borders) + "c" + std::to_string(counters);
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (auto it = borderMeshStages_.find(key); it != borderMeshStages_.end()) return it->second;
+    const shader::StageOutput& output = link.stages[index];
+    std::string msl = output.present ? output.msl : std::string();
+    if (!msl.empty() && (counters & shader::kMeshLaunched)) msl = shader::meshLaunched(msl, link.mesh.meshLocalSize);
+    if (!msl.empty() && borders) msl = shader::mslWithBorders(msl, shader::borderVariantDefinitions(borders));
+    if (!msl.empty() && (counters & ~shader::kMeshLaunched)) msl = shader::meshStageCounting(msl, counters);
+    id<MTLFunction> f = msl.empty() ? nil : compileFunction(msl, output.entryPoint, index);
+    borderMeshStages_[key] = f;
+    return f;
+}
+
 id<MTLFunction> LinkedProgram::vertexWithSignFlip(bool rasterization, bool pointSize, uint16_t borders,
                                                   uint32_t signFlip, bool positionOnly) {
     const int vs = static_cast<int>(shader::Stage::Vertex);
@@ -1218,6 +1239,14 @@ std::shared_ptr<LinkedProgram> buildPipelineExecutable(ProgramPipeline& pp) {
         std::copy(std::begin(c->linked->link.computeLocalSize), std::end(c->linked->link.computeLocalSize),
                   std::begin(out->link.computeLocalSize));
         out->link.computeVariableGroupSize = c->linked->link.computeVariableGroupSize;
+    }
+    // GL_EXT_mesh_shader: the mesh stage's layout, the task stage's sizes.
+    if (Program* m = out->stageOwner[static_cast<int>(Stage::Mesh)]) out->link.mesh = m->linked->link.mesh;
+    {
+        shader::LinkResult::MeshLayout& mesh = out->link.mesh;
+        const Program* t = out->stageOwner[static_cast<int>(Stage::Task)];
+        for (int d = 0; d < 3; ++d) mesh.taskLocalSize[d] = t ? t->linked->link.mesh.taskLocalSize[d] : 0;
+        mesh.payloadSize = t ? t->linked->link.mesh.payloadSize : 0;
     }
     // The Stage::Compute slots belong to the compute program, or to the
     // geometry kernel of the vertex program.

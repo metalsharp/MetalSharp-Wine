@@ -240,7 +240,7 @@ struct ContextState {
     GLenum defaultReadBuffer = GL_BACK;
 
     // Active queries by target index.
-    std::array<RefPtr<Query>, 28> activeQueries;  // by QueryIndex slot (core/query.h: kQuerySlotCount)
+    std::array<RefPtr<Query>, 31> activeQueries;  // by QueryIndex slot (core/query.h: kQuerySlotCount)
     struct {
         RefPtr<Query> query;
         GLenum mode = 0;

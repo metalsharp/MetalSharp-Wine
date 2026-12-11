@@ -29,6 +29,8 @@ Stage stageFromGL(GLenum type) {
     case GL_TESS_EVALUATION_SHADER: return Stage::TessEval;
     case GL_GEOMETRY_SHADER: return Stage::Geometry;
     case GL_FRAGMENT_SHADER: return Stage::Fragment;
+    case GL_TASK_SHADER_EXT: return Stage::Task;
+    case GL_MESH_SHADER_EXT: return Stage::Mesh;
     default: return Stage::Compute;
     }
 }
@@ -40,6 +42,8 @@ GLenum stageToGL(Stage stage) {
     case Stage::TessEval: return GL_TESS_EVALUATION_SHADER;
     case Stage::Geometry: return GL_GEOMETRY_SHADER;
     case Stage::Fragment: return GL_FRAGMENT_SHADER;
+    case Stage::Task: return GL_TASK_SHADER_EXT;
+    case Stage::Mesh: return GL_MESH_SHADER_EXT;
     default: return GL_COMPUTE_SHADER;
     }
 }
@@ -401,6 +405,9 @@ GLuint CreateShader(Context& ctx, GLenum type) {
         [[fallthrough]];
     case GL_COMPUTE_SHADER:
         if (type == GL_COMPUTE_SHADER && ctx.computeShaders()) break;
+        [[fallthrough]];
+    case GL_TASK_SHADER_EXT: case GL_MESH_SHADER_EXT:
+        if ((type == GL_TASK_SHADER_EXT || type == GL_MESH_SHADER_EXT) && ctx.meshShaders()) break;
         [[fallthrough]];
     default: ctx.setError(GL_INVALID_ENUM); return 0;
     }
@@ -1234,6 +1241,23 @@ void GetProgramiv(Context& ctx, GLuint program, GLenum pname, GLint* params) {
             return ctx.setError(GL_INVALID_OPERATION);
         for (int d = 0; d < 3; ++d) params[d] = static_cast<GLint>(link->computeLocalSize[d]);
         return;
+    // GL_EXT_mesh_shader: INVALID_OPERATION unless the program has the stage.
+    case GL_MESH_VERTICES_OUT_EXT: case GL_MESH_PRIMITIVES_OUT_EXT: case GL_MESH_OUTPUT_TYPE_EXT:
+    case GL_MESH_WORK_GROUP_SIZE_EXT:
+        if (!ctx.meshShaders()) break;
+        if (!link || !link->stages[static_cast<int>(shader::Stage::Mesh)].present) return ctx.setError(GL_INVALID_OPERATION);
+        if (pname == GL_MESH_WORK_GROUP_SIZE_EXT)
+            for (int d = 0; d < 3; ++d) params[d] = static_cast<GLint>(link->mesh.meshLocalSize[d]);
+        else
+            *params = pname == GL_MESH_VERTICES_OUT_EXT     ? link->mesh.maxVertices
+                      : pname == GL_MESH_PRIMITIVES_OUT_EXT ? link->mesh.maxPrimitives
+                                                            : static_cast<GLint>(link->mesh.outputType);
+        return;
+    case GL_TASK_WORK_GROUP_SIZE_EXT:
+        if (!ctx.meshShaders()) break;
+        if (!link || !link->stages[static_cast<int>(shader::Stage::Task)].present) return ctx.setError(GL_INVALID_OPERATION);
+        for (int d = 0; d < 3; ++d) params[d] = static_cast<GLint>(link->mesh.taskLocalSize[d]);
+        return;
     case GL_PROGRAM_BINARY_RETRIEVABLE_HINT:
         if (programBinaries(ctx)) { *params = p->binaryRetrievableHint; return; }
         break;
@@ -1389,6 +1413,10 @@ void GetActiveAtomicCounterBufferiv(Context& ctx, GLuint program, GLuint bufferI
         if (!ctx.computeShaders()) break;
         *params = referenced(shader::Stage::Compute);
         return;
+    case GL_ATOMIC_COUNTER_BUFFER_REFERENCED_BY_TASK_SHADER_EXT: case GL_ATOMIC_COUNTER_BUFFER_REFERENCED_BY_MESH_SHADER_EXT:
+        if (!ctx.meshShaders()) break;
+        *params = referenced(pname == GL_ATOMIC_COUNTER_BUFFER_REFERENCED_BY_TASK_SHADER_EXT ? shader::Stage::Task : shader::Stage::Mesh);
+        return;
     default: break;
     }
     ctx.setError(GL_INVALID_ENUM);
@@ -1442,6 +1470,11 @@ void GetActiveUniformBlockiv(Context& ctx, GLuint program, GLuint blockIndex, GL
     case GL_UNIFORM_BLOCK_REFERENCED_BY_COMPUTE_SHADER:
         if (!ctx.computeShaders()) break;
         *params = (b.stageMask & stageBit(shader::Stage::Compute)) != 0;
+        return;
+    case GL_UNIFORM_BLOCK_REFERENCED_BY_TASK_SHADER_EXT: case GL_UNIFORM_BLOCK_REFERENCED_BY_MESH_SHADER_EXT:
+        if (!ctx.meshShaders()) break;
+        *params = (b.stageMask & stageBit(pname == GL_UNIFORM_BLOCK_REFERENCED_BY_TASK_SHADER_EXT ? shader::Stage::Task
+                                                                                                 : shader::Stage::Mesh)) != 0;
         return;
     case GL_UNIFORM_BLOCK_REFERENCED_BY_TESS_CONTROL_SHADER: case GL_UNIFORM_BLOCK_REFERENCED_BY_TESS_EVALUATION_SHADER:
         if (!ctx.tessellationShaders()) break;

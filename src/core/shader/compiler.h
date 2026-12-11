@@ -20,7 +20,8 @@
 
 namespace wmgl::shader {
 
-enum class Stage : uint8_t { Vertex = 0, TessControl, TessEval, Geometry, Fragment, Compute, Count };
+// Task and Mesh: GL_EXT_mesh_shader (Metal's object and mesh functions).
+enum class Stage : uint8_t { Vertex = 0, TessControl, TessEval, Geometry, Fragment, Compute, Task, Mesh, Count };
 constexpr int kStageCount = static_cast<int>(Stage::Count);
 
 // Metal argument-table layout used by every generated stage function.
@@ -176,7 +177,7 @@ struct AtomicCounterBufferInfo {
     GLint dataSize = 0;               // bytes the counters need
     std::vector<int> activeUniforms;  // indices into uniforms
     uint32_t stageMask = 0;
-    int stageSlot[kStageCount] = {-1, -1, -1, -1, -1, -1};  // Metal buffer index per stage
+    int stageSlot[kStageCount] = {-1, -1, -1, -1, -1, -1, -1, -1};  // Metal buffer index per stage
 };
 // The GL binding of an atomic counter storage block name, or -1.
 int atomicCounterBlockBinding(const std::string& blockName);
@@ -208,7 +209,7 @@ struct UniformBlockInfo {
     GLint dataSize = 0;
     std::vector<int> activeUniforms;  // indices into uniforms
     uint32_t stageMask = 0;
-    int stageSlot[kStageCount] = {-1, -1, -1, -1, -1, -1};  // Metal buffer index per stage
+    int stageSlot[kStageCount] = {-1, -1, -1, -1, -1, -1, -1, -1};  // Metal buffer index per stage
     GLint explicitBinding = -1;  // layout(binding = N) (GL 4.2); -1 if none
 };
 
@@ -259,7 +260,7 @@ struct InterfaceVariableInfo {
 struct ImageSlotInfo {
     GLenum type = 0;           // GL image type (GL_IMAGE_2D, ...)
     GLenum format = 0;         // the uniform's format layout qualifier (GL_R32I, ...), 0 if none
-    int stageTexture[kStageCount] = {-1, -1, -1, -1, -1, -1};  // Metal texture index per stage
+    int stageTexture[kStageCount] = {-1, -1, -1, -1, -1, -1, -1, -1};  // Metal texture index per stage
 };
 
 // GL_ARB_bindless_texture: one element of a sampler or image uniform of the
@@ -284,7 +285,7 @@ struct SamplerSlotInfo {
     bool shadow = false;
     // Metal texture/sampler index per stage, or kArgumentSamplerBase + its
     // id in the stage's argument buffer.
-    int stageTexture[kStageCount] = {-1, -1, -1, -1, -1, -1};
+    int stageTexture[kStageCount] = {-1, -1, -1, -1, -1, -1, -1, -1};
     // Read through filtering lookups (texture(), textureGather()...); a
     // sampler only texelFetch reads ignores GL_SKIP_DECODE_EXT.
     bool sampled = false;
@@ -500,6 +501,15 @@ struct LinkResult {
     // GL_ARB_compute_variable_group_size: layout(local_size_variable), the
     // size given by each glDispatchComputeGroupSizeARB.
     bool computeVariableGroupSize = false;
+    // GL_EXT_mesh_shader: the mesh stage's output layout (MESH_VERTICES_OUT_EXT,
+    // MESH_PRIMITIVES_OUT_EXT, MESH_OUTPUT_TYPE_EXT), both stages' work group
+    // sizes, and the bytes of the task stage's payload (taskPayloadSharedEXT).
+    struct MeshLayout {
+        GLint maxVertices = 0, maxPrimitives = 0;
+        GLenum outputType = GL_POINTS;
+        uint32_t meshLocalSize[3] = {0, 0, 0}, taskLocalSize[3] = {0, 0, 0};
+        uint32_t payloadSize = 0;
+    } mesh;
     // The wmgl_FixedFunction block (lowered legacy built-in uniforms), or -1.
     // It and its members come last and are hidden from the GL interface.
     int fixedFunctionBlock = -1;
@@ -562,6 +572,48 @@ std::string fragmentWithCullDistances(const std::string& msl, int count);
 // invocations into the uint at buffer kSlotFragmentInvocations. Empty if the
 // stage has no entry point.
 std::string fragmentCountingInvocations(const std::string& msl);
+
+// GL_EXT_mesh_shader's statistics, counted by the task (Metal object) and
+// mesh functions: with kMeshCountInvocations each invocation adds one to the
+// uint at buffer kSlotMeshInvocations (TASK_SHADER_INVOCATIONS_EXT or
+// MESH_SHADER_INVOCATIONS_EXT); with kMeshCountPrimitives each mesh work
+// group adds the primitives it emits to the uint at buffer
+// kSlotMeshPrimitives (MESH_PRIMITIVES_GENERATED_EXT). Empty if the stage
+// has no entry point. (Task and mesh functions bind no transform feedback buffers.)
+constexpr uint32_t kSlotMeshInvocations = kSlotFirstXfbBuffer, kSlotMeshPrimitives = kSlotFirstXfbBuffer + 1;
+constexpr unsigned kMeshCountInvocations = 1, kMeshCountPrimitives = 2;
+// (LinkedProgram::meshStageFunction: the mesh function meshLaunched gives.)
+constexpr unsigned kMeshLaunched = 4;
+std::string meshStageCounting(const std::string& msl, unsigned counters);
+
+// Mesh draws without a task stage whose work groups Metal's mesh grid cannot
+// hold (DeviceCaps::meshGridThreadgroups is below EXT_mesh_shader's 65535 a
+// dimension and 2^22 in all) run through an object function of the driver's
+// own, kMeshLauncherEntry in meshLauncherMsl(): each object work group
+// launches up to wmgl_batch.x mesh work groups along x from its own position
+// (one per object work group for indirect draws, whose object grid is the
+// command's), and passes the first and the draw's work group counts in its
+// payload. The object function's constant uint4 at buffer 0: x the batch, yzw
+// the draw's work group counts (0: its own grid's). meshLaunched gives the
+// mesh function that takes its gl_WorkGroupID, gl_NumWorkGroups and
+// gl_GlobalInvocationID from that payload (`localSize`: its work group size);
+// empty if it has a payload of its own.
+// A task or mesh function's threadgroup memory past Metal's (SPIRV-Cross
+// keeps a mesh's outputs there, with the shared variables), and a mesh's
+// per-vertex and per-primitive components, gl_Position with them, past the
+// kMeshOutputScalars Metal takes: a link error log, else empty (also when the
+// MSL is not of a shape it can size).
+constexpr int kMeshOutputScalars = 124;
+std::string meshStageLimitErrors(const std::string& msl);
+// The bytes of a task (object) function's payload as its MSL declares it; 0
+// if not found.
+uint32_t taskPayloadMslBytes(const std::string& msl);
+
+inline constexpr const char* kMeshLauncherEntry = "wmgl_mesh_launch";
+constexpr uint32_t kMeshLaunchPayloadBytes = 32;
+const std::string& meshLauncherMsl();
+std::string meshLaunched(const std::string& msl, const uint32_t localSize[3]);
+bool meshLaunchable(const std::string& msl);
 
 LinkResult link(const LinkInput& input);
 

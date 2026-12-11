@@ -24,8 +24,9 @@ std::vector<uint32_t> cubeStorageImagesAs2DArrays(std::vector<uint32_t> spirv);
 
 // Arrays of arrays of opaque types and of stage inputs and outputs, which
 // MSL cannot declare, become one-dimensional arrays: access chains through
-// every dimension index them at ((i0 * d1 + i1) * d2 + ...). A variable used
-// any other way (a partial access, a whole copy) is left as it is.
+// every dimension index them at ((i0 * d1 + i1) * d2 + ...). A mesh shader's
+// outputs keep their first dimension (the vertex or primitive). A variable
+// used any other way (a partial access, a whole copy) is left as it is.
 std::vector<uint32_t> flattenArraysOfArrays(std::vector<uint32_t> spirv);
 
 // Storage images a stage only reads get NonWritable, and those it only
@@ -94,5 +95,10 @@ struct FlatSources {
 };
 FlatSources flatVaryingSources(const std::vector<uint32_t>& vertex, const std::vector<uint32_t>& fragment,
                                const std::function<bool(const std::string& name, uint32_t& locations)>& attribute);
+
+// GL_EXT_mesh_shader: the bytes of a task stage's payload (its
+// taskPayloadSharedEXT variables) as MSL lays out the object_data the
+// payload becomes (natural alignment, three-component vectors as four), or 0.
+uint32_t taskPayloadBytes(const std::vector<uint32_t>& spirv);
 
 }  // namespace wmgl::shader

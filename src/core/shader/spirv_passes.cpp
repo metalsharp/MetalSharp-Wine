@@ -8,6 +8,7 @@
 #include <functional>
 #include <map>
 #include <set>
+#include <unordered_map>
 
 namespace wmgl::shader {
 namespace {
@@ -1250,8 +1251,9 @@ namespace {
 
 constexpr uint32_t kOpTypeIntOp = 21, kOpTypeArray = 28, kOpTypePointer = 32, kOpConstantOp = 43,
                    kOpVariable = 59, kOpDecorate = 71, kOpAccessChain = 65, kOpInBoundsAccessChain = 66, kOpIAdd = 128,
-                   kOpIMul = 132, kOpFunctionOp = 54;
+                   kOpIMul = 132, kOpFunctionOp = 54, kOpEntryPointOp = 15;
 constexpr uint32_t kUniformConstant = 0, kInput = 1, kOutput = 3, kDecorationBuiltIn = 11;
+constexpr uint32_t kExecutionModelMeshExt = 5365;
 
 }  // namespace
 
@@ -1265,9 +1267,11 @@ std::vector<uint32_t> flattenArraysOfArrays(std::vector<uint32_t> spirv) {
     std::map<uint32_t, size_t> variables;                          // id -> instruction index
     std::set<uint32_t> builtIns;
     size_t firstFunction = 0;
+    bool mesh = false;
     for (size_t i = 5; i < spirv.size();) {
         const uint32_t count = spirv[i] >> 16, op = spirv[i] & 0xffff;
         if (!count || i + count > spirv.size()) return spirv;
+        if (op == kOpEntryPointOp && count >= 3 && spirv[i + 1] == kExecutionModelMeshExt) mesh = true;
         if (op == kOpTypeArray && count == 4) arrays[spirv[i + 1]] = {spirv[i + 2], spirv[i + 3]};
         if (op == kOpTypePointer && count == 4) pointers[spirv[i + 1]] = {spirv[i + 2], spirv[i + 3]};
         if (op == kOpConstantOp && count == 4) constants[spirv[i + 2]] = {spirv[i + 1], spirv[i + 3]};
@@ -1279,8 +1283,10 @@ std::vector<uint32_t> flattenArraysOfArrays(std::vector<uint32_t> spirv) {
     }
     if (!firstFunction) return spirv;
     // Candidates: arrays of arrays of opaque types (UniformConstant) or of
-    // stage inputs and outputs, which MSL cannot declare.
-    struct Candidate { std::vector<uint32_t> dims; uint32_t element; };
+    // stage inputs and outputs, which MSL cannot declare. A mesh shader's
+    // outputs are arrays by vertex or primitive, as SPIRV-Cross takes them:
+    // their first dimension is kept (`keep`), the others flattened.
+    struct Candidate { std::vector<uint32_t> dims; uint32_t element; uint32_t keep = 0; };
     std::map<uint32_t, Candidate> candidates;
     for (const auto& [id, at] : variables) {
         const uint32_t storage = spirv[at + 3];
@@ -1295,7 +1301,8 @@ std::vector<uint32_t> flattenArraysOfArrays(std::vector<uint32_t> spirv) {
             c.dims.push_back(length->second.second);
             type = arrays[type].element;
         }
-        if (c.dims.size() < 2 || arrays.count(type)) continue;
+        c.keep = mesh && storage == kOutput ? 1 : 0;
+        if (c.dims.size() < 2 + c.keep || arrays.count(type)) continue;
         c.element = type;
         candidates[id] = c;
     }
@@ -1334,10 +1341,16 @@ std::vector<uint32_t> flattenArraysOfArrays(std::vector<uint32_t> spirv) {
     std::map<uint32_t, uint32_t> newPointer;  // variable -> flattened pointer type
     for (const auto& [id, c] : candidates) {
         uint32_t total = 1;
-        for (uint32_t d : c.dims) total *= d;
-        const uint32_t array = bound++, pointer = bound++;
+        for (size_t d = c.keep; d < c.dims.size(); ++d) total *= c.dims[d];
+        uint32_t array = bound++;
         const uint32_t length = constant(uintType, total);
         declarations.insert(declarations.end(), {(4u << 16) | kOpTypeArray, array, c.element, length});
+        if (c.keep) {
+            const uint32_t outer = bound++;
+            declarations.insert(declarations.end(), {(4u << 16) | kOpTypeArray, outer, array, constant(uintType, c.dims[0])});
+            array = outer;
+        }
+        const uint32_t pointer = bound++;
         declarations.insert(declarations.end(), {(4u << 16) | kOpTypePointer, pointer, spirv[variables[id] + 3], array});
         newPointer[id] = pointer;
     }
@@ -1358,18 +1371,22 @@ std::vector<uint32_t> flattenArraysOfArrays(std::vector<uint32_t> spirv) {
             i += count;
             continue;
         }
-        // ((i0 * d1 + i1) * d2 + i2) ... in the first index's integer type.
+        // ((i0 * d1 + i1) * d2 + i2) ... in the first index's integer type
+        // (after the kept index, if any).
         const std::vector<uint32_t>& dims = c->second.dims;
-        uint32_t linear = spirv[i + 4];
+        const uint32_t keep = c->second.keep;
+        uint32_t linear = spirv[i + 4 + keep];
         uint32_t type = valueType.count(linear) ? valueType[linear] : uintType;
         if (!intTypes.count(type)) type = uintType;
-        for (size_t d = 1; d < dims.size(); ++d) {
+        for (size_t d = keep + 1; d < dims.size(); ++d) {
             const uint32_t scaled = bound++, sum = bound++;
             code.insert(code.end(), {(5u << 16) | kOpIMul, type, scaled, linear, constant(type, dims[d])});
             code.insert(code.end(), {(5u << 16) | kOpIAdd, type, sum, scaled, spirv[i + 4 + d]});
             linear = sum;
         }
-        std::vector<uint32_t> words = {spirv[i + 1], spirv[i + 2], spirv[i + 3], linear};
+        std::vector<uint32_t> words = {spirv[i + 1], spirv[i + 2], spirv[i + 3]};
+        if (keep) words.push_back(spirv[i + 4]);
+        words.push_back(linear);
         words.insert(words.end(), spirv.begin() + static_cast<long>(i + 4 + dims.size()), spirv.begin() + static_cast<long>(i + count));
         code.push_back((static_cast<uint32_t>(words.size() + 1) << 16) | op);
         code.insert(code.end(), words.begin(), words.end());
@@ -1966,6 +1983,76 @@ FlatSources flatVaryingSources(const std::vector<uint32_t>& vertex, const std::v
     for (uint32_t id : outputs) bits |= get(content, id);
     if (bits & kVaries) return varies;
     return {false, static_cast<uint32_t>(bits)};
+}
+
+uint32_t taskPayloadBytes(const std::vector<uint32_t>& spirv) {
+    if (spirv.size() < 5) return 0;
+    // Type id -> its instruction's words; constants for array lengths.
+    std::unordered_map<uint32_t, std::vector<uint32_t>> types;
+    std::unordered_map<uint32_t, uint32_t> constants;
+    std::vector<uint32_t> payloadTypes;  // pointer type ids of the payload variables
+    for (size_t at = 5; at < spirv.size();) {
+        const uint32_t count = spirv[at] >> 16, op = spirv[at] & 0xffffu;
+        if (!count || at + count > spirv.size()) break;
+        const uint32_t* w = &spirv[at];
+        switch (op) {
+        case spv::OpTypeBool: case spv::OpTypeInt: case spv::OpTypeFloat: case spv::OpTypeVector: case spv::OpTypeMatrix:
+        case spv::OpTypeArray: case spv::OpTypeStruct: case spv::OpTypePointer:
+            types[w[1]].assign(w, w + count);
+            break;
+        case spv::OpConstant: case spv::OpSpecConstant:  // (a specialization constant's default, as SPIRV-Cross sizes it)
+            if (count >= 4) constants[w[2]] = w[3];
+            break;
+        case spv::OpVariable:
+            if (count >= 4 && w[3] == spv::StorageClassTaskPayloadWorkgroupEXT) payloadTypes.push_back(w[1]);
+            break;
+        default: break;
+        }
+        at += count;
+    }
+    struct Layout { uint64_t size = 0, align = 1; };
+    std::function<Layout(uint32_t, int)> layout = [&](uint32_t id, int depth) -> Layout {
+        auto it = types.find(id);
+        if (it == types.end() || depth > 32) return {};
+        const std::vector<uint32_t>& w = it->second;
+        switch (w[0] & 0xffffu) {
+        case spv::OpTypeBool: return {2, 2};  // (SPIRV-Cross keeps a payload's booleans as short)
+        case spv::OpTypeInt: case spv::OpTypeFloat: return {w[2] / 8, w[2] / 8};
+        case spv::OpTypeVector: {
+            const Layout c = layout(w[2], depth + 1);
+            const uint64_t n = w[3] == 3 ? 4 : w[3];
+            return {c.size * n, c.size * n};
+        }
+        case spv::OpTypeMatrix: {
+            const Layout c = layout(w[2], depth + 1);
+            return {c.size * w[3], c.align};
+        }
+        case spv::OpTypeArray: {
+            const Layout e = layout(w[2], depth + 1);
+            const uint64_t stride = (e.size + e.align - 1) / e.align * e.align;
+            return {stride * constants[w[3]], e.align};
+        }
+        case spv::OpTypeStruct: {
+            Layout s;
+            for (size_t m = 2; m < w.size(); ++m) {
+                const Layout e = layout(w[m], depth + 1);
+                s.size = (s.size + e.align - 1) / e.align * e.align + e.size;
+                s.align = std::max(s.align, e.align);
+            }
+            s.size = (s.size + s.align - 1) / s.align * s.align;
+            return s;
+        }
+        default: return {};
+        }
+    };
+    uint64_t bytes = 0;
+    for (uint32_t pointer : payloadTypes) {
+        auto it = types.find(pointer);
+        if (it == types.end() || it->second.size() < 4) continue;
+        const Layout l = layout(it->second[3], 0);
+        bytes = (bytes + l.align - 1) / l.align * l.align + l.size;
+    }
+    return static_cast<uint32_t>(std::min<uint64_t>(bytes, UINT32_MAX));
 }
 
 }  // namespace wmgl::shader

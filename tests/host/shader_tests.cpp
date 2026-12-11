@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <map>
 #include <set>
+#include <utility>
 
 #include "core/shader/border.h"
 #include "core/shader/compiler.h"
@@ -1455,4 +1456,231 @@ TEST(shader_include_expansion) {
     const std::string none = "#version 430\nvoid main() {}\n";
     CHECK_EQ(expandIncludes(none, {}, lookup, &expanded), none);
     CHECK(!expanded);
+}
+
+// GL_EXT_mesh_shader: task, mesh and fragment stages compile with the GL
+// rules (no SPIR-V target), link into an object function, a mesh function
+// with the driver's clip-control and point-size handling, and a fragment
+// function; the payload's size and the mesh layout are recorded.
+TEST(mesh_shader_link) {
+    const char* task = R"(#version 450
+#extension GL_EXT_mesh_shader : require
+layout(local_size_x = 4) in;
+struct Payload { uint base; vec3 offset; };
+taskPayloadSharedEXT Payload payload;
+uniform uint count;
+void main() { payload.base = gl_WorkGroupID.x * 4u; payload.offset = vec3(1.0); EmitMeshTasksEXT(count, 1, 1); }
+)";
+    const char* mesh = R"(#version 450
+#extension GL_EXT_mesh_shader : require
+layout(local_size_x = 3) in;
+layout(triangles, max_vertices = 3, max_primitives = 1) out;
+struct Payload { uint base; vec3 offset; };
+taskPayloadSharedEXT Payload payload;
+layout(location = 0) out vec4 color[];
+layout(location = 1) perprimitiveEXT flat out uint prim[];
+uniform vec4 tint;
+layout(std430, binding = 0) buffer B { vec4 pos[]; };
+void main() {
+    SetMeshOutputsEXT(3, 1);
+    gl_MeshVerticesEXT[gl_LocalInvocationIndex].gl_Position = pos[gl_LocalInvocationIndex];
+    color[gl_LocalInvocationIndex] = tint;
+    if (gl_LocalInvocationIndex == 0u) { gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0, 1, 2); prim[0] = payload.base; }
+}
+)";
+    const char* fragment = R"(#version 450
+#extension GL_EXT_mesh_shader : require
+layout(location = 0) in vec4 color;
+layout(location = 1) perprimitiveEXT flat in uint prim;
+out vec4 o;
+void main() { o = color + vec4(float(prim)); }
+)";
+    for (const auto& [stage, source] : {std::pair{Stage::Task, task}, {Stage::Mesh, mesh}, {Stage::Fragment, fragment}}) {
+        const CompileResult c = compile(stage, source);
+        if (!c.ok) std::fprintf(stderr, "%s\n", c.log.c_str());
+        CHECK(c.ok);
+    }
+    LinkInput in;
+    in.shaders.push_back({Stage::Task, task});
+    in.shaders.push_back({Stage::Mesh, mesh});
+    in.shaders.push_back({Stage::Fragment, fragment});
+    const LinkResult r = link(in);
+    if (!r.ok) std::fprintf(stderr, "%s\n", r.log.c_str());
+    CHECK(r.ok);
+    const std::string& object = r.stages[static_cast<int>(Stage::Task)].msl;
+    const std::string& meshMsl = r.stages[static_cast<int>(Stage::Mesh)].msl;
+    CHECK(object.find("[[object]]") != std::string::npos);
+    CHECK(object.find("set_threadgroups_per_grid") != std::string::npos);
+    CHECK(meshMsl.find("[[mesh]]") != std::string::npos);
+    // Driver uniforms: the Y flip and the depth remap follow glClipControl.
+    CHECK(meshMsl.find("wmgl_DriverUniforms& wmgl_driver [[buffer(1)]]") != std::string::npos);
+    CHECK(meshMsl.find("if ((wmgl_driver.clipFlags & 2u) == 0u) spvV.gl_Position.y = -(spvV.gl_Position.y);") != std::string::npos);
+    CHECK(meshMsl.find("spvV.gl_Position.z = (spvV.gl_Position.z + spvV.gl_Position.w) * 0.5;") != std::string::npos);
+    CHECK(r.stages[static_cast<int>(Stage::Fragment)].msl.find("[[stage_in]]") != std::string::npos);
+    // The layout: a uint and a vec3 (16-byte aligned in MSL) make 32 bytes.
+    CHECK_EQ(r.mesh.maxVertices, 3);
+    CHECK_EQ(r.mesh.maxPrimitives, 1);
+    CHECK_EQ(r.mesh.outputType, static_cast<GLenum>(GL_TRIANGLES));
+    CHECK_EQ(r.mesh.meshLocalSize[0], 3u);
+    CHECK_EQ(r.mesh.taskLocalSize[0], 4u);
+    CHECK_EQ(r.mesh.payloadSize, 32u);
+    // The statistics variants count invocations and emitted primitives.
+    const std::string counting = meshStageCounting(meshMsl, kMeshCountInvocations | kMeshCountPrimitives);
+    CHECK(counting.find("wmgl_invocations [[buffer(16)]]") != std::string::npos);
+    CHECK(counting.find("wmgl_primitives [[buffer(17)]]") != std::string::npos);
+    CHECK(counting.find("atomic_fetch_add_explicit(wmgl_primitives, spvMeshSizes.y") != std::string::npos);
+    CHECK(meshStageCounting(object, kMeshCountInvocations).find("wmgl_invocations") != std::string::npos);
+
+    // Task and mesh stages replace the vertex processing stages; a task stage needs a mesh stage.
+    LinkInput mixed;
+    mixed.shaders.push_back({Stage::Vertex, "#version 450\nvoid main() { gl_Position = vec4(0.0); }\n"});
+    mixed.shaders.push_back({Stage::Mesh, mesh});
+    mixed.shaders.push_back({Stage::Fragment, fragment});
+    CHECK(!link(mixed).ok);
+    LinkInput alone;
+    alone.shaders.push_back({Stage::Task, task});
+    alone.shaders.push_back({Stage::Fragment, fragment});
+    CHECK(!link(alone).ok);
+    alone.separable = true;  // (a separable program may hold the task stage alone)
+    alone.shaders.pop_back();
+    const LinkResult separate = link(alone);
+    if (!separate.ok) std::fprintf(stderr, "%s\n", separate.log.c_str());
+    CHECK(separate.ok);
+}
+
+// A point mesh writes [[point_size]]: the shader's with PROGRAM_POINT_SIZE, else glPointSize's.
+TEST(mesh_shader_point_size) {
+    LinkInput in;
+    in.shaders.push_back({Stage::Mesh, R"(#version 450
+#extension GL_EXT_mesh_shader : require
+layout(local_size_x = 1) in;
+layout(points, max_vertices = 1, max_primitives = 1) out;
+void main() {
+    SetMeshOutputsEXT(1, 1);
+    gl_MeshVerticesEXT[0].gl_Position = vec4(0.0, 0.0, 0.0, 1.0);
+    gl_PrimitivePointIndicesEXT[0] = 0u;
+}
+)"});
+    in.shaders.push_back({Stage::Fragment, "#version 450\nout vec4 o;\nvoid main() { o = vec4(1.0); }\n"});
+    const LinkResult r = link(in);
+    if (!r.ok) std::fprintf(stderr, "%s\n", r.log.c_str());
+    CHECK(r.ok);
+    const std::string& msl = r.stages[static_cast<int>(Stage::Mesh)].msl;
+    CHECK(msl.find("[[point_size]]") != std::string::npos);
+    CHECK(msl.find("spvV.gl_PointSize = wmgl_driver.pointSize;") != std::string::npos);
+    CHECK_EQ(r.mesh.outputType, static_cast<GLenum>(GL_POINTS));
+}
+
+// Mesh draws without a task stage launched by the driver's object function
+// (meshLaunched): the work group built-ins come from its payload.
+TEST(mesh_shader_launched) {
+    const char* mesh = R"(#version 450
+#extension GL_EXT_mesh_shader : require
+layout(local_size_x = 2, local_size_y = 2) in;
+layout(triangles, max_vertices = 4, max_primitives = 2) out;
+layout(location = 0) out vec4 color[];
+void main() {
+    SetMeshOutputsEXT(4, 2);
+    uvec3 g = gl_WorkGroupID + gl_NumWorkGroups + gl_GlobalInvocationID;
+    gl_MeshVerticesEXT[gl_LocalInvocationIndex].gl_Position = vec4(vec3(g), 1.0);
+    color[gl_LocalInvocationIndex] = vec4(1.0);
+    if (gl_LocalInvocationIndex < 2u) gl_PrimitiveTriangleIndicesEXT[gl_LocalInvocationIndex] = uvec3(0, 1, 2);
+}
+)";
+    const char* fragment = "#version 450\nlayout(location = 0) in vec4 color;\nout vec4 o;\nvoid main() { o = color; }\n";
+    LinkInput in;
+    in.shaders.push_back({Stage::Mesh, mesh});
+    in.shaders.push_back({Stage::Fragment, fragment});
+    const LinkResult r = link(in);
+    if (!r.ok) std::fprintf(stderr, "%s\n", r.log.c_str());
+    CHECK(r.ok);
+    const std::string& msl = r.stages[static_cast<int>(Stage::Mesh)].msl;
+    CHECK(meshLaunchable(msl));
+    const std::string launched = meshLaunched(msl, r.mesh.meshLocalSize);
+    CHECK(launched.find("const object_data wmgl_MeshLaunch& wmgl_launch [[payload]]") != std::string::npos);
+    CHECK(launched.find("uint3 wmgl_meshGroup [[threadgroup_position_in_grid]]") != std::string::npos);
+    CHECK(launched.find("uint3 gl_WorkGroupID = wmgl_launch.base + uint3(wmgl_meshGroup.x, 0u, 0u);") != std::string::npos);
+    CHECK(launched.find("uint3 gl_NumWorkGroups = wmgl_launch.groups;") != std::string::npos);
+    CHECK(launched.find("uint3 gl_GlobalInvocationID = wmgl_meshThread + wmgl_launch.base * uint3(2u, 2u, 1u);") !=
+          std::string::npos);
+    CHECK(launched.find("struct wmgl_MeshLaunch") < launched.find("[[mesh]] void main0("));
+    // The object function's payload is the same struct.
+    CHECK(meshLauncherMsl().find("[[object]] void wmgl_mesh_launch(") != std::string::npos);
+    CHECK(meshLauncherMsl().find("struct wmgl_MeshLaunch\n{\n    uint3 base;\n    uint3 groups;\n};") != std::string::npos);
+    // A mesh stage with a task payload of its own is not launched that way.
+    const std::string withPayload = "[[mesh]] void main0(const object_data P& payload [[payload]], spvMesh_t spvMesh)\n{\n}\n";
+    CHECK(!meshLaunchable(withPayload));
+    CHECK(meshLaunched(withPayload, r.mesh.meshLocalSize).empty());
+}
+
+// What Metal's mesh functions cannot hold fails to link: threadgroup memory
+// past 32768 bytes and more than 124 vertex and primitive components.
+TEST(mesh_shader_limits) {
+    auto meshSource = [](int outputs, int vertices, int primitiveOutputs) {
+        std::string s = "#version 450\n#extension GL_EXT_mesh_shader : require\nlayout(local_size_x = 32) in;\n"
+                        "layout(triangles, max_vertices = " + std::to_string(vertices) + ", max_primitives = " +
+                        std::to_string(vertices) + ") out;\nlayout(location = 0) out vec4 a[][" + std::to_string(outputs) + "];\n";
+        if (primitiveOutputs)
+            s += "layout(location = " + std::to_string(outputs) + ") perprimitiveEXT out vec4 q[][" +
+                 std::to_string(primitiveOutputs) + "];\n";
+        s += "void main() {\n    SetMeshOutputsEXT(3u, 1u);\n    uint i = gl_LocalInvocationIndex;\n"
+             "    if (i < 3u) { gl_MeshVerticesEXT[i].gl_Position = vec4(1.0); for (int k = 0; k < " + std::to_string(outputs) +
+             "; ++k) a[i][k] = vec4(float(k)); }\n    if (i == 0u) gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0u, 1u, 2u);\n";
+        if (primitiveOutputs)
+            s += "    if (i == 0u) for (int k = 0; k < " + std::to_string(primitiveOutputs) + "; ++k) q[0][k] = vec4(1.0);\n";
+        return s + "}\n";
+    };
+    auto linkMesh = [&](int outputs, int vertices, int primitiveOutputs) {
+        LinkInput in;
+        in.shaders.push_back({Stage::Mesh, meshSource(outputs, vertices, primitiveOutputs)});
+        in.shaders.push_back({Stage::Fragment, "#version 450\nout vec4 o;\nvoid main() { o = vec4(1.0); }\n"});
+        return link(in);
+    };
+    // 16 * 256 * (5 + 1) + 16 * 256 + 8 = 28680 bytes; with 6 outputs, 32776.
+    CHECK(linkMesh(5, 256, 0).ok);
+    const LinkResult tooLarge = linkMesh(6, 256, 0);
+    CHECK(!tooLarge.ok);
+    CHECK(tooLarge.log.find("take 32776 bytes of Metal threadgroup memory") != std::string::npos);
+    // 4 + 4 * 30 components; one more vec4 per primitive makes 128.
+    CHECK(linkMesh(30, 3, 0).ok);
+    CHECK(linkMesh(29, 3, 1).ok);
+    const LinkResult tooWide = linkMesh(30, 3, 1);
+    CHECK(!tooWide.ok);
+    CHECK(tooWide.log.find("take 128 components with gl_Position") != std::string::npos);
+    // The per-vertex arrays keep their vertex dimension (flattenArraysOfArrays).
+    const LinkResult arrays = linkMesh(4, 3, 0);
+    CHECK(arrays.ok);
+    const std::string& msl = arrays.stages[static_cast<int>(Stage::Mesh)].msl;
+    CHECK(msl.find("threadgroup float4 a[3][4];") != std::string::npos);
+    CHECK(msl.find("spvV.a_3 = a[spvVI][3];") != std::string::npos);
+}
+
+// The task payload's size is its MSL layout's: booleans are shorts, vec3s
+// and their matrices' columns 16 bytes.
+TEST(mesh_shader_payload_size) {
+    auto payloadSize = [](const std::string& declarations, const std::string& writes) {
+        const std::string task = "#version 450\n#extension GL_EXT_mesh_shader : require\nlayout(local_size_x = 1) in;\n" +
+                                 declarations + "taskPayloadSharedEXT Payload payload;\nvoid main() {\n" + writes +
+                                 "    EmitMeshTasksEXT(1, 1, 1);\n}\n";
+        const std::string mesh = "#version 450\n#extension GL_EXT_mesh_shader : require\nlayout(local_size_x = 1) in;\n"
+                                 "layout(points, max_vertices = 1, max_primitives = 1) out;\n" + declarations +
+                                 "taskPayloadSharedEXT Payload payload;\nvoid main() { SetMeshOutputsEXT(0u, 0u); }\n";
+        LinkInput in;
+        in.shaders.push_back({Stage::Task, task});
+        in.shaders.push_back({Stage::Mesh, mesh});
+        in.shaders.push_back({Stage::Fragment, "#version 450\nout vec4 o;\nvoid main() { o = vec4(1.0); }\n"});
+        const LinkResult r = link(in);
+        if (!r.ok) std::fprintf(stderr, "%s\n", r.log.c_str());
+        CHECK(r.ok);
+        CHECK_EQ(r.mesh.payloadSize, taskPayloadMslBytes(r.stages[static_cast<int>(Stage::Task)].msl));
+        return r.mesh.payloadSize;
+    };
+    // short, float3 at 16, float3x3 at 32, Inner[2] (48 each) at 80, uint2 at
+    // 176, ulong (a double) at 184, float at 192: 196, 208 with the alignment.
+    CHECK_EQ(payloadSize("struct Inner { bool flag; vec3 v; float f[3]; };\n"
+                         "struct Payload { bool b; vec3 a; mat3 m; Inner inner[2]; uvec2 u; double pad; float last; };\n",
+                         "    payload.b = true;\n    payload.inner[1].f[2] = 1.0;\n    payload.last = 1.0;\n"),
+             208u);
+    // 64 booleans: 128 bytes.
+    CHECK_EQ(payloadSize("struct Payload { bool flags[64]; };\n", "    payload.flags[63] = true;\n"), 128u);
 }

@@ -201,10 +201,6 @@ void Context::initStrings() {
     if (Device::get().caps().hostMemoryBuffers) extensions_.push_back("GL_AMD_pinned_memory");
     extensions_.push_back("GL_KHR_debug");
     extensions_.push_back("GL_ARB_debug_output");
-    // Shader compilation is asynchronous at every version, and errorless
-    // contexts (WGL_CONTEXT_OPENGL_NO_ERROR_ARB) can be made at any (issue #139).
-    for (const char* name : {"GL_ARB_parallel_shader_compile", "GL_KHR_parallel_shader_compile", "GL_KHR_no_error"})
-        extensions_.push_back(name);
     // The EXT forms of core entry points (issue #139): glMultiDrawArraysEXT,
     // glProvokingVertexEXT.
     for (const char* name : {"GL_EXT_multi_draw_arrays", "GL_EXT_provoking_vertex"}) extensions_.push_back(name);
@@ -214,13 +210,6 @@ void Context::initStrings() {
     // GLSL 1.10/1.20's explicit LOD and gradient lookups in every stage
     // (texture2DLod, texture2DGradARB; issue #139).
     extensions_.push_back("GL_ARB_shader_texture_lod");
-    // #include of named strings (glNamedStringARB, issue #139).
-    extensions_.push_back("GL_ARB_shading_language_include");
-    // Metal samples every cube map seamlessly: the per-texture switch is
-    // kept for queries (issue #139).
-    extensions_.push_back("GL_ARB_seamless_cubemap_per_texture");
-    // Minimum and maximum filtering: MTLSamplerReductionMode (macOS 26).
-    if (Device::get().caps().samplerReduction) extensions_.push_back("GL_ARB_texture_filter_minmax");
     // Discarding fragments by the depth already stored (macOS 26).
     if (Device::get().caps().depthBounds) extensions_.push_back("GL_EXT_depth_bounds_test");
     extensions_.push_back("GL_ARB_separate_shader_objects");
@@ -307,10 +296,25 @@ void Context::initStrings() {
     // Texture and image handles (issues #137 and #139): Metal resource IDs in
     // a heap shaders index (core/bindless.h).
     if (version >= 40) extensions_.push_back("GL_ARB_bindless_texture");
+    // Task and mesh shaders (issue #138): Metal's object and mesh functions.
+    if (version >= 45 && Device::get().caps().meshShaders) extensions_.push_back("GL_EXT_mesh_shader");
     // Sampling sRGB textures without decoding: wined3d renders to sRGB
     // targets (GL_ARB_framebuffer_sRGB) only with it.
     extensions_.push_back("GL_EXT_texture_sRGB_decode");
     if (version >= 40) extensions_.push_back("GL_EXT_texture_shadow_lod");
+    // Extensions of the 2010s offered at every version (issue #139), last:
+    // legacy contexts' GL_EXTENSIONS keeps the oldest ones (below).
+    // Shader compilation is asynchronous at every version, and errorless
+    // contexts (WGL_CONTEXT_OPENGL_NO_ERROR_ARB) can be made at any.
+    for (const char* name : {"GL_ARB_parallel_shader_compile", "GL_KHR_parallel_shader_compile", "GL_KHR_no_error"})
+        extensions_.push_back(name);
+    // #include of named strings (glNamedStringARB).
+    extensions_.push_back("GL_ARB_shading_language_include");
+    // Metal samples every cube map seamlessly: the per-texture switch is
+    // kept for queries.
+    extensions_.push_back("GL_ARB_seamless_cubemap_per_texture");
+    // Minimum and maximum filtering: MTLSamplerReductionMode (macOS 26).
+    if (Device::get().caps().samplerReduction) extensions_.push_back("GL_ARB_texture_filter_minmax");
     // Features gate on the desktop names (hasExtension); ES contexts
     // advertise the OpenGL ES names instead.
     featureExtensions_ = extensions_;

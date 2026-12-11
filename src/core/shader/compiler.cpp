@@ -14,8 +14,10 @@
 #include <cstring>
 #include <functional>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -89,6 +91,13 @@ const TBuiltInResource* resources() {
         x.maxComputeWorkGroupSizeX = L::kMaxComputeWorkGroupSize[0];
         x.maxComputeWorkGroupSizeY = L::kMaxComputeWorkGroupSize[1];
         x.maxComputeWorkGroupSizeZ = L::kMaxComputeWorkGroupSize[2];
+        // GL_EXT_mesh_shader's gl_MaxMesh* and gl_MaxTask* (limits.h).
+        x.maxMeshOutputVerticesEXT = L::kMaxMeshOutputVertices;
+        x.maxMeshOutputPrimitivesEXT = L::kMaxMeshOutputPrimitives;
+        x.maxMeshWorkGroupSizeX_EXT = x.maxTaskWorkGroupSizeX_EXT = L::kMaxComputeWorkGroupSize[0];
+        x.maxMeshWorkGroupSizeY_EXT = x.maxTaskWorkGroupSizeY_EXT = L::kMaxComputeWorkGroupSize[1];
+        x.maxMeshWorkGroupSizeZ_EXT = x.maxTaskWorkGroupSizeZ_EXT = L::kMaxComputeWorkGroupSize[2];
+        x.maxMeshViewCountEXT = 1;
         return x;
     }();
     return &r;
@@ -106,6 +115,8 @@ EShLanguage language(Stage stage) {
     case Stage::TessEval: return EShLangTessEvaluation;
     case Stage::Geometry: return EShLangGeometry;
     case Stage::Fragment: return EShLangFragment;
+    case Stage::Task: return EShLangTask;
+    case Stage::Mesh: return EShLangMesh;
     default: return EShLangCompute;
     }
 }
@@ -117,6 +128,8 @@ spv::ExecutionModel executionModel(Stage stage) {
     case Stage::TessEval: return spv::ExecutionModelTessellationEvaluation;
     case Stage::Geometry: return spv::ExecutionModelGeometry;
     case Stage::Fragment: return spv::ExecutionModelFragment;
+    case Stage::Task: return spv::ExecutionModelTaskEXT;
+    case Stage::Mesh: return spv::ExecutionModelMeshEXT;
     default: return spv::ExecutionModelGLCompute;
     }
 }
@@ -139,11 +152,14 @@ constexpr const char* kPreamble =
     "#undef VULKAN\n";
 
 // Configures a shader for codegen: relaxed Vulkan rules, one default block.
-void configure(glslang::TShader& shader, EShLanguage lang) {
+// GL_EXT_mesh_shader (`mesh`: the task and mesh stages, and fragment shaders
+// enabling it for per-primitive inputs) needs SPIR-V 1.4.
+void configure(glslang::TShader& shader, EShLanguage lang, bool mesh = false) {
     shader.setPreamble(kPreamble);
     shader.setEnvInput(glslang::EShSourceGlsl, lang, glslang::EShClientVulkan, 100);
     shader.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_1);
-    shader.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_3);
+    shader.setEnvTarget(glslang::EShTargetSpv, mesh || lang == EShLangTask || lang == EShLangMesh ? glslang::EShTargetSpv_1_4
+                                                                                                   : glslang::EShTargetSpv_1_3);
     shader.setEnvInputVulkanRulesRelaxed();
     shader.setGlobalUniformBlockName(kDefaultBlockName);
     shader.setGlobalUniformSet(0);
@@ -267,6 +283,312 @@ void addPointSize(std::string& msl) {
     for (const auto& [from, to] : clip)
         for (size_t at = main.find(from); at != std::string::npos; at = main.find(from, at + to.size())) main.replace(at, from.size(), to);
     msl = patched + main;
+}
+
+// GL_EXT_mesh_shader's cull distances. Metal has none, but a mesh function
+// knows each primitive's vertices: after the shader's outputs are complete
+// (SPIRV-Cross's epilogue, past a threadgroup barrier) a primitive whose
+// vertices all have one of the distances negative is culled through
+// [[primitive_culled]], OR'd with the shader's gl_CullPrimitiveEXT. The
+// distances stay [[user(cullN)]] varyings, which a fragment stage reads as
+// gl_CullDistance (as addCullDistances passes on a vertex stage's).
+void addMeshCullDistances(std::string& msl) {
+    const size_t fn = msl.find("[[mesh]] void main0(");
+    const size_t vertexAt = msl.find("struct spvPerVertex\n{\n");
+    if (fn == std::string::npos || vertexAt == std::string::npos || vertexAt > fn) return;
+    // Written distances are copied to the Metal vertices as [[user(cullN)]].
+    const size_t vertexEnd = msl.find("};", vertexAt);
+    const bool written = msl.substr(vertexAt, vertexEnd - vertexAt).find("[[user(cull0)]]") != std::string::npos;
+    // The shader's per-vertex block (threadgroup gl_MeshVerticesEXT):
+    // "float gl_CullDistance [[cull_distance]] [N]" or "spvUnsafeArray<float, N> gl_CullDistance [[cull_distance]]".
+    int count = 0;
+    {
+        const std::string native = "float gl_CullDistance [[cull_distance]] [", wrapped = "> gl_CullDistance [[cull_distance]]";
+        if (const size_t at = msl.find(native); at != std::string::npos && at < fn) {
+            count = std::atoi(msl.c_str() + at + native.size());
+        } else if (const size_t at2 = msl.find(wrapped); at2 != std::string::npos && at2 < fn) {
+            const size_t comma = msl.rfind(", ", at2);
+            if (comma != std::string::npos) count = std::atoi(msl.c_str() + comma + 2);
+        }
+    }
+    // Metal has no [[cull_distance]] attribute, nor a Metal vertex member for the array.
+    for (size_t at = msl.find(" [[cull_distance]]"); at != std::string::npos; at = msl.find(" [[cull_distance]]", at))
+        msl.erase(at, 18);
+    {
+        std::istringstream lines(msl);
+        std::string line, kept;
+        while (std::getline(lines, line)) {
+            const size_t first = line.find_first_not_of(' ');
+            if (first != std::string::npos && line.compare(first, 21, "spvV.gl_CullDistance[") == 0) continue;
+            kept += line + "\n";
+        }
+        if (!msl.empty() && msl.back() != '\n') kept.pop_back();
+        msl = kept;
+    }
+    if (!written || count <= 0 || count > 8 ||
+        msl.find("threadgroup gl_MeshPerVertexEXT gl_MeshVerticesEXT[") == std::string::npos)
+        return;
+
+    // Each primitive's indices: the run of spvMesh.set_index calls in its block.
+    const std::string setIndex = "spvMesh.set_index(";
+    bool perPrimitive = false, culledMember = false;
+    if (const size_t primAt = msl.find("struct spvPerPrimitive\n{\n"); primAt != std::string::npos) {
+        perPrimitive = true;
+        const size_t end = msl.find("};", primAt);
+        const std::string body = msl.substr(primAt, end - primAt);
+        culledMember = body.find("gl_CullPrimitiveEXT [[primitive_culled]]") != std::string::npos;
+        if (!culledMember) msl.insert(end, "    bool wmgl_culled [[primitive_culled]];\n");
+    } else {
+        const std::string use = "using spvMesh_t = mesh<spvPerVertex, void, ";
+        const size_t at = msl.find(use);
+        if (at == std::string::npos) return;
+        msl.replace(at, use.size(), "using spvMesh_t = mesh<spvPerVertex, wmgl_PerPrimitive, ");
+        msl.insert(at, "struct wmgl_PerPrimitive\n{\n    bool culled [[primitive_culled]];\n};\n\n");
+    }
+    size_t at = msl.find(setIndex, msl.find("[[mesh]] void main0("));
+    while (at != std::string::npos) {
+        std::vector<std::string> indices;
+        size_t lineEnd = at;
+        // The consecutive set_index lines of this primitive.
+        for (size_t call = at; call != std::string::npos;) {
+            const size_t comma = msl.find(", ", call);
+            const size_t close = msl.find(");\n", call);
+            if (comma == std::string::npos || close == std::string::npos) return;
+            indices.push_back(msl.substr(comma + 2, close - comma - 2));
+            lineEnd = close + 3;
+            const size_t next = msl.find_first_not_of(' ', lineEnd);
+            call = next != std::string::npos && msl.compare(next, setIndex.size(), setIndex) == 0 ? next : std::string::npos;
+        }
+        const size_t indentAt = msl.rfind('\n', at) + 1;
+        const std::string indent = msl.substr(indentAt, at - indentAt);
+        std::string test;
+        for (int k = 0; k < count; ++k) {
+            std::string all;
+            for (const std::string& index : indices)
+                all += std::string(all.empty() ? "" : " && ") + "gl_MeshVerticesEXT[" + index + "].gl_CullDistance[" +
+                       std::to_string(k) + "] < 0.0";
+            test += std::string(k ? " || " : "") + "(" + all + ")";
+        }
+        std::string code = indent + "bool wmgl_culled = " + test + ";\n";
+        if (!perPrimitive)
+            code += indent + "wmgl_PerPrimitive wmgl_p;\n" + indent + "wmgl_p.culled = wmgl_culled;\n" + indent +
+                    "spvMesh.set_primitive(spvPI, wmgl_p);\n";
+        msl.insert(lineEnd, code);
+        size_t resume = lineEnd + code.size();
+        if (perPrimitive) {
+            const std::string setPrimitive = "spvMesh.set_primitive(spvPI, spvP);";
+            const size_t sp = msl.find(setPrimitive, resume);
+            if (sp == std::string::npos) return;
+            const std::string apply = culledMember ? "spvP.gl_CullPrimitiveEXT = spvP.gl_CullPrimitiveEXT || wmgl_culled; "
+                                                   : "spvP.wmgl_culled = wmgl_culled; ";
+            msl.insert(sp, apply);
+            resume = sp + apply.size() + setPrimitive.size();
+        }
+        at = msl.find(setIndex, resume);
+    }
+}
+
+// GL_EXT_mesh_shader: what addPointSize does for vertex functions, for the
+// vertices a mesh function emits (SPIRV-Cross copies them into the Metal mesh
+// with the Y flip of flip_vert_y in emit_mesh_outputs): GL_ARB_clip_control's
+// depth remap and origin, disabled clip planes, and for point meshes the
+// point size (the shader's gl_PointSize with PROGRAM_POINT_SIZE, else
+// glPointSize). The driver uniforms are the vertex stage's (addPointSize).
+namespace {
+
+// An MSL type's bytes, alignment and scalar components, from its name (and
+// the structs `structs` sizes); nullopt for one this does not know.
+struct MslLayout { uint64_t size = 0, align = 1, scalars = 0; };
+
+std::optional<MslLayout> mslTypeLayout(std::string type, const std::map<std::string, MslLayout>& structs) {
+    for (const char* prefix : {"const ", "metal::"})
+        if (type.rfind(prefix, 0) == 0) type.erase(0, std::strlen(prefix));
+    if (type.rfind("spvUnsafeArray<", 0) == 0 && type.back() == '>') {
+        const size_t comma = type.rfind(',');
+        if (comma == std::string::npos) return std::nullopt;
+        const auto element = mslTypeLayout(type.substr(15, comma - 15), structs);
+        const std::string count = type.substr(comma + 1, type.size() - comma - 2);
+        const unsigned long n = std::strtoul(count.c_str(), nullptr, 10);
+        if (!element || !n) return std::nullopt;
+        return MslLayout{element->size * n, element->align, element->scalars * n};
+    }
+    if (auto it = structs.find(type); it != structs.end()) return it->second;
+    bool packed = false;
+    if (type.rfind("packed_", 0) == 0) {
+        packed = true;
+        type.erase(0, 7);
+    }
+    static const std::pair<const char*, uint64_t> kScalars[] = {
+        {"bool", 1}, {"char", 1}, {"uchar", 1}, {"short", 2}, {"ushort", 2}, {"half", 2}, {"int", 4}, {"uint", 4},
+        {"float", 4}, {"long", 8}, {"ulong", 8}, {"atomic_uint", 4}, {"atomic_int", 4}};
+    for (const auto& [name, bytes] : kScalars) {
+        const size_t length = std::strlen(name);
+        if (type.compare(0, length, name) != 0) continue;
+        const std::string rest = type.substr(length);
+        if (rest.empty()) return MslLayout{bytes, bytes, 1};
+        if (rest.size() == 1 && rest[0] >= '2' && rest[0] <= '4') {
+            const uint64_t n = static_cast<uint64_t>(rest[0] - '0');
+            if (packed) return MslLayout{bytes * n, bytes, n};
+            const uint64_t stored = n == 3 ? 4 : n;
+            return MslLayout{bytes * stored, bytes * stored, n};
+        }
+        if (rest.size() == 3 && rest[1] == 'x' && rest[0] >= '2' && rest[0] <= '4' && rest[2] >= '2' && rest[2] <= '4') {
+            const uint64_t columns = static_cast<uint64_t>(rest[0] - '0'), rows = static_cast<uint64_t>(rest[2] - '0');
+            const uint64_t column = bytes * (rows == 3 ? 4 : rows);
+            return MslLayout{column * columns, column, columns * rows};
+        }
+    }
+    return std::nullopt;
+}
+
+// A declaration "T name[N][M]" (attributes, initializer and ';' removed):
+// its type's layout times its elements; nullopt if not understood.
+std::optional<MslLayout> mslDeclarationLayout(std::string text, const std::map<std::string, MslLayout>& structs) {
+    for (size_t open = text.find("[["); open != std::string::npos; open = text.find("[[")) {
+        const size_t close = text.find("]]", open);
+        if (close == std::string::npos) return std::nullopt;
+        text.erase(open, close + 2 - open);
+    }
+    if (const size_t init = text.find('='); init != std::string::npos) text.erase(init);
+    while (!text.empty() && (text.back() == ';' || text.back() == ' ')) text.pop_back();
+    uint64_t elements = 1;
+    while (!text.empty() && text.back() == ']') {
+        const size_t open = text.rfind('[');
+        if (open == std::string::npos) return std::nullopt;
+        char* end = nullptr;
+        const unsigned long n = std::strtoul(text.c_str() + open + 1, &end, 10);
+        if (!n || *end != ']') return std::nullopt;
+        elements *= n;
+        text.erase(open);
+        while (!text.empty() && text.back() == ' ') text.pop_back();
+    }
+    const size_t space = text.rfind(' ');
+    if (space == std::string::npos) return std::nullopt;
+    size_t start = text.find_first_not_of(' ');
+    auto layout = mslTypeLayout(text.substr(start, space - start), structs);
+    if (!layout) return std::nullopt;
+    const uint64_t stride = (layout->size + layout->align - 1) / layout->align * layout->align;
+    return MslLayout{stride * elements, layout->align, layout->scalars * elements};
+}
+
+// The structs an MSL source defines, laid out ("struct Name\n{\n...};").
+std::map<std::string, MslLayout> mslStructLayouts(const std::string& msl) {
+    std::map<std::string, MslLayout> structs;
+    for (size_t at = msl.find("\nstruct "); at != std::string::npos; at = msl.find("\nstruct ", at + 1)) {
+        const size_t nameEnd = msl.find('\n', at + 8);
+        if (nameEnd == std::string::npos || msl.compare(nameEnd, 3, "\n{\n") != 0) continue;
+        const std::string name = msl.substr(at + 8, nameEnd - at - 8);
+        const size_t end = msl.find("\n};", nameEnd);
+        if (end == std::string::npos) break;
+        MslLayout layout;
+        bool known = true;
+        std::istringstream lines(msl.substr(nameEnd + 3, end - nameEnd - 3));
+        for (std::string line; known && std::getline(lines, line);) {
+            if (line.find_first_not_of(' ') == std::string::npos) continue;
+            const auto member = mslDeclarationLayout(line, structs);
+            if (!member) {
+                known = false;
+                break;
+            }
+            layout.size = (layout.size + member->align - 1) / member->align * member->align + member->size;
+            layout.align = std::max(layout.align, member->align);
+            layout.scalars += member->scalars;
+        }
+        if (!known) continue;  // (its uses are then not understood either)
+        layout.size = (layout.size + layout.align - 1) / layout.align * layout.align;
+        structs[name] = layout;
+    }
+    return structs;
+}
+
+std::string meshLimitErrors(const std::string& msl) {
+    const bool mesh = msl.find("[[mesh]] void main0(") != std::string::npos;
+    const size_t fn = msl.find(mesh ? "[[mesh]] void main0(" : "[[object]] void main0(");
+    if (fn == std::string::npos) return std::string();
+    const size_t body = msl.find("\n{\n", fn);
+    if (body == std::string::npos) return std::string();
+    const std::map<std::string, MslLayout> structs = mslStructLayouts(msl);
+    // Metal's threadgroup memory: the function's threadgroup variables (a
+    // mesh function's outputs, which SPIRV-Cross keeps there, and the shared
+    // variables), as Metal counts them, summed.
+    uint64_t threadgroup = 0;
+    std::istringstream lines(msl.substr(body + 3));
+    for (std::string line; std::getline(lines, line);) {
+        if (line == "}") break;
+        if (line.rfind("    threadgroup ", 0) != 0) continue;
+        const auto layout = mslDeclarationLayout(line.substr(16), structs);
+        if (!layout) return std::string();
+        threadgroup += layout->size;
+    }
+    const uint64_t available = mesh ? static_cast<uint64_t>(limits::kMaxComputeSharedMemorySize)
+                                    : static_cast<uint64_t>(limits::kMaxTaskSharedMemorySize);
+    if (threadgroup > available)
+        return "error: the " + std::string(mesh ? "mesh shader's outputs and shared variables" : "task shader's shared variables") +
+               " take " + std::to_string(threadgroup) + " bytes of Metal threadgroup memory, which has " +
+               std::to_string(available) + "\n";
+    // A Metal mesh's vertex and primitive outputs, gl_Position with them.
+    if (mesh) {
+        uint64_t scalars = 0;
+        for (const char* name : {"spvPerVertex", "spvPerPrimitive"}) {
+            const auto it = structs.find(name);
+            if (it != structs.end()) scalars += it->second.scalars;
+            else if (msl.find(std::string("struct ") + name + "\n") != std::string::npos) return std::string();
+        }
+        if (scalars > static_cast<uint64_t>(kMeshOutputScalars))
+            return "error: the mesh shader's per-vertex and per-primitive outputs take " + std::to_string(scalars) +
+                   " components with gl_Position, more than Metal's " + std::to_string(kMeshOutputScalars) + "\n";
+    }
+    return std::string();
+}
+
+}  // namespace
+
+void addMeshDriver(std::string& msl) {
+    const size_t fn = msl.find("[[mesh]] void main0(");
+    const size_t structAt = msl.find("struct spvPerVertex\n{\n");
+    if (fn == std::string::npos) return;
+    const std::string driver =
+        "struct wmgl_DriverUniforms\n{\n    float pointSize;\n    uint programPointSize;\n    uint clipFlags;\n    uint clipEnables;\n};\n\n";
+    std::string head = msl.substr(0, fn), main = msl.substr(fn);
+    const bool points = msl.find(", topology::point>") != std::string::npos;
+    std::string assign;
+    if (structAt != std::string::npos) {
+        const size_t end = head.find("};", structAt);
+        std::string body = head.substr(structAt, end - structAt);
+        if (body.find("[[position]]") != std::string::npos)
+            assign += "if ((wmgl_driver.clipFlags & 1u) == 0u) spvV.gl_Position.z = (spvV.gl_Position.z + spvV.gl_Position.w) * 0.5; ";
+        const std::string clipDecl = "float gl_ClipDistance [[clip_distance]] [";
+        if (const size_t clipAt = body.find(clipDecl); clipAt != std::string::npos) {
+            const int planes = std::atoi(body.c_str() + clipAt + clipDecl.size());
+            assign += "for (uint wmgl_i = 0u; wmgl_i < " + std::to_string(planes) +
+                      "u; ++wmgl_i) if ((wmgl_driver.clipEnables & (1u << wmgl_i)) == 0u) spvV.gl_ClipDistance[wmgl_i] = 0.0; ";
+        }
+        if (points) {
+            // Metal takes a point mesh's sizes from [[point_size]].
+            const std::string written = "    float gl_PointSize;\n";
+            if (const size_t at = body.find(written); at != std::string::npos) {
+                body.replace(at, written.size(), "    float gl_PointSize [[point_size]];\n");
+                assign += "spvV.gl_PointSize = wmgl_driver.programPointSize != 0u ? spvV.gl_PointSize : wmgl_driver.pointSize; ";
+            } else if (body.find("[[point_size]]") != std::string::npos) {
+                assign += "spvV.gl_PointSize = wmgl_driver.programPointSize != 0u ? spvV.gl_PointSize : wmgl_driver.pointSize; ";
+            } else {
+                body += "    float gl_PointSize [[point_size]];\n";
+                assign += "spvV.gl_PointSize = wmgl_driver.pointSize; ";
+            }
+            head.replace(structAt, end - structAt, body);
+        }
+    }
+    head.insert(structAt != std::string::npos ? structAt : head.rfind("using spvMesh_t"), driver);
+    const size_t open = main.find('(');
+    main.insert(open + 1, "constant wmgl_DriverUniforms& wmgl_driver [[buffer(" + std::to_string(kSlotDriverUniforms) + ")]], ");
+    const std::string flip = "spvV.gl_Position.y = -(spvV.gl_Position.y);";
+    for (size_t at = main.find(flip); at != std::string::npos; at = main.find(flip, at + 60))
+        main.insert(at, "if ((wmgl_driver.clipFlags & 2u) == 0u) ");
+    const std::string set = "spvMesh.set_vertex(spvVI, spvV);";
+    for (size_t at = main.find(set); at != std::string::npos; at = main.find(set, at + assign.size() + set.size()))
+        main.insert(at, assign);
+    msl = head + main;
+    addMeshCullDistances(msl);
 }
 
 // Fragment stage: GL's gl_PointCoord origin is POINT_SPRITE_COORD_ORIGIN
@@ -531,6 +853,130 @@ std::string fragmentCountingInvocations(const std::string& msl) {
                              (noParameters ? "" : ", "));
     out.insert(out.find('{', out.find(')', fn)) + 1,
                "\n    atomic_fetch_add_explicit(wmgl_fs_invocations, 1u, memory_order_relaxed);");
+    return out;
+}
+
+std::string meshStageCounting(const std::string& msl, unsigned counters) {
+    std::string out = msl;
+    size_t fn = out.find("[[mesh]] void main0(");
+    const bool mesh = fn != std::string::npos;
+    if (!mesh) fn = out.find("[[object]] void main0(");
+    if (fn == std::string::npos) return std::string();
+    const size_t open = out.find('(', fn);
+    std::string parameters;
+    if (counters & kMeshCountInvocations)
+        parameters += "device atomic_uint* wmgl_invocations [[buffer(" + std::to_string(kSlotMeshInvocations) + ")]], ";
+    // The work group's thread index (a parameter of its own when the shader has none).
+    std::string thread;
+    if (mesh && (counters & kMeshCountPrimitives)) {
+        parameters += "device atomic_uint* wmgl_primitives [[buffer(" + std::to_string(kSlotMeshPrimitives) + ")]], ";
+        const size_t close = out.find(")\n{", fn);
+        const size_t at = out.find(" [[thread_index_in_threadgroup]]", open);
+        if (at != std::string::npos && at < close) {
+            const size_t start = out.rfind(' ', at - 1) + 1;
+            thread = out.substr(start, at - start);
+        } else {
+            thread = "wmgl_thread";
+            parameters += "uint wmgl_thread [[thread_index_in_threadgroup]], ";
+        }
+    }
+    out.insert(open + 1, parameters);
+    if (counters & kMeshCountInvocations)
+        out.insert(out.find("\n{\n", fn) + 3, "    atomic_fetch_add_explicit(wmgl_invocations, 1u, memory_order_relaxed);\n");
+    if (mesh && (counters & kMeshCountPrimitives)) {
+        const std::string set = "spvMesh.set_primitive_count(";
+        for (size_t at = out.find(set, fn); at != std::string::npos; at = out.find(set, at + 1)) {
+            const size_t end = out.find(");", at);
+            const std::string count = out.substr(at + set.size(), end - at - set.size());
+            const std::string add = "if (" + thread + " == 0u) atomic_fetch_add_explicit(wmgl_primitives, " + count +
+                                    ", memory_order_relaxed);\n    ";
+            out.insert(at, add);
+            at += add.size();
+        }
+    }
+    return out;
+}
+
+const std::string& meshLauncherMsl() {
+    static const std::string msl = R"(#include <metal_stdlib>
+using namespace metal;
+
+struct wmgl_MeshLaunch
+{
+    uint3 base;
+    uint3 groups;
+};
+
+[[object]] void wmgl_mesh_launch(object_data wmgl_MeshLaunch& wmgl_launch [[payload]], mesh_grid_properties wmgl_grid,
+                                 constant uint4& wmgl_batch [[buffer(0)]], uint3 wmgl_group [[threadgroup_position_in_grid]],
+                                 uint3 wmgl_groups [[threadgroups_per_grid]])
+{
+    wmgl_launch.base = uint3(wmgl_group.x * wmgl_batch.x, wmgl_group.y, wmgl_group.z);
+    wmgl_launch.groups = wmgl_batch.y != 0u ? wmgl_batch.yzw : wmgl_groups;
+    wmgl_grid.set_threadgroups_per_grid(uint3(min(wmgl_batch.x, wmgl_launch.groups.x - wmgl_launch.base.x), 1u, 1u));
+}
+)";
+    return msl;
+}
+
+std::string meshStageLimitErrors(const std::string& msl) { return meshLimitErrors(msl); }
+
+uint32_t taskPayloadMslBytes(const std::string& msl) {
+    const size_t fn = msl.find("[[object]] void main0(");
+    if (fn == std::string::npos) return 0;
+    const size_t close = msl.find(")\n{", fn), payload = msl.find(" [[payload]]", fn);
+    if (payload == std::string::npos || payload > close) return 0;
+    // "object_data T& name [[payload]]"
+    const size_t object = msl.rfind("object_data ", payload);
+    const size_t amp = msl.find('&', object);
+    if (object == std::string::npos || object < fn || amp == std::string::npos || amp > payload) return 0;
+    const auto layout = mslTypeLayout(msl.substr(object + 12, amp - object - 12), mslStructLayouts(msl));
+    return layout ? static_cast<uint32_t>(std::min<uint64_t>(layout->size, UINT32_MAX)) : 0;
+}
+
+bool meshLaunchable(const std::string& msl) {
+    const size_t fn = msl.find("[[mesh]] void main0(");
+    if (fn == std::string::npos) return false;
+    const size_t close = msl.find(")\n{", fn);
+    const size_t payload = msl.find("[[payload]]", fn);
+    return close != std::string::npos && (payload == std::string::npos || payload > close);
+}
+
+std::string meshLaunched(const std::string& msl, const uint32_t localSize[3]) {
+    if (!meshLaunchable(msl)) return std::string();
+    std::string out = msl;
+    const size_t fn = out.find("[[mesh]] void main0(");
+    const size_t open = out.find('(', fn);
+    // The parameters SPIRV-Cross gives the work group built-ins keep their
+    // attributes under names of their own; the built-ins become locals.
+    std::string definitions;
+    bool ownGroup = false;
+    for (const auto& [attribute, renamed] : {std::pair<const char*, const char*>{"threadgroup_position_in_grid", "wmgl_meshGroup"},
+                                             {"threadgroups_per_grid", "wmgl_meshGroups"},
+                                             {"thread_position_in_grid", "wmgl_meshThread"}}) {
+        const size_t close = out.find(")\n{", fn);
+        const size_t at = out.find(std::string(" [[") + attribute + "]]", open);
+        if (at == std::string::npos || at > close) continue;
+        const size_t start = out.rfind(' ', at - 1) + 1;
+        const std::string name = out.substr(start, at - start);
+        out.replace(start, name.size(), renamed);
+        const std::string attr = attribute;
+        if (attr == "threadgroup_position_in_grid") {
+            ownGroup = true;
+            definitions += "    uint3 " + name + " = wmgl_launch.base + uint3(wmgl_meshGroup.x, 0u, 0u);\n";
+        } else if (attr == "threadgroups_per_grid") {
+            definitions += "    uint3 " + name + " = wmgl_launch.groups;\n";
+        } else {
+            definitions += "    uint3 " + name + " = wmgl_meshThread + wmgl_launch.base * uint3(" +
+                           std::to_string(localSize[0]) + "u, " + std::to_string(localSize[1]) + "u, " +
+                           std::to_string(localSize[2]) + "u);\n";
+        }
+    }
+    std::string parameters = "const object_data wmgl_MeshLaunch& wmgl_launch [[payload]], ";
+    if (!ownGroup) parameters += "uint3 wmgl_meshGroup [[threadgroup_position_in_grid]], ";
+    out.insert(open + 1, parameters);
+    if (!definitions.empty()) out.insert(out.find("\n{\n", fn) + 3, definitions);
+    out.insert(out.rfind('\n', fn) + 1, "struct wmgl_MeshLaunch\n{\n    uint3 base;\n    uint3 groups;\n};\n\n");
     return out;
 }
 
@@ -1118,7 +1564,7 @@ bool parseForCodegen(Stage stage, const std::string& original, ParsedShader& out
     out.shader = std::make_unique<glslang::TShader>(lang);
     const char* texts[2] = {out.source.c_str(), out.epilogue.c_str()};
     out.shader->setStrings(texts, capture ? 2 : 1);
-    configure(*out.shader, lang);
+    configure(*out.shader, lang, out.source.find("GL_EXT_mesh_shader") != std::string::npos);
     // Validity was decided by compile()'s GL-rules parse; codegen tolerates
     // what desktop drivers accept (e.g. 'defined' produced by macro expansion).
     if (!out.shader->parse(resources(), 140, ENoProfile, false, false,
@@ -3255,7 +3701,7 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
     }
     if (!stagePresent[static_cast<int>(Stage::Compute)] && !input.separable) {
         if (!stagePresent[static_cast<int>(Stage::Vertex)] && !stagePresent[static_cast<int>(Stage::Fragment)] &&
-            !stagePresent[static_cast<int>(Stage::Geometry)]) {
+            !stagePresent[static_cast<int>(Stage::Geometry)] && !stagePresent[static_cast<int>(Stage::Mesh)]) {
             result.log += "error: no shaders attached\n";
             return result;
         }
@@ -3266,6 +3712,19 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
         if ((stagePresent[static_cast<int>(Stage::TessControl)] || stagePresent[static_cast<int>(Stage::TessEval)]) &&
             !stagePresent[static_cast<int>(Stage::Vertex)]) {
             result.log += "error: tessellation shaders require a vertex shader\n";
+            return result;
+        }
+    }
+    // GL_EXT_mesh_shader: the task and mesh stages replace the vertex
+    // processing stages, and a task stage feeds a mesh stage.
+    if (stagePresent[static_cast<int>(Stage::Task)] || stagePresent[static_cast<int>(Stage::Mesh)]) {
+        for (Stage other : {Stage::Vertex, Stage::TessControl, Stage::TessEval, Stage::Geometry})
+            if (stagePresent[static_cast<int>(other)]) {
+                result.log += "error: task and mesh shaders cannot be linked with vertex, tessellation or geometry shaders\n";
+                return result;
+            }
+        if (stagePresent[static_cast<int>(Stage::Task)] && !stagePresent[static_cast<int>(Stage::Mesh)] && !input.separable) {
+            result.log += "error: a task shader requires a mesh shader\n";
             return result;
         }
     }
@@ -3311,6 +3770,27 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
                     }
                 }
         if (result.computeVariableGroupSize) std::fill(std::begin(result.computeLocalSize), std::end(result.computeLocalSize), 0u);
+    }
+    if (const glslang::TIntermediate* ms = stagePresent[static_cast<int>(Stage::Mesh)] ? program.getIntermediate(EShLangMesh) : nullptr) {
+        LinkResult::MeshLayout& m = result.mesh;
+        if (!ms->isLocalSizeSet() || ms->getVertices() == glslang::TQualifier::layoutNotSet ||
+            ms->getPrimitives() == glslang::TQualifier::layoutNotSet || ms->getOutputPrimitive() == glslang::ElgNone) {
+            result.log += "error: a mesh shader declares its local size, output primitive type, max_vertices and max_primitives\n";
+            return result;
+        }
+        for (int d = 0; d < 3; ++d) m.meshLocalSize[d] = ms->getLocalSize(d);
+        m.maxVertices = ms->getVertices();
+        m.maxPrimitives = ms->getPrimitives();
+        m.outputType = ms->getOutputPrimitive() == glslang::ElgTriangles ? GL_TRIANGLES
+                       : ms->getOutputPrimitive() == glslang::ElgLines   ? GL_LINES
+                                                                         : GL_POINTS;
+    }
+    if (const glslang::TIntermediate* ts = stagePresent[static_cast<int>(Stage::Task)] ? program.getIntermediate(EShLangTask) : nullptr) {
+        if (!ts->isLocalSizeSet()) {
+            result.log += "error: task shader has no local_size layout qualifier\n";
+            return result;
+        }
+        for (int d = 0; d < 3; ++d) result.mesh.taskLocalSize[d] = ts->getLocalSize(d);
     }
     const bool tessellated = stagePresent[static_cast<int>(Stage::TessEval)];
     if (tessellated) {
@@ -3573,6 +4053,7 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
         options.validate = false;
         glslang::GlslangToSpv(*intermediate, result.stages[s].spirv, &options);
         if (intermediate->getBindlessMode()) result.stages[s].spirv = lowerBindlessHandles(std::move(result.stages[s].spirv));
+        if (s == static_cast<int>(Stage::Task)) result.mesh.payloadSize = taskPayloadBytes(result.stages[s].spirv);
         if (s == static_cast<int>(Stage::Compute) && result.computeVariableGroupSize)
             result.stages[s].spirv = variableGroupSizeAsBuiltin(std::move(result.stages[s].spirv), kLocalGroupSizeName);
         result.stages[s].present = true;
@@ -4389,7 +4870,10 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
         info.location = v.location != kNoLocation && v.name.rfind("gl_", 0) != 0 ? static_cast<GLint>(v.location) : -1;
         info.perPatch = v.patch;
         info.component = v.component;
-        info.stageMask = v.stages;
+        // glslang's EShLanguageMask bits; the task and mesh stages' differ from Stage's.
+        info.stageMask = v.stages & 0x3fu;
+        if (v.stages & EShLangTaskMask) info.stageMask |= 1u << static_cast<int>(Stage::Task);
+        if (v.stages & EShLangMeshMask) info.stageMask |= 1u << static_cast<int>(Stage::Mesh);
         return info;
     };
     // Members of the built-in block that the program never declared or
@@ -4633,7 +5117,8 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
                     b.msl_buffer = id;
                     b.msl_texture = id;
                 } else if (counterBinding >= 0) {
-                    if (s != static_cast<int>(Stage::Fragment) && s != static_cast<int>(Stage::Compute)) {
+                    if (s != static_cast<int>(Stage::Fragment) && s != static_cast<int>(Stage::Compute) &&
+                        s != static_cast<int>(Stage::Task) && s != static_cast<int>(Stage::Mesh)) {
                         result.log += "error: atomic counters are not supported in this shader stage\n";
                         return result;
                     }
@@ -4658,7 +5143,8 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
             // (which the function's structure leaves out when nothing asks
             // for a size, so nothing may follow it).
             const bool argumentSamplers = limits::argumentSamplers().load() &&
-                                          (s == static_cast<int>(Stage::Fragment) || s == static_cast<int>(Stage::Compute));
+                                          (s == static_cast<int>(Stage::Fragment) || s == static_cast<int>(Stage::Compute) ||
+                                           s == static_cast<int>(Stage::Task) || s == static_cast<int>(Stage::Mesh));
             const uint32_t firstArgumentSampler = static_cast<uint32_t>(stage.storageArgs.size());
             uint32_t argumentSamplerCount = 0;  // elements
             std::unordered_map<uint32_t, uint32_t> argumentSamplerIndex;  // image id -> its first element
@@ -4890,6 +5376,19 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
                 addCullDistances(stage.msl);
                 addPointSize(stage.msl);
                 instanceIdFromZero(stage.msl);
+            }
+            if (s == static_cast<int>(Stage::Mesh)) addMeshDriver(stage.msl);
+            // The payload as the MSL lays it out (taskPayloadBytes sized it from the SPIR-V).
+            if (s == static_cast<int>(Stage::Task))
+                result.mesh.payloadSize = std::max(result.mesh.payloadSize, taskPayloadMslBytes(stage.msl));
+            if (s == static_cast<int>(Stage::Mesh) || s == static_cast<int>(Stage::Task)) {
+                // What Metal would refuse (or fail to compile) when the draw
+                // builds its pipeline, as a link error.
+                const std::string errors = meshStageLimitErrors(stage.msl);
+                if (!errors.empty()) {
+                    result.log += errors;
+                    return result;
+                }
             }
             if (s == static_cast<int>(Stage::Fragment)) {
                 stage.usesPointCoord = patchPointCoord(stage.msl);

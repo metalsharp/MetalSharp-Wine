@@ -49,6 +49,12 @@ Device::Device() {
     caps_.depth24Stencil8 = false;  // iOS has no Depth24Unorm_Stencil8
 #endif
     caps_.meshShaders = [device_ supportsFamily:MTLGPUFamilyMetal3];
+    // Metal feature set tables: Apple9 GPUs take 2^20 - 1 threadgroups to a
+    // mesh grid, Apple10 2^22 - 1, earlier ones 1024 (MTLGPUFamilyApple9 and
+    // Apple10 by value: older SDKs lack the names).
+    caps_.meshGridThreadgroups = [device_ supportsFamily:static_cast<MTLGPUFamily>(1010)]  ? (1u << 22) - 1
+                                 : [device_ supportsFamily:static_cast<MTLGPUFamily>(1009)] ? (1u << 20) - 1
+                                                                                           : 1024u;
 #if TARGET_OS_OSX
     caps_.uint32Multisample = true;
 #endif

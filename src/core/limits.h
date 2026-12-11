@@ -64,6 +64,25 @@ constexpr GLint kMaxComputeSharedMemorySize = 32768;
 // threadgroup memory they live in a buffer (shader/compiler.h,
 // kSlotSharedMemory).
 constexpr GLint kMaxComputeSharedMemoryAccepted = 1 << 20;
+// GL_EXT_mesh_shader: Metal object and mesh functions, as MetalVulkan's
+// VK_EXT_mesh_shader reports them. Task work groups (Metal's object grid)
+// are as many as compute's. The mesh work groups a task work group launches
+// are bounded per GPU family (DeviceCaps::meshGridThreadgroups); a draw
+// without a task stage takes the extension's minimums, launched through an
+// object function of the driver's own past Metal's mesh grid
+// (shader::meshLaunched). The payload is object memory (16 KiB); SPIRV-Cross
+// keeps a mesh's outputs, their counts and the triangle indices (16 bytes
+// each) in threadgroup memory beside its shared variables, which split what
+// is left; Metal takes 16 bytes of an object function's threadgroup memory.
+constexpr GLint kMaxTaskWorkGroupCount = kMaxComputeWorkGroupCount;
+constexpr GLint kMaxTaskWorkGroupTotalCount = 1 << 22;
+constexpr GLint kMaxMeshWorkGroupCount = 65535, kMaxMeshWorkGroupTotalCount = 1 << 22;
+constexpr GLint kMaxMeshWorkGroupInvocations = kMaxComputeWorkGroupInvocations;
+constexpr GLint kMaxTaskPayloadSize = 16384;
+constexpr GLint kMaxMeshOutputVertices = 256, kMaxMeshOutputPrimitives = 512;
+constexpr GLint kMaxTaskSharedMemorySize = kMaxComputeSharedMemorySize - 16;
+constexpr GLint kMaxMeshSharedMemorySize = (kMaxComputeSharedMemorySize - 8 - kMaxMeshOutputPrimitives * 16) / 2;
+constexpr GLint kMaxPreferredMeshWorkGroupInvocations = 32;  // a SIMD-group
 // Tessellation (GL 4.0): Metal allows 32 control points and factors up to 64.
 constexpr GLint kMaxPatchVertices = 32, kMaxTessGenLevel = 64;
 // GL 4.2 image load/store and atomic counters. Counters live in fragment,

@@ -49,7 +49,7 @@ struct PipelineKey {
     uint8_t logicOp;        // GL logical operation + 1 the fragment function applies (0: none; above 16: advanced blend + 17)
     uint8_t rasterization;
     uint8_t topologyClass;  // MTLPrimitiveTopologyClass
-    uint8_t geometryPass;   // vertex function: the geometry emulation's pass-through (1), kernel (2), input expansion (3) or strip rotation (4); 5: a mesh pipeline, the geometry shader as its mesh function; 6: one with the vertex stage in it too
+    uint8_t geometryPass;   // vertex function: the geometry emulation's pass-through (1), kernel (2), input expansion (3) or strip rotation (4); 5: a mesh pipeline, the geometry shader as its mesh function; 6: one with the vertex stage in it too; 7: the program's own task and mesh stages (GL_EXT_mesh_shader: borders[0] is the mesh function's variant, vertexSignFlip the task function's)
     uint8_t cull;           // cull distances the vertex function writes (LinkedProgram::fragmentVariant)
     uint8_t countFragments;  // fragment function counts its invocations (FRAGMENT_SHADER_INVOCATIONS)
     // Metal tessellation (the vertex function is the post-tessellation
@@ -60,6 +60,10 @@ struct PipelineKey {
     // (shadow maps): the vertex function may write only the position
     // (LinkedProgram::positionOnlyVertex), with no fragment function.
     uint8_t positionOnly;
+    // GL_EXT_mesh_shader statistics the task and mesh functions count (geometryPass 7):
+    // bit 0 task invocations, bit 1 mesh invocations, bit 2 mesh primitives (shader::meshStageCounting);
+    // bit 3: no task stage, the driver's object function launches the mesh work groups (shader::meshLaunched).
+    uint8_t meshStatistics;
     uint16_t borders[2];    // clamp-to-border emulation variants: vertex, fragment (shader::borderVariantId)
     uint16_t colorFormats[8];  // MTLPixelFormat
     uint16_t depthFormat, stencilFormat;

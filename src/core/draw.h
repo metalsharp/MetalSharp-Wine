@@ -127,6 +127,16 @@ public:
     // `indirect` is the DISPATCH_INDIRECT_BUFFER, or null.
     // `groupSize`: glDispatchComputeGroupSizeARB's, for a variable-size program.
     void dispatch(GLuint x, GLuint y, GLuint z, Buffer* indirect, GLintptr offset, const GLuint* groupSize = nullptr);
+    // GL_EXT_mesh_shader: glDrawMeshTasksEXT's work groups (x, y, z), or with
+    // `indirect`, `draws` DrawMeshTasksIndirectCommandEXTs `stride` bytes
+    // apart from `offset` in it (the caller checked they fit), each with its
+    // gl_DrawID. The task stage, if any, runs as Metal's object function and
+    // the mesh stage as its mesh function.
+    void drawMeshTasks(GLuint x, GLuint y, GLuint z, Buffer* indirect = nullptr, uintptr_t offset = 0, GLsizei draws = 1,
+                       uintptr_t stride = 12);
+    // The errors of a mesh draw with the current state (GL_EXT_mesh_shader):
+    // false with the GL error set, or false without one when nothing can draw.
+    bool validateMeshDraw();
 
     TransientAllocator& transient() { return transient_; }
 
@@ -170,6 +180,8 @@ public:
 
 private:
     bool validateDraw(GLenum mode);
+    // validateDraw's checks of the draw buffers and framebuffer, after the program's.
+    bool validateDrawTarget();
     // A draw that samples a texture its framebuffer renders to (a feedback
     // loop, which GL defines for disjoint texels and after glTextureBarrier)
     // reads stale texels from losslessly compressed storage: such a texture
@@ -346,6 +358,7 @@ private:
     // (none converted on the CPU).
     bool fetchedInPlace(LinkedProgram& lp);
     bool bindingMeshStage_ = false;  // bindKernelResources binds the mesh stage's tables
+    bool bindingObjectStage_ = false;  // bindStorageBlocks binds the object (task) stage's tables
     void bindKernelResources(id<MTLComputeCommandEncoder> encoder, LinkedProgram& program, bool usesDefaultUniforms,
                              int stage = static_cast<int>(shader::Stage::Compute), const shader::StageOutput* kernel = nullptr);
     // The same resources for the vertex stage of a render encoder: a kernel

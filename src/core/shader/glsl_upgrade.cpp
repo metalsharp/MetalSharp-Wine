@@ -865,14 +865,17 @@ std::string checkReservedWords(const std::string& source) {
 
 std::string lowerBuiltinUniforms(Stage stage, const std::string& source) {
     const bool fragment = stage == Stage::Fragment;
-    // Vertex shaders' draw parameters (GL 4.6 names, or the ARB ones with the extension).
+    // Vertex shaders' draw parameters (GL 4.6 names, or the ARB ones with the
+    // extension); task and mesh shaders' gl_DrawID (GL_EXT_mesh_shader).
+    const bool meshStage = stage == Stage::Task || stage == Stage::Mesh;
     bool drawParameters = false, drawParametersArb = false;
-    if (stage == Stage::Vertex && (source.find("gl_BaseVertex") != std::string::npos ||
-                                   source.find("gl_DrawID") != std::string::npos)) {
+    if ((stage == Stage::Vertex || meshStage) && (source.find("gl_BaseVertex") != std::string::npos ||
+                                                  source.find("gl_DrawID") != std::string::npos)) {
         static const std::regex kVersion(R"(#[ \t]*version[ \t]+([0-9]+))");
         std::smatch m;
         // (A version too long for an int is not one glslang takes either.)
-        drawParameters = std::regex_search(source, m, kVersion) && m[1].length() <= 4 && std::stoi(m[1]) >= 460;
+        // (GL_EXT_mesh_shader declares gl_DrawID in its stages at #version 450 too.)
+        drawParameters = meshStage || (std::regex_search(source, m, kVersion) && m[1].length() <= 4 && std::stoi(m[1]) >= 460);
         drawParametersArb = source.find("GL_ARB_shader_draw_parameters") != std::string::npos;
     }
     if (source.find("gl_DepthRange") == std::string::npos &&
@@ -961,8 +964,8 @@ std::string lowerBuiltinUniforms(Stage stage, const std::string& source) {
             } else if (fragment && word == "gl_NumSamples") {
                 numSamples = true;
                 out += prefix + word.substr(3);
-            } else if ((drawParameters && (word == "gl_BaseVertex" || word == "gl_DrawID")) ||
-                       (drawParametersArb && (word == "gl_BaseVertexARB" || word == "gl_DrawIDARB"))) {
+            } else if ((drawParameters && ((word == "gl_BaseVertex" && !meshStage) || word == "gl_DrawID")) ||
+                       (drawParametersArb && ((word == "gl_BaseVertexARB" && !meshStage) || word == "gl_DrawIDARB"))) {
                 const std::string name = word.substr(3, word.size() - 3 - (word.back() == 'B' ? 3 : 0));
                 parameters.insert(name);
                 out += prefix + name;

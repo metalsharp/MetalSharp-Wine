@@ -15,6 +15,9 @@ struct DeviceCaps {
     int bcAstcDifference = 3;            // how far (of 255) BC2 and BC3 kept as ASTC may be off (WINEMETALGL_BC_ASTC_DIFFERENCE)
     bool depth24Stencil8 = false;       // never on Apple GPUs; emulated with D32F_S8
     bool meshShaders = false;           // Metal 3 mesh pipelines (geometry-shader emulation)
+    // Threadgroups an object function may launch in one mesh grid
+    // (maxTotalThreadgroupsPerMeshGrid; GL_EXT_mesh_shader's mesh work groups per task work group).
+    uint32_t meshGridThreadgroups = 1024;
     bool framebufferFetch = false;      // programmable blending (logic op emulation)
     // What every GPU the driver runs on has but the iOS simulator's, which
     // aborts the process where one is used: without one the driver refuses

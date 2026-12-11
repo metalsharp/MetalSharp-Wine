@@ -132,6 +132,7 @@ public:
     bool advertises(const char* name) const;
     // Compute shaders: GL 4.3 or GL_ARB_compute_shader.
     bool computeShaders() const { return version() >= 43 || hasExtension("GL_ARB_compute_shader"); }
+    bool meshShaders() const { return hasExtension("GL_EXT_mesh_shader"); }
     // Tessellation shaders: GL 4.0 or GL_ARB_tessellation_shader.
     bool tessellationShaders() const { return version() >= 40 || hasExtension("GL_ARB_tessellation_shader"); }
     // Image load/store: GL 4.2 or GL_ARB_shader_image_load_store.
@@ -157,7 +158,7 @@ public:
         uint64_t programUid = 0;
         std::vector<GLuint> indices;  // by subroutine uniform location
     };
-    std::array<SubroutineSelection, 6> subroutineSelections;
+    std::array<SubroutineSelection, shader::kStageCount> subroutineSelections;
 
     // Occlusion-query slot of the current pass (see core/query.h).
     struct {

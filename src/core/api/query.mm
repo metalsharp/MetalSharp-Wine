@@ -62,6 +62,10 @@ int queryTargetIndex(Context& ctx, GLenum target) {
     case GL_COMPUTE_SHADER_INVOCATIONS: return statistic(kStatComputeShaderInvocations);
     case GL_CLIPPING_INPUT_PRIMITIVES: return statistic(kStatClippingInputPrimitives);
     case GL_CLIPPING_OUTPUT_PRIMITIVES: return statistic(kStatClippingOutputPrimitives);
+    // GL_EXT_mesh_shader's queries (without GL_ARB_pipeline_statistics_query too).
+    case GL_TASK_SHADER_INVOCATIONS_EXT: return ctx.meshShaders() ? kQueryStatisticsFirst + static_cast<int>(kStatTaskShaderInvocations) : -1;
+    case GL_MESH_SHADER_INVOCATIONS_EXT: return ctx.meshShaders() ? kQueryStatisticsFirst + static_cast<int>(kStatMeshShaderInvocations) : -1;
+    case GL_MESH_PRIMITIVES_GENERATED_EXT: return ctx.meshShaders() ? kQueryStatisticsFirst + static_cast<int>(kStatMeshPrimitivesGenerated) : -1;
     default: return -1;
     }
 }
@@ -171,7 +175,8 @@ void finalize(Query& q) {
         q.visibilitySlots.clear();
         break;
     }
-    case GL_FRAGMENT_SHADER_INVOCATIONS: {
+    case GL_FRAGMENT_SHADER_INVOCATIONS: case GL_TASK_SHADER_INVOCATIONS_EXT: case GL_MESH_SHADER_INVOCATIONS_EXT:
+    case GL_MESH_PRIMITIVES_GENERATED_EXT: {
         uint64_t invocations = 0;
         for (const auto& [buffer, offset] : q.visibilitySlots) {
             uint32_t value;
@@ -293,11 +298,12 @@ void queriesCountSubmitted(Context& ctx, GLenum mode, GLsizei vertices, GLsizei 
     queriesCountStatistic(ctx, kStatClippingOutputPrimitives, primitives * copies);
 }
 
-bool queriesFragmentCounter(Context& ctx, __strong id<MTLBuffer>& buffer, NSUInteger& offset) {
-    Query* q = ctx.state.activeQueries[kQueryStatisticsFirst + kStatFragmentShaderInvocations].get();
+bool queriesStatisticCounter(Context& ctx, PipelineStatistic statistic, uint64_t bound, __strong id<MTLBuffer>& buffer,
+                             NSUInteger& offset) {
+    Query* q = ctx.state.activeQueries[kQueryStatisticsFirst + static_cast<int>(statistic)].get();
     if (!q) return false;
     const uint64_t serial = ctx.stream().serial();
-    if (q->visibilitySlots.empty() || q->counterSerial != serial || q->counterBound + ctx.drawSampleBound >= (1ull << 31)) {
+    if (q->visibilitySlots.empty() || q->counterSerial != serial || q->counterBound + bound >= (1ull << 31)) {
         // A new zeroed counter per command buffer (or when it could wrap), from pages of 1024.
         constexpr uint32_t kPage = 4096;
         id<MTLBuffer> page = q->visibilitySlots.empty() ? nil : q->visibilitySlots.back().first;
@@ -311,10 +317,14 @@ bool queriesFragmentCounter(Context& ctx, __strong id<MTLBuffer>& buffer, NSUInt
         q->counterBound = 0;
         q->pendingSerial = std::max(q->pendingSerial, serial);
     }
-    q->counterBound += ctx.drawSampleBound;
+    q->counterBound += bound;
     buffer = q->visibilitySlots.back().first;
     offset = q->visibilitySlots.back().second;
     return true;
+}
+
+bool queriesFragmentCounter(Context& ctx, __strong id<MTLBuffer>& buffer, NSUInteger& offset) {
+    return queriesStatisticCounter(ctx, kStatFragmentShaderInvocations, ctx.drawSampleBound, buffer, offset);
 }
 
 void queriesPrepareVisibility(Context& ctx) {
@@ -551,7 +561,10 @@ void endQuery(Context& ctx, int index) {
         q->pendingSerial = ctx.stream().serial();  // the samples resolve once it completes
     } else if (index == kQueryTimeElapsed) {
         markTimerEnd(ctx, *q);
-    } else if (index == kQueryStatisticsFirst + kStatFragmentShaderInvocations) {
+    } else if (index == kQueryStatisticsFirst + kStatFragmentShaderInvocations ||
+               index == kQueryStatisticsFirst + static_cast<int>(kStatTaskShaderInvocations) ||
+               index == kQueryStatisticsFirst + static_cast<int>(kStatMeshShaderInvocations) ||
+               index == kQueryStatisticsFirst + static_cast<int>(kStatMeshPrimitivesGenerated)) {
         if (q->visibilitySlots.empty()) q->resultFinal = true;  // otherwise summed once its command buffers complete
     } else {
         q->resultFinal = true;  // counted on the CPU

@@ -567,7 +567,7 @@ public:
             if (stage) --stage->stageUses;
     }
     GLuint name;
-    RefPtr<Program> stages[6];   // indexed by shader::Stage (set through setStage)
+    RefPtr<Program> stages[shader::kStageCount];   // indexed by shader::Stage (set through setStage)
     void setStage(int stage, RefPtr<Program> program) {
         if (stages[stage]) --stages[stage]->stageUses;
         if (program) ++program->stageUses;
@@ -581,13 +581,13 @@ public:
     std::string infoLog;
     // The executable built from the stage programs (DrawState::executable).
     std::shared_ptr<LinkedProgram> executable;
-    std::shared_ptr<LinkedProgram> builtFrom[6];  // the stage programs' executables it was built from
+    std::shared_ptr<LinkedProgram> builtFrom[shader::kStageCount];  // the stage programs' executables it was built from
     // Executables built for earlier stage combinations, most recent first:
     // switching back to one (glUseProgramStages per draw) reuses it, and with
     // it the pipeline states keyed by its uid (program.mm pipelineExecutable).
     struct BuiltExecutable {
-        std::shared_ptr<LinkedProgram> from[6];
-        const Program* owner[6];
+        std::shared_ptr<LinkedProgram> from[shader::kStageCount];
+        const Program* owner[shader::kStageCount];
         std::shared_ptr<LinkedProgram> executable;
     };
     static constexpr size_t kMaxBuiltExecutables = 32;

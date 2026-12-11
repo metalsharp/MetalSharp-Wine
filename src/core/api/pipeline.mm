@@ -27,6 +27,8 @@ const StageBit kStageBits[] = {
     {GL_GEOMETRY_SHADER_BIT, Stage::Geometry, GL_GEOMETRY_SHADER},
     {GL_FRAGMENT_SHADER_BIT, Stage::Fragment, GL_FRAGMENT_SHADER},
     {GL_COMPUTE_SHADER_BIT, Stage::Compute, GL_COMPUTE_SHADER},
+    {GL_TASK_SHADER_BIT_EXT, Stage::Task, GL_TASK_SHADER_EXT},
+    {GL_MESH_SHADER_BIT_EXT, Stage::Mesh, GL_MESH_SHADER_EXT},
 };
 
 // The pipeline object for `name`, created on first use of a generated name.
@@ -138,6 +140,16 @@ bool validate(ProgramPipeline& pp, std::string& log, bool es) {
             }
         if (!log.empty()) break;
     }
+    // EXT_mesh_shader: task and mesh stages replace the vertex processing
+    // stages, and a task stage needs a mesh stage.
+    if (log.empty()) {
+        auto bound = [&](Stage s) { return pp.stages[static_cast<int>(s)] != nullptr; };
+        const bool mesh = bound(Stage::Mesh), task = bound(Stage::Task);
+        if ((mesh || task) && (bound(Stage::Vertex) || bound(Stage::TessControl) || bound(Stage::TessEval) || bound(Stage::Geometry)))
+            log += "error: task and mesh stages cannot be used with vertex, tessellation or geometry stages\n";
+        else if (task && !mesh)
+            log += "error: a task stage needs a mesh stage\n";
+    }
     if (log.empty() && es) log += esInterfaceMismatch(pp);
     // Stages from several programs are assembled when the pipeline draws
     // (shader::linkPipeline); report what cannot be.
@@ -175,7 +187,7 @@ void DeleteProgramPipelines(Context& ctx, GLsizei n, const GLuint* pipelines) {
         RefPtr<ProgramPipeline> pp = ctx.programPipelines.remove(pipelines[i]);
         if (pp && ctx.state.programPipeline == pp) ctx.state.programPipeline.reset();
         // Programs deleted while they were its stages go now.
-        for (int stage = 0; pp && stage < 6; ++stage) {
+        for (int stage = 0; pp && stage < shader::kStageCount; ++stage) {
             RefPtr<Program> previous = pp->stages[stage];
             pp->setStage(stage, RefPtr<Program>());
             if (previous) maybeDeleteProgram(ctx, previous.get());
@@ -206,6 +218,7 @@ void UseProgramStages(Context& ctx, GLuint pipeline, GLbitfield stages, GLuint p
     GLbitfield known = GL_VERTEX_SHADER_BIT | GL_GEOMETRY_SHADER_BIT | GL_FRAGMENT_SHADER_BIT;
     if (ctx.computeShaders()) known |= GL_COMPUTE_SHADER_BIT;
     if (ctx.tessellationShaders()) known |= GL_TESS_CONTROL_SHADER_BIT | GL_TESS_EVALUATION_SHADER_BIT;
+    if (ctx.meshShaders()) known |= GL_TASK_SHADER_BIT_EXT | GL_MESH_SHADER_BIT_EXT;
     if (stages != GL_ALL_SHADER_BITS && (stages & ~known)) return ctx.setError(GL_INVALID_VALUE);
     ProgramPipeline* pp = pipelineOrError(ctx, pipeline);
     if (!pp) return;
@@ -258,6 +271,10 @@ void GetProgramPipelineiv(Context& ctx, GLuint pipeline, GLenum pname, GLint* pa
     case GL_COMPUTE_SHADER:
         if (!ctx.computeShaders()) break;
         *params = stageName(Stage::Compute);
+        return;
+    case GL_TASK_SHADER_EXT: case GL_MESH_SHADER_EXT:
+        if (!ctx.meshShaders()) break;
+        *params = stageName(pname == GL_TASK_SHADER_EXT ? Stage::Task : Stage::Mesh);
         return;
     case GL_VALIDATE_STATUS: *params = pp->validateStatus; return;
     case GL_INFO_LOG_LENGTH: *params = pp->infoLog.empty() ? 0 : static_cast<GLint>(pp->infoLog.size() + 1); return;

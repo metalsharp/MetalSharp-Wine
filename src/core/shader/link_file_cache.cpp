@@ -32,16 +32,17 @@ static_assert(sizeof(GeometryEmulation) == 432 && sizeof(GeometryEmulation::Fiel
 static_assert(sizeof(TessellationEmulation) == 248, "serialize the new TessellationEmulation field");
 static_assert(sizeof(SubroutineStageInfo) == 80 && sizeof(SubroutineStageInfo::Function) == 56 &&
               sizeof(SubroutineStageInfo::Uniform) == 112, "serialize the new SubroutineStageInfo field");
-static_assert(sizeof(LinkResult) == 2792 && sizeof(LinkResult::BuiltinUniforms) == 28, "serialize the new LinkResult field");
-static_assert(sizeof(UniformInfo) == 80 && sizeof(AtomicCounterBufferInfo) == 64 && sizeof(StorageBlockInfo) == 64 &&
-              sizeof(BufferVariableInfo) == 64 && sizeof(UniformBlockInfo) == 88 && sizeof(AttribInfo) == 48 &&
-              sizeof(FragOutputInfo) == 40 && sizeof(InterfaceVariableInfo) == 56 && sizeof(ImageSlotInfo) == 32 &&
-              sizeof(SamplerSlotInfo) == 40 && sizeof(HandleSlotInfo) == 16,
+static_assert(sizeof(LinkResult) == 3360 && sizeof(LinkResult::BuiltinUniforms) == 28, "serialize the new LinkResult field");
+static_assert(sizeof(UniformInfo) == 80 && sizeof(AtomicCounterBufferInfo) == 72 && sizeof(StorageBlockInfo) == 64 &&
+              sizeof(BufferVariableInfo) == 64 && sizeof(UniformBlockInfo) == 96 && sizeof(AttribInfo) == 48 &&
+              sizeof(FragOutputInfo) == 40 && sizeof(InterfaceVariableInfo) == 56 && sizeof(ImageSlotInfo) == 40 &&
+              sizeof(SamplerSlotInfo) == 48 && sizeof(HandleSlotInfo) == 16,
               "serialize the new reflection field");
 
 // 3: uniform block sizes padded to 16 bytes; 4: StageOutput::atomic64Locks;
-// 5: LinkResult::computeVariableGroupSize; 6: GL_ARB_bindless_texture handles
-constexpr uint32_t kFormat = 6;
+// 5: LinkResult::computeVariableGroupSize; 6: GL_ARB_bindless_texture handles;
+// 7: GL_EXT_mesh_shader (task and mesh stages, LinkResult::mesh)
+constexpr uint32_t kFormat = 7;
 constexpr char kMagic[8] = {'W', 'M', 'G', 'L', 'L', 'N', 'K', '1'};
 
 // ------------------------------------------------------------ the format
@@ -164,6 +165,7 @@ using GeometryField = GeometryEmulation::Field;
 using SubroutineFunction = SubroutineStageInfo::Function;
 using SubroutineUniform = SubroutineStageInfo::Uniform;
 using BuiltinUniforms = LinkResult::BuiltinUniforms;
+using MeshLayout = LinkResult::MeshLayout;
 
 WMGL_IO(VertexInput, s.location, s.components, s.kind, s.attrib, s.part, s.byteOffset)
 WMGL_IO(FragOutput, s.location, s.index, s.kind)
@@ -193,6 +195,7 @@ WMGL_IO(SubroutineFunction, s.name, s.types, s.index)
 WMGL_IO(SubroutineUniform, s.name, s.type, s.dimensions, s.location, s.selectionOffset, s.selectionStride, s.compatible)
 WMGL_IO(SubroutineStageInfo, s.types, s.functions, s.uniforms, s.locationCount)
 WMGL_IO(BuiltinUniforms, s.depthRange, s.numSamples, s.baseVertex, s.baseInstance, s.drawId)
+WMGL_IO(MeshLayout, s.maxVertices, s.maxPrimitives, s.outputType, s.meshLocalSize, s.taskLocalSize, s.payloadSize)
 
 void f(Writer& w, const LinkResult& s);
 void f(Reader& r, LinkResult& s);
@@ -218,7 +221,7 @@ WMGL_IO(LinkResult, s.ok, s.log, s.blendSupport, s.uniforms, s.locations, s.bloc
         s.builtinUniforms, s.transformFeedback, s.xfbStride, s.xfbStream, s.xfbBufferCount, s.xfbVertexCapture, s.spirv,
         s.spirvUnnamed, s.defaultBlockSize, s.defaultBlockInit, s.stages, s.flatPerVertex, s.flatAttribs,
         s.geometryInputType, s.geometryOutputType, s.geometryVerticesOut, s.geometryInvocations, s.geometry, s.tess,
-        s.computeLocalSize, s.computeVariableGroupSize, s.fixedFunctionBlock)
+        s.computeLocalSize, s.computeVariableGroupSize, s.mesh, s.fixedFunctionBlock)
 
 template <typename T>
 void f(Writer& w, const std::vector<T>& v) {

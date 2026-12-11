@@ -56,6 +56,22 @@ struct LinkedProgram {
     // The vertex function (with rasterization, with or without [[point_size]],
     // or without rasterization) with clamp-to-border emulation variant `borders`.
     id<MTLFunction> vertexWithBorders(bool rasterization, bool pointSize, uint16_t borders);
+    // GL_EXT_mesh_shader: the task (Metal object) or mesh function with
+    // clamp-to-border emulation variant `borders`, counting the statistics
+    // `counters` says (shader::meshStageCounting); 0 and 0: the plain function.
+    id<MTLFunction> meshStageFunction(shader::Stage stage, uint16_t borders, unsigned counters = 0);
+    // Whether the mesh function can be launched by the driver's object
+    // function (shader::meshLaunched): not when it has a task payload.
+    bool meshLaunchable() {
+        const int ms = static_cast<int>(shader::Stage::Mesh);
+        if (pipeline) return stageExecutable[ms] && stageExecutable[ms]->meshLaunchable();
+        int value = meshLaunchable_.load(std::memory_order_relaxed);
+        if (value < 0) {
+            value = shader::meshLaunchable(stage(shader::Stage::Mesh).msl) ? 1 : 0;
+            meshLaunchable_.store(value, std::memory_order_relaxed);
+        }
+        return value != 0;
+    }
     // Vertex function with narrow-integer stage_in sign flips (`signFlip`, bit l
     // flips attribute l between int* and uint* so Metal fetches narrow integer
     // formats natively without CPU vertex conversion), combined with the other
@@ -192,6 +208,7 @@ private:
     std::mutex mutex_;
     std::atomic<int> readsVertexId_{-1};
     std::atomic<int> canFlipVertexSign_{-1};
+    std::atomic<int> meshLaunchable_{-1};
     std::atomic<int> geometryReadsPrimitiveId_{-1};
     // What the drawing vertex and fragment functions write, found once in
     // their MSL (draws ask on every call): kWrites* bits.
@@ -204,6 +221,7 @@ private:
     bool vertexNoRasterFailed_ = false;
     std::unordered_map<std::string, id<MTLFunction>> fragmentVariants_;  // nil entries: failed
     std::unordered_map<std::string, id<MTLFunction>> borderVertex_;
+    std::unordered_map<std::string, id<MTLFunction>> borderMeshStages_;  // meshStageFunction variants
     std::unordered_map<std::string, id<MTLFunction>> signFlipVertex_;
     std::unordered_map<std::string, id<MTLFunction>> postTessellation_;  // nil entries: failed
     std::unordered_map<uint16_t, id<MTLFunction>> geometryVertex_;  // nil entries: failed
@@ -255,6 +273,10 @@ class Context;
 // uniforms before a draw.
 void resetSubroutineSelections(Context& ctx);
 void applySubroutineSelections(Context& ctx, Program& program);
+// The object function that launches the mesh work groups of mesh draws
+// without a task stage (shader::meshLauncherMsl), compiled once.
+id<MTLFunction> meshLauncherFunction();
+
 namespace api {
 // Updates the pipeline's VALIDATE_STATUS and info log; true if it can draw.
 // `es`: OpenGL ES's rules too (section 7.4.1: separable programs' stage

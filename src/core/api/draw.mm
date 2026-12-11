@@ -10,6 +10,9 @@
 #include "core/compat/immediate.h"
 #include "core/context.h"
 #include "core/draw.h"
+#include "core/limits.h"
+#include "core/metal/device.h"
+#include "core/program.h"
 #include "core/stats.h"
 #include "gl_api.gen.h"
 
@@ -427,6 +430,81 @@ void MultiDrawElementsIndirectCount(Context& ctx, GLenum mode, GLenum type, cons
     const GLsizei count = parameterDrawCount(ctx, drawcount, maxdrawcount);
     if (count < 0 || !indirectCommandsFit(ctx, indirect, maxdrawcount, step, 20)) return;
     multiDrawElementsIndirect(ctx, mode, type, indirect, count, step);
+}
+
+// ------------------------------------------------------ GL_EXT_mesh_shader
+//
+// The work group counts are read by the GPU (Metal's indirect mesh draws
+// take DrawMeshTasksIndirectCommandEXT's three uints as they are); the
+// draw count of the Count variant is read on the CPU, as for the other
+// indirect-count draws (parameterDrawCount).
+
+namespace {
+
+// DRAW_INDIRECT_BUFFER for `draws` commands `stride` bytes apart from
+// `indirect`, or null with the error set (EXT_mesh_shader section 13.x).
+Buffer* meshIndirectBuffer(Context& ctx, GLintptr indirect, GLsizei draws, uintptr_t stride) {
+    if (indirect < 0 || indirect % 4) return ctx.setError(GL_INVALID_VALUE), nullptr;
+    Buffer* buffer = ctx.state.drawIndirectBuffer.get();
+    if (!buffer || !buffer->mtl || buffer->mappedNonPersistent()) return ctx.setError(GL_INVALID_OPERATION), nullptr;
+    const uint64_t size = static_cast<uint64_t>(std::max<GLsizeiptr>(0, buffer->size));
+    const uint64_t end = static_cast<uint64_t>(indirect) + (draws > 0 ? static_cast<uint64_t>(draws - 1) * stride : 0) + 12;
+    if (end > size) return ctx.setError(GL_INVALID_OPERATION), nullptr;
+    return buffer;
+}
+
+}  // namespace
+
+void DrawMeshTasksEXT(Context& ctx, GLuint x, GLuint y, GLuint z) {
+    if (!ctx.meshShaders()) return ctx.unimplemented("glDrawMeshTasksEXT");
+    // The group counts the active program's first stage takes (task, else mesh).
+    if (LinkedProgram* lp = ctx.draw().executable(); lp && lp->hasStage(shader::Stage::Mesh)) {
+        const bool task = lp->hasStage(shader::Stage::Task);
+        GLint perDimension = limits::kMaxTaskWorkGroupCount;
+        uint64_t total = static_cast<uint64_t>(limits::kMaxTaskWorkGroupTotalCount);
+        if (!task && lp->meshLaunchable()) {
+            perDimension = limits::kMaxMeshWorkGroupCount;
+            total = static_cast<uint64_t>(limits::kMaxMeshWorkGroupTotalCount);
+        } else if (!task) {
+            // (A mesh stage with a task payload of its own runs on Metal's mesh grid alone.)
+            const uint32_t grid = Device::get().caps().meshGridThreadgroups;
+            perDimension = static_cast<GLint>(std::min<uint32_t>(grid, 65535));
+            total = grid;
+        }
+        const GLuint max = static_cast<GLuint>(perDimension);
+        if (x > max || y > max || z > max || uint64_t{x} * y * z > total) return ctx.setError(GL_INVALID_VALUE);
+    }
+    ctx.draw().drawMeshTasks(x, y, z);
+}
+
+void DrawMeshTasksIndirectEXT(Context& ctx, GLintptr indirect) {
+    if (!ctx.meshShaders()) return ctx.unimplemented("glDrawMeshTasksIndirectEXT");
+    Buffer* buffer = meshIndirectBuffer(ctx, indirect, 1, 12);
+    if (!buffer) return;
+    ctx.draw().drawMeshTasks(0, 0, 0, buffer, static_cast<uintptr_t>(indirect), 1, 12);
+}
+
+void MultiDrawMeshTasksIndirectEXT(Context& ctx, GLintptr indirect, GLsizei drawcount, GLsizei stride) {
+    if (!ctx.meshShaders()) return ctx.unimplemented("glMultiDrawMeshTasksIndirectEXT");
+    // stride: 0 (tightly packed) or a multiple of four of at least the command's
+    // 12 bytes; drawcount positive (EXT_mesh_shader section 13.x).
+    if (drawcount <= 0 || stride < 0 || stride % 4 || (stride && stride < 12)) return ctx.setError(GL_INVALID_VALUE);
+    const uintptr_t step = stride ? static_cast<uintptr_t>(stride) : 12;
+    Buffer* buffer = meshIndirectBuffer(ctx, indirect, drawcount, step);
+    if (!buffer) return;
+    ctx.draw().drawMeshTasks(0, 0, 0, buffer, static_cast<uintptr_t>(indirect), drawcount, step);
+}
+
+void MultiDrawMeshTasksIndirectCountEXT(Context& ctx, GLintptr indirect, GLintptr drawcount, GLsizei maxdrawcount, GLsizei stride) {
+    if (!ctx.meshShaders()) return ctx.unimplemented("glMultiDrawMeshTasksIndirectCountEXT");
+    if (stride < 0 || stride % 4 || (stride && stride < 12)) return ctx.setError(GL_INVALID_VALUE);
+    const uintptr_t step = stride ? static_cast<uintptr_t>(stride) : 12;
+    if (maxdrawcount <= 0) return ctx.setError(GL_INVALID_VALUE);
+    Buffer* buffer = meshIndirectBuffer(ctx, indirect, maxdrawcount, step);
+    if (!buffer) return;
+    const GLsizei count = parameterDrawCount(ctx, drawcount, maxdrawcount);
+    if (count <= 0) return;
+    ctx.draw().drawMeshTasks(0, 0, 0, buffer, static_cast<uintptr_t>(indirect), count, step);
 }
 
 void MultiDrawArrays(Context& ctx, GLenum mode, const GLint* first, const GLsizei* count, GLsizei drawcount) {

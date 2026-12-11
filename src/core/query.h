@@ -25,7 +25,7 @@ enum QueryIndex {
     kQueryXfbStreamOverflow,
     // GL 4.6 / ARB_pipeline_statistics_query: kQueryStatisticsFirst + PipelineStatistic.
     kQueryStatisticsFirst,
-    kQueryIndexCount = kQueryStatisticsFirst + 11,
+    kQueryIndexCount = kQueryStatisticsFirst + 14,
     // GL 4.0 indexed queries: PRIMITIVES_GENERATED,
     // TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN and (GL 4.6)
     // TRANSFORM_FEEDBACK_STREAM_OVERFLOW of vertex streams 1-3.
@@ -45,6 +45,10 @@ enum PipelineStatistic {
     kStatComputeShaderInvocations,
     kStatClippingInputPrimitives,
     kStatClippingOutputPrimitives,
+    // GL_EXT_mesh_shader (counted by the task and mesh functions: shader::meshStageCounting).
+    kStatTaskShaderInvocations,
+    kStatMeshShaderInvocations,
+    kStatMeshPrimitivesGenerated,
     kStatCount
 };
 static_assert(kQueryStatisticsFirst + kStatCount == kQueryIndexCount);
@@ -84,6 +88,11 @@ void queriesCountSubmitted(Context& ctx, GLenum mode, GLsizei vertices, GLsizei 
 // new one per command buffer, and before what the draws since queriesBeforeDraw
 // can count passes 2^31), or false with no query active.
 bool queriesFragmentCounter(Context& ctx, __strong id<MTLBuffer>& buffer, NSUInteger& offset);
+// The counter of statistic `statistic` (FRAGMENT_SHADER_INVOCATIONS or a
+// GL_EXT_mesh_shader one) a draw that adds at most `bound` to it writes, if
+// a query of it is active.
+bool queriesStatisticCounter(Context& ctx, PipelineStatistic statistic, uint64_t bound, __strong id<MTLBuffer>& buffer,
+                             NSUInteger& offset);
 uint64_t primitiveCount(GLenum mode, GLsizei count);
 
 // False when conditional rendering discards the current command.

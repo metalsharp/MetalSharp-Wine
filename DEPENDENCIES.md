@@ -186,6 +186,77 @@ Local changes to vendored sources (each marked `WineMetalGL:` in the code):
   well (still requiring the extension below 4.50), matching `Versions.cpp`'s
   unconditional macro and desktop drivers that accept them in `#version 330`
   shaders.
+- SPIRV-Cross `spirv_msl.cpp`, `extract_global_variables_from_function` and
+  `extract_global_variables_from_functions`: a function whose block ends in a
+  discard takes `gl_HelperInvocation` as an argument even when the block has
+  no other instructions (the check was inside the loop over them), and a
+  shader's own `gl_HelperInvocation` variable is recorded as the built-in when
+  it is localized ([#133](https://github.com/metalsharp/WineMetalGL/pull/133)).
+- glslang `glslang/Include/Types.h`, `glslang/MachineIndependent/{ParseHelper.cpp,
+  Intermediate.cpp,Versions.cpp,localintermediate.h,linkValidate.cpp}`:
+  `GL_ARB_bindless_texture`. The extension compiles to SPIR-V; sampler and
+  image uniforms of the default block are 64-bit handles there (members of
+  the global uniform block, as samplers in blocks are), `layout(bindless_sampler)`
+  and `layout(bindless_image)` (on a uniform or as a default, `layout(...)
+  uniform;`) and `layout(bound_sampler)`/`layout(bound_image)` choose which
+  are bindless, samplers and images are values that can be constructed from
+  handles and assigned (`isConversionAllowed`), an opaque function argument
+  that is no hoisted struct member is passed as it is
+  (`vkRelaxedRemapFunctionArgument`), and a unit's bindless state is merged
+  at link time (`mergeWineMetalGLState`). WineMetalGL lowers the handles
+  before SPIRV-Cross (`src/core/shader/spirv_passes.h`,
+  `bindlessHandlesAsIndices`).
+- SPIRV-Cross `spirv_cross.cpp`, `spirv_glsl.cpp`, `spirv_msl.{hpp,cpp}`:
+  `GL_ARB_bindless_texture` handles. `OpConvertUToSampledImageNV` and
+  `OpConvertUToImageNV` take the driver's handle heap as a fourth operand;
+  MSL indexes the heap's `{ texture, sampler }` resource IDs with the handle's
+  low word (`spvBindlessTexture`, `spvBindlessSampler`, defined by the driver),
+  a converted image's access follows its `NonWritable`/`NonReadable`
+  decorations, and the heap counts as a use of the functions that convert
+  (interface and variable-scope analysis, `extract_global_variables_from_function`).
+  GLSL output writes the conversions back as constructors (`sampler2D(handle)`).
+- SPIRV-Cross `spirv_msl.{hpp,cpp}`: 64-bit atomics on storage buffers and
+  workgroup variables (`GL_NV_shader_atomic_int64`). Metal has only
+  non-returning unsigned 64-bit min and max on device buffers (Apple8 and
+  later, `native_atomic64_min_max`); other operations take one of 65536 spin
+  locks in a zeroed device buffer (`atomic64_lock_buffer_index`), or are split
+  into two 32-bit atomics where that is exact (`analyze_atomic64_mode`,
+  `SPVFuncImplAtomic64`, `SPVFuncImplAtomic64Split`).
+- SPIRV-Cross `spirv_msl.cpp`, `emit_atomic_func_op` and
+  `emit_native_texture_atomic`: float atomics (`GL_NV_shader_atomic_float`).
+  Metal has no float atomics in threadgroup memory, so an add there is a
+  compare-exchange loop over the word's bits; an `r32f` image's texels are
+  kept as uints (WineMetalGL's `retypeFloatAtomicImages`), with bit casts and a
+  compare-exchange loop for the add Metal's texture atomics lack.
+- SPIRV-Cross `spirv_msl.cpp`, `is_direct_input_builtin` and
+  `fix_up_shader_inputs_outputs`: a vertex function (a vertex shader not run
+  as a tessellation kernel, or a tessellation evaluation shader) has no
+  SIMD-group lane attribute, so `gl_SubgroupInvocationID` is its index among
+  the SIMD-group's active threads, computed at entry (`GL_KHR_shader_subgroup`,
+  `GL_ARB_shader_ballot`).
+- SPIRV-Cross `spirv_msl.cpp`, `builtin_qualifier` and `builtin_type_decl`:
+  a `WorkgroupSize` input (`threads_per_threadgroup`), the group size given at
+  dispatch (`GL_ARB_compute_variable_group_size`).
+- glslang `glslang/MachineIndependent/Versions.cpp`, `extensionRequires`:
+  `GL_EXT_mesh_shader` is an OpenGL extension too (GLSL_EXT_mesh_shader), so
+  its SPIR-V 1.4 requirement applies only when compiling for SPIR-V, not to
+  the OpenGL compile that checks a shader before it is linked.
+- SPIRV-Cross `spirv_common.hpp`, `spirv_glsl.cpp` and `spirv_msl.{hpp,cpp}`:
+  task and mesh shaders as Metal object and mesh functions
+  (`GL_EXT_mesh_shader`), backported from upstream SPIRV-Cross commits
+  `3a0366bfb7`, `7ab0030013`, `492fa9cd56`, `99e6f3a2ef`, `30b0b98340`,
+  `32dfe6d012`, `f7783b50a8`, `1624c203cf`, `c12b2b8b1e`, `e415aab15c`,
+  `8c52fea9c1`, `ab5d22e784`, `aa76954b13`, `16e2dd8fc6`, `0b39ee9a19`,
+  `44b7ff2773`, `672a097eaa`, `f311f8038c` and `93451aca53` (the
+  `MeshGridProperties` type, the object payload and mesh grid, the
+  per-vertex and per-primitive interface structures, `emit_mesh_entry_point`
+  and `emit_mesh_outputs`, and the built-ins, `[[primitive_culled]]` among
+  them). Adapted to this revision: types have no `op` and functions no
+  `function_control` here, there are no 64-bit integer interface variables
+  (so no `is_64bit_integer_interface` word swizzles), and the default point
+  size is written with `convert_to_string`. WineMetalGL patches the generated mesh function for GL's clip control,
+  disabled clip planes, point size and cull distances
+  (`src/core/shader/compiler.cpp`, `addMeshDriver`).
 
 The built dylib dynamically links only Apple system frameworks and libraries
 (Metal, Foundation, QuartzCore, CoreFoundation, libc++, libSystem and

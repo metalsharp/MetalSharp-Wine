@@ -1143,7 +1143,10 @@ void TParseVersions::extensionRequires(const TSourceLoc &loc, const char * const
         auto iter = extensionMinSpv.find(TString(extension));
         if (iter != extensionMinSpv.end())
             minSpvVersion = iter->second;
-        requireSpv(loc, extension, minSpvVersion);
+        // WineMetalGL: GL_EXT_mesh_shader is an OpenGL extension too
+        // (GLSL_EXT_mesh_shader): its SPIR-V version applies to SPIR-V only.
+        if (spvVersion.spv != 0 || strcmp(extension, E_GL_EXT_mesh_shader) != 0)
+            requireSpv(loc, extension, minSpvVersion);
     }
 
     if (spvVersion.spv != 0){

@@ -231,6 +231,76 @@ bool getState(Context& ctx, GLenum pname, Value& out) {
         default: out = ints({ctx.imageLoadStore() ? kMaxImageUniformsPerStage : 0}); break;  // GL_MAX_COMPUTE_IMAGE_UNIFORMS
         }
         return true;
+    // GL_EXT_mesh_shader (limits.h).
+    case GL_MAX_TASK_UNIFORM_BLOCKS_EXT: case GL_MAX_MESH_UNIFORM_BLOCKS_EXT:
+    case GL_MAX_TASK_TEXTURE_IMAGE_UNITS_EXT: case GL_MAX_MESH_TEXTURE_IMAGE_UNITS_EXT:
+    case GL_MAX_TASK_IMAGE_UNIFORMS_EXT: case GL_MAX_MESH_IMAGE_UNIFORMS_EXT:
+    case GL_MAX_TASK_UNIFORM_COMPONENTS_EXT: case GL_MAX_MESH_UNIFORM_COMPONENTS_EXT:
+    case GL_MAX_TASK_ATOMIC_COUNTER_BUFFERS_EXT: case GL_MAX_MESH_ATOMIC_COUNTER_BUFFERS_EXT:
+    case GL_MAX_TASK_ATOMIC_COUNTERS_EXT: case GL_MAX_MESH_ATOMIC_COUNTERS_EXT:
+    case GL_MAX_TASK_SHADER_STORAGE_BLOCKS_EXT: case GL_MAX_MESH_SHADER_STORAGE_BLOCKS_EXT:
+    case GL_MAX_COMBINED_TASK_UNIFORM_COMPONENTS_EXT: case GL_MAX_COMBINED_MESH_UNIFORM_COMPONENTS_EXT:
+    case GL_MAX_TASK_WORK_GROUP_TOTAL_COUNT_EXT: case GL_MAX_MESH_WORK_GROUP_TOTAL_COUNT_EXT:
+    case GL_MAX_TASK_WORK_GROUP_INVOCATIONS_EXT: case GL_MAX_MESH_WORK_GROUP_INVOCATIONS_EXT:
+    case GL_MAX_TASK_PAYLOAD_SIZE_EXT: case GL_MAX_TASK_SHARED_MEMORY_SIZE_EXT: case GL_MAX_MESH_SHARED_MEMORY_SIZE_EXT:
+    case GL_MAX_TASK_PAYLOAD_AND_SHARED_MEMORY_SIZE_EXT: case GL_MAX_MESH_PAYLOAD_AND_SHARED_MEMORY_SIZE_EXT:
+    case GL_MAX_MESH_OUTPUT_MEMORY_SIZE_EXT: case GL_MAX_MESH_PAYLOAD_AND_OUTPUT_MEMORY_SIZE_EXT:
+    case GL_MAX_MESH_OUTPUT_VERTICES_EXT: case GL_MAX_MESH_OUTPUT_PRIMITIVES_EXT: case GL_MAX_MESH_OUTPUT_COMPONENTS_EXT:
+    case GL_MAX_MESH_OUTPUT_LAYERS_EXT: case GL_MAX_MESH_MULTIVIEW_VIEW_COUNT_EXT:
+    case GL_MESH_OUTPUT_PER_VERTEX_GRANULARITY_EXT: case GL_MESH_OUTPUT_PER_PRIMITIVE_GRANULARITY_EXT:
+    case GL_MAX_PREFERRED_TASK_WORK_GROUP_INVOCATIONS_EXT: case GL_MAX_PREFERRED_MESH_WORK_GROUP_INVOCATIONS_EXT:
+    case GL_MESH_PREFERS_LOCAL_INVOCATION_VERTEX_OUTPUT_EXT: case GL_MESH_PREFERS_LOCAL_INVOCATION_PRIMITIVE_OUTPUT_EXT:
+    case GL_MESH_PREFERS_COMPACT_VERTEX_OUTPUT_EXT: case GL_MESH_PREFERS_COMPACT_PRIMITIVE_OUTPUT_EXT:
+        if (!ctx.meshShaders()) return false;
+        switch (pname) {
+        case GL_MAX_TASK_UNIFORM_BLOCKS_EXT: case GL_MAX_MESH_UNIFORM_BLOCKS_EXT: out = ints({kMaxUniformBlocksPerStage}); break;
+        case GL_MAX_TASK_TEXTURE_IMAGE_UNITS_EXT: case GL_MAX_MESH_TEXTURE_IMAGE_UNITS_EXT:
+            out = ints({maxFragmentTextureUnits()});
+            break;
+        case GL_MAX_TASK_IMAGE_UNIFORMS_EXT: case GL_MAX_MESH_IMAGE_UNIFORMS_EXT: out = ints({kMaxImageUniformsPerStage}); break;
+        case GL_MAX_TASK_UNIFORM_COMPONENTS_EXT: case GL_MAX_MESH_UNIFORM_COMPONENTS_EXT:
+            out = ints({kMaxDefaultUniformComponents});
+            break;
+        case GL_MAX_TASK_ATOMIC_COUNTER_BUFFERS_EXT: case GL_MAX_MESH_ATOMIC_COUNTER_BUFFERS_EXT:
+            out = ints({kMaxStageAtomicCounterBuffers});
+            break;
+        case GL_MAX_TASK_ATOMIC_COUNTERS_EXT: case GL_MAX_MESH_ATOMIC_COUNTERS_EXT: out = ints({kMaxStageAtomicCounters}); break;
+        case GL_MAX_TASK_SHADER_STORAGE_BLOCKS_EXT: case GL_MAX_MESH_SHADER_STORAGE_BLOCKS_EXT:
+            out = ints({kMaxStageStorageBlocks});
+            break;
+        case GL_MAX_COMBINED_TASK_UNIFORM_COMPONENTS_EXT: case GL_MAX_COMBINED_MESH_UNIFORM_COMPONENTS_EXT:
+            out = ints({kMaxDefaultUniformComponents + static_cast<int64_t>(kMaxUniformBlocksPerStage) * kMaxUniformBlockSize / 4});
+            break;
+        case GL_MAX_TASK_WORK_GROUP_TOTAL_COUNT_EXT: out = ints({kMaxTaskWorkGroupTotalCount}); break;
+        case GL_MAX_MESH_WORK_GROUP_TOTAL_COUNT_EXT: out = ints({kMaxMeshWorkGroupTotalCount}); break;
+        case GL_MAX_TASK_WORK_GROUP_INVOCATIONS_EXT: case GL_MAX_MESH_WORK_GROUP_INVOCATIONS_EXT:
+            out = ints({kMaxMeshWorkGroupInvocations});
+            break;
+        case GL_MAX_TASK_PAYLOAD_SIZE_EXT: out = ints({kMaxTaskPayloadSize}); break;
+        case GL_MAX_TASK_SHARED_MEMORY_SIZE_EXT: out = ints({kMaxTaskSharedMemorySize}); break;
+        case GL_MAX_MESH_SHARED_MEMORY_SIZE_EXT: case GL_MAX_MESH_OUTPUT_MEMORY_SIZE_EXT:
+            out = ints({kMaxMeshSharedMemorySize});
+            break;
+        case GL_MAX_TASK_PAYLOAD_AND_SHARED_MEMORY_SIZE_EXT: out = ints({kMaxTaskPayloadSize + kMaxTaskSharedMemorySize}); break;
+        case GL_MAX_MESH_PAYLOAD_AND_SHARED_MEMORY_SIZE_EXT: case GL_MAX_MESH_PAYLOAD_AND_OUTPUT_MEMORY_SIZE_EXT:
+            out = ints({kMaxTaskPayloadSize + kMaxMeshSharedMemorySize});
+            break;
+        case GL_MAX_MESH_OUTPUT_VERTICES_EXT: out = ints({kMaxMeshOutputVertices}); break;
+        case GL_MAX_MESH_OUTPUT_PRIMITIVES_EXT: out = ints({kMaxMeshOutputPrimitives}); break;
+        // Metal's mesh vertex takes 124 components, gl_Position's among them
+        // (link errors past it: shader::meshStageLimitErrors).
+        case GL_MAX_MESH_OUTPUT_COMPONENTS_EXT: out = ints({shader::kMeshOutputScalars - 4}); break;
+        case GL_MAX_MESH_OUTPUT_LAYERS_EXT: out = ints({kMaxArrayLayers}); break;
+        case GL_MAX_MESH_MULTIVIEW_VIEW_COUNT_EXT: case GL_MESH_OUTPUT_PER_VERTEX_GRANULARITY_EXT:
+        case GL_MESH_OUTPUT_PER_PRIMITIVE_GRANULARITY_EXT:
+            out = ints({1});
+            break;
+        case GL_MAX_PREFERRED_TASK_WORK_GROUP_INVOCATIONS_EXT: case GL_MAX_PREFERRED_MESH_WORK_GROUP_INVOCATIONS_EXT:
+            out = ints({kMaxPreferredMeshWorkGroupInvocations});
+            break;
+        default: out = bools({false}); break;  // GL_MESH_PREFERS_*
+        }
+        return true;
     // GL_KHR_shader_subgroup: Metal's SIMD-groups, 32 invocations wide, in
     // compute and fragment functions (vertex and the stages emulated with
     // compute kernels have none of their own).
@@ -239,7 +309,11 @@ bool getState(Context& ctx, GLenum pname, Value& out) {
         if (!ctx.hasExtension("GL_KHR_shader_subgroup")) return false;
         switch (pname) {
         case GL_SUBGROUP_SIZE_KHR: out = ints({32}); break;
-        case GL_SUBGROUP_SUPPORTED_STAGES_KHR: out = ints({GL_COMPUTE_SHADER_BIT | GL_FRAGMENT_SHADER_BIT}); break;
+        case GL_SUBGROUP_SUPPORTED_STAGES_KHR:
+            // Metal's SIMD-group functions: compute, fragment, object and mesh functions.
+            out = ints({GL_COMPUTE_SHADER_BIT | GL_FRAGMENT_SHADER_BIT |
+                        (ctx.meshShaders() ? GL_TASK_SHADER_BIT_EXT | GL_MESH_SHADER_BIT_EXT : 0)});
+            break;
         case GL_SUBGROUP_SUPPORTED_FEATURES_KHR:
             out = ints({GL_SUBGROUP_FEATURE_BASIC_BIT_KHR | GL_SUBGROUP_FEATURE_VOTE_BIT_KHR |
                         GL_SUBGROUP_FEATURE_ARITHMETIC_BIT_KHR | GL_SUBGROUP_FEATURE_BALLOT_BIT_KHR |
@@ -850,6 +924,14 @@ bool getIndexed(Context& ctx, GLenum pname, GLuint index, Value& out, bool& badI
         if (!ctx.hasExtension("GL_ARB_compute_variable_group_size")) return false;
         if (index >= 3) { badIndex = true; return true; }
         out = ints({limits::kMaxComputeWorkGroupSize[index]});
+        return true;
+    case GL_MAX_TASK_WORK_GROUP_COUNT_EXT: case GL_MAX_MESH_WORK_GROUP_COUNT_EXT: case GL_MAX_TASK_WORK_GROUP_SIZE_EXT:
+    case GL_MAX_MESH_WORK_GROUP_SIZE_EXT:
+        if (!ctx.meshShaders()) return false;
+        if (index >= 3) { badIndex = true; return true; }
+        out = ints({pname == GL_MAX_TASK_WORK_GROUP_COUNT_EXT ? limits::kMaxTaskWorkGroupCount
+                    : pname == GL_MAX_MESH_WORK_GROUP_COUNT_EXT ? limits::kMaxMeshWorkGroupCount
+                                                                : limits::kMaxComputeWorkGroupSize[index]});
         return true;
     case GL_MAX_COMPUTE_WORK_GROUP_COUNT: case GL_MAX_COMPUTE_WORK_GROUP_SIZE:
         if (!ctx.computeShaders()) return false;
