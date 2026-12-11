@@ -18,10 +18,31 @@ V=$ROOT/src/metalvulkan
 cd $V
 [[ -f scripts/build-moltenvk.sh ]] || { echo "build-vkd3d-proton: src/metalvulkan is empty (zsh scripts/fetch-sources.sh)" >&2; exit 1; }
 
-if [[ $FRESH == 1 || ! -d sources/MoltenVK || ! -d sources/vkd3d-proton ||
-      ! -d sources/DirectXShaderCompiler ]]; then
-  rm -rf sources
-  bash scripts/fetch-sources.sh vkd3d-proton moltenvk nvapi dxc
+# fetch-sources.sh fetches each of sources/ once, from the revision and patches src/metalvulkan names, and keeps a
+# checkout it finds: after a new pin changes them, the old checkout would still be built. sources/<dir>.inputs records
+# what each was fetched from; a checkout without one, or whose inputs changed, is fetched again (FRESH=1: all of them).
+inputs() {  # <sources/ dir>: the revision and patches fetch-sources.sh makes it from
+  local f=scripts/fetch-sources.sh
+  case $1 in
+    MoltenVK) grep '^MOLTENVK_REV=' $f; git hash-object patches/moltenvk/metalsharp-vkmt.diff patches/spirv-cross/metalsharp.diff ;;
+    vkd3d-proton) grep '^VKD3D_REV=' $f
+      git hash-object patches/vkd3d-proton-moltenvk.patch $(print -l patches/vkd3d-proton-ge.patch(N) patches/dxil-spirv/*.patch(N)) ;;
+    DirectXShaderCompiler) grep '^DXC_TAG=' $f; git hash-object patches/dxc/metalsharp-dxilconv.diff ;;
+    nvapi) grep -A2 'want nvapi' $f | grep -o 'checkout -q [0-9a-f]*' ;;
+  esac
+}
+typeset -A fetch_name=(MoltenVK moltenvk vkd3d-proton vkd3d-proton DirectXShaderCompiler dxc nvapi nvapi)
+stale=()
+for d in MoltenVK vkd3d-proton DirectXShaderCompiler nvapi; do
+  [[ $FRESH != 1 && -d sources/$d/.git && $(inputs $d) == "$(cat sources/$d.inputs 2>/dev/null)" ]] && continue
+  echo "build-vkd3d-proton: fetching sources/$d again (new revision or patches)"
+  rm -rf sources/${d:?} sources/$d.inputs
+  stale+=$d
+done
+if (( $#stale )); then
+  names=(); for d in $stale; do names+=$fetch_name[$d]; done
+  bash scripts/fetch-sources.sh $names
+  for d in $stale; do inputs $d > sources/$d.inputs; done
 fi
 
 DD=${TMPDIR:-/tmp}/metalsharp-moltenvk-dd
