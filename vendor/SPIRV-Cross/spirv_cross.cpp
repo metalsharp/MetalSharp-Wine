@@ -649,6 +649,14 @@ bool Compiler::InterfaceVariableAccessHandler::handle(Op opcode, const uint32_t 
 	default:
 		break;
 
+	// WineMetalGL: bindless handle conversions read their handle heap (operand 3).
+	case OpConvertUToSampledImageNV:
+	case OpConvertUToImageNV:
+		if (length < 4)
+			return false;
+		variable = args[3];
+		break;
+
 	case OpFunctionCall:
 	{
 		// Invalid SPIR-V.
@@ -3308,7 +3316,8 @@ bool Compiler::AnalyzeVariableScopeAccessHandler::handle(spv::Op op, const uint3
 		// If we need to hoist the temporary, the temporary type is the input, not the result.
 		// FIXME: This will likely break with OpCopyObject + hoisting, but we'll have to
 		// solve it if we ever get there ...
-		if (op == OpConvertUToAccelerationStructureKHR)
+		// WineMetalGL: likewise a bindless handle conversion (its temporary is the handle).
+		if (op == OpConvertUToAccelerationStructureKHR || op == OpConvertUToSampledImageNV || op == OpConvertUToImageNV)
 		{
 			auto itr = result_id_to_type.find(args[2]);
 			if (itr != result_id_to_type.end())

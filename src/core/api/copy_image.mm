@@ -19,6 +19,7 @@ namespace {
 
 struct Image {
     id<MTLTexture> mtl = nil;
+    Texture* tex = nullptr;
     const FormatInfo* format = nullptr;
     GLsizei width = 0, height = 0, depth = 1;  // depth: layers, faces or 3D depth
     bool layered3D = false;                    // z is a 3D depth (else a slice)
@@ -31,7 +32,7 @@ bool resolveImage(Context& ctx, GLuint name, GLenum target, GLint level, Image& 
         Renderbuffer* rb = ctx.renderbuffer(name);
         if (!rb) return ctx.setError(GL_INVALID_VALUE), false;
         if (level != 0 || !rb->format || !rb->mtl) return ctx.setError(GL_INVALID_VALUE), false;
-        out = {rb->mtl, rb->format, rb->width, rb->height, 1, false, static_cast<uint32_t>(std::max(rb->samples, 1))};
+        out = {rb->mtl, nullptr, rb->format, rb->width, rb->height, 1, false, static_cast<uint32_t>(std::max(rb->samples, 1))};
         return true;
     }
     switch (target) {
@@ -64,6 +65,7 @@ bool resolveImage(Context& ctx, GLuint name, GLenum target, GLint level, Image& 
     for (int f = 0; f < (target == GL_TEXTURE_CUBE_MAP ? 6 : 1); ++f)
         if (!imageHasStorage(ctx, *tex, f, level)) return ctx.setError(GL_INVALID_OPERATION), false;
     out.mtl = tex->mtl;
+    out.tex = tex;
     out.format = image.format;
     out.width = image.width;
     out.height = target == GL_TEXTURE_1D_ARRAY ? 1 : std::max(image.height, 1);
@@ -148,8 +150,15 @@ void CopyImageSubData(Context& ctx, GLuint srcName, GLenum srcTarget, GLint srcL
             return;
         }
     }
-    id<MTLBlitCommandEncoder> blit = ctx.stream().blit();
     const bool direct = source.pixelFormat == dst.mtl.pixelFormat;
+    if (!direct && dst.tex) {
+        requireExactPackedFloatBits(*dst.tex, dst.format->storage);
+        if (dst.tex->storageDirty) {
+            if (!imageHasStorage(ctx, *dst.tex, 0, dstLevel)) return;
+            dst.mtl = dst.tex->mtl;
+        }
+    }
+    id<MTLBlitCommandEncoder> blit = ctx.stream().blit();
     const NSUInteger bytesPerRow = static_cast<NSUInteger>(blocksW) * sbytes;
     const NSUInteger bytesPerImage = bytesPerRow * blocksH;
     id<MTLBuffer> staging = nil;

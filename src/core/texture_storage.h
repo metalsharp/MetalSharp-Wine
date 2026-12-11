@@ -24,6 +24,13 @@ bool imageHasStorage(Context& ctx, Texture& tex, int face, int level);
 // The storage `tex` keeps images of `storage` in: decodedStorage, but RGBA8
 // for the S3TC images of a texture with bcPlain.
 Storage keptStorage(const Texture& tex, Storage storage);
+// Packed float formats have multiple bit encodings for one value; keep
+// uploaded or bit-copied client bits exact (KHR-GL46.copy_image).
+inline void requireExactPackedFloatBits(Texture& tex, Storage storage) {
+    if (storage != Storage::RG11B10Float && storage != Storage::RGB9E5Float) return;
+    Texture& root = tex.root();
+    if (!root.formatViews) root.formatViews = root.storageDirty = tex.storageDirty = true;
+}
 
 // GL texture completeness (GL 3.3 section 3.8.14) for sampling with `params`.
 bool textureComplete(Context& ctx, Texture& tex, const SamplerParams* params);

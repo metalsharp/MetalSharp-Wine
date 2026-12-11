@@ -66,7 +66,8 @@ constexpr const char* kLibrary = R"MSL(
 struct wmgl_bp {
     uint axes;     // bits 0-2: S, T, R wrap CLAMP_TO_BORDER
     uint filter;   // 1: magnification linear, 2: minification linear, 4: mipmaps nearest, 8: linear, 16: rectangle,
-                   // 32: every lookup (LOD bias), not only those at the border
+                   // 32: every lookup (LOD bias), not only those at the border,
+                   // 64: minimum, 128: maximum of the texels (GL_ARB_texture_filter_minmax)
     uint wrap;     // 4 bits per axis: 0 border, 1 repeat, 2 mirrored repeat, 3 clamp to edge, 4 mirror clamp to edge
     uint cmp;      // compare function (GL_NEVER + n), 8: none
     float minLod, maxLod, lodBias;
@@ -171,7 +172,9 @@ template<typename T, typename V> inline V wmgl_linear(T t, float4 c, int3 o, uin
     const uint dims = uint(c.w);
     float3 x = (rect ? c.xyz : c.xyz * size) + float3(o) - 0.5;
     const float3 base = floor(x), a = x - base;
+    const uint reduce = p.filter & 192u;
     V sum = V(0);
+    bool first = true;
     for (uint corner = 0u; corner < (1u << dims); ++corner) {
         int3 i = int3(base);
         float weight = 1.0;
@@ -188,9 +191,16 @@ template<typename T, typename V> inline V wmgl_linear(T t, float4 c, int3 o, uin
         if (dims < 3u) i.z = 0;
         V texel = border;
         if (inside) texel = V(wmgl_read(t, i, layer, l));
-        sum += weight * texel;
+        if (reduce == 0u) sum += weight * texel;
+        else if (weight > 0.0) sum = first ? texel : reduce == 64u ? min(sum, texel) : max(sum, texel), first = false;
     }
     return sum;
+}
+// Two levels' (or filters') results: blended, or their minimum or maximum.
+template<typename V> inline V wmgl_levels(V a, V b, float f, constant wmgl_bp& p) {
+    const uint reduce = p.filter & 192u;
+    if (reduce == 0u || f <= 0.0) return mix(a, b, f);
+    return reduce == 64u ? min(a, b) : max(a, b);
 }
 template<typename T> inline float wmgl_linear_compare(T t, float4 c, int3 o, uint layer, uint l, constant wmgl_bp& p,
                                                       float border, float ref) {
@@ -279,10 +289,10 @@ inline vec<B, 4> wmgl_border_sample(vec<B, 4> r, T t, sampler s, C cc, int3 o, i
     if (!q.linear && q.f == 0.0) return border;
     if (wmgl_integer(B(0))) return w > 0.5 ? r : border;  // integer textures are never filtered
     if (!q.linear)  // NEAREST_MIPMAP_LINEAR: the nearest texels of two levels, blended
-        return vec<B, 4>(mix(wmgl_nearest(t, c, o, layer, q.l0, p, float4(border)),
-                             wmgl_nearest(t, c, o, layer, q.l1, p, float4(border)), q.f));
+        return vec<B, 4>(wmgl_levels(wmgl_nearest(t, c, o, layer, q.l0, p, float4(border)),
+                                     wmgl_nearest(t, c, o, layer, q.l1, p, float4(border)), q.f, p));
     float4 v = float4(wmgl_linear(t, c, o, layer, q.l0, p, float4(border), 0.0));
-    if (q.f > 0.0) v = mix(v, float4(wmgl_linear(t, c, o, layer, q.l1, p, float4(border), 0.0)), q.f);
+    if (q.f > 0.0) v = wmgl_levels(v, float4(wmgl_linear(t, c, o, layer, q.l1, p, float4(border), 0.0)), q.f, p);
     return vec<B, 4>(v);
 }
 // Shadow lookups: the comparison of the border's depth.
@@ -548,6 +558,25 @@ void addDefaultBorderMacros(std::string& msl) {
         const size_t at = msl.find(anchor);
         msl.insert(at == std::string::npos ? 0 : at + anchor.size(), kNormalize);
     }
+    if (msl.find("spvBindlessTexture<") != std::string::npos) {
+        // GL_ARB_bindless_texture (spirv_passes.h lowerBindlessHandles): the
+        // handle heap holds a texture and a sampler resource ID per handle.
+        static const char* const kBindless =
+            "\ntemplate<typename T> struct spvBindlessEntry { T texture; sampler smp; };\n"
+            "template<typename T, typename H>\n"
+            "static inline __attribute__((always_inline)) T spvBindlessTexture(const device H& heap, uint index)\n"
+            "{\n"
+            "    return reinterpret_cast<const device spvBindlessEntry<T>*>(&heap)[index].texture;\n"
+            "}\n"
+            "template<typename H>\n"
+            "static inline __attribute__((always_inline)) sampler spvBindlessSampler(const device H& heap, uint index)\n"
+            "{\n"
+            "    return reinterpret_cast<const device spvBindlessEntry<texture2d<float>>*>(&heap)[index].smp;\n"
+            "}\n";
+        const std::string anchor = "using namespace metal;\n";
+        const size_t at = msl.find(anchor);
+        msl.insert(at == std::string::npos ? 0 : at + anchor.size(), kBindless);
+    }
     if (msl.find("wmgl_cube_lod(") != std::string::npos) {
         // The level of cube-map gradients (BorderMsl::to_texture_op): the
         // derivatives of the face coordinates (sc / |ma|, tc / |ma|).
@@ -585,7 +614,7 @@ std::string borderDefinitions(const std::vector<BorderSlot>& slots, bool fragmen
     for (const BorderSlot& s : slots) {
         const std::string n = std::to_string(s.texture);
         const uint32_t filter = (s.magLinear ? 1u : 0u) | (s.minLinear ? 2u : 0u) | (s.mip == 1 ? 4u : s.mip == 2 ? 8u : 0u) |
-                                (s.rect ? 16u : 0u) | (s.always ? 32u : 0u);
+                                (s.rect ? 16u : 0u) | (s.always ? 32u : 0u) | (s.reduction == 1 ? 64u : s.reduction == 2 ? 128u : 0u);
         char params[192];
         std::snprintf(params, sizeof(params), "{%uu, %uu, %uu, %uu, %.9g, %.9g, %.9g}", s.axes, filter, s.wrap,
                       s.compare ? s.compare - 0x0200u : 8u, s.minLod, s.maxLod, s.lodBias);
@@ -649,7 +678,7 @@ uint16_t borderVariantIdFor(const std::vector<BorderSlot>& slots, bool fragment)
     key.reserve(1 + slots.size() * 64);
     const auto put = [&key](const auto& field) { key.append(reinterpret_cast<const char*>(&field), sizeof(field)); };
     for (const BorderSlot& s : slots) {
-        put(s.texture), put(s.kind), put(s.axes), put(s.wrap), put(s.magLinear), put(s.minLinear), put(s.mip), put(s.rect);
+        put(s.texture), put(s.kind), put(s.axes), put(s.wrap), put(s.magLinear), put(s.minLinear), put(s.mip), put(s.rect), put(s.reduction);
         put(s.minLod), put(s.maxLod), put(s.lodBias), put(s.compare), put(s.always), put(s.border), put(s.emulate);
         put(s.clampReference);
     }

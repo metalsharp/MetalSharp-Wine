@@ -34,7 +34,7 @@ uint32_t VertexAttrib::elementBytes() const {
     switch (type) {
     case GL_BYTE: case GL_UNSIGNED_BYTE: return static_cast<uint32_t>(n);
     case GL_SHORT: case GL_UNSIGNED_SHORT: case GL_HALF_FLOAT: return static_cast<uint32_t>(2 * n);
-    case GL_DOUBLE: return static_cast<uint32_t>(8 * n);
+    case GL_DOUBLE: case GL_UNSIGNED_INT64_ARB: return static_cast<uint32_t>(8 * n);
     case GL_INT_2_10_10_10_REV: case GL_UNSIGNED_INT_2_10_10_10_REV: case GL_UNSIGNED_INT_10F_11F_11F_REV: return 4;
     default: return static_cast<uint32_t>(4 * n);
     }
@@ -73,7 +73,9 @@ bool validFormat(Context& ctx, GLint size, GLenum type, bool normalized, bool in
         default: return fail(GL_INVALID_ENUM);
         }
     } else if (isDouble) {
-        if (type != GL_DOUBLE) return fail(GL_INVALID_ENUM);
+        // GL_ARB_bindless_texture: 64-bit handles (sampler and image inputs).
+        const bool handles = type == GL_UNSIGNED_INT64_ARB && ctx.hasExtension("GL_ARB_bindless_texture");
+        if (type != GL_DOUBLE && !handles) return fail(GL_INVALID_ENUM);
     } else {
         switch (type) {
         case GL_BYTE: case GL_UNSIGNED_BYTE: case GL_SHORT: case GL_UNSIGNED_SHORT: case GL_INT: case GL_UNSIGNED_INT:
@@ -479,6 +481,25 @@ void VertexAttribL2dv(Context& ctx, GLuint i, const GLdouble* v) { if (v) setGen
 void VertexAttribL3dv(Context& ctx, GLuint i, const GLdouble* v) { if (v) setGenericL(ctx, i, v[0], v[1], v[2], 1); }
 void VertexAttribL4dv(Context& ctx, GLuint i, const GLdouble* v) { if (v) setGenericL(ctx, i, v[0], v[1], v[2], v[3]); }
 
+// GL_ARB_bindless_texture: a 64-bit handle for a sampler or image input,
+// which the shader reads as uvec2 (shader/spirv_passes.h).
+void VertexAttribL1ui64ARB(Context& ctx, GLuint index, GLuint64EXT x) {
+    if (!ctx.hasExtension("GL_ARB_bindless_texture")) return ctx.unimplemented("glVertexAttribL1ui64ARB");
+    if (!checkIndex(ctx, index)) return;
+    ContextState::GenericAttrib& g = ctx.state.genericAttribs[index];
+    g.value.u[0] = static_cast<GLuint>(x);
+    g.value.u[1] = static_cast<GLuint>(x >> 32);
+    g.value.u[2] = g.value.u[3] = 0;
+    std::memset(g.d, 0, sizeof(g.d));
+    std::memcpy(&g.d[0], &x, 8);
+    g.type = GL_UNSIGNED_INT64_ARB;
+    ctx.markDirty(kDirtyVertexInput);
+}
+void VertexAttribL1ui64vARB(Context& ctx, GLuint index, const GLuint64EXT* v) {
+    if (!ctx.hasExtension("GL_ARB_bindless_texture")) return ctx.unimplemented("glVertexAttribL1ui64vARB");
+    if (v) VertexAttribL1ui64ARB(ctx, index, v[0]);
+}
+
 // --- queries
 
 namespace {
@@ -490,7 +511,11 @@ void getVertexAttrib(Context& ctx, GLuint index, GLenum pname, T* params) {
         if (!checkIndex(ctx, index)) return;
         const auto& g = ctx.state.genericAttribs[index];
         for (int c = 0; c < 4; ++c) {
-            if (g.type == GL_DOUBLE) {
+            if (g.type == GL_UNSIGNED_INT64_ARB) {
+                uint64_t v;
+                std::memcpy(&v, &g.d[c], 8);
+                params[c] = static_cast<T>(v);
+            } else if (g.type == GL_DOUBLE) {
                 params[c] = static_cast<T>(g.d[c]);
             } else if constexpr (std::is_floating_point_v<T>) {
                 params[c] = g.type == GL_INT ? static_cast<T>(g.value.i[c])
@@ -529,6 +554,10 @@ void GetVertexAttribfv(Context& ctx, GLuint index, GLenum pname, GLfloat* params
 void GetVertexAttribdv(Context& ctx, GLuint index, GLenum pname, GLdouble* params) { getVertexAttrib(ctx, index, pname, params); }
 void GetVertexAttribiv(Context& ctx, GLuint index, GLenum pname, GLint* params) { getVertexAttrib(ctx, index, pname, params); }
 void GetVertexAttribLdv(Context& ctx, GLuint index, GLenum pname, GLdouble* params) { getVertexAttrib(ctx, index, pname, params); }
+void GetVertexAttribLui64vARB(Context& ctx, GLuint index, GLenum pname, GLuint64EXT* params) {
+    if (!ctx.hasExtension("GL_ARB_bindless_texture")) return ctx.unimplemented("glGetVertexAttribLui64vARB");
+    getVertexAttrib(ctx, index, pname, params);
+}
 
 void GetVertexAttribIiv(Context& ctx, GLuint index, GLenum pname, GLint* params) {
     if (pname == GL_CURRENT_VERTEX_ATTRIB && params && checkIndex(ctx, index)) {

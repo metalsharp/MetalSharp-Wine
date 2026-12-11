@@ -248,14 +248,11 @@ bool ensureTextureStorage(Context& ctx, Texture& tex) {
         tex.shaderWrite && !format->compressed ? MTLTextureUsageShaderWrite | (atomics ? MTLTextureUsageShaderAtomic : 0) : 0;
     // Multisample storage cannot be copied into new storage later: it has
     // format views from the start (glClearTexImage and glCopyImageSubData
-    // view it in other formats). The packed float formats keep them too:
-    // they have several encodings of one value, and compressed storage
-    // gives back another encoding than was stored (glCopyImageSubData and
-    // readback must see the bits uploaded; KHR-GL46.copy_image).
-    const MTLTextureUsage viewUsage =
-        tex.formatViews || samples > 1 || format->storage == Storage::RGB9E5Float || format->storage == Storage::RG11B10Float
-            ? MTLTextureUsagePixelFormatView
-            : 0;
+    // view it in other formats). Packed float formats only mark formatViews
+    // when client texels or cross-format copies write raw bits (api/texture.mm,
+    // api/copy_image.mm), keeping lossless compression on R11F_G11F_B10F
+    // render targets.
+    const MTLTextureUsage viewUsage = tex.formatViews || samples > 1 ? MTLTextureUsagePixelFormatView : 0;
     // Reuse the existing storage if it already has this shape.
     if (tex.mtl && tex.storage == format->storage && tex.mtl.pixelFormat == pixelFormat && tex.mtlWidth == w0 &&
         tex.mtlHeight == h0 && tex.mtlDepth == d0 &&
@@ -712,6 +709,7 @@ bool borderEmulation(const Texture& tex, const SamplerParams& p, bool shadow, sh
               : p.minFilter == GL_NEAREST_MIPMAP_LINEAR || p.minFilter == GL_LINEAR_MIPMAP_LINEAR ? 2
                                                                                                   : 0;
     out.rect = rect;
+    out.reduction = p.reductionMode == GL_MIN ? 1 : p.reductionMode == GL_MAX ? 2 : 0;
     out.minLod = std::max(0.0f, p.minLod);
     out.maxLod = std::max(out.minLod, p.maxLod);
     out.lodBias = p.lodBias;
@@ -782,6 +780,8 @@ id<MTLSamplerState> samplerStateUncached(Context& ctx, const SamplerParams& p, b
     // Apple GPUs truncate both the sampler and the shader bias to 1/64;
     // rounding the sampler bias up keeps their sum within 1/64 of GL's.
     key.lodBias = std::ceil(std::clamp(p.lodBias, -limits::kMaxTextureLodBias, limits::kMaxTextureLodBias) * 64.0f) / 64.0f;
+    // MTLSamplerReductionModeMinimum 1, Maximum 2.
+    key.reduction = p.reductionMode == GL_MIN ? 1 : p.reductionMode == GL_MAX ? 2 : 0;
     return ctx.share().pipelines().sampler(key);
 }
 
@@ -800,6 +800,7 @@ id<MTLSamplerState> samplerState(Context& ctx, Texture& tex, const SamplerParams
         key.maxAnisotropy = 1;
         key.normalized = 0;
         key.lodMax = 0;
+        key.reduction = p.reductionMode == GL_MIN ? 1 : p.reductionMode == GL_MAX ? 2 : 0;
         return ctx.share().pipelines().sampler(key);
     }
     // OpenGL ES samples cube maps seamlessly, ignoring their wrap modes

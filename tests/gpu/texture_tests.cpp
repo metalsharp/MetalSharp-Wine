@@ -814,3 +814,93 @@ void main() {
     glDeleteTextures(3, tex);
     CHECK_GL();
 }
+
+// Packed float textures (R11F_G11F_B10F, RGB9_E5) stay bit-exact for client
+// uploads and cross-format glCopyImageSubData while render-target R11F_G11F_B10F
+// textures render, mipmap, and sample cleanly without forcing PixelFormatView.
+GPU_TEST(gpu_packed_float_bit_exact_and_render_target) {
+    using PfnTexStorage2D = void (*)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
+    using PfnCopyImageSubData = void (*)(GLuint, GLenum, GLint, GLint, GLint, GLint, GLuint, GLenum, GLint, GLint,
+                                         GLint, GLint, GLsizei, GLsizei, GLsizei);
+    auto texStorage2D = reinterpret_cast<PfnTexStorage2D>(wmgl_get_proc_address("glTexStorage2D"));
+    auto copyImageSubData = reinterpret_cast<PfnCopyImageSubData>(wmgl_get_proc_address("glCopyImageSubData"));
+    CHECK(texStorage2D != nullptr);
+    CHECK(copyImageSubData != nullptr);
+    if (!texStorage2D || !copyImageSubData) return;
+
+    const uint32_t rawBits[2] = {0xe7e20000u, 0x0000c001u};  // non-canonical encodings
+    for (GLenum internal : {GL_RGB9_E5, GL_R11F_G11F_B10F}) {
+        const GLenum type = internal == GL_RGB9_E5 ? GL_UNSIGNED_INT_5_9_9_9_REV : GL_UNSIGNED_INT_10F_11F_11F_REV;
+        // 1. Direct client upload -> readback must stay bit-exact.
+        GLuint t = 0;
+        glGenTextures(1, &t);
+        glBindTexture(GL_TEXTURE_2D, t);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_2D, 0, internal, 2, 1, 0, GL_RGB, type, rawBits);
+        uint32_t out[2] = {};
+        glGetTexImage(GL_TEXTURE_2D, 0, GL_RGB, type, out);
+        CHECK(out[0] == rawBits[0] && out[1] == rawBits[1]);
+        glDeleteTextures(1, &t);
+
+        // 2. Cross-format CopyImageSubData (R32UI -> packed float -> R32UI) into
+        //    an unuploaded storage must also preserve exact bits.
+        GLuint src = 0, mid = 0, dst = 0;
+        glGenTextures(1, &src);
+        glGenTextures(1, &mid);
+        glGenTextures(1, &dst);
+        glBindTexture(GL_TEXTURE_2D, src);
+        texStorage2D(GL_TEXTURE_2D, 1, GL_R32UI, 2, 1);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 1, GL_RED_INTEGER, GL_UNSIGNED_INT, rawBits);
+        glBindTexture(GL_TEXTURE_2D, mid);
+        texStorage2D(GL_TEXTURE_2D, 1, internal, 2, 1);
+        glBindTexture(GL_TEXTURE_2D, dst);
+        texStorage2D(GL_TEXTURE_2D, 1, GL_R32UI, 2, 1);
+        copyImageSubData(src, GL_TEXTURE_2D, 0, 0, 0, 0, mid, GL_TEXTURE_2D, 0, 0, 0, 0, 2, 1, 1);
+        copyImageSubData(mid, GL_TEXTURE_2D, 0, 0, 0, 0, dst, GL_TEXTURE_2D, 0, 0, 0, 0, 2, 1, 1);
+        uint32_t copyOut[2] = {};
+        glBindTexture(GL_TEXTURE_2D, dst);
+        glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, copyOut);
+        CHECK(copyOut[0] == rawBits[0] && copyOut[1] == rawBits[1]);
+        glDeleteTextures(1, &src);
+        glDeleteTextures(1, &mid);
+        glDeleteTextures(1, &dst);
+    }
+
+    // 3. Render-target R11F_G11F_B10F (no client upload) -> render -> mipmap -> sample.
+    GLuint rt = 0, fbo = 0;
+    glGenTextures(1, &rt);
+    glBindTexture(GL_TEXTURE_2D, rt);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_R11F_G11F_B10F, 16, 16, 0, GL_RGB, GL_FLOAT, nullptr);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rt, 0);
+    CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    glViewport(0, 0, 16, 16);
+    glClearColor(0.25f, 0.5f, 0.75f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glGenerateMipmap(GL_TEXTURE_2D);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, 64, 64);
+    const char* fs = R"(#version 330 core
+in vec2 uv; uniform sampler2D s; out vec4 o;
+void main() { o = vec4(textureLod(s, uv, 3.0).rgb, 1.0); })";
+    GLuint p = gpu::program(kQuadVs, fs);
+    GLuint vao = gpu::quad();
+    glUseProgram(p);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, rt);
+    glUniform1i(glGetUniformLocation(p, "s"), 0);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    const uint8_t expected[4] = {64, 128, 191, 255};
+    CHECK(gpu::near(gpu::readRGBA8(32, 32, 1, 1).data(), expected, 4));
+
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(p);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &rt);
+    CHECK_GL();
+}

@@ -39,6 +39,10 @@ bool stageOf(Context& ctx, GLenum type, Stage& stage) {
         if (!ctx.computeShaders()) break;
         stage = Stage::Compute;
         return true;
+    case GL_TASK_SHADER_EXT: case GL_MESH_SHADER_EXT:
+        if (!ctx.meshShaders()) break;
+        stage = type == GL_TASK_SHADER_EXT ? Stage::Task : Stage::Mesh;
+        return true;
     default: break;
     }
     ctx.setError(GL_INVALID_ENUM);

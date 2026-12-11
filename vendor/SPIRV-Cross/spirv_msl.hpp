@@ -327,6 +327,8 @@ public:
 		// of the shader with the additional fixed sample mask.
 		uint32_t additional_fixed_sample_mask = 0xffffffff;
 		bool enable_point_size_builtin = true;
+		bool enable_point_size_default = false;
+		float default_point_size = 1.0f;
 		bool enable_frag_depth_builtin = true;
 		bool enable_frag_stencil_ref_builtin = true;
 		bool disable_rasterization = false;
@@ -374,6 +376,21 @@ public:
 		// WineMetalGL: image atomics use MSL 3.1 texture atomics (texture.atomic_fetch_add(...))
 		// instead of the emulation through a buffer aliasing the texture.
 		bool native_texture_atomics = false;
+
+		// WineMetalGL: 64-bit buffer and workgroup atomics (Int64Atomics), which Metal lacks apart
+		// from non-returning unsigned min and max, are emulated with a table of 65536 spin locks
+		// in a zeroed device buffer of uints at this index (maybe_emit_atomic64_op()).
+		uint32_t atomic64_lock_buffer_index = 30;
+
+		// WineMetalGL: the GPU has native 64-bit atomic unsigned min and max on device buffers
+		// (Apple8 and later), which return nothing. Used where every 64-bit atomic of the shader
+		// is one of these with an unused result.
+		bool native_atomic64_min_max = false;
+
+		// WineMetalGL: every 64-bit buffer atomic takes the lock table, also where its result is
+		// unused. Two 32-bit atomics or a native min or max are not atomic with an emulated atomic
+		// on the same memory, so the stages of one program that both use 64-bit atomics agree.
+		bool atomic64_locks_only = false;
 
 		// Enables use of "fma" intrinsic for invariant float math
 		bool invariant_float_math = false;
@@ -744,6 +761,8 @@ protected:
 		SPVFuncImplArrayOfArrayCopy6Dim = SPVFuncImplArrayCopyMultidimBase + 6,
 		SPVFuncImplTexelBufferCoords,
 		SPVFuncImplImage2DAtomicCoords, // Emulate texture2D atomic operations
+		SPVFuncImplAtomic64, // WineMetalGL: 64-bit atomics with a lock table
+		SPVFuncImplAtomic64Split, // WineMetalGL: 64-bit atomics as two 32-bit ones
 		SPVFuncImplFMul,
 		SPVFuncImplFAdd,
 		SPVFuncImplFSub,
@@ -770,6 +789,7 @@ protected:
 		SPVFuncImplSubgroupBallotFindMSB,
 		SPVFuncImplSubgroupBallotBitCount,
 		SPVFuncImplSubgroupAllEqual,
+		SPVFuncImplSubgroupEmulated, // WineMetalGL: scans and clusters Metal has no functions for
 		SPVFuncImplSubgroupShuffle,
 		SPVFuncImplSubgroupShuffleXor,
 		SPVFuncImplSubgroupShuffleUp,
@@ -800,6 +820,7 @@ protected:
 		SPVFuncImplConvertYCbCrBT2020,
 		SPVFuncImplDynamicImageSampler,
 		SPVFuncImplRayQueryIntersectionParams,
+		SPVFuncImplSetMeshOutputsEXT,
 	};
 
 	// If the underlying resource has been used for comparison then duplicate loads of that resource must be too
@@ -828,6 +849,9 @@ protected:
 	std::string type_to_glsl(const SPIRType &type, uint32_t id, bool member);
 	std::string type_to_glsl(const SPIRType &type, uint32_t id = 0) override;
 	void emit_block_hints(const SPIRBlock &block) override;
+	void emit_mesh_entry_point();
+	void emit_mesh_outputs();
+	void emit_mesh_tasks(SPIRBlock &block) override;
 
 	// Allow Metal to use the array<T> template to make arrays a value type
 	std::string type_to_array_glsl(const SPIRType &type) override;
@@ -882,6 +906,8 @@ protected:
 
 	bool is_tesc_shader() const;
 	bool is_tese_shader() const;
+	bool is_mesh_shader() const;
+	bool is_mesh_output_with_default(spv::BuiltIn builtin, spv::StorageClass storage) const;
 
 	void preprocess_op_codes();
 	void localize_global_variables();
@@ -896,6 +922,7 @@ protected:
 	                                            std::unordered_set<uint32_t> &processed_func_ids);
 	uint32_t add_interface_block(spv::StorageClass storage, bool patch = false);
 	uint32_t add_interface_block_pointer(uint32_t ib_var_id, spv::StorageClass storage);
+	uint32_t add_meshlet_block(bool per_primitive);
 
 	struct InterfaceBlockMeta
 	{
@@ -973,6 +1000,7 @@ protected:
 	bool is_sample_rate() const;
 	bool is_intersection_query() const;
 	bool is_direct_input_builtin(spv::BuiltIn builtin);
+	bool is_vertex_function_for_subgroups() const;
 	std::string builtin_qualifier(spv::BuiltIn builtin);
 	std::string builtin_type_decl(spv::BuiltIn builtin, uint32_t id = 0);
 	std::string built_in_func_arg(spv::BuiltIn builtin, bool prefix_comma);
@@ -1041,6 +1069,18 @@ protected:
 	                     spv::StorageClass lhs_storage, spv::StorageClass rhs_storage) override;
 	void build_implicit_builtins();
 	uint32_t build_constant_uint_array_pointer();
+	uint32_t build_device_uint_array_pointer();
+	// WineMetalGL: 64-bit atomics (see Options::atomic64_lock_buffer_index).
+	bool maybe_emit_atomic64_op(spv::Op opcode, const uint32_t *ops);
+	// How 64-bit buffer atomics are done: with the lock table, or, where every 64-bit atomic of
+	// the shader allows it, natively (unsigned min and max with unused results) or as two 32-bit
+	// atomics (add, sub, and, or, xor with unused results: the final value is exact and nothing
+	// reads a torn one).
+	enum class Atomic64Mode { Locked, NativeMinMax, Split };
+	Atomic64Mode atomic64_buffer_mode = Atomic64Mode::Locked;
+	void analyze_atomic64_mode();
+	bool needs_atomic64_locks = false;
+	uint32_t atomic64_lock_buffer_id = 0;
 	void emit_entry_point_declarations() override;
 	bool uses_explicit_early_fragment_test();
 
@@ -1062,11 +1102,16 @@ protected:
 	uint32_t builtin_stage_input_size_id = 0;
 	uint32_t builtin_local_invocation_index_id = 0;
 	uint32_t builtin_workgroup_size_id = 0;
+	uint32_t builtin_mesh_primitive_indices_id = 0;
+	uint32_t builtin_mesh_sizes_id = 0;
+	uint32_t builtin_task_grid_id = 0;
 	uint32_t swizzle_buffer_id = 0;
 	uint32_t buffer_size_buffer_id = 0;
 	uint32_t view_mask_buffer_id = 0;
 	uint32_t dynamic_offsets_buffer_id = 0;
 	uint32_t uint_type_id = 0;
+	uint32_t shared_uint_type_id = 0;
+	uint32_t meshlet_type_id = 0;
 	uint32_t argument_buffer_padding_buffer_type_id = 0;
 	uint32_t argument_buffer_padding_image_type_id = 0;
 	uint32_t argument_buffer_padding_sampler_type_id = 0;
@@ -1131,6 +1176,8 @@ protected:
 	VariableID stage_out_ptr_var_id = 0;
 	VariableID tess_level_inner_var_id = 0;
 	VariableID tess_level_outer_var_id = 0;
+	VariableID mesh_out_per_vertex = 0;
+	VariableID mesh_out_per_primitive = 0;
 	VariableID stage_out_masked_builtin_type_id = 0;
 
 	// Handle HLSL-style 0-based vertex/instance index.
@@ -1188,6 +1235,11 @@ protected:
 	std::unordered_set<uint32_t> atomic_image_vars; // Emulate texture2D atomic operations
 	// WineMetalGL: native texture atomics: texel pointer -> (image, coordinate).
 	std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> native_texel_pointers;
+	// WineMetalGL: GL_ARB_bindless_texture handles (OpConvertUToSampledImageNV
+	// and OpConvertUToImageNV, whose 4th operand is the handle heap): the
+	// sampler expression of each sampled image, and the images converted.
+	std::unordered_map<uint32_t, std::string> bindless_sampler_exprs;
+	std::unordered_set<uint32_t> bindless_images;
 	bool emit_native_texture_atomic(uint32_t result_type, uint32_t result_id, const char *op, uint32_t obj, uint32_t op1,
 	                                bool op1_is_literal, uint32_t op2);
 	std::unordered_set<uint32_t> pull_model_inputs;

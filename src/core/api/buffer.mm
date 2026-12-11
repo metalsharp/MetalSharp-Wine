@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/bindless.h"
 #include "core/context.h"
 #include "core/draw.h"
 #include "core/format/formats.h"
@@ -475,6 +476,8 @@ void BufferData(Context& ctx, GLenum target, GLsizeiptr size, const void* data, 
     Buffer* buffer = boundBuffer(ctx, target);
     if (!buffer) return;
     if (buffer->immutable) return ctx.setError(GL_INVALID_OPERATION);
+    // GL_ARB_bindless_texture: the buffer of a buffer texture with handles keeps its storage.
+    if (ctx.share().bindless().referencesBuffer(buffer)) return ctx.setError(GL_INVALID_OPERATION);
     if (buffer->mapped) unmapBuffer(*buffer);
     if (target == GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD) {
         // GL_AMD_pinned_memory: `data` (page aligned, owned by the
@@ -529,12 +532,22 @@ void BufferData(Context& ctx, GLenum target, GLsizeiptr size, const void* data, 
 
 // GL_ARB_buffer_storage: immutable storage. Shared Metal memory is coherent
 // with the GPU, so persistent and coherent mappings need no extra copies.
+//
+// GL_ARB_sparse_buffer: sparse storage is allocated whole. Its pages'
+// commitment (BufferPageCommitmentARB) only changes what the application may
+// rely on: reads of uncommitted pages are undefined and writes to them may be
+// dropped, so storage that keeps them is conformant. Pages Metal never
+// touches take no memory, though the buffer's size counts against the
+// device's budget.
 void BufferStorage(Context& ctx, GLenum target, GLsizeiptr size, const void* data, GLbitfield flags) {
     const GLbitfield known = GL_DYNAMIC_STORAGE_BIT | GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT |
-                             GL_MAP_COHERENT_BIT | GL_CLIENT_STORAGE_BIT;
+                             GL_MAP_COHERENT_BIT | GL_CLIENT_STORAGE_BIT |
+                             (ctx.hasExtension("GL_ARB_sparse_buffer") ? GL_SPARSE_STORAGE_BIT_ARB : 0);
     Buffer* buffer = boundBuffer(ctx, target);
     if (!buffer) return;
     if (size <= 0 || (flags & ~known)) return ctx.setError(GL_INVALID_VALUE);
+    if ((flags & GL_SPARSE_STORAGE_BIT_ARB) && (flags & (GL_MAP_READ_BIT | GL_MAP_WRITE_BIT))) return ctx.setError(GL_INVALID_VALUE);
+    if (flags & GL_SPARSE_STORAGE_BIT_ARB) data = nullptr;  // discarded: the store starts uncommitted
     if ((flags & GL_MAP_PERSISTENT_BIT) && !(flags & (GL_MAP_READ_BIT | GL_MAP_WRITE_BIT))) return ctx.setError(GL_INVALID_VALUE);
     if ((flags & GL_MAP_COHERENT_BIT) && !(flags & GL_MAP_PERSISTENT_BIT)) return ctx.setError(GL_INVALID_VALUE);
     if (buffer->immutable) return ctx.setError(GL_INVALID_OPERATION);
@@ -553,6 +566,18 @@ void BufferStorage(Context& ctx, GLenum target, GLsizeiptr size, const void* dat
     buffer->shadowValid = false;
     ++buffer->version;
     ctx.markDirty(kDirtyVertexInput | kDirtyUniformBuffers);
+}
+
+// GL_ARB_sparse_buffer: see BufferStorage.
+void BufferPageCommitmentARB(Context& ctx, GLenum target, GLintptr offset, GLsizeiptr size, GLboolean commit) {
+    (void)commit;
+    if (!ctx.hasExtension("GL_ARB_sparse_buffer")) return ctx.unimplemented("glBufferPageCommitmentARB");
+    Buffer* buffer = boundBuffer(ctx, target);
+    if (!buffer) return;
+    if (!(buffer->storageFlags & GL_SPARSE_STORAGE_BIT_ARB)) return ctx.setError(GL_INVALID_OPERATION);
+    if (offset < 0 || size < 0 || offset % limits::kSparseBufferPageSize || size > buffer->size - offset ||
+        (size % limits::kSparseBufferPageSize && offset + size != buffer->size))
+        return ctx.setError(GL_INVALID_VALUE);
 }
 
 void BufferSubData(Context& ctx, GLenum target, GLintptr offset, GLsizeiptr size, const void* data) {

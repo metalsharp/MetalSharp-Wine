@@ -5,8 +5,10 @@
 
 #include <algorithm>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <set>
+#include <unordered_map>
 
 namespace wmgl::shader {
 namespace {
@@ -246,7 +248,8 @@ std::vector<uint32_t> cubeStorageImagesAs2DArrays(std::vector<uint32_t> spirv) {
         if (op == kOpTypeInt && count >= 4 && spirv[i + 2] == 32 && spirv[i + 3] == 1) signedInt = spirv[i + 1];
         if (op == kOpTypeVector && count >= 4) vectorType[(spirv[i + 2] << 8) | spirv[i + 3]] = spirv[i + 1];
         if (op == kOpConstant && count == 4 && signedInt && spirv[i + 1] == signedInt && spirv[i + 3] == 6) six = spirv[i + 2];
-        if (op == kOpLoad && count >= 4) loadType[spirv[i + 2]] = spirv[i + 1];
+        // (Images are loaded, or made from bindless handles: lowerBindlessHandles.)
+        if ((op == kOpLoad || op == spv::OpConvertUToImageNV) && count >= 4) loadType[spirv[i + 2]] = spirv[i + 1];
         if (op == kOpFunction && !firstFunction) firstFunction = i;
         i += count;
     }
@@ -312,6 +315,1003 @@ std::vector<uint32_t> cubeStorageImagesAs2DArrays(std::vector<uint32_t> spirv) {
     return out;
 }
 
+// ------------------------------------------------- float image atomics
+
+namespace {
+
+// The r32f storage image variables whose texels float atomics
+// (GL_NV_shader_atomic_float's imageAtomicAdd and imageAtomicExchange) use,
+// directly or through an access chain into an array of them; empty if one is
+// passed to a function (the pass leaves such a module alone).
+std::string spirvString(const uint32_t* words, uint32_t count) {
+    std::string s;
+    for (uint32_t k = 0; k < count; ++k)
+        for (int b = 0; b < 4; ++b) {
+            const char c = static_cast<char>((words[k] >> (8 * b)) & 0xff);
+            if (!c) return s;
+            s += c;
+        }
+    return s;
+}
+
+// `named`: also the r32f image variables of these names (OpName), used by
+// float atomics in other stages. `failed`: set when an image the pass would
+// retype is passed to a function (the result is then empty).
+std::set<uint32_t> floatAtomicImages(const std::vector<uint32_t>& spirv, std::map<uint32_t, uint32_t>* originOut = nullptr,
+                                     const std::set<std::string>& named = {}, bool* failed = nullptr) {
+    std::set<uint32_t> result;
+    if (spirv.size() < 5) return result;
+    std::map<uint32_t, std::string> names;
+    std::map<uint32_t, std::vector<uint32_t>> types;  // image, array and pointer types
+    std::map<uint32_t, uint32_t> floatTypes, pointers;  // float type -> width; pointer type -> pointee
+    std::map<uint32_t, spv::StorageClass> pointerStorage;
+    std::set<uint32_t> variables;
+    std::map<uint32_t, uint32_t> origin;  // variable, access chain or load -> the variable
+    std::set<uint32_t> called;
+    for (size_t i = 5; i < spirv.size();) {
+        const uint32_t count = spirv[i] >> 16, op = spirv[i] & 0xffff;
+        if (!count || i + count > spirv.size()) return {};
+        const uint32_t* w = &spirv[i];
+        if ((op == spv::OpTypeImage || op == spv::OpTypeArray || op == spv::OpTypeRuntimeArray) && count >= 3)
+            types[w[1]].assign(w, w + count);
+        switch (op) {
+        case spv::OpName: if (count >= 3 && !named.empty()) names[w[1]] = spirvString(w + 2, count - 2); break;
+        case spv::OpTypeFloat: if (count >= 3) floatTypes[w[1]] = w[2]; break;
+        case spv::OpTypePointer:
+            if (count >= 4) {
+                pointers[w[1]] = w[3];
+                pointerStorage[w[1]] = static_cast<spv::StorageClass>(w[2]);
+            }
+            break;
+        case spv::OpVariable:
+            if (count >= 4 && w[3] == spv::StorageClassUniformConstant) {
+                variables.insert(w[2]);
+                origin[w[2]] = w[2];
+                // A variable of the names: an r32f image or (arrays of) them.
+                if (auto name = names.find(w[2]); name != names.end() && named.count(name->second)) {
+                    auto pointee = pointers.find(w[1]);
+                    uint32_t type = pointee == pointers.end() ? 0 : pointee->second;
+                    while (types.count(type) && (types[type][0] & 0xffff) != spv::OpTypeImage) type = types[type][2];
+                    if (auto image = types.find(type); image != types.end() && image->second.size() >= 9 &&
+                                                         floatTypes.count(image->second[2]) &&
+                                                         floatTypes[image->second[2]] == 32 &&
+                                                         image->second[8] == spv::ImageFormatR32f)
+                        result.insert(w[2]);
+                }
+            }
+            break;
+        case spv::OpLoad: case spv::OpAccessChain: case spv::OpInBoundsAccessChain: case spv::OpCopyObject:
+            if (count >= 4)
+                if (auto it = origin.find(w[3]); it != origin.end()) origin[w[2]] = it->second;
+            break;
+        case spv::OpFunctionCall:
+            for (uint32_t k = 4; k < count; ++k)
+                if (origin.count(w[k])) called.insert(origin[w[k]]);
+            break;
+        case spv::OpImageTexelPointer:
+            if (count >= 6) {
+                auto pointee = pointers.find(w[1]);
+                auto variable = origin.find(w[3]);
+                if (pointee != pointers.end() && floatTypes.count(pointee->second) && floatTypes[pointee->second] == 32 &&
+                    variable != origin.end())
+                    result.insert(variable->second);
+            }
+            break;
+        default: break;
+        }
+        i += count;
+    }
+    for (uint32_t v : called)
+        if (result.count(v)) {
+            if (failed) *failed = true;
+            return {};
+        }
+    if (originOut) *originOut = origin;
+    return result;
+}
+
+}  // namespace
+
+std::set<uint32_t> floatAtomicImageVariables(const std::vector<uint32_t>& spirv, const std::set<std::string>& named) {
+    return floatAtomicImages(spirv, nullptr, named);
+}
+
+std::set<std::string> floatAtomicImageNames(const std::vector<uint32_t>& spirv) {
+    const std::set<uint32_t> images = floatAtomicImages(spirv);
+    std::set<std::string> result;
+    if (images.empty()) return result;
+    for (size_t i = 5; i < spirv.size();) {
+        const uint32_t count = spirv[i] >> 16, op = spirv[i] & 0xffff;
+        if (!count) break;
+        if (op == spv::OpName && count >= 3 && images.count(spirv[i + 1])) result.insert(spirvString(&spirv[i + 2], count - 2));
+        i += count;
+    }
+    return result;
+}
+
+std::vector<uint32_t> retypeFloatAtomicImages(std::vector<uint32_t> spirv, const std::set<std::string>& named, bool* failed) {
+    std::map<uint32_t, uint32_t> origin;
+    const std::set<uint32_t> images = floatAtomicImages(spirv, &origin, named, failed);
+    if (images.empty()) return spirv;
+    auto fromImage = [&](uint32_t id) {
+        auto it = origin.find(id);
+        return it != origin.end() && images.count(it->second);
+    };
+    uint32_t bound = spirv[3];
+    // The module's types, and what the retyped images need.
+    std::map<uint32_t, std::vector<uint32_t>> typeWords;  // type id -> its instruction
+    std::map<uint32_t, std::pair<uint32_t, uint32_t>> vectors;  // vector type -> (component, count)
+    uint32_t uintType = 0;
+    std::set<uint32_t> pointerTypes, readCounts{4};  // pointer types of retyped ids; uint vector sizes reads need
+    std::map<uint32_t, size_t> typeAt;  // type id -> its instruction's position
+    size_t firstImage = spirv.size();   // the first retyped variable's position
+    for (size_t i = 5; i < spirv.size();) {
+        const uint32_t count = spirv[i] >> 16, op = spirv[i] & 0xffff;
+        const uint32_t* w = &spirv[i];
+        if (op >= spv::OpTypeVoid && op <= spv::OpTypeForwardPointer && count >= 2) {
+            typeWords[w[1]].assign(w, w + count);
+            typeAt[w[1]] = i;
+        }
+        if (op == spv::OpVariable && count >= 3 && images.count(w[2])) firstImage = std::min(firstImage, i);
+        if (op == spv::OpTypeInt && count >= 4 && w[2] == 32 && w[3] == 0 && !uintType) uintType = w[1];
+        if (op == spv::OpTypeVector && count >= 4) vectors[w[1]] = {w[2], w[3]};
+        if ((op == spv::OpVariable || op == spv::OpAccessChain || op == spv::OpInBoundsAccessChain || op == spv::OpCopyObject) &&
+            count >= 4 && fromImage(w[2]))
+            pointerTypes.insert(w[1]);
+        if (op == spv::OpImageRead && count >= 5 && fromImage(w[3])) {
+            auto shape = vectors.find(w[1]);
+            if (shape == vectors.end()) return spirv;
+            readCounts.insert(shape->second.second);
+        }
+        i += count;
+    }
+    // The declarations, placed before the first retyped variable: uint and
+    // its vectors when the module has none, the texel pointer type, and per
+    // pointer type: its image (uint texels, r32ui), arrays of it, and the
+    // pointer to those.
+    std::vector<uint32_t> declarations;
+    auto declare = [&](std::vector<uint32_t> words) {
+        words[0] = static_cast<uint32_t>(words.size()) << 16 | words[0];
+        declarations.insert(declarations.end(), words.begin(), words.end());
+    };
+    // uint and its vectors the module declares after the first retyped
+    // variable (where the declarations go) move up to them.
+    std::set<uint32_t> moved;
+    if (!uintType) {
+        uintType = bound++;
+        declare({spv::OpTypeInt, uintType, 32, 0});
+    } else if (typeAt[uintType] > firstImage) {
+        declare({spv::OpTypeInt, uintType, 32, 0});
+        moved.insert(uintType);
+    }
+    std::map<uint32_t, uint32_t> uintVectors;  // component count -> uint vector type
+    for (const auto& [vector, shape] : vectors)
+        if (shape.first == uintType && !uintVectors.count(shape.second)) {
+            uintVectors[shape.second] = vector;
+            if (typeAt[vector] > firstImage) {
+                declare({spv::OpTypeVector, vector, uintType, shape.second});
+                moved.insert(vector);
+            }
+        }
+    for (uint32_t n : readCounts)
+        if (!uintVectors.count(n)) {
+            uintVectors[n] = bound++;
+            declare({spv::OpTypeVector, uintVectors[n], uintType, n});
+        }
+    const uint32_t texelPointer = bound++;
+    declare({spv::OpTypePointer, texelPointer, spv::StorageClassImage, uintType});
+    std::map<uint32_t, uint32_t> newType;  // image, array of images or pointer type -> its uint counterpart
+    std::function<uint32_t(uint32_t)> retype = [&](uint32_t type) -> uint32_t {
+        if (auto it = newType.find(type); it != newType.end()) return it->second;
+        std::vector<uint32_t> words = typeWords[type];
+        if (words.size() < 3) return 0;
+        const uint32_t op = words[0] & 0xffff;
+        if (op == spv::OpTypeImage && words.size() >= 9) {
+            words[2] = uintType;
+            words[8] = spv::ImageFormatR32ui;
+        } else if (op == spv::OpTypeArray || op == spv::OpTypeRuntimeArray) {
+            if (!(words[2] = retype(words[2]))) return 0;
+        } else if (op == spv::OpTypePointer && words.size() >= 4) {
+            if (!(words[3] = retype(words[3]))) return 0;
+        } else {
+            return 0;
+        }
+        words[0] &= 0xffff;
+        words[1] = newType[type] = bound++;
+        declare(words);
+        return words[1];
+    };
+    for (uint32_t type : pointerTypes)
+        if (!retype(type)) return spirv;
+    std::vector<uint32_t> out(spirv.begin(), spirv.begin() + 5);
+    bool declared = false;
+    for (size_t i = 5; i < spirv.size();) {
+        const uint32_t count = spirv[i] >> 16, op = spirv[i] & 0xffff;
+        std::vector<uint32_t> w(spirv.begin() + static_cast<long>(i), spirv.begin() + static_cast<long>(i + count));
+        i += count;
+        if ((op == spv::OpTypeInt || op == spv::OpTypeVector) && count >= 2 && moved.count(w[1])) continue;
+        if (op == spv::OpVariable && count >= 4 && images.count(w[2]) && !declared) {
+            out.insert(out.end(), declarations.begin(), declarations.end());
+            declared = true;
+        }
+        const bool derived = count >= 3 && fromImage(w[2]);
+        if ((op == spv::OpVariable || op == spv::OpAccessChain || op == spv::OpInBoundsAccessChain || op == spv::OpCopyObject ||
+             op == spv::OpLoad) && derived) {
+            // The variable, a pointer into an array of the images, or an image loaded from one: the uint types.
+            if (!newType.count(w[1])) return spirv;  // (every type was made above)
+            w[1] = newType[w[1]];
+        } else if (op == spv::OpImageTexelPointer && count >= 6 && fromImage(w[3])) {
+            w[1] = texelPointer;
+        } else if (op == spv::OpImageRead && count >= 5 && fromImage(w[3])) {
+            // Read as uints, then the float texel's bits.
+            const uint32_t floatType = w[1], result = w[2], raw = bound++;
+            w[1] = uintVectors[vectors[floatType].second];
+            w[2] = raw;
+            out.insert(out.end(), w.begin(), w.end());
+            out.insert(out.end(), {4u << 16 | spv::OpBitcast, floatType, result, raw});
+            continue;
+        } else if (op == spv::OpImageWrite && count >= 4 && fromImage(w[1])) {
+            const uint32_t bits = bound++;
+            out.insert(out.end(), {4u << 16 | spv::OpBitcast, uintVectors[4], bits, w[3]});
+            w[3] = bits;
+        }
+        out.insert(out.end(), w.begin(), w.end());
+    }
+    if (!declared) return spirv;
+    out[3] = bound;
+    return out;
+}
+
+// ------------------------------------------------------ int64 varyings
+
+std::vector<uint32_t> int64VaryingsAsWords(std::vector<uint32_t> spirv) {
+    if (spirv.size() < 5) return spirv;
+    struct Ins {
+        uint32_t op;
+        std::vector<uint32_t> w;  // the operand words (without the opcode word)
+    };
+    std::vector<Ins> ins;
+    bool any64 = false;
+    for (size_t i = 5; i < spirv.size();) {
+        const uint32_t count = spirv[i] >> 16, op = spirv[i] & 0xffff;
+        if (!count || i + count > spirv.size()) return spirv;
+        ins.push_back({op, std::vector<uint32_t>(spirv.begin() + static_cast<long>(i + 1), spirv.begin() + static_cast<long>(i + count))});
+        if (op == spv::OpTypeInt && count >= 4 && spirv[i + 2] == 64) any64 = true;
+        i += count;
+    }
+    if (!any64) return spirv;
+    uint32_t bound = spirv[3];
+    std::map<uint32_t, Ins> types;
+    std::map<uint32_t, uint32_t> constants;  // 32-bit integer constant -> value
+    std::map<uint32_t, uint32_t> varType;    // global Input/Output variable -> pointee type
+    std::map<uint32_t, uint32_t> varStorage;
+    std::set<uint32_t> builtins;
+    uint32_t model = ~0u, entry = 0, entryPoints = 0;
+    size_t firstFunction = ins.size();
+    for (size_t k = 0; k < ins.size(); ++k) {
+        const Ins& in = ins[k];
+        if (in.op == spv::OpFunction) {
+            firstFunction = k;
+            break;
+        }
+        if (in.op == spv::OpEntryPoint && in.w.size() >= 2) {
+            model = in.w[0];
+            entry = in.w[1];
+            ++entryPoints;
+        }
+        if (in.op == spv::OpDecorate && in.w.size() >= 2 && in.w[1] == spv::DecorationBuiltIn) builtins.insert(in.w[0]);
+        if (in.op == spv::OpMemberDecorate && in.w.size() >= 3 && in.w[2] == spv::DecorationBuiltIn) builtins.insert(in.w[0]);
+        if (in.op >= spv::OpTypeVoid && in.op <= spv::OpTypeForwardPointer && !in.w.empty()) types[in.w[0]] = in;
+        if (in.op == spv::OpConstant && in.w.size() == 3) constants[in.w[1]] = in.w[2];
+        if (in.op == spv::OpVariable && in.w.size() >= 3 &&
+            (in.w[2] == spv::StorageClassInput || in.w[2] == spv::StorageClassOutput)) {
+            auto pointer = types.find(in.w[0]);
+            if (pointer == types.end() || pointer->second.w.size() < 3) return spirv;
+            varType[in.w[1]] = pointer->second.w[2];
+            varStorage[in.w[1]] = in.w[2];
+        }
+    }
+    if (entryPoints != 1 || (model != spv::ExecutionModelVertex && model != spv::ExecutionModelFragment)) return spirv;
+    auto opOf = [&](uint32_t type) -> uint32_t {
+        auto it = types.find(type);
+        return it == types.end() ? 0 : it->second.op;
+    };
+    auto isInt64 = [&](uint32_t type) {
+        auto it = types.find(type);
+        return it != types.end() && it->second.op == spv::OpTypeInt && it->second.w[1] == 64;
+    };
+    std::function<bool(uint32_t)> contains = [&](uint32_t type) -> bool {
+        auto it = types.find(type);
+        if (it == types.end()) return false;
+        const Ins& t = it->second;
+        switch (t.op) {
+        case spv::OpTypeInt: return t.w[1] == 64;
+        case spv::OpTypeVector: case spv::OpTypeArray: case spv::OpTypeRuntimeArray: return contains(t.w[1]);
+        case spv::OpTypeStruct:
+            for (size_t m = 1; m < t.w.size(); ++m)
+                if (contains(t.w[m])) return true;
+            return false;
+        default: return false;
+        }
+    };
+    // The vertex outputs and fragment inputs (stage I/O, which Metal has no
+    // 64-bit integers for) that hold 64-bit integers.
+    std::vector<uint32_t> vars;
+    for (const auto& [var, type] : varType) {
+        const bool stageIo = (model == spv::ExecutionModelVertex && varStorage[var] == spv::StorageClassOutput) ||
+                             (model == spv::ExecutionModelFragment && varStorage[var] == spv::StorageClassInput);
+        if (stageIo && !builtins.count(var) && contains(type)) vars.push_back(var);
+    }
+    if (vars.empty()) return spirv;
+
+    // New declarations, placed at the end of the global section.
+    std::vector<Ins> decls;
+    uint32_t uintType = 0;
+    for (const auto& [id, t] : types)
+        if (t.op == spv::OpTypeInt && t.w[1] == 32 && t.w[2] == 0) uintType = id;
+    if (!uintType) {
+        uintType = bound++;
+        decls.push_back({spv::OpTypeInt, {uintType, 32, 0}});
+        types[uintType] = decls.back();
+    }
+    auto vectorOf = [&](uint32_t component, uint32_t n) {
+        for (const auto& [id, t] : types)
+            if (t.op == spv::OpTypeVector && t.w[1] == component && t.w[2] == n) return id;
+        const uint32_t id = bound++;
+        decls.push_back({spv::OpTypeVector, {id, component, n}});
+        types[id] = decls.back();
+        return id;
+    };
+    auto uintConstant = [&](uint32_t value) {
+        const uint32_t id = bound++;
+        decls.push_back({spv::OpConstant, {uintType, id, value}});
+        return id;
+    };
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> arrays;
+    std::map<uint32_t, std::pair<uint32_t, uint32_t>> arrayShape;  // array type -> (element, count)
+    for (const auto& [id, t] : types)
+        if (t.op == spv::OpTypeArray && constants.count(t.w[2])) arrayShape[id] = {t.w[1], constants[t.w[2]]};
+    auto arrayOf = [&](uint32_t element, uint32_t count) {
+        auto key = std::make_pair(element, count);
+        if (auto it = arrays.find(key); it != arrays.end()) return it->second;
+        const uint32_t id = bound++;
+        decls.push_back({spv::OpTypeArray, {id, element, uintConstant(count)}});
+        types[id] = decls.back();
+        arrayShape[id] = key;
+        return arrays[key] = id;
+    };
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> pointers;
+    auto pointerTo = [&](uint32_t storage, uint32_t type) {
+        auto key = std::make_pair(storage, type);
+        if (auto it = pointers.find(key); it != pointers.end()) return it->second;
+        const uint32_t id = bound++;
+        decls.push_back({spv::OpTypePointer, {id, storage, type}});
+        types[id] = decls.back();
+        return pointers[key] = id;
+    };
+    // Metal-passable types: an int64 as a uvec2, a 2-vector as a uvec4, a
+    // 3- or 4-vector as two uvec4s (the two locations GL gives it), arrays
+    // of those flattened, blocks member by member.
+    bool ok = true;
+    std::map<uint32_t, uint32_t> iface, newStructs;  // type -> its Metal-passable type; struct -> new struct
+    std::function<uint32_t(uint32_t)> ifaceType = [&](uint32_t type) -> uint32_t {
+        if (!contains(type)) return type;
+        if (auto it = iface.find(type); it != iface.end()) return it->second;
+        const Ins t = types[type];
+        uint32_t result = 0;
+        if (t.op == spv::OpTypeInt) {
+            result = vectorOf(uintType, 2);
+        } else if (t.op == spv::OpTypeVector) {
+            result = t.w[2] == 2 ? vectorOf(uintType, 4) : arrayOf(vectorOf(uintType, 4), 2);
+        } else if (t.op == spv::OpTypeArray && arrayShape.count(type)) {
+            const uint32_t element = ifaceType(t.w[1]);
+            auto inner = arrayShape.find(element);
+            result = opOf(element) == spv::OpTypeArray && inner != arrayShape.end()
+                         ? arrayOf(inner->second.first, inner->second.second * arrayShape[type].second)
+                         : arrayOf(element, arrayShape[type].second);
+        } else if (t.op == spv::OpTypeStruct) {
+            Ins copy = t;
+            for (size_t m = 1; m < copy.w.size(); ++m) {
+                if (opOf(copy.w[m]) == spv::OpTypeStruct && contains(copy.w[m])) ok = false;  // nested structs
+                copy.w[m] = ifaceType(copy.w[m]);
+            }
+            result = copy.w[0] = bound++;
+            decls.push_back(copy);
+            types[result] = copy;
+            newStructs[type] = result;
+        } else {
+            ok = false;
+            return type;
+        }
+        return iface[type] = result;
+    };
+    // Every type the conversions use, made now: they are declared before the functions.
+    vectorOf(uintType, 2);
+    vectorOf(uintType, 4);
+    std::function<void(uint32_t)> prepare = [&](uint32_t type) {
+        if (!contains(type)) return;
+        ifaceType(type);
+        const Ins t = types[type];
+        if (t.op == spv::OpTypeVector && t.w[2] > 2) vectorOf(t.w[1], 2);
+        if (t.op == spv::OpTypeArray) prepare(t.w[1]);
+        if (t.op == spv::OpTypeStruct)
+            for (size_t m = 1; m < t.w.size(); ++m) prepare(t.w[m]);
+    };
+    for (uint32_t var : vars) prepare(varType[var]);
+    if (!ok) return spirv;
+
+    auto emit = [&](std::vector<Ins>& out, uint32_t op, uint32_t type, std::vector<uint32_t> operands) {
+        const uint32_t id = bound++;
+        operands.insert(operands.begin(), {type, id});
+        out.push_back({op, std::move(operands)});
+        return id;
+    };
+    // An element whose Metal-passable type is an array (an int64 3- or
+    // 4-vector's two uvec4s, or an inner array): its elements are the outer
+    // array's, flattened.
+    auto isArray = [&](uint32_t type) { return opOf(type) == spv::OpTypeArray && arrayShape.count(type); };
+    std::function<uint32_t(std::vector<Ins>&, uint32_t, uint32_t)> pack = [&](std::vector<Ins>& out, uint32_t type,
+                                                                              uint32_t value) -> uint32_t {
+        if (!contains(type)) return value;
+        const Ins t = types[type];
+        const uint32_t uvec4 = vectorOf(uintType, 4), uvec2 = vectorOf(uintType, 2);
+        if (t.op == spv::OpTypeInt) return emit(out, spv::OpBitcast, uvec2, {value});
+        if (t.op == spv::OpTypeVector) {
+            if (t.w[2] == 2) return emit(out, spv::OpBitcast, uvec4, {value});
+            const uint32_t pair = vectorOf(t.w[1], 2);
+            const uint32_t xy = emit(out, spv::OpVectorShuffle, pair, {value, value, 0, 1});
+            const uint32_t first = emit(out, spv::OpBitcast, uvec4, {xy});
+            uint32_t second;
+            if (t.w[2] == 4) {
+                second = emit(out, spv::OpBitcast, uvec4, {emit(out, spv::OpVectorShuffle, pair, {value, value, 2, 3})});
+            } else {
+                const uint32_t z = emit(out, spv::OpBitcast, uvec2, {emit(out, spv::OpCompositeExtract, t.w[1], {value, 2})});
+                second = emit(out, spv::OpVectorShuffle, uvec4, {z, z, 0, 1, 0, 1});
+            }
+            return emit(out, spv::OpCompositeConstruct, iface[type], {first, second});
+        }
+        std::vector<uint32_t> parts;
+        if (t.op == spv::OpTypeArray) {
+            const uint32_t element = t.w[1], packed = ifaceType(element);
+            for (uint32_t i = 0; i < arrayShape[type].second; ++i) {
+                const uint32_t p = pack(out, element, emit(out, spv::OpCompositeExtract, element, {value, i}));
+                if (isArray(packed) && contains(element)) {
+                    for (uint32_t j = 0; j < arrayShape[packed].second; ++j)
+                        parts.push_back(emit(out, spv::OpCompositeExtract, arrayShape[packed].first, {p, j}));
+                } else {
+                    parts.push_back(p);
+                }
+            }
+        } else {  // a struct
+            for (uint32_t m = 0; m + 1 < t.w.size(); ++m)
+                parts.push_back(pack(out, t.w[m + 1], emit(out, spv::OpCompositeExtract, t.w[m + 1], {value, m})));
+        }
+        return emit(out, spv::OpCompositeConstruct, iface[type], parts);
+    };
+    std::function<uint32_t(std::vector<Ins>&, uint32_t, uint32_t)> unpack = [&](std::vector<Ins>& out, uint32_t type,
+                                                                                uint32_t value) -> uint32_t {
+        if (!contains(type)) return value;
+        const Ins t = types[type];
+        const uint32_t uvec4 = vectorOf(uintType, 4), uvec2 = vectorOf(uintType, 2);
+        if (t.op == spv::OpTypeInt) return emit(out, spv::OpBitcast, type, {value});
+        if (t.op == spv::OpTypeVector) {
+            if (t.w[2] == 2) return emit(out, spv::OpBitcast, type, {value});
+            const uint32_t pair = vectorOf(t.w[1], 2);
+            const uint32_t xy = emit(out, spv::OpBitcast, pair, {emit(out, spv::OpCompositeExtract, uvec4, {value, 0})});
+            const uint32_t second = emit(out, spv::OpCompositeExtract, uvec4, {value, 1});
+            if (t.w[2] == 4) return emit(out, spv::OpCompositeConstruct, type, {xy, emit(out, spv::OpBitcast, pair, {second})});
+            const uint32_t z = emit(out, spv::OpBitcast, t.w[1], {emit(out, spv::OpVectorShuffle, uvec2, {second, second, 0, 1})});
+            return emit(out, spv::OpCompositeConstruct, type, {xy, z});
+        }
+        std::vector<uint32_t> parts;
+        if (t.op == spv::OpTypeArray) {
+            const uint32_t element = t.w[1], packed = ifaceType(element);
+            const bool flattened = isArray(packed) && contains(element);
+            for (uint32_t i = 0; i < arrayShape[type].second; ++i) {
+                uint32_t p;
+                if (flattened) {
+                    const uint32_t n = arrayShape[packed].second;
+                    std::vector<uint32_t> words;
+                    for (uint32_t j = 0; j < n; ++j)
+                        words.push_back(emit(out, spv::OpCompositeExtract, arrayShape[packed].first, {value, i * n + j}));
+                    p = emit(out, spv::OpCompositeConstruct, packed, words);
+                } else {
+                    p = emit(out, spv::OpCompositeExtract, packed, {value, i});
+                }
+                parts.push_back(unpack(out, element, p));
+            }
+        } else {
+            for (uint32_t m = 0; m + 1 < t.w.size(); ++m)
+                parts.push_back(unpack(out, t.w[m + 1], emit(out, spv::OpCompositeExtract, ifaceType(t.w[m + 1]), {value, m})));
+        }
+        return emit(out, spv::OpCompositeConstruct, type, parts);
+    };
+
+    // The interface variables replacing them; the originals become private.
+    for (uint32_t var : vars) {
+        pointerTo(spv::StorageClassPrivate, varType[var]);
+        pointerTo(varStorage[var], iface[varType[var]]);
+    }
+    std::map<uint32_t, uint32_t> replacement;
+    for (uint32_t var : vars) replacement[var] = bound++;
+    std::vector<Ins> globals;  // the variables, after the new types
+    for (const Ins& in : ins)
+        if (in.op == spv::OpVariable && in.w.size() >= 3 && replacement.count(in.w[1])) {
+            Ins shadow = in;
+            shadow.w[0] = pointerTo(spv::StorageClassPrivate, varType[in.w[1]]);
+            shadow.w[2] = spv::StorageClassPrivate;
+            globals.push_back(shadow);
+            globals.push_back({spv::OpVariable, {pointerTo(in.w[2], iface[varType[in.w[1]]]), replacement[in.w[1]], in.w[2]}});
+        }
+    // Pointers into the private copies: private pointer types.
+    std::set<uint32_t> derived(vars.begin(), vars.end());
+    std::map<uint32_t, uint32_t> retypedPointer;  // result id -> new pointer type
+    for (size_t k = firstFunction; k < ins.size(); ++k) {
+        const Ins& in = ins[k];
+        if ((in.op == spv::OpAccessChain || in.op == spv::OpInBoundsAccessChain || in.op == spv::OpCopyObject) &&
+            in.w.size() >= 3 && derived.count(in.w[2])) {
+            auto pointer = types.find(in.w[0]);
+            if (pointer == types.end() || pointer->second.w.size() < 3) return spirv;
+            derived.insert(in.w[1]);
+            retypedPointer[in.w[1]] = pointerTo(spv::StorageClassPrivate, pointer->second.w[2]);
+        } else if (in.op == spv::OpFunctionCall || in.op == spv::OpPtrAccessChain) {
+            for (size_t w = 2; w < in.w.size(); ++w)
+                if (derived.count(in.w[w])) return spirv;  // a pointer argument: left alone
+        }
+    }
+
+    const size_t declared = decls.size();  // (none may be added below)
+    std::vector<Ins> out;
+    out.reserve(ins.size() + 64);
+    bool inEntry = false, atEntryStart = false;
+    auto copyInputs = [&]() {
+        for (uint32_t var : vars) {
+            if (varStorage[var] != spv::StorageClassInput) continue;
+            const uint32_t type = varType[var];
+            const uint32_t loaded = emit(out, spv::OpLoad, iface[type], {replacement[var]});
+            out.push_back({spv::OpStore, {var, unpack(out, type, loaded)}});
+        }
+    };
+    for (size_t k = 0; k < ins.size(); ++k) {
+        Ins in = ins[k];
+        if (k == firstFunction) {
+            out.insert(out.end(), decls.begin(), decls.end());
+            out.insert(out.end(), globals.begin(), globals.end());
+        }
+        if (k < firstFunction) {
+            if (in.op == spv::OpVariable && in.w.size() >= 3 && replacement.count(in.w[1])) continue;  // moved
+            if (in.op == spv::OpEntryPoint) {
+                // The name, a literal string, then the interface ids.
+                size_t w = 2;
+                while (w < in.w.size() && (in.w[w] & 0xff000000u) && (in.w[w] & 0xff0000u) && (in.w[w] & 0xff00u) && (in.w[w] & 0xffu)) ++w;
+                for (++w; w < in.w.size(); ++w)
+                    if (auto r = replacement.find(in.w[w]); r != replacement.end()) in.w[w] = r->second;
+            }
+            if ((in.op == spv::OpDecorate || in.op == spv::OpName) && !in.w.empty() && replacement.count(in.w[0]))
+                in.w[0] = replacement[in.w[0]];
+            out.push_back(in);
+            // The new blocks keep their originals' decorations and names.
+            if ((in.op == spv::OpDecorate || in.op == spv::OpMemberDecorate || in.op == spv::OpMemberName || in.op == spv::OpName) &&
+                !in.w.empty() && newStructs.count(in.w[0])) {
+                Ins copy = in;
+                copy.w[0] = newStructs[in.w[0]];
+                out.push_back(copy);
+            }
+            continue;
+        }
+        if (in.op == spv::OpFunction && in.w.size() >= 2) {
+            inEntry = in.w[1] == entry;
+            atEntryStart = false;
+        }
+        if (inEntry && atEntryStart && in.op != spv::OpVariable && in.op != spv::OpLine && in.op != spv::OpNoLine) {
+            copyInputs();
+            atEntryStart = false;
+        }
+        if (in.op == spv::OpLabel && inEntry && out.back().op == spv::OpFunction) atEntryStart = true;
+        if ((in.op == spv::OpAccessChain || in.op == spv::OpInBoundsAccessChain || in.op == spv::OpCopyObject) && in.w.size() >= 2)
+            if (auto r = retypedPointer.find(in.w[1]); r != retypedPointer.end()) in.w[0] = r->second;
+        if (inEntry && in.op == spv::OpReturn)
+            for (uint32_t var : vars) {
+                if (varStorage[var] != spv::StorageClassOutput) continue;
+                const uint32_t type = varType[var];
+                const uint32_t loaded = emit(out, spv::OpLoad, type, {var});
+                out.push_back({spv::OpStore, {replacement[var], pack(out, type, loaded)}});
+            }
+        if (in.op == spv::OpFunctionEnd) inEntry = false;
+        out.push_back(std::move(in));
+    }
+    if (decls.size() != declared || firstFunction == ins.size()) return spirv;
+    std::vector<uint32_t> result(spirv.begin(), spirv.begin() + 5);
+    result[3] = bound;
+    for (const Ins& in : out) {
+        result.push_back(static_cast<uint32_t>(in.w.size() + 1) << 16 | in.op);
+        result.insert(result.end(), in.w.begin(), in.w.end());
+    }
+    return result;
+}
+
+// --------------------------------------------- variable local group size
+
+std::vector<uint32_t> lowerBindlessHandles(std::vector<uint32_t> spirv) {
+    if (spirv.size() < 5) return spirv;
+    struct Ins {
+        uint32_t op;
+        std::vector<uint32_t> w;
+    };
+    std::vector<Ins> ins;
+    for (size_t i = 5; i < spirv.size();) {
+        const uint32_t count = spirv[i] >> 16, op = spirv[i] & 0xffff;
+        if (!count || i + count > spirv.size()) return spirv;
+        ins.push_back({op, std::vector<uint32_t>(spirv.begin() + static_cast<long>(i + 1), spirv.begin() + static_cast<long>(i + count))});
+        i += count;
+    }
+    auto isType = [](uint32_t op) { return op >= spv::OpTypeVoid && op <= spv::OpTypeForwardPointer; };
+    size_t firstFunction = ins.size(), firstType = ins.size(), firstAnnotation = ins.size(), lastAnnotation = ins.size();
+    for (size_t k = 0; k < ins.size(); ++k) {
+        const uint32_t op = ins[k].op;
+        if (op == spv::OpFunction) {
+            firstFunction = k;
+            break;
+        }
+        if (isType(op) && firstType == ins.size()) firstType = k;
+        if (op == spv::OpDecorate || op == spv::OpMemberDecorate || op == spv::OpDecorationGroup ||
+            op == spv::OpGroupDecorate || op == spv::OpGroupMemberDecorate || op == spv::OpDecorateId ||
+            op == spv::OpDecorateString || op == spv::OpMemberDecorateString) {
+            if (firstAnnotation == ins.size()) firstAnnotation = k;
+            lastAnnotation = k;
+        }
+    }
+    if (firstType == ins.size() || firstFunction == ins.size()) return spirv;
+    uint32_t bound = spirv[3];
+    // Types: the handles (sampled images and images), uint and its vectors.
+    std::map<uint32_t, size_t> typeAt;
+    std::set<uint32_t> handles;
+    uint32_t uint32 = 0, uvec2 = 0, uvec4 = 0;
+    for (size_t k = firstType; k < firstFunction; ++k) {
+        const Ins& in = ins[k];
+        if (!isType(in.op) || in.w.empty()) continue;
+        typeAt[in.w[0]] = k;
+        if (in.op == spv::OpTypeSampledImage) handles.insert(in.w[0]);
+        if (in.op == spv::OpTypeImage && in.w.size() >= 8 && in.w[2] != spv::DimSubpassData) handles.insert(in.w[0]);
+        if (in.op == spv::OpTypeInt && in.w.size() == 3 && in.w[1] == 32 && in.w[2] == 0 && !uint32) uint32 = in.w[0];
+    }
+    if (handles.empty()) return spirv;
+    for (size_t k = firstType; k < firstFunction; ++k) {
+        const Ins& in = ins[k];
+        if (in.op == spv::OpTypeVector && in.w.size() == 3 && uint32 && in.w[1] == uint32) {
+            if (in.w[2] == 2 && !uvec2) uvec2 = in.w[0];
+            if (in.w[2] == 4 && !uvec4) uvec4 = in.w[0];
+        }
+    }
+    // uint and uvec2 lead the types (lowered types declared before the
+    // module's uint use them): made when the module has none, else moved
+    // there (a type without operands goes anywhere).
+    std::vector<Ins> leadTypes;
+    if (!uint32) {
+        uint32 = bound++;
+        leadTypes.push_back({spv::OpTypeInt, {uint32, 32, 0}});
+    } else {
+        const size_t at = typeAt[uint32];
+        leadTypes.push_back(ins[at]);
+        ins[at].op = spv::OpNop;
+        ins[at].w.clear();
+    }
+    if (!uvec2) {
+        uvec2 = bound++;
+        leadTypes.push_back({spv::OpTypeVector, {uvec2, uint32, 2}});
+    } else {
+        const size_t at = typeAt[uvec2];
+        leadTypes.push_back(ins[at]);
+        ins[at].op = spv::OpNop;
+        ins[at].w.clear();
+    }
+    // Lowered types, in declaration order: handles become uvec2, arrays of
+    // them clones (an array type may also be a bound sampler array's),
+    // structs, non-UniformConstant pointers and function types change in place.
+    std::map<uint32_t, uint32_t> lowered;      // type -> its lowered type (when it differs)
+    std::map<uint32_t, uint32_t> origPointee;  // lowered pointer type -> the pointee it had
+    std::map<size_t, std::vector<Ins>> after;  // clones, declared after the type they copy
+    std::map<uint32_t, std::vector<Ins>> cloneDecorations;
+    for (uint32_t h : handles) lowered[h] = uvec2;
+    auto lower = [&](uint32_t type) {
+        auto it = lowered.find(type);
+        return it == lowered.end() ? type : it->second;
+    };
+    bool changed = false;
+    for (size_t k = firstType; k < firstFunction; ++k) {
+        Ins& in = ins[k];
+        if ((in.op == spv::OpTypeArray || in.op == spv::OpTypeRuntimeArray) && in.w.size() >= 2 && lower(in.w[1]) != in.w[1]) {
+            Ins clone = in;
+            clone.w[0] = bound++;
+            clone.w[1] = lower(in.w[1]);
+            lowered[in.w[0]] = clone.w[0];
+            after[k].push_back(clone);
+            cloneDecorations[in.w[0]] = {};
+        } else if (in.op == spv::OpTypeStruct) {
+            for (size_t m = 1; m < in.w.size(); ++m)
+                if (lower(in.w[m]) != in.w[m]) {
+                    in.w[m] = lower(in.w[m]);
+                    changed = true;
+                }
+        } else if (in.op == spv::OpTypePointer && in.w.size() == 3 && in.w[1] != spv::StorageClassUniformConstant &&
+                   lower(in.w[2]) != in.w[2]) {
+            origPointee[in.w[0]] = in.w[2];
+            in.w[2] = lower(in.w[2]);
+            changed = true;
+        } else if (in.op == spv::OpTypeFunction) {
+            for (size_t m = 1; m < in.w.size(); ++m)
+                if (lower(in.w[m]) != in.w[m]) {
+                    in.w[m] = lower(in.w[m]);
+                    changed = true;
+                }
+        }
+    }
+    // Value results: the type of every result, and the handle type of the
+    // values now handles.
+    std::map<uint32_t, uint32_t> valueType;  // result id -> (lowered) type
+    std::map<uint32_t, uint32_t> origType;   // handle value -> the sampled image or image type it was
+    bool anyBitcast = false;
+    for (size_t k = 0; k < ins.size(); ++k) {
+        Ins& in = ins[k];
+        bool hasResult = false, hasType = false;
+        spv::HasResultAndType(static_cast<spv::Op>(in.op), &hasResult, &hasType);
+        if (!hasResult || !hasType || in.w.size() < 2 || isType(in.op)) continue;
+        const uint32_t type = in.w[0];
+        bool keep = handles.count(type) && (in.op == spv::OpImage || in.op == spv::OpSampledImage);
+        if (in.op == spv::OpLoad && in.w.size() >= 3)
+            if (auto p = valueType.find(in.w[2]); p != valueType.end() && typeAt.count(p->second)) {
+                const Ins& pointer = ins[typeAt[p->second]];
+                keep = keep || (pointer.op == spv::OpTypePointer && pointer.w[1] == spv::StorageClassUniformConstant);
+            }
+        if (!keep && lower(type) != type) {
+            if (handles.count(type)) origType[in.w[1]] = type;
+            in.w[0] = lower(type);
+            changed = true;
+        }
+        valueType[in.w[1]] = in.w[0];
+        if (in.op == spv::OpBitcast) anyBitcast = true;
+    }
+    if (!changed && !anyBitcast) return spirv;
+    // The heap: a storage block of { texture, sampler } resource ID pairs.
+    std::vector<Ins> heapTypes, names, decorations;
+    const uint32_t heap = bound++;
+    auto ensureUvec4 = [&]() {
+        if (!uvec4) {
+            uvec4 = bound++;
+            heapTypes.push_back({spv::OpTypeVector, {uvec4, uint32, 4}});
+        }
+    };
+    ensureUvec4();
+    const uint32_t heapArray = bound++, heapStruct = bound++, heapPointer = bound++;
+    heapTypes.push_back({spv::OpTypeRuntimeArray, {heapArray, uvec4}});
+    heapTypes.push_back({spv::OpTypeStruct, {heapStruct, heapArray}});
+    heapTypes.push_back({spv::OpTypePointer, {heapPointer, spv::StorageClassStorageBuffer, heapStruct}});
+    heapTypes.push_back({spv::OpVariable, {heapPointer, heap, spv::StorageClassStorageBuffer}});
+    auto nameWords = [](uint32_t id, const std::string& text, int member = -1) {
+        std::vector<uint32_t> w = {id};
+        if (member >= 0) w.push_back(static_cast<uint32_t>(member));
+        const size_t start = w.size();
+        w.resize(start + text.size() / 4 + 1, 0);
+        for (size_t c = 0; c < text.size(); ++c) w[start + c / 4] |= static_cast<uint32_t>(static_cast<unsigned char>(text[c])) << (8 * (c % 4));
+        return w;
+    };
+    names.push_back({spv::OpName, nameWords(heapStruct, kBindlessHeapBlock)});
+    names.push_back({spv::OpMemberName, nameWords(heapStruct, "entries", 0)});
+    names.push_back({spv::OpName, nameWords(heap, "wmgl_bindless")});
+    decorations.push_back({spv::OpDecorate, {heapArray, spv::DecorationArrayStride, 16}});
+    decorations.push_back({spv::OpDecorate, {heapStruct, spv::DecorationBlock}});
+    decorations.push_back({spv::OpMemberDecorate, {heapStruct, 0, spv::DecorationOffset, 0}});
+    decorations.push_back({spv::OpMemberDecorate, {heapStruct, 0, spv::DecorationNonWritable}});
+    decorations.push_back({spv::OpDecorate, {heap, spv::DecorationDescriptorSet, 0}});
+    decorations.push_back({spv::OpDecorate, {heap, spv::DecorationBinding, 0}});
+    // Array clones keep the array stride.
+    for (size_t k = 0; k < ins.size(); ++k) {
+        const Ins& in = ins[k];
+        if (in.op == spv::OpDecorate && in.w.size() >= 2 && cloneDecorations.count(in.w[0])) {
+            Ins copy = in;
+            copy.w[0] = lowered[in.w[0]];
+            decorations.push_back(copy);
+        }
+    }
+    uint32_t nullUvec2 = 0;
+    auto zeroHandle = [&]() {
+        if (!nullUvec2) {
+            nullUvec2 = bound++;
+            heapTypes.push_back({spv::OpConstantNull, {uvec2, nullUvec2}});
+        }
+        return nullUvec2;
+    };
+    // Function bodies: conversions before the instructions taking a handle.
+    auto takesImage = [](uint32_t op) {
+        return (op >= spv::OpImageSampleImplicitLod && op <= spv::OpImageRead) ||
+               (op >= spv::OpImage && op <= spv::OpImageQuerySamples) ||
+               (op >= spv::OpImageSparseSampleImplicitLod && op <= spv::OpImageSparseRead && op != spv::OpImageSparseTexelsResident);
+    };
+    std::vector<Ins> body;
+    auto convert = [&](uint32_t handle, uint32_t handleType, uint32_t use) {
+        const uint32_t id = bound++;
+        const bool sampled = typeAt.count(handleType) && ins[typeAt[handleType]].op == spv::OpTypeSampledImage;
+        body.push_back({sampled ? spv::OpConvertUToSampledImageNV : spv::OpConvertUToImageNV, {handleType, id, handle, heap}});
+        if (!sampled) {
+            const bool reads = use == spv::OpImageRead || use == spv::OpImageFetch || use == spv::OpImageSparseRead ||
+                               use == spv::OpImageSparseFetch || (use >= spv::OpImageQueryFormat && use <= spv::OpImageQuerySamples);
+            if (reads) decorations.push_back({spv::OpDecorate, {id, spv::DecorationNonWritable}});
+            if (use == spv::OpImageWrite) decorations.push_back({spv::OpDecorate, {id, spv::DecorationNonReadable}});
+        }
+        return id;
+    };
+    for (size_t k = firstFunction; k < ins.size(); ++k) {
+        Ins in = ins[k];
+        if (takesImage(in.op) && in.w.size() >= 3)
+            if (auto o = origType.find(in.w[2]); o != origType.end()) in.w[2] = convert(in.w[2], o->second, in.op);
+        if (in.op == spv::OpImageWrite && !in.w.empty())
+            if (auto o = origType.find(in.w[0]); o != origType.end()) in.w[0] = convert(in.w[0], o->second, in.op);
+        if (in.op == spv::OpImageTexelPointer && in.w.size() >= 3)
+            if (auto p = valueType.find(in.w[2]); p != valueType.end())
+                if (auto o = origPointee.find(p->second); o != origPointee.end() && handles.count(o->second)) {
+                    const uint32_t handle = bound++;
+                    body.push_back({spv::OpLoad, {uvec2, handle, in.w[2]}});
+                    in.w[2] = convert(handle, o->second, in.op);
+                }
+        if (in.op == spv::OpBitcast && in.w.size() == 3) {
+            // sampler2D(uvec2) and uvec2(sampler2D): the handle itself;
+            // uvec2() of a bound sampler (a unit, no handle) is 0.
+            const auto from = valueType.find(in.w[2]);
+            if (from != valueType.end() && from->second == in.w[0]) {
+                in.op = spv::OpCopyObject;
+            } else if (from != valueType.end() && handles.count(from->second) && in.w[0] == uvec2) {
+                in.op = spv::OpCopyObject;
+                in.w[2] = zeroHandle();
+            }
+        }
+        body.push_back(std::move(in));
+    }
+    // Names go before the annotations, decorations after them (before the
+    // types when the module has no annotations).
+    const size_t namesAt = std::min(firstAnnotation, firstType);
+    std::vector<Ins> out;
+    for (size_t k = 0; k < firstFunction; ++k) {
+        if (k == namesAt) out.insert(out.end(), names.begin(), names.end());
+        if (k == firstType && lastAnnotation == ins.size()) out.insert(out.end(), decorations.begin(), decorations.end());
+        if (k == firstType) out.insert(out.end(), leadTypes.begin(), leadTypes.end());
+        if (ins[k].op != spv::OpNop) out.push_back(ins[k]);  // (moved types leave OpNop)
+        if (k == lastAnnotation) out.insert(out.end(), decorations.begin(), decorations.end());
+        if (auto a = after.find(k); a != after.end()) out.insert(out.end(), a->second.begin(), a->second.end());
+    }
+    out.insert(out.end(), heapTypes.begin(), heapTypes.end());
+    out.insert(out.end(), body.begin(), body.end());
+    std::vector<uint32_t> result(spirv.begin(), spirv.begin() + 5);
+    result[3] = bound;
+    for (const Ins& in : out) {
+        result.push_back(static_cast<uint32_t>(in.w.size() + 1) << 16 | in.op);
+        result.insert(result.end(), in.w.begin(), in.w.end());
+    }
+    return result;
+}
+
+std::vector<uint32_t> variableGroupSizeAsBuiltin(std::vector<uint32_t> spirv, const std::string& name) {
+    if (spirv.size() < 5) return spirv;
+    struct Ins {
+        uint32_t op;
+        std::vector<uint32_t> w;
+    };
+    std::vector<Ins> ins;
+    for (size_t i = 5; i < spirv.size();) {
+        const uint32_t count = spirv[i] >> 16, op = spirv[i] & 0xffff;
+        if (!count || i + count > spirv.size()) return spirv;
+        ins.push_back({op, std::vector<uint32_t>(spirv.begin() + static_cast<long>(i + 1), spirv.begin() + static_cast<long>(i + count))});
+        i += count;
+    }
+    auto stringOf = [](const std::vector<uint32_t>& w, size_t from) {
+        std::string out;
+        for (size_t k = from; k < w.size(); ++k)
+            for (int b = 0; b < 4; ++b) {
+                const char c = static_cast<char>((w[k] >> (8 * b)) & 0xff);
+                if (!c) return out;
+                out += c;
+            }
+        return out;
+    };
+    // The uniform: a member of the default uniform block, or a variable.
+    uint32_t structType = 0, member = 0, variable = 0;
+    for (const Ins& in : ins) {
+        if (in.op == spv::OpMemberName && in.w.size() >= 3 && stringOf(in.w, 2) == name) {
+            structType = in.w[0];
+            member = in.w[1];
+        }
+        if (in.op == spv::OpName && in.w.size() >= 2 && stringOf(in.w, 1) == name) variable = in.w[0];
+    }
+    std::map<uint32_t, std::vector<uint32_t>> types;
+    std::map<uint32_t, uint32_t> constants, varPointee;
+    size_t firstFunction = ins.size(), lastAnnotation = 0;
+    for (size_t k = 0; k < ins.size(); ++k) {
+        const Ins& in = ins[k];
+        if (in.op == spv::OpFunction) {
+            firstFunction = k;
+            break;
+        }
+        if (in.op == spv::OpDecorate || in.op == spv::OpMemberDecorate) lastAnnotation = k;
+        if (in.op >= spv::OpTypeVoid && in.op <= spv::OpTypeForwardPointer && !in.w.empty()) types[in.w[0]] = in.w;
+        if (in.op == spv::OpConstant && in.w.size() == 3) constants[in.w[1]] = in.w[2];
+        if (in.op == spv::OpVariable && in.w.size() >= 3 && types.count(in.w[0]) && types[in.w[0]].size() >= 3)
+            varPointee[in.w[1]] = types[in.w[0]][2];
+    }
+    uint32_t block = 0;  // the default block's variable
+    if (structType)
+        for (const auto& [var, pointee] : varPointee)
+            if (pointee == structType) block = var;
+    if ((!block && !variable) || firstFunction == ins.size() || !lastAnnotation) return spirv;
+    uint32_t bound = spirv[3];
+    // The input, uvec3: the type the uniform has.
+    uint32_t uvec3 = 0;
+    if (block) {
+        const std::vector<uint32_t>& t = types[structType];
+        if (member + 1 >= t.size()) return spirv;
+        uvec3 = t[member + 1];
+    } else {
+        uvec3 = varPointee[variable];
+    }
+    std::vector<Ins> decls;
+    std::map<uint32_t, uint32_t> inputPointers;  // pointee -> Input pointer type
+    auto inputPointer = [&](uint32_t pointee) {
+        if (auto it = inputPointers.find(pointee); it != inputPointers.end()) return it->second;
+        const uint32_t id = bound++;
+        decls.push_back({spv::OpTypePointer, {id, spv::StorageClassInput, pointee}});
+        return inputPointers[pointee] = id;
+    };
+    const uint32_t input = bound++;
+    decls.push_back({spv::OpVariable, {inputPointer(uvec3), input, spv::StorageClassInput}});
+    // Pointers into it: access chains of the block whose first index is the
+    // member (or of the variable), now of the input.
+    auto ofInput = [&](const Ins& in) {
+        const bool ofMember = block && in.w[2] == block && in.w.size() >= 4 && constants.count(in.w[3]) && constants[in.w[3]] == member;
+        return (ofMember || (variable && in.w[2] == variable)) && types.count(in.w[0]) && types[in.w[0]].size() >= 3;
+    };
+    for (size_t k = firstFunction; k < ins.size(); ++k) {
+        const Ins& in = ins[k];
+        if ((in.op == spv::OpAccessChain || in.op == spv::OpInBoundsAccessChain) && in.w.size() >= 3 && ofInput(in))
+            inputPointer(types[in.w[0]][2]);
+    }
+    std::vector<Ins> out;
+    std::map<uint32_t, uint32_t> aliases;
+    for (size_t k = 0; k < ins.size(); ++k) {
+        Ins in = ins[k];
+        if (k == firstFunction) out.insert(out.end(), decls.begin(), decls.end());
+        if (in.op == spv::OpEntryPoint) in.w.push_back(input);  // (the interface ends the instruction)
+        // Pointers to the input itself (a chain of no further indices, which
+        // SPIRV-Cross's analyses do not take) are the input.
+        if (k > firstFunction && (in.op == spv::OpLoad || in.op == spv::OpAccessChain || in.op == spv::OpInBoundsAccessChain ||
+                                  in.op == spv::OpCopyObject) && in.w.size() >= 3)
+            if (auto a = aliases.find(in.w[2]); a != aliases.end()) in.w[2] = a->second;
+        if (k > firstFunction && (in.op == spv::OpAccessChain || in.op == spv::OpInBoundsAccessChain) && in.w.size() >= 3) {
+            if (ofInput(in)) {
+                const bool ofMember = block && in.w[2] == block;
+                const size_t rest = ofMember ? 4 : 3;
+                if (in.w.size() == rest) {
+                    aliases[in.w[1]] = input;
+                    continue;
+                }
+                std::vector<uint32_t> w = {inputPointer(types[in.w[0]][2]), in.w[1], input};
+                w.insert(w.end(), in.w.begin() + static_cast<long>(rest), in.w.end());
+                in.w = w;
+            }
+        }
+        if (k > firstFunction && in.op == spv::OpLoad && in.w.size() >= 3 && variable && in.w[2] == variable) in.w[2] = input;
+        // glslang's gl_WorkGroupSize constant (the fixed size of 1) is no built-in now.
+        const bool constantSize =
+            in.op == spv::OpDecorate && in.w.size() >= 3 && in.w[1] == spv::DecorationBuiltIn && in.w[2] == spv::BuiltInWorkgroupSize;
+        if (!constantSize) out.push_back(std::move(in));
+        if (k == lastAnnotation) out.push_back({spv::OpDecorate, {input, spv::DecorationBuiltIn, spv::BuiltInWorkgroupSize}});
+    }
+    std::vector<uint32_t> result(spirv.begin(), spirv.begin() + 5);
+    result[3] = bound;
+    for (const Ins& in : out) {
+        result.push_back(static_cast<uint32_t>(in.w.size() + 1) << 16 | in.op);
+        result.insert(result.end(), in.w.begin(), in.w.end());
+    }
+    return result;
+}
+
 }  // namespace wmgl::shader
 
 namespace wmgl::shader {
@@ -319,8 +1319,9 @@ namespace {
 
 constexpr uint32_t kOpTypeIntOp = 21, kOpTypeArray = 28, kOpTypePointer = 32, kOpConstantOp = 43,
                    kOpVariable = 59, kOpDecorate = 71, kOpAccessChain = 65, kOpInBoundsAccessChain = 66, kOpIAdd = 128,
-                   kOpIMul = 132, kOpFunctionOp = 54;
+                   kOpIMul = 132, kOpFunctionOp = 54, kOpEntryPointOp = 15;
 constexpr uint32_t kUniformConstant = 0, kInput = 1, kOutput = 3, kDecorationBuiltIn = 11;
+constexpr uint32_t kExecutionModelMeshExt = 5365;
 
 }  // namespace
 
@@ -334,9 +1335,11 @@ std::vector<uint32_t> flattenArraysOfArrays(std::vector<uint32_t> spirv) {
     std::map<uint32_t, size_t> variables;                          // id -> instruction index
     std::set<uint32_t> builtIns;
     size_t firstFunction = 0;
+    bool mesh = false;
     for (size_t i = 5; i < spirv.size();) {
         const uint32_t count = spirv[i] >> 16, op = spirv[i] & 0xffff;
         if (!count || i + count > spirv.size()) return spirv;
+        if (op == kOpEntryPointOp && count >= 3 && spirv[i + 1] == kExecutionModelMeshExt) mesh = true;
         if (op == kOpTypeArray && count == 4) arrays[spirv[i + 1]] = {spirv[i + 2], spirv[i + 3]};
         if (op == kOpTypePointer && count == 4) pointers[spirv[i + 1]] = {spirv[i + 2], spirv[i + 3]};
         if (op == kOpConstantOp && count == 4) constants[spirv[i + 2]] = {spirv[i + 1], spirv[i + 3]};
@@ -348,8 +1351,10 @@ std::vector<uint32_t> flattenArraysOfArrays(std::vector<uint32_t> spirv) {
     }
     if (!firstFunction) return spirv;
     // Candidates: arrays of arrays of opaque types (UniformConstant) or of
-    // stage inputs and outputs, which MSL cannot declare.
-    struct Candidate { std::vector<uint32_t> dims; uint32_t element; };
+    // stage inputs and outputs, which MSL cannot declare. A mesh shader's
+    // outputs are arrays by vertex or primitive, as SPIRV-Cross takes them:
+    // their first dimension is kept (`keep`), the others flattened.
+    struct Candidate { std::vector<uint32_t> dims; uint32_t element; uint32_t keep = 0; };
     std::map<uint32_t, Candidate> candidates;
     for (const auto& [id, at] : variables) {
         const uint32_t storage = spirv[at + 3];
@@ -364,7 +1369,8 @@ std::vector<uint32_t> flattenArraysOfArrays(std::vector<uint32_t> spirv) {
             c.dims.push_back(length->second.second);
             type = arrays[type].element;
         }
-        if (c.dims.size() < 2 || arrays.count(type)) continue;
+        c.keep = mesh && storage == kOutput ? 1 : 0;
+        if (c.dims.size() < 2 + c.keep || arrays.count(type)) continue;
         c.element = type;
         candidates[id] = c;
     }
@@ -403,10 +1409,16 @@ std::vector<uint32_t> flattenArraysOfArrays(std::vector<uint32_t> spirv) {
     std::map<uint32_t, uint32_t> newPointer;  // variable -> flattened pointer type
     for (const auto& [id, c] : candidates) {
         uint32_t total = 1;
-        for (uint32_t d : c.dims) total *= d;
-        const uint32_t array = bound++, pointer = bound++;
+        for (size_t d = c.keep; d < c.dims.size(); ++d) total *= c.dims[d];
+        uint32_t array = bound++;
         const uint32_t length = constant(uintType, total);
         declarations.insert(declarations.end(), {(4u << 16) | kOpTypeArray, array, c.element, length});
+        if (c.keep) {
+            const uint32_t outer = bound++;
+            declarations.insert(declarations.end(), {(4u << 16) | kOpTypeArray, outer, array, constant(uintType, c.dims[0])});
+            array = outer;
+        }
+        const uint32_t pointer = bound++;
         declarations.insert(declarations.end(), {(4u << 16) | kOpTypePointer, pointer, spirv[variables[id] + 3], array});
         newPointer[id] = pointer;
     }
@@ -427,18 +1439,22 @@ std::vector<uint32_t> flattenArraysOfArrays(std::vector<uint32_t> spirv) {
             i += count;
             continue;
         }
-        // ((i0 * d1 + i1) * d2 + i2) ... in the first index's integer type.
+        // ((i0 * d1 + i1) * d2 + i2) ... in the first index's integer type
+        // (after the kept index, if any).
         const std::vector<uint32_t>& dims = c->second.dims;
-        uint32_t linear = spirv[i + 4];
+        const uint32_t keep = c->second.keep;
+        uint32_t linear = spirv[i + 4 + keep];
         uint32_t type = valueType.count(linear) ? valueType[linear] : uintType;
         if (!intTypes.count(type)) type = uintType;
-        for (size_t d = 1; d < dims.size(); ++d) {
+        for (size_t d = keep + 1; d < dims.size(); ++d) {
             const uint32_t scaled = bound++, sum = bound++;
             code.insert(code.end(), {(5u << 16) | kOpIMul, type, scaled, linear, constant(type, dims[d])});
             code.insert(code.end(), {(5u << 16) | kOpIAdd, type, sum, scaled, spirv[i + 4 + d]});
             linear = sum;
         }
-        std::vector<uint32_t> words = {spirv[i + 1], spirv[i + 2], spirv[i + 3], linear};
+        std::vector<uint32_t> words = {spirv[i + 1], spirv[i + 2], spirv[i + 3]};
+        if (keep) words.push_back(spirv[i + 4]);
+        words.push_back(linear);
         words.insert(words.end(), spirv.begin() + static_cast<long>(i + 4 + dims.size()), spirv.begin() + static_cast<long>(i + count));
         code.push_back((static_cast<uint32_t>(words.size() + 1) << 16) | op);
         code.insert(code.end(), words.begin(), words.end());
@@ -1035,6 +2051,76 @@ FlatSources flatVaryingSources(const std::vector<uint32_t>& vertex, const std::v
     for (uint32_t id : outputs) bits |= get(content, id);
     if (bits & kVaries) return varies;
     return {false, static_cast<uint32_t>(bits)};
+}
+
+uint32_t taskPayloadBytes(const std::vector<uint32_t>& spirv) {
+    if (spirv.size() < 5) return 0;
+    // Type id -> its instruction's words; constants for array lengths.
+    std::unordered_map<uint32_t, std::vector<uint32_t>> types;
+    std::unordered_map<uint32_t, uint32_t> constants;
+    std::vector<uint32_t> payloadTypes;  // pointer type ids of the payload variables
+    for (size_t at = 5; at < spirv.size();) {
+        const uint32_t count = spirv[at] >> 16, op = spirv[at] & 0xffffu;
+        if (!count || at + count > spirv.size()) break;
+        const uint32_t* w = &spirv[at];
+        switch (op) {
+        case spv::OpTypeBool: case spv::OpTypeInt: case spv::OpTypeFloat: case spv::OpTypeVector: case spv::OpTypeMatrix:
+        case spv::OpTypeArray: case spv::OpTypeStruct: case spv::OpTypePointer:
+            types[w[1]].assign(w, w + count);
+            break;
+        case spv::OpConstant: case spv::OpSpecConstant:  // (a specialization constant's default, as SPIRV-Cross sizes it)
+            if (count >= 4) constants[w[2]] = w[3];
+            break;
+        case spv::OpVariable:
+            if (count >= 4 && w[3] == spv::StorageClassTaskPayloadWorkgroupEXT) payloadTypes.push_back(w[1]);
+            break;
+        default: break;
+        }
+        at += count;
+    }
+    struct Layout { uint64_t size = 0, align = 1; };
+    std::function<Layout(uint32_t, int)> layout = [&](uint32_t id, int depth) -> Layout {
+        auto it = types.find(id);
+        if (it == types.end() || depth > 32) return {};
+        const std::vector<uint32_t>& w = it->second;
+        switch (w[0] & 0xffffu) {
+        case spv::OpTypeBool: return {2, 2};  // (SPIRV-Cross keeps a payload's booleans as short)
+        case spv::OpTypeInt: case spv::OpTypeFloat: return {w[2] / 8, w[2] / 8};
+        case spv::OpTypeVector: {
+            const Layout c = layout(w[2], depth + 1);
+            const uint64_t n = w[3] == 3 ? 4 : w[3];
+            return {c.size * n, c.size * n};
+        }
+        case spv::OpTypeMatrix: {
+            const Layout c = layout(w[2], depth + 1);
+            return {c.size * w[3], c.align};
+        }
+        case spv::OpTypeArray: {
+            const Layout e = layout(w[2], depth + 1);
+            const uint64_t stride = (e.size + e.align - 1) / e.align * e.align;
+            return {stride * constants[w[3]], e.align};
+        }
+        case spv::OpTypeStruct: {
+            Layout s;
+            for (size_t m = 2; m < w.size(); ++m) {
+                const Layout e = layout(w[m], depth + 1);
+                s.size = (s.size + e.align - 1) / e.align * e.align + e.size;
+                s.align = std::max(s.align, e.align);
+            }
+            s.size = (s.size + s.align - 1) / s.align * s.align;
+            return s;
+        }
+        default: return {};
+        }
+    };
+    uint64_t bytes = 0;
+    for (uint32_t pointer : payloadTypes) {
+        auto it = types.find(pointer);
+        if (it == types.end() || it->second.size() < 4) continue;
+        const Layout l = layout(it->second[3], 0);
+        bytes = (bytes + l.align - 1) / l.align * l.align + l.size;
+    }
+    return static_cast<uint32_t>(std::min<uint64_t>(bytes, UINT32_MAX));
 }
 
 }  // namespace wmgl::shader

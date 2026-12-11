@@ -433,6 +433,27 @@ void FramebufferRenderbuffer(Context& ctx, GLenum target, GLenum attachment, GLe
     framebufferChanged(ctx, *fb);
 }
 
+namespace {
+
+// GL_ARB_sample_locations' framebuffer parameters, which the default
+// framebuffer has too.
+bool sampleLocationParameter(Context& ctx, GLenum pname) {
+    return (pname == GL_FRAMEBUFFER_PROGRAMMABLE_SAMPLE_LOCATIONS_ARB || pname == GL_FRAMEBUFFER_SAMPLE_LOCATION_PIXEL_GRID_ARB) &&
+           ctx.hasExtension("GL_ARB_sample_locations");
+}
+
+SampleLocations& sampleLocationsOf(Context& ctx, Framebuffer* fb) {
+    return fb ? fb->sampleLocations : ctx.state.defaultSampleLocations;
+}
+
+// A location as Metal positions samples: in [0, 15/16], in sixteenths.
+GLfloat quantizedSampleLocation(GLfloat v) {
+    if (!(v > 0.0f)) return 0.0f;  // NaN too
+    return std::min(std::floor(v * 16.0f), 15.0f) / 16.0f;
+}
+
+}  // namespace
+
 // GL 4.3 / GL_ARB_framebuffer_no_attachments.
 void FramebufferParameteri(Context& ctx, GLenum target, GLenum pname, GLint param) {
     if (ctx.version() < 43 && !ctx.hasExtension("GL_ARB_framebuffer_no_attachments"))
@@ -440,6 +461,13 @@ void FramebufferParameteri(Context& ctx, GLenum target, GLenum pname, GLint para
     RefPtr<Framebuffer>* binding = framebufferBinding(ctx, target);
     if (!binding) return ctx.setError(GL_INVALID_ENUM);
     Framebuffer* fb = binding->get();
+    if (sampleLocationParameter(ctx, pname)) {
+        SampleLocations& l = sampleLocationsOf(ctx, fb);
+        (pname == GL_FRAMEBUFFER_PROGRAMMABLE_SAMPLE_LOCATIONS_ARB ? l.programmable : l.pixelGrid) = param != 0;
+        if (fb) framebufferChanged(ctx, *fb);
+        else ctx.markDirty(kDirtyFramebuffer);
+        return;
+    }
     if (!fb) return ctx.setError(GL_INVALID_OPERATION);
     switch (pname) {
     case GL_FRAMEBUFFER_DEFAULT_WIDTH: case GL_FRAMEBUFFER_DEFAULT_HEIGHT:
@@ -484,6 +512,11 @@ void GetFramebufferParameteriv(Context& ctx, GLenum target, GLenum pname, GLint*
         GetIntegerv(ctx, pname, params);
         ctx.state.drawFramebuffer = draw;
         ctx.state.readFramebuffer = read;
+        return;
+    }
+    if (sampleLocationParameter(ctx, pname)) {
+        const SampleLocations& l = sampleLocationsOf(ctx, fb);
+        if (params) *params = (pname == GL_FRAMEBUFFER_PROGRAMMABLE_SAMPLE_LOCATIONS_ARB ? l.programmable : l.pixelGrid) ? GL_TRUE : GL_FALSE;
         return;
     }
     if (!fb) return ctx.setError(GL_INVALID_OPERATION);
@@ -1075,7 +1108,37 @@ void ReadPixels(Context& ctx, GLint x, GLint y, GLsizei width, GLsizei height, G
 
 // ------------------------------------------------------------ sample positions
 
+// GL_ARB_sample_locations: locations start to start + count - 1 of the
+// table of the framebuffer bound to `target`.
+void FramebufferSampleLocationsfvARB(Context& ctx, GLenum target, GLuint start, GLsizei count, const GLfloat* v) {
+    if (!ctx.hasExtension("GL_ARB_sample_locations")) return ctx.unimplemented("glFramebufferSampleLocationsfvARB");
+    RefPtr<Framebuffer>* binding = framebufferBinding(ctx, target);
+    if (!binding) return ctx.setError(GL_INVALID_ENUM);
+    if (count < 0) return ctx.setError(GL_INVALID_VALUE);
+    const uint64_t table = Device::get().caps().maxSamples;
+    if (start + static_cast<uint64_t>(count) > table) return ctx.setError(GL_INVALID_VALUE);
+    if (count && !v) return;
+    Framebuffer* fb = binding->get();
+    SampleLocations& l = sampleLocationsOf(ctx, fb);
+    for (GLsizei i = 0; i < count * 2; ++i) l.table[2 * start + static_cast<size_t>(i)] = quantizedSampleLocation(v[i]);
+    if (fb) framebufferChanged(ctx, *fb);
+    else ctx.markDirty(kDirtyFramebuffer);
+}
+
+// Depth values of a framebuffer whose sample locations changed are kept
+// as samples, which Metal never compresses: nothing to evaluate.
+void EvaluateDepthValuesARB(Context& ctx) {
+    if (!ctx.hasExtension("GL_ARB_sample_locations")) return ctx.unimplemented("glEvaluateDepthValuesARB");
+}
+
 void GetMultisamplefv(Context& ctx, GLenum pname, GLuint index, GLfloat* val) {
+    if (pname == GL_PROGRAMMABLE_SAMPLE_LOCATION_ARB && ctx.hasExtension("GL_ARB_sample_locations")) {
+        if (index >= Device::get().caps().maxSamples) return ctx.setError(GL_INVALID_VALUE);
+        const SampleLocations& l = sampleLocationsOf(ctx, ctx.state.drawFramebuffer.get());
+        val[0] = l.table[2 * index];
+        val[1] = l.table[2 * index + 1];
+        return;
+    }
     if (pname != GL_SAMPLE_POSITION) return ctx.setError(GL_INVALID_ENUM);
     RenderTargetDesc target;
     TargetFormats formats;
@@ -1092,6 +1155,12 @@ void GetMultisamplefv(Context& ctx, GLenum pname, GLuint index, GLfloat* val) {
         return;
     }
     MTLSamplePosition positions[16];
+    if (target.samplePositionCount) {
+        // Programmed (GL_ARB_sample_locations).
+        val[0] = static_cast<GLfloat>(target.samplePositions[index].x);
+        val[1] = static_cast<GLfloat>(target.samplePositions[index].y);
+        return;
+    }
     [Device::get().mtl() getDefaultSamplePositions:positions count:samples];
     // Metal positions are in a top-left origin pixel; GL's sample y grows upwards,
     // which is the same direction as Metal rows here (GL row 0 = Metal row 0).

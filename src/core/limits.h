@@ -29,6 +29,22 @@ inline std::atomic<bool>& argumentSamplers() {
     static std::atomic<bool> supported{true};
     return supported;
 }
+// GL_ARB_sparse_buffer's page: the largest the extension allows (sparse
+// storage is allocated whole, see BufferStorage).
+constexpr GLint kSparseBufferPageSize = 65536;
+// 64-bit unsigned atomic min and max on device buffers (Apple8 and later):
+// the shader compiler uses them for 64-bit atomics instead of locks where it
+// can (GL_NV_shader_atomic_int64).
+// A Metal 3 GPU (DeviceCaps::metal3): shaders may use the extensions only
+// those offer (GL_NV_shader_atomic_int64, GL_ARB_bindless_texture).
+inline std::atomic<bool>& metal3() {
+    static std::atomic<bool> supported{true};
+    return supported;
+}
+inline std::atomic<bool>& nativeAtomic64MinMax() {
+    static std::atomic<bool> supported{false};
+    return supported;
+}
 inline GLint maxFragmentTextureUnits() { return argumentSamplers().load() ? kMaxFragmentTextureUnits : kMaxTextureUnitsPerStage; }
 // Varying components per stage interface (GL_MAX_*_INPUT/OUTPUT_COMPONENTS;
 // four per location): the vertex outputs and geometry inputs at GL's
@@ -45,12 +61,34 @@ constexpr GLint kTextureBufferOffsetAlignment = 256;
 // GL_ARB_compute_shader (the values glslang's default resources declare).
 constexpr GLint kMaxComputeWorkGroupCount = 65535, kMaxComputeWorkGroupInvocations = 1024;
 constexpr GLint kMaxComputeWorkGroupSize[3] = {1024, 1024, 64};
+// GL_ARB_compute_variable_group_size: the same bounds (a variable-size
+// kernel's pipeline is made to fit 1024 threads, program.mm).
+constexpr GLint kMaxComputeVariableGroupInvocations = 1024;
 constexpr GLint kMaxComputeSharedMemorySize = 32768;
 // What a compute shader's shared variables may take all the same, as on the
 // desktop drivers that do not enforce the limit: past Metal's 32768 bytes of
 // threadgroup memory they live in a buffer (shader/compiler.h,
 // kSlotSharedMemory).
 constexpr GLint kMaxComputeSharedMemoryAccepted = 1 << 20;
+// GL_EXT_mesh_shader: Metal object and mesh functions, as MetalVulkan's
+// VK_EXT_mesh_shader reports them. Task work groups (Metal's object grid)
+// are as many as compute's. The mesh work groups a task work group launches
+// are bounded per GPU family (DeviceCaps::meshGridThreadgroups); a draw
+// without a task stage takes the extension's minimums, launched through an
+// object function of the driver's own past Metal's mesh grid
+// (shader::meshLaunched). The payload is object memory (16 KiB); SPIRV-Cross
+// keeps a mesh's outputs, their counts and the triangle indices (16 bytes
+// each) in threadgroup memory beside its shared variables, which split what
+// is left; Metal takes 16 bytes of an object function's threadgroup memory.
+constexpr GLint kMaxTaskWorkGroupCount = kMaxComputeWorkGroupCount;
+constexpr GLint kMaxTaskWorkGroupTotalCount = 1 << 22;
+constexpr GLint kMaxMeshWorkGroupCount = 65535, kMaxMeshWorkGroupTotalCount = 1 << 22;
+constexpr GLint kMaxMeshWorkGroupInvocations = kMaxComputeWorkGroupInvocations;
+constexpr GLint kMaxTaskPayloadSize = 16384;
+constexpr GLint kMaxMeshOutputVertices = 256, kMaxMeshOutputPrimitives = 512;
+constexpr GLint kMaxTaskSharedMemorySize = kMaxComputeSharedMemorySize - 16;
+constexpr GLint kMaxMeshSharedMemorySize = (kMaxComputeSharedMemorySize - 8 - kMaxMeshOutputPrimitives * 16) / 2;
+constexpr GLint kMaxPreferredMeshWorkGroupInvocations = 32;  // a SIMD-group
 // Tessellation (GL 4.0): Metal allows 32 control points and factors up to 64.
 constexpr GLint kMaxPatchVertices = 32, kMaxTessGenLevel = 64;
 // GL 4.2 image load/store and atomic counters. Counters live in fragment,

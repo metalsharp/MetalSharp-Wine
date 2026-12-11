@@ -843,6 +843,8 @@ public:
         layoutHitObjectShaderRecordNV = false;
         layoutBindlessSampler = false;
         layoutBindlessImage = false;
+        layoutBoundSampler = false;
+        layoutBoundImage = false;
         layoutBufferReferenceAlign = layoutBufferReferenceAlignEnd;
         layoutFormat = ElfNone;
 
@@ -946,6 +948,10 @@ public:
 
     bool layoutBindlessSampler;
     bool layoutBindlessImage;
+    // WineMetalGL: layout(bound_sampler) and layout(bound_image), which
+    // override a global layout(bindless_sampler) uniform; default.
+    bool layoutBoundSampler;
+    bool layoutBoundImage;
 
     bool hasUniformLayout() const
     {

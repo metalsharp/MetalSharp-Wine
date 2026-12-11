@@ -4,6 +4,7 @@
 #include <atomic>
 #include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -18,6 +19,7 @@
 namespace wmgl {
 
 class PipelineCache;
+class BindlessRegistry;
 
 class ShareGroup : public RefCounted {
 public:
@@ -45,8 +47,14 @@ public:
 
     std::unordered_set<Sync*> syncs;
 
+    // GL_ARB_shading_language_include: the named strings (SHADER_INCLUDE_ARB)
+    // by canonical path (shader/include.h).
+    std::unordered_map<std::string, std::string> namedStrings;
+
     Queue queue;
     PipelineCache& pipelines() { return *pipelines_; }
+    // GL_ARB_bindless_texture handles (core/bindless.h).
+    BindlessRegistry& bindless() { return *bindless_; }
     // Retired MTLBuffers (from copy-on-write rename, orphaning, and map staging)
     // pooled by size bucket so streaming buffers updated many times per frame
     // reuse completed storage instead of allocating from Metal every call.
@@ -84,6 +92,7 @@ public:
 private:
     GLuint nextShaderProgram_ = 1;
     PipelineCache* pipelines_;
+    std::unique_ptr<BindlessRegistry> bindless_;
 };
 
 }  // namespace wmgl

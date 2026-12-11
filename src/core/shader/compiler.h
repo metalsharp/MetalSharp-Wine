@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -20,7 +21,8 @@
 
 namespace wmgl::shader {
 
-enum class Stage : uint8_t { Vertex = 0, TessControl, TessEval, Geometry, Fragment, Compute, Count };
+// Task and Mesh: GL_EXT_mesh_shader (Metal's object and mesh functions).
+enum class Stage : uint8_t { Vertex = 0, TessControl, TessEval, Geometry, Fragment, Compute, Task, Mesh, Count };
 constexpr int kStageCount = static_cast<int>(Stage::Count);
 
 // Metal argument-table layout used by every generated stage function.
@@ -33,6 +35,18 @@ constexpr uint32_t kSlotFirstXfbBuffer = 16;   // buffers 16..19: transform feed
 constexpr uint32_t kSlotFirstVertexBuffer = 20;  // buffers 20..29: vertex buffers
 constexpr uint32_t kMaxVertexBufferSlots = 10;
 constexpr uint32_t kSlotXfbControl = 30;       // buffer 30: transform feedback capture control
+// Buffer 30 of a function with 64-bit atomics (GL_NV_shader_atomic_int64):
+// 65536 zeroed uints, the spin locks that emulate the atomics Metal lacks.
+// A vertex function's is buffer 29, as buffer 30 is its transform feedback
+// control block when its outputs are captured: its atomics are on storage
+// blocks, whose argument buffer (kSlotStorageBlocks) leaves it 8 vertex
+// buffers, 20..27.
+constexpr uint32_t kSlotAtomic64Locks = 30;
+constexpr uint32_t kSlotVertexAtomic64Locks = 29;
+constexpr uint32_t atomic64LockSlot(Stage stage) {
+    return stage == Stage::Vertex ? kSlotVertexAtomic64Locks : kSlotAtomic64Locks;
+}
+constexpr size_t kAtomic64LockBytes = 65536 * 4;
 // Fragment functions bind no transform feedback buffers: buffer 16 of a
 // fragment function counting its invocations (fragmentCountingInvocations).
 constexpr uint32_t kSlotFragmentInvocations = kSlotFirstXfbBuffer;
@@ -141,6 +155,14 @@ struct LinkInput {
     // GL_ARB_gl_spirv: the shaders are SPIR-V modules translated to GLSL
     // (spirv_input.h); `spirvUnnamed`: one of them has no debug names.
     bool spirv = false, spirvUnnamed = false;
+    // Every 64-bit buffer atomic takes the lock table (atomic64_locks_only):
+    // set where more than one stage of the program has 64-bit atomics, whose
+    // other forms are not atomic with the locked ones.
+    bool atomic64Locked = false;
+    // The r32f images float atomics use in the program (by name): r32ui in
+    // every stage that declares one, as their slots bind R32Uint views
+    // (retypeFloatAtomicImages). Set for the emulations' kernels.
+    std::set<std::string> floatAtomicImages;
     // OpenGL ES: the first stage's input interface and the last stage's
     // output interface (EsCompileResult), which program pipelines compare.
     std::map<std::string, std::string> esInputInterface, esOutputInterface;
@@ -160,6 +182,7 @@ struct UniformInfo {
     int imageSlot = -1;          // images: first program image slot (elements are consecutive)
     GLint explicitBinding = -1;  // samplers and images: layout(binding = N) (GL 4.2), else -1
     uint32_t stageMask = 0;    // stages referencing it
+    int handleSlot = -1;       // bindless handle uniforms: first LinkResult::handles slot (elements are consecutive)
 };
 
 // An active atomic counter buffer (GL 4.2): the counters a program declares
@@ -170,7 +193,7 @@ struct AtomicCounterBufferInfo {
     GLint dataSize = 0;               // bytes the counters need
     std::vector<int> activeUniforms;  // indices into uniforms
     uint32_t stageMask = 0;
-    int stageSlot[kStageCount] = {-1, -1, -1, -1, -1, -1};  // Metal buffer index per stage
+    int stageSlot[kStageCount] = {-1, -1, -1, -1, -1, -1, -1, -1};  // Metal buffer index per stage
 };
 // The GL binding of an atomic counter storage block name, or -1.
 int atomicCounterBlockBinding(const std::string& blockName);
@@ -202,7 +225,7 @@ struct UniformBlockInfo {
     GLint dataSize = 0;
     std::vector<int> activeUniforms;  // indices into uniforms
     uint32_t stageMask = 0;
-    int stageSlot[kStageCount] = {-1, -1, -1, -1, -1, -1};  // Metal buffer index per stage
+    int stageSlot[kStageCount] = {-1, -1, -1, -1, -1, -1, -1, -1};  // Metal buffer index per stage
     GLint explicitBinding = -1;  // layout(binding = N) (GL 4.2); -1 if none
 };
 
@@ -253,7 +276,23 @@ struct InterfaceVariableInfo {
 struct ImageSlotInfo {
     GLenum type = 0;           // GL image type (GL_IMAGE_2D, ...)
     GLenum format = 0;         // the uniform's format layout qualifier (GL_R32I, ...), 0 if none
-    int stageTexture[kStageCount] = {-1, -1, -1, -1, -1, -1};  // Metal texture index per stage
+    int stageTexture[kStageCount] = {-1, -1, -1, -1, -1, -1, -1, -1};  // Metal texture index per stage
+};
+
+// GL_ARB_bindless_texture: one element of a sampler or image uniform of the
+// default block in a shader that enables the extension. Its value is a
+// 64-bit handle in the default uniforms (the low 32 bits index the handle
+// heap, core/bindless.h): set by glUniformHandleui64ARB, or (bound mode, the
+// value of glUniform1i) the implicit handle of a texture or image unit's
+// contents, written at each draw.
+struct HandleSlotInfo {
+    GLenum type = 0;           // GL sampler or image type
+    int textureTarget = -1;    // samplers: the TextureTarget a unit value reads (core/state.h)
+    bool image = false;
+    bool shadow = false;
+    // layout(bindless_sampler) or layout(bindless_image): glUniformHandleui64ARB may set it.
+    bool bindless = false;
+    uint32_t offset = 0;       // byte offset in the default uniforms
 };
 
 struct SamplerSlotInfo {
@@ -262,7 +301,7 @@ struct SamplerSlotInfo {
     bool shadow = false;
     // Metal texture/sampler index per stage, or kArgumentSamplerBase + its
     // id in the stage's argument buffer.
-    int stageTexture[kStageCount] = {-1, -1, -1, -1, -1, -1};
+    int stageTexture[kStageCount] = {-1, -1, -1, -1, -1, -1, -1, -1};
     // Read through filtering lookups (texture(), textureGather()...); a
     // sampler only texelFetch reads ignores GL_SKIP_DECODE_EXT.
     bool sampled = false;
@@ -270,6 +309,7 @@ struct SamplerSlotInfo {
 
 struct StageOutput {
     bool present = false;
+    bool atomic64Locks = false;  // 64-bit atomics: the function takes the lock table (atomic64LockSlot())
     std::string msl;
     std::string mslNoRaster;  // vertex stage: variant returning void (rasterization disabled)
     std::string entryPoint;
@@ -303,7 +343,9 @@ struct StageOutput {
     // Storage blocks in the kSlotStorageBlocks argument buffer: entry i (id i)
     // is element `block` of the LinkResult that compiled this stage, or, when
     // counterBinding >= 0, the atomic counter buffer bound there (vertex stage).
-    struct StorageArg { int block; bool writes; int counterBinding = -1; };
+    // bindlessHeap: the GL_ARB_bindless_texture handle heap (spirv_passes.h
+    // lowerBindlessHandles), which the share group's BindlessHandles fill.
+    struct StorageArg { int block; bool writes; bool bindlessHeap = false; int counterBinding = -1; };
     std::vector<StorageArg> storageArgs;
 };
 
@@ -429,6 +471,7 @@ struct LinkResult {
     std::vector<FragOutputInfo> fragOutputs;
     std::vector<SamplerSlotInfo> samplers;
     std::vector<ImageSlotInfo> images;
+    std::vector<HandleSlotInfo> handles;  // GL_ARB_bindless_texture handle uniforms' elements
     std::vector<AtomicCounterBufferInfo> atomicBuffers;
     std::vector<StorageBlockInfo> storageBlocks;
     std::vector<InterfaceVariableInfo> programInputs, programOutputs;
@@ -471,6 +514,18 @@ struct LinkResult {
     GeometryEmulation geometry;
     TessellationEmulation tess;
     uint32_t computeLocalSize[3] = {1, 1, 1};  // compute programs: COMPUTE_WORK_GROUP_SIZE
+    // GL_ARB_compute_variable_group_size: layout(local_size_variable), the
+    // size given by each glDispatchComputeGroupSizeARB.
+    bool computeVariableGroupSize = false;
+    // GL_EXT_mesh_shader: the mesh stage's output layout (MESH_VERTICES_OUT_EXT,
+    // MESH_PRIMITIVES_OUT_EXT, MESH_OUTPUT_TYPE_EXT), both stages' work group
+    // sizes, and the bytes of the task stage's payload (taskPayloadSharedEXT).
+    struct MeshLayout {
+        GLint maxVertices = 0, maxPrimitives = 0;
+        GLenum outputType = GL_POINTS;
+        uint32_t meshLocalSize[3] = {0, 0, 0}, taskLocalSize[3] = {0, 0, 0};
+        uint32_t payloadSize = 0;
+    } mesh;
     // The wmgl_FixedFunction block (lowered legacy built-in uniforms), or -1.
     // It and its members come last and are hidden from the GL interface.
     int fixedFunctionBlock = -1;
@@ -534,6 +589,48 @@ std::string fragmentWithCullDistances(const std::string& msl, int count);
 // stage has no entry point.
 std::string fragmentCountingInvocations(const std::string& msl);
 
+// GL_EXT_mesh_shader's statistics, counted by the task (Metal object) and
+// mesh functions: with kMeshCountInvocations each invocation adds one to the
+// uint at buffer kSlotMeshInvocations (TASK_SHADER_INVOCATIONS_EXT or
+// MESH_SHADER_INVOCATIONS_EXT); with kMeshCountPrimitives each mesh work
+// group adds the primitives it emits to the uint at buffer
+// kSlotMeshPrimitives (MESH_PRIMITIVES_GENERATED_EXT). Empty if the stage
+// has no entry point. (Task and mesh functions bind no transform feedback buffers.)
+constexpr uint32_t kSlotMeshInvocations = kSlotFirstXfbBuffer, kSlotMeshPrimitives = kSlotFirstXfbBuffer + 1;
+constexpr unsigned kMeshCountInvocations = 1, kMeshCountPrimitives = 2;
+// (LinkedProgram::meshStageFunction: the mesh function meshLaunched gives.)
+constexpr unsigned kMeshLaunched = 4;
+std::string meshStageCounting(const std::string& msl, unsigned counters);
+
+// Mesh draws without a task stage whose work groups Metal's mesh grid cannot
+// hold (DeviceCaps::meshGridThreadgroups is below EXT_mesh_shader's 65535 a
+// dimension and 2^22 in all) run through an object function of the driver's
+// own, kMeshLauncherEntry in meshLauncherMsl(): each object work group
+// launches up to wmgl_batch.x mesh work groups along x from its own position
+// (one per object work group for indirect draws, whose object grid is the
+// command's), and passes the first and the draw's work group counts in its
+// payload. The object function's constant uint4 at buffer 0: x the batch, yzw
+// the draw's work group counts (0: its own grid's). meshLaunched gives the
+// mesh function that takes its gl_WorkGroupID, gl_NumWorkGroups and
+// gl_GlobalInvocationID from that payload (`localSize`: its work group size);
+// empty if it has a payload of its own.
+// A task or mesh function's threadgroup memory past Metal's (SPIRV-Cross
+// keeps a mesh's outputs there, with the shared variables), and a mesh's
+// per-vertex and per-primitive components, gl_Position with them, past the
+// kMeshOutputScalars Metal takes: a link error log, else empty (also when the
+// MSL is not of a shape it can size).
+constexpr int kMeshOutputScalars = 124;
+std::string meshStageLimitErrors(const std::string& msl);
+// The bytes of a task (object) function's payload as its MSL declares it; 0
+// if not found.
+uint32_t taskPayloadMslBytes(const std::string& msl);
+
+inline constexpr const char* kMeshLauncherEntry = "wmgl_mesh_launch";
+constexpr uint32_t kMeshLaunchPayloadBytes = 32;
+const std::string& meshLauncherMsl();
+std::string meshLaunched(const std::string& msl, const uint32_t localSize[3]);
+bool meshLaunchable(const std::string& msl);
+
 LinkResult link(const LinkInput& input);
 
 // Copies stage `from`'s uniform block, atomic counter buffer, image and
@@ -571,6 +668,15 @@ PipelineLinkResult linkPipeline(const PipelineStageInput stages[kStageCount]);
 int glTypeComponents(GLenum type);       // e.g. GL_FLOAT_MAT3 -> 9
 int glTypeLocations(GLenum type);        // attribute locations used (matrix columns)
 bool glTypeIsDouble(GLenum type);        // GL_DOUBLE, GL_DOUBLE_VEC*, GL_DOUBLE_MAT*
+bool glTypeIsInt64(GLenum type);
+// GL_ARB_compute_variable_group_size: the hidden uniform standing in for
+// gl_LocalGroupSizeARB (raiseComputeVersion), and its declaration.
+constexpr const char* kLocalGroupSizeName = "wmgl_LocalGroupSizeARB";
+constexpr const char* kLocalGroupSizeDeclaration = "uniform uvec3 wmgl_LocalGroupSizeARB;";
+// "#extension NAME : enable\n" for an #extension directive naming a shader
+// feature any stage may use (64-bit integers, subgroup operations, atomics,
+// clocks), else "": the sources generated for emulated stages keep these.
+std::string featureExtension(const std::string& directive);         // GL_INT64_ARB, GL_UNSIGNED_INT64_ARB and their vectors
 int glTypeColumns(GLenum type);          // matrix columns (1 for scalars and vectors)
 int glTypeAttribSlots(GLenum type);      // MAX_VERTEX_ATTRIBS slots of one element (dvec3/dvec4 columns count twice)
 int glTypeWords(GLenum type);            // 32-bit words of one element (two per double component)

@@ -50,11 +50,20 @@ bool interfaceKind(Context& ctx, GLenum iface, Kind& kind, Stage& stage) {
     case GL_GEOMETRY_SUBROUTINE: case GL_GEOMETRY_SUBROUTINE_UNIFORM: stage = Stage::Geometry; break;
     case GL_FRAGMENT_SUBROUTINE: case GL_FRAGMENT_SUBROUTINE_UNIFORM: stage = Stage::Fragment; break;
     case GL_COMPUTE_SUBROUTINE: case GL_COMPUTE_SUBROUTINE_UNIFORM: stage = Stage::Compute; break;
+    case GL_TASK_SUBROUTINE_EXT: case GL_TASK_SUBROUTINE_UNIFORM_EXT:
+        if (!ctx.meshShaders()) return ctx.setError(GL_INVALID_ENUM), false;
+        stage = Stage::Task;
+        break;
+    case GL_MESH_SUBROUTINE_EXT: case GL_MESH_SUBROUTINE_UNIFORM_EXT:
+        if (!ctx.meshShaders()) return ctx.setError(GL_INVALID_ENUM), false;
+        stage = Stage::Mesh;
+        break;
     default: ctx.setError(GL_INVALID_ENUM); return false;
     }
     const bool uniform = iface == GL_VERTEX_SUBROUTINE_UNIFORM || iface == GL_TESS_CONTROL_SUBROUTINE_UNIFORM ||
                          iface == GL_TESS_EVALUATION_SUBROUTINE_UNIFORM || iface == GL_GEOMETRY_SUBROUTINE_UNIFORM ||
-                         iface == GL_FRAGMENT_SUBROUTINE_UNIFORM || iface == GL_COMPUTE_SUBROUTINE_UNIFORM;
+                         iface == GL_FRAGMENT_SUBROUTINE_UNIFORM || iface == GL_COMPUTE_SUBROUTINE_UNIFORM ||
+                         iface == GL_TASK_SUBROUTINE_UNIFORM_EXT || iface == GL_MESH_SUBROUTINE_UNIFORM_EXT;
     kind = uniform ? Kind::SubroutineUniform : Kind::Subroutine;
     return true;
 }
@@ -162,6 +171,8 @@ bool referencedProperty(GLenum prop, Stage& stage) {
     case GL_REFERENCED_BY_GEOMETRY_SHADER: stage = Stage::Geometry; return true;
     case GL_REFERENCED_BY_FRAGMENT_SHADER: stage = Stage::Fragment; return true;
     case GL_REFERENCED_BY_COMPUTE_SHADER: stage = Stage::Compute; return true;
+    case GL_REFERENCED_BY_TASK_SHADER_EXT: stage = Stage::Task; return true;
+    case GL_REFERENCED_BY_MESH_SHADER_EXT: stage = Stage::Mesh; return true;
     default: return false;
     }
 }
@@ -320,6 +331,7 @@ bool knownProperty(GLenum prop) {
     case GL_BUFFER_DATA_SIZE: case GL_NUM_ACTIVE_VARIABLES: case GL_ACTIVE_VARIABLES: case GL_REFERENCED_BY_VERTEX_SHADER:
     case GL_REFERENCED_BY_TESS_CONTROL_SHADER: case GL_REFERENCED_BY_TESS_EVALUATION_SHADER:
     case GL_REFERENCED_BY_GEOMETRY_SHADER: case GL_REFERENCED_BY_FRAGMENT_SHADER: case GL_REFERENCED_BY_COMPUTE_SHADER:
+    case GL_REFERENCED_BY_TASK_SHADER_EXT: case GL_REFERENCED_BY_MESH_SHADER_EXT:
     case GL_TOP_LEVEL_ARRAY_SIZE: case GL_TOP_LEVEL_ARRAY_STRIDE: case GL_LOCATION: case GL_LOCATION_INDEX:
     case GL_IS_PER_PATCH: case GL_NUM_COMPATIBLE_SUBROUTINES: case GL_COMPATIBLE_SUBROUTINES:
     case GL_LOCATION_COMPONENT: case GL_TRANSFORM_FEEDBACK_BUFFER_INDEX: case GL_TRANSFORM_FEEDBACK_BUFFER_STRIDE:
@@ -442,9 +454,14 @@ void GetProgramResourceiv(Context& ctx, GLuint program, GLenum programInterface,
     if (!validIndex(link, kind, stage, index)) return ctx.setError(GL_INVALID_VALUE);
     // Validate every property first: an unknown one writes nothing.
     std::vector<std::vector<GLint>> values(static_cast<size_t>(propCount));
-    for (GLsizei i = 0; i < propCount; ++i)
+    for (GLsizei i = 0; i < propCount; ++i) {
+        // GL_EXT_mesh_shader's properties are unknown names without it.
+        if (props && (props[i] == GL_REFERENCED_BY_TASK_SHADER_EXT || props[i] == GL_REFERENCED_BY_MESH_SHADER_EXT) &&
+            !ctx.meshShaders())
+            return ctx.setError(GL_INVALID_ENUM);
         if (!props || !resourceProperty(*p, *link, kind, stage, index, props[i], values[static_cast<size_t>(i)]))
             return ctx.setError(props && knownProperty(props[i]) ? GL_INVALID_OPERATION : GL_INVALID_ENUM);
+    }
     GLsizei written = 0;
     for (const std::vector<GLint>& v : values)
         for (GLint x : v) {

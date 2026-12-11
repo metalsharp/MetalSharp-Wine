@@ -5741,11 +5741,13 @@ void TParseContext::setLayoutQualifier(const TSourceLoc& loc, TPublicType& publi
     if (id == "bound_sampler") {
         requireExtensions(loc, 1, &E_GL_ARB_bindless_texture, "bound_sampler");
         publicType.qualifier.layoutBindlessSampler = false;
+        publicType.qualifier.layoutBoundSampler = true;  // WineMetalGL
         return;
     }
     if (id == "bound_image") {
         requireExtensions(loc, 1, &E_GL_ARB_bindless_texture, "bound_image");
         publicType.qualifier.layoutBindlessImage = false;
+        publicType.qualifier.layoutBoundImage = true;  // WineMetalGL
         return;
     }
     if (language == EShLangGeometry || language == EShLangTessEvaluation || language == EShLangMesh) {
@@ -6444,6 +6446,10 @@ void TParseContext::mergeObjectLayoutQualifiers(TQualifier& dst, const TQualifie
             dst.layoutBindlessSampler = true;
         if (src.layoutBindlessImage)
             dst.layoutBindlessImage = true;
+        if (src.layoutBoundSampler)
+            dst.layoutBoundSampler = true;
+        if (src.layoutBoundImage)
+            dst.layoutBoundImage = true;
         if (src.pervertexNV)
             dst.pervertexNV = true;
         if (src.pervertexEXT)
@@ -7514,9 +7520,35 @@ bool TParseContext::vkRelaxedRemapUniformVariable(const TSourceLoc& loc, TString
 
     vkRelaxedRemapUniformMembers(loc, publicType, type, identifier);
 
+    // WineMetalGL: GL_ARB_bindless_texture. A sampler or image uniform holds a
+    // 64-bit handle in the default uniform block, as samplers in blocks do;
+    // the driver turns a texture or image unit set with glUniform1i into one.
+    bool handleUniform = false;
+    if (!parsingBuiltins && !symbolTable.atBuiltInLevel() && symbolTable.atGlobalLevel() &&
+        type.getQualifier().storage == EvqUniform && extensionTurnedOn(E_GL_ARB_bindless_texture) &&
+        type.getBasicType() == EbtSampler && !type.getSampler().isPureSampler() && !type.isSubpass() &&
+        !type.isAttachmentEXT() && (type.isTexture() || type.isImage())) {
+        TQualifier& q = type.getQualifier();
+        const bool image = type.isImage();
+        const bool bindless = image ? (q.layoutBindlessImage || (globalUniformDefaults.layoutBindlessImage && !q.layoutBoundImage))
+                                    : (q.layoutBindlessSampler ||
+                                       (globalUniformDefaults.layoutBindlessSampler && !q.layoutBoundSampler));
+        intermediate.addHandleUniform(identifier.c_str(), bindless, q.hasBinding() ? static_cast<int>(q.layoutBinding) : -1);
+        if (image) {
+            q.layoutBindlessImage = true;  // 8 bytes in the block (getBaseAlignmentScalar)
+            intermediate.setBindlessImageMode(currentCaller, AstRefTypeLayout);
+        } else {
+            q.layoutBindlessSampler = true;
+            intermediate.setBindlessTextureMode(currentCaller, AstRefTypeLayout);
+        }
+        q.layoutBinding = TQualifier::layoutBindingEnd;
+        handleUniform = true;
+    }
+
     if (parsingBuiltins || symbolTable.atBuiltInLevel() || !symbolTable.atGlobalLevel() ||
         type.getQualifier().storage != EvqUniform ||
-        !(type.containsNonOpaque() || type.getBasicType() == EbtAtomicUint || (type.containsSampler() && type.isStruct()))) {
+        !(handleUniform || type.containsNonOpaque() || type.getBasicType() == EbtAtomicUint ||
+          (type.containsSampler() && type.isStruct()))) {
         return false;
     }
 
@@ -7802,8 +7834,11 @@ TIntermNode* TParseContext::vkRelaxedRemapFunctionArgument(const TSourceLoc& loc
                 intermSymbol = intermediate.addSymbol(*symbol->getAsVariable(), loc);
             else
             {
-                TVariable* variable = new TVariable(param.name, *param.type);
-                intermSymbol = intermediate.addSymbol(*variable, loc);
+                // WineMetalGL: an opaque value that is no hoisted struct member
+                // (GL_ARB_bindless_texture: a block member, a constructed or
+                // indexed handle) is passed as it is; a new variable named after
+                // its path would be an unbound uniform shared by every such call.
+                return intermTyped;
             }
 
             remappedArgument = intermSymbol;
@@ -10056,6 +10091,23 @@ void TParseContext::updateStandaloneQualifierDefaults(const TSourceLoc& loc, con
             globalUniformDefaults.layoutMatrix = qualifier.layoutMatrix;
         if (qualifier.hasPacking())
             globalUniformDefaults.layoutPacking = qualifier.layoutPacking;
+        // WineMetalGL: GL_ARB_bindless_texture's "layout(bindless_sampler)
+        // uniform;" makes sampler (image) uniforms bindless by default, and
+        // bound_* makes them bound again.
+        if (qualifier.layoutBindlessSampler || qualifier.layoutBoundSampler) {
+            if ((qualifier.layoutBindlessSampler && globalUniformDefaults.layoutBoundSampler) ||
+                (qualifier.layoutBoundSampler && globalUniformDefaults.layoutBindlessSampler))
+                error(loc, "both bindless_sampler and bound_sampler declared at global scope", "layout qualifier", "");
+            globalUniformDefaults.layoutBindlessSampler = qualifier.layoutBindlessSampler;
+            globalUniformDefaults.layoutBoundSampler = qualifier.layoutBoundSampler;
+        }
+        if (qualifier.layoutBindlessImage || qualifier.layoutBoundImage) {
+            if ((qualifier.layoutBindlessImage && globalUniformDefaults.layoutBoundImage) ||
+                (qualifier.layoutBoundImage && globalUniformDefaults.layoutBindlessImage))
+                error(loc, "both bindless_image and bound_image declared at global scope", "layout qualifier", "");
+            globalUniformDefaults.layoutBindlessImage = qualifier.layoutBindlessImage;
+            globalUniformDefaults.layoutBoundImage = qualifier.layoutBoundImage;
+        }
         break;
     case EvqBuffer:
         if (qualifier.hasMatrix())

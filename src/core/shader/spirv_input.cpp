@@ -19,6 +19,8 @@ const char* stageTag(Stage stage) {
     case Stage::TessEval: return "te";
     case Stage::Geometry: return "g";
     case Stage::Fragment: return "f";
+    case Stage::Task: return "ts";
+    case Stage::Mesh: return "ms";
     default: return "c";
     }
 }
@@ -30,6 +32,8 @@ spv::ExecutionModel executionModel(Stage stage) {
     case Stage::TessEval: return spv::ExecutionModelTessellationEvaluation;
     case Stage::Geometry: return spv::ExecutionModelGeometry;
     case Stage::Fragment: return spv::ExecutionModelFragment;
+    case Stage::Task: return spv::ExecutionModelTaskEXT;
+    case Stage::Mesh: return spv::ExecutionModelMeshEXT;
     default: return spv::ExecutionModelGLCompute;
     }
 }
