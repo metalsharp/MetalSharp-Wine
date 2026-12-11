@@ -1,8 +1,9 @@
 name: Metal
 
 # The core on a Metal device: the GPU tests draw, compute and read back
-# through Metal on the runner's Apple silicon GPU (the build workflow
-# compiles and runs the host tests only).
+# through Metal on the runner's Apple silicon GPU, on macOS 15 and 26 and as
+# each Apple GPU family (the build workflow compiles and runs the host tests
+# only).
 
 on:
   push:
@@ -19,10 +20,21 @@ concurrency:
 
 jobs:
   gpu-tests:
-    name: Metal GPU tests (Apple silicon)
-    runs-on: macos-15
+    # Every macOS the driver gates features on, and every Apple GPU family:
+    # the runners' GPU is a virtual one, so the earlier families are
+    # simulated (WINEMETALGL_GPU_FAMILY, core/gpu_family.h), which turns off
+    # the features those lack and runs the GPU tests through the fallbacks.
+    # 4.7.0 crashed on M1 to M4 with macOS 26 (#141), which no job ran.
+    name: Metal GPU tests (${{ matrix.os }}, ${{ matrix.family == '0' && 'runner GPU' || format('Apple{0}', matrix.family) }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+        family: ['0', '9', '8', '7']
     env:
       CMAKE_BUILD_PARALLEL_LEVEL: 4
+      WINEMETALGL_GPU_FAMILY: ${{ matrix.family }}
     steps:
       - name: Check out source
         uses: actions/checkout@v7
@@ -34,14 +46,16 @@ jobs:
         run: cmake --build build/host --parallel 4
 
       - name: Show the Metal device
-        # The core's view of it: the runner's virtual GPU (macOS 15) takes
-        # the fallbacks of docs/unsupported.md#macos-15 (lodBias=0,
-        # offsets16=1), and every GPU test is required with them.
+        # The core's view of it: its Apple family after WINEMETALGL_GPU_FAMILY,
+        # and the fallbacks it takes. The runners' virtual GPU takes those of
+        # docs/unsupported.md#macos-15 (lodBias=0, offsets16=1), and every GPU
+        # test is required with them.
         run: |
-          WINEMETALGL_LOG=2 ./build/host/wmgl_gpu_tests gpu_version_string 2>&1 | grep "winemetalgl:info: device"
+          WINEMETALGL_LOG=2 ./build/host/wmgl_gpu_tests gpu_version_string 2>&1 | grep -E "winemetalgl:(info: device|warn: WINEMETALGL_GPU_FAMILY)"
 
       - name: Run the GPU tests
         run: ./build/host/wmgl_gpu_tests
 
       - name: Run the draw overhead benchmark
+        if: matrix.family == '0'
         run: WMGL_BENCH=300 ./build/host/wmgl_gpu_tests bench_draw_overhead

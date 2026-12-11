@@ -27,6 +27,22 @@ build/host/wmgl_host_tests
 build/host/wmgl_gpu_tests            # or one test: build/host/wmgl_gpu_tests gpu_fence_sync
 ```
 
+Some features depend on the GPU's Apple family as well as the OS (depth
+bounds tests, sampler LOD bias and min/max filtering need an Apple10 GPU,
+64-bit atomic min and max Apple8: `src/core/gpu_family.h`).
+`WINEMETALGL_GPU_FAMILY=<n>` runs the GPU tests as an Apple`<n>` GPU, with
+those of later families off:
+
+```sh
+for family in 9 8 7; do WINEMETALGL_GPU_FAMILY=$family build/host/wmgl_gpu_tests; done
+```
+
+CI's Metal workflow runs the GPU tests on macOS 15 and 26, on the runner's
+own GPU and as Apple9, Apple8 and Apple7. The runners' GPU is a virtual one,
+so a feature a real GPU of a family lacks but whose call Metal still exposes
+is only caught by the host tests of the family table
+(`tests/host/gpu_family_tests.cpp`), not by a crash on the runner.
+
 ## Wine fixtures
 
 Small Windows programs (`tests/wine/fixtures.txt`), each run as an x86_64 and

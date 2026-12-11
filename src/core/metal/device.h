@@ -18,6 +18,9 @@ struct DeviceCaps {
     // A Metal 3 GPU: resource IDs (bindless handles) and MSL 3.2's device
     // fences (64-bit atomics). Not the GPU of macOS 15 virtual machines.
     bool metal3 = false;
+    // The newest Apple GPU family (7 M1 ... 10 M5; core/gpu_family.h), after
+    // WINEMETALGL_GPU_FAMILY.
+    int appleFamily = 0;
     // Threadgroups an object function may launch in one mesh grid
     // (maxTotalThreadgroupsPerMeshGrid; GL_EXT_mesh_shader's mesh work groups per task work group).
     uint32_t meshGridThreadgroups = 1024;
