@@ -244,8 +244,10 @@ public:
     // Waits for a serial, flushing first if it belongs to this stream.
     void waitFor(uint64_t serial);
 
-    // Called when the recorded work presents a drawable.
-    void present(id<CAMetalDrawable> drawable);
+    // Called when the recorded work presents a drawable. `minimumDuration`
+    // (seconds; 0: none): how long the previous drawable stays on screen at
+    // least before this one replaces it.
+    void present(id<CAMetalDrawable> drawable, double minimumDuration = 0.0);
 
     // Occlusion queries. Render passes started while visibility is wanted
     // carry a visibility-result buffer; each slot counts samples for one

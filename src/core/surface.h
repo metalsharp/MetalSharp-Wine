@@ -6,7 +6,9 @@
 // GL_FRONT/GL_BACK therefore never depend on the drawable.
 //
 // With a swap interval of 1 or more, SwapBuffers waits for a drawable, which
-// paces the application at the display rate. With interval 0 it must not
+// paces the application at the display rate (divided by the interval: each
+// frame is presented after the previous one has been shown for the interval's
+// refreshes, see Surface::swap). With interval 0 it must not
 // wait for the window server: frames go through a mailbox. The swap rotates
 // the back buffer into a free slot (or copies a deferred blit source) and
 // returns; a presenter thread shows the newest finished slot and drops older ones.

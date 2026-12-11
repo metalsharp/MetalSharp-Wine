@@ -629,7 +629,15 @@ bool Surface::swap(CommandStream& stream) {
         return false;
     }
     encodePresent(stream.commandBuffer(), direct ? direct : resolvedColor(), drawable.texture);
-    stream.present(drawable);
+    // Swap interval N shows each frame for N refreshes (wined3d passes D3D's
+    // PRESENT_INTERVAL_TWO to FOUR through as 2 to 4). The present waits
+    // until the previous frame has been on screen for N - 1/2 refreshes, so
+    // it lands on the N-th vblank after that one, locked to the display, with
+    // half a refresh to spare for vblank jitter or a period slightly off.
+    // Without the screen's refresh period (an older Wine module; iOS hosts
+    // that do not set it) every interval above 0 behaves as 1.
+    const double period = refreshPeriod_.load(std::memory_order_relaxed);
+    stream.present(drawable, interval_ > 1 && period > 0.0 ? (interval_ - 0.5) * period : 0.0);
     stream.flush();
     limitFrameRate();
     return true;
