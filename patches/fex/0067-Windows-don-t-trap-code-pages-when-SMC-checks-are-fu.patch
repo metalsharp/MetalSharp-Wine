@@ -1,0 +1,37 @@
+From e7bcbaf77b34f4ee425f7cb5ca3710d07d4a7452 Mon Sep 17 00:00:00 2001
+From: Diljit Singh <hey@djdev.me>
+Date: Wed, 21 Oct 2026 16:01:16 -0400
+Subject: [PATCH 067/142] Windows: don't trap code pages when SMC checks are
+ full
+
+Full SMC checking validates each instruction's bytes before it runs, so
+the write traps the invalidation tracker puts on RWX code pages are
+redundant in that mode. They are not harmless: Wine fails a system call
+that writes to a trapped page with STATUS_ACCESS_VIOLATION instead of
+letting the emulator handle the fault. Only install the traps in mtrack
+mode.
+
+(cherry picked from commit ecb438b4754f1f3ccfcafaf309aa0fa62b705bd7)
+(cherry picked from commit f065106f7dd86746693c6c4a931933f39e9ea15c)
+---
+ Source/Windows/Common/InvalidationTracker.cpp | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index f512ea3f64d..05097c75aad 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -17,7 +17,9 @@ InvalidationTracker::InvalidationTracker(FEXCore::Context::Context& CTX, const s
+   : CTX {CTX}
+   , Threads {Threads} {
+   FEX_CONFIG_OPT(SMCChecks, SMCCHECKS);
+-  SMCDetectionDisabled = (SMCChecks == FEXCore::Config::CONFIG_SMC_NONE);
++  // Full checking validates every block's code before it runs, so it needs no
++  // page traps; leaving the pages writable also lets system calls write to them.
++  SMCDetectionDisabled = (SMCChecks != FEXCore::Config::CONFIG_SMC_MTRACK);
+ 
+   MEMORY_BASIC_INFORMATION Info;
+   uint64_t Address = 0;
+-- 
+2.54.0 (Apple Git-157)
+

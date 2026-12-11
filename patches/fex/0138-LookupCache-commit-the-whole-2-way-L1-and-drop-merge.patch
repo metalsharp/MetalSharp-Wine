@@ -1,0 +1,78 @@
+From f5f4bc55246fff7446e4f9e97fdbe43565a6f407 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 07:08:52 -0700
+Subject: [PATCH 138/142] LookupCache: commit the whole 2-way L1, and drop
+ merge-tool comments
+
+Committing the cache on demand sized L1 at one entry per set, but L1 has
+been 2-way since the L1 change before it: the upper half of the table
+stayed reserved only, and an L1 lookup hashing into it faulted on
+Windows. Commit (L1PointerMask + 1) sets, as the resize does in entries.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ FEXCore/Source/Interface/Core/LookupCache.cpp | 4 ++--
+ FEXCore/Source/Interface/Core/LookupCache.h   | 4 ----
+ 2 files changed, 2 insertions(+), 6 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.cpp b/FEXCore/Source/Interface/Core/LookupCache.cpp
+index 7e204947320..0beeb676109 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.cpp
++++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
+@@ -71,7 +71,7 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
+     L1PointerMask = MAX_L1_SETS - 1;
+   }
+ 
+-  CommitBackingMemory(L1Pointer, (L1PointerMask + 1) * sizeof(LookupCacheEntry));
++  CommitBackingMemory(L1Pointer, (L1PointerMask + 1) * sizeof(L1Set));
+ }
+ 
+ LookupCache::~LookupCache() {
+@@ -169,7 +169,7 @@ void LookupCache::ClearThreadLocalCaches(const LookupCacheWriteLockToken&) {
+   // TODO: Preserve code cache entries?
+   // Clear L1 and L2 by clearing the full cache.
+   DecommitBackingMemory(PagePointer, TotalCacheSize);
+-  CommitBackingMemory(L1Pointer, (L1PointerMask + 1) * sizeof(LookupCacheEntry));
++  CommitBackingMemory(L1Pointer, (L1PointerMask + 1) * sizeof(L1Set));
+ 
+   // TODO: Rename this member to avoid confusion with code caching
+   CachedCodePages.clear();
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 7be975d2909..1cacd8d720a 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -282,7 +282,6 @@ public:
+     const bool L2Enabled = !DisableL2Cache();
+     LookupCacheEntry* L2Slot = nullptr;
+ 
+-// refused_by: container_member · collision: `FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1P…` +1 more
+     if (L2Enabled) [[unlikely]] {
+       const auto PageIndex = (Address & (VirtualMemSize - 1)) >> 12;
+       const auto PageOffset = Address & 0x0FFFU;
+@@ -324,7 +323,6 @@ public:
+         }
+       }
+ 
+-// refused_by: container_member · collision: `FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1P…` +1 more
+       HostPtr = Entry.HostCode;
+       FromL3 = true;
+     }
+@@ -498,7 +496,6 @@ public:
+ 
+ private:
+   void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
+-// refused_by: container_member · collision: none (2 contested hunk(s), neither side deleted the other's lines)
+     auto& L1Bucket = reinterpret_cast<L1Set*>(L1Pointer)[HashL1Index(GuestAddress) & L1PointerMask];
+     if (L1Bucket.Ways[0].GuestCode == GuestAddress) {
+       L1Bucket.Ways[0].HostCode = HostCode;
+@@ -511,7 +508,6 @@ private:
+       // Avoid duplicate entries if Way 0 was previously invalidated.
+       L1Bucket.Ways[1].GuestCode = 0;
+     }
+-// refused_by: container_member · collision: none (2 contested hunk(s), neither side deleted the other's lines)
+     L1Bucket.Ways[0].HostCode = HostCode;
+     L1Bucket.Ways[0].GuestCode = GuestAddress;
+   }
+-- 
+2.54.0 (Apple Git-157)
+

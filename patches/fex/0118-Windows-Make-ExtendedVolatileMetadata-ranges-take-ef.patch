@@ -1,0 +1,228 @@
+From 90349db8e7a6de451ca5b0133df9c95efa659acc Mon Sep 17 00:00:00 2001
+From: Utkarsh Dalal <utkarsh.dalal@toptal.com>
+Date: Fri, 20 Nov 2026 18:22:09 +0530
+Subject: [PATCH 118/142] Windows: Make ExtendedVolatileMetadata ranges take
+ effect without listed instructions
+
+GenerateIR only relaxes TSO for a block inside a volatile metadata range
+when a listed instruction lies inside that block. For PE volatile
+metadata that is intended, but a FEX_EXTENDEDVOLATILEMETADATA range or
+whole-module entry lists no instructions, so since the invalid iterator
+dereference in that check was fixed such entries are parsed and then
+have no effect.
+
+Keep the ranges that come from the option in their own list. A block
+that lies entirely inside one is translated without TSO for its integer
+loads and stores; listed instructions and instructions flagged
+FLAG_FORCE_TSO keep TSO. A block that crosses a range boundary keeps TSO.
+Modules that only carry PE volatile metadata behave as before.
+
+(cherry picked from commit 8cbbf3309a25498c76c34e90541744d15b3e13bc)
+---
+ .../Source/Interface/Config/Config.json.in    |  5 ++++-
+ FEXCore/Source/Interface/Context/Context.h    |  3 +++
+ FEXCore/Source/Interface/Core/Core.cpp        | 19 +++++++++++++++++++
+ .../Source/Interface/Core/OpcodeDispatcher.h  |  3 +++
+ FEXCore/include/FEXCore/Core/Context.h        | 10 ++++++++++
+ Source/Common/VolatileMetadata.h              | 19 +++++++++++++++++++
+ Source/Windows/Common/ImageTracker.cpp        |  6 ++++++
+ 7 files changed, 64 insertions(+), 1 deletion(-)
+
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+index 63a9ca01caa..7cf7447b96f 100644
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -750,7 +750,10 @@
+           "  * Disable TSO for a part of the module, but enable TSO for some instructions within the module",
+           "      `hl2_linux;<offset begin>-<offset-end>;<instruction offset>,<instruction offset>`",
+           "  * Disable TSO for multiple modules",
+-          "      `hl2_linux:libsdl2.so`"
++          "      `hl2_linux:libsdl2.so`",
++          "On WoW64/arm64ec a range or whole-module entry takes effect on its own: a block that lies entirely inside it",
++          "is translated without TSO for integer loads and stores, except for the listed instructions. A block that",
++          "crosses a range boundary keeps TSO. Ranges are end exclusive."
+         ]
+       }
+     }
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index fba2237ccad..6ba71528ade 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -249,6 +249,8 @@ public:
+ 
+   void AddForceTSOInformation(const IntervalList<uint64_t>& ValidRanges, fextl::set<uint64_t>&& Instructions) override;
+ 
++  void AddTSODisabledRanges(const IntervalList<uint64_t>& Ranges) override;
++
+   void RemoveForceTSOInformation(uint64_t Address, uint64_t Size) override;
+ 
+   void MarkMonoDetected() override {
+@@ -537,6 +539,7 @@ private:
+   fextl::unordered_map<uint64_t, CustomIRHandlerEntry> CustomIRHandlers;
+   IntervalList<uint64_t> ForceTSOValidRanges; // The ranges for which ForceTSOInstructions has populated data
+   fextl::set<uint64_t> ForceTSOInstructions;
++  IntervalList<uint64_t> TSODisabledRanges; // Ranges where integer accesses need no TSO, without per-instruction data
+ 
+   bool MonoDetected = false;
+   std::atomic<uint64_t> MonoBackpatcherBlock;
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index ccd67036db2..b3646c07a59 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -658,6 +658,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+ #endif
+ 
+       bool BlockInForceTSOValidRange = false;
++      bool BlockInTSODisabledRange = false;
+       auto InstForceTSOIt = ForceTSOInstructions.end();
+       if (!SupportsHardwareTSO && ForceTSOValidRanges.Contains({Block.Entry, Block.Entry + Block.Size})) {
+         // The metadata covers this block, so only its listed instructions need TSO. A block with none of them
+@@ -667,6 +668,10 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+           InstForceTSOIt = It;
+         }
+       }
++      if (!SupportsHardwareTSO && !BlockInForceTSOValidRange && TSODisabledRanges.Contains({Block.Entry, Block.Entry + Block.Size})) {
++        InstForceTSOIt = ForceTSOInstructions.lower_bound(Block.Entry);
++        BlockInTSODisabledRange = true;
++      }
+ 
+       // Set the block entry point
+       Thread->OpDispatcher->SetNewBlockIfChanged(Block.Entry);
+@@ -879,6 +884,13 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+               } else {
+                 ForceTSO = IR::ForceTSOMode::ForceDisabled;
+               }
++            } else if (!SupportsHardwareTSO && BlockInTSODisabledRange) {
++              if ((InstForceTSOIt != ForceTSOInstructions.end() && *InstForceTSOIt == InstAddress) ||
++                  (DecodedInfo->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO)) {
++                ForceTSO = IR::ForceTSOMode::ForceEnabled;
++              } else {
++                ForceTSO = IR::ForceTSOMode::ForceDisabledGPR;
++              }
+             }
+ 
+             Thread->OpDispatcher->SetForceTSO(ForceTSO);
+@@ -999,6 +1011,12 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+     .Length = Thread->FrontendDecoder->DecodedMaxAddress - Thread->FrontendDecoder->DecodedMinAddress,
+     .NeedsAddGuestCodeRanges = !HasCustomIR,
+   };
++
++void ContextImpl::AddTSODisabledRanges(const IntervalList<uint64_t>& Ranges) {
++  LogMan::Throw::AFmt(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
++  TSODisabledRanges.Insert(Ranges);
++}
++
+ }
+ 
+ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst) {
+@@ -1574,6 +1592,7 @@ void ContextImpl::RemoveForceTSOInformation(uint64_t Address, uint64_t Size) {
+   LogMan::Throw::AFmt(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
+ 
+   ForceTSOValidRanges.Remove({Address, Address + Size});
++  TSODisabledRanges.Remove({Address, Address + Size});
+   ForceTSOInstructions.erase(ForceTSOInstructions.lower_bound(Address), ForceTSOInstructions.upper_bound(Address + Size));
+ }
+ 
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index fb014b98ccd..0cdcecbe352 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -85,6 +85,7 @@ enum class BTAction {
+ enum class ForceTSOMode {
+   NoOverride,
+   ForceDisabled,
++  ForceDisabledGPR,
+   ForceEnabled,
+ };
+ 
+@@ -2661,6 +2662,8 @@ private:
+       return true;
+     } else if (ForceTSO == ForceTSOMode::ForceDisabled) {
+       return false;
++    } else if (ForceTSO == ForceTSOMode::ForceDisabledGPR && Class == RegClass::GPR) {
++      return false;
+     } else if (Class == RegClass::FPR) {
+       return CTX->IsVectorAtomicTSOEnabled();
+     } else {
+diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
+index 2fc2f22b910..eb7081ea49f 100644
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -192,6 +192,16 @@ public:
+    */
+   FEX_DEFAULT_VISIBILITY virtual void AddForceTSOInformation(const IntervalList<uint64_t>& ValidRanges, fextl::set<uint64_t>&& Instructions) = 0;
+ 
++  /**
++   * @brief Adds address ranges whose integer loads and stores need no TSO emulation, without per-instruction information.
++   *
++   * A block that lies entirely inside these ranges is translated without TSO for its integer accesses, except for
++   * instructions listed through AddForceTSOInformation. A block that crosses a range boundary keeps TSO.
++   *
++   * @param Ranges The address ranges, end exclusive
++   */
++  FEX_DEFAULT_VISIBILITY virtual void AddTSODisabledRanges(const IntervalList<uint64_t>& Ranges) = 0;
++
+   FEX_DEFAULT_VISIBILITY virtual void RemoveForceTSOInformation(uint64_t Address, uint64_t Size) = 0;
+ 
+   FEX_DEFAULT_VISIBILITY virtual void MarkMonoDetected() = 0;
+diff --git a/Source/Common/VolatileMetadata.h b/Source/Common/VolatileMetadata.h
+index a6141fe1b62..2edfc160c94 100644
+--- a/Source/Common/VolatileMetadata.h
++++ b/Source/Common/VolatileMetadata.h
+@@ -48,4 +48,23 @@ inline void ApplyFEXExtendedVolatileMetadata(FEX::VolatileMetadata::ExtendedVola
+   }
+ }
+ 
++// Ranges and whole-module entries from the option list no instructions, so they are applied separately from volatile
++// metadata ranges, which only take effect for blocks that contain a listed instruction.
++inline void ApplyFEXExtendedTSODisabledRanges(const FEX::VolatileMetadata::ExtendedVolatileMetadata& ExtendedMetaData,
++                                              FEXCore::IntervalList<uint64_t>& TSODisabledRanges, uint64_t Address, uint64_t EndAddress) {
++  if (ExtendedMetaData.ModuleTSODisabled) {
++    TSODisabledRanges.Insert({Address, EndAddress});
++    return;
++  }
++
++  for (const auto it_ranges : ExtendedMetaData.VolatileValidRanges) {
++    if (it_ranges.Offset < it_ranges.End && it_ranges.End <= EndAddress - Address) {
++      TSODisabledRanges.Insert({Address + it_ranges.Offset, Address + it_ranges.End});
++    } else {
++      LogMan::Msg::DFmt("Volatile range 0x{:x}-0x{:x} couldn't fit in to module range [0x{:x}, 0x{:x}). Inspect your config!",
++                        it_ranges.Offset, it_ranges.End, Address, EndAddress);
++    }
++  }
++}
++
+ } // namespace FEX::VolatileMetadata
+diff --git a/Source/Windows/Common/ImageTracker.cpp b/Source/Windows/Common/ImageTracker.cpp
+index 0ba45aefdd9..02e8886db7c 100644
+--- a/Source/Windows/Common/ImageTracker.cpp
++++ b/Source/Windows/Common/ImageTracker.cpp
+@@ -185,12 +185,15 @@ FEXCore::ExecutableFileSectionInfo ImageTracker::HandleImageMap(std::string_view
+   uint64_t EndAddress = Address + Nt->OptionalHeader.SizeOfImage;
+   fextl::set<uint64_t> VolatileInstructions {};
+   FEXCore::IntervalList<uint64_t> VolatileValidRanges {};
++  FEXCore::IntervalList<uint64_t> TSODisabledRanges {};
+   LoadImageVolatileMetadata(VolatileInstructions, VolatileValidRanges, Module, Nt, Address, EndAddress);
+   if (auto It = ExtendedMetaData.find(ID); It != ExtendedMetaData.end()) {
+     FEX::VolatileMetadata::ApplyFEXExtendedVolatileMetadata(It->second, VolatileInstructions, VolatileValidRanges, Address, EndAddress);
++    FEX::VolatileMetadata::ApplyFEXExtendedTSODisabledRanges(It->second, TSODisabledRanges, Address, EndAddress);
+   }
+   if (auto It = ExtendedMetaData.find(fextl::string {ModuleName}); It != ExtendedMetaData.end()) {
+     FEX::VolatileMetadata::ApplyFEXExtendedVolatileMetadata(It->second, VolatileInstructions, VolatileValidRanges, Address, EndAddress);
++    FEX::VolatileMetadata::ApplyFEXExtendedTSODisabledRanges(It->second, TSODisabledRanges, Address, EndAddress);
+   }
+ 
+   if (!CTX.IsHardwareTSOSupported()) {
+@@ -198,6 +201,9 @@ FEXCore::ExecutableFileSectionInfo ImageTracker::HandleImageMap(std::string_view
+       LogMan::Msg::DFmt("Loaded volatile metadata for {:X}: {} entries", Address, VolatileInstructions.size());
+       CTX.AddForceTSOInformation(VolatileValidRanges, std::move(VolatileInstructions));
+     }
++    if (!TSODisabledRanges.Empty()) {
++      CTX.AddTSODisabledRanges(TSODisabledRanges);
++    }
+   }
+ 
+   return ImageInfo->SectionInfo;
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,114 @@
+From 60e731e8df1e996bd1ea57a058b5e02bfb551f69 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 07:26:49 -0700
+Subject: [PATCH 47/52] kk: flush the MTL4 pipeline archive atomically
+
+Every device that owns its compiler flushes its captured pipelines to
+the one archive, ~/.cache/kosmickrisp/archive-v1/pipelines.metallib4,
+by serializing straight to that path on release. Two processes (or two
+devices of one process) releasing at the same time write the same file
+at once and can leave an interleaved or truncated archive; a process
+starting meanwhile can load a half-written one; and rewriting a file in
+place under a reader that has it mapped can cut its mapping short.
+
+Flush to a file of the device's own in the same directory
+(pipelines.<pid>.<device>.tmp.metallib4, extension kept last) and
+rename() it over the archive. The rename is atomic within the
+directory, so a reader opens either the previous archive or the new
+one, and one that already has the previous one open keeps its inode.
+Concurrent flushes no longer interfere; the last one wins, as it did
+before. The temporary file is removed if the flush or the rename fails.
+No lock is needed for that.
+
+On the reading side, do not try to load an archive that does not exist
+(first run), and leave a comment that one Metal cannot load (corrupt,
+or cut short by a writer from before this change) comes back NULL and
+is ignored: pipelines compile without lookups and the device's own
+flush replaces it. The location is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kosmickrisp/vulkan/kk_device.c | 45 ++++++++++++++++++++++++++++--
+ 1 file changed, 42 insertions(+), 3 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 2d47717..998ffa6 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -30,7 +30,9 @@
+ #include "vk_pipeline_cache.h"
+ #include "git_sha1.h"
+ 
++#include <stdio.h>
+ #include <time.h>
++#include <unistd.h>
+ 
+ struct kk_mtl_compiler {
+    mtl_compiler *handle;
+@@ -108,6 +110,39 @@ kk_make_archive_path(void)
+    return path;
+ }
+ 
++/* Flushes the pipelines this device's compiler captured to the archive.
++ * Several processes, and several devices of one process, flush the same
++ * archive, so the serializer never writes it in place: it writes a file of
++ * this device's own in the same directory, which is then renamed over the
++ * archive. rename() replaces it atomically, so a reader opens either the
++ * previous archive or this one, never a partial or interleaved write, and
++ * one that already has the previous one open or mapped keeps reading it.
++ * The last flush wins. */
++static void
++kk_flush_archive(struct kk_device *dev)
++{
++   const char *path = dev->mtl_archive_path;
++   /* Keep the extension last: <name>.<pid>.<device>.tmp<ext> */
++   const char *ext = strrchr(path, '.');
++   const char *slash = strrchr(path, '/');
++   if (ext == NULL || (slash != NULL && ext < slash))
++      ext = path + strlen(path);
++
++   const size_t len = strlen(path) + 64;
++   char *tmp = malloc(len);
++   if (tmp == NULL)
++      return;
++   snprintf(tmp, len, "%.*s.%ld.%p.tmp%s", (int)(ext - path), path,
++            (long)getpid(), (void *)dev, ext);
++
++   /* A file left by a process that died mid-flush with the same pid */
++   unlink(tmp);
++   if (!mtl_archive_flush(dev->mtl_archive_serializer_handle, tmp) ||
++       rename(tmp, path) != 0)
++      unlink(tmp);
++   free(tmp);
++}
++
+ static void
+ kk_release_compiler(struct kk_device *dev)
+ {
+@@ -117,8 +152,7 @@ kk_release_compiler(struct kk_device *dev)
+       mtl_release(dev->mtl_compiler_handle);
+       if (dev->mtl_archive_serializer_handle != NULL &&
+           dev->mtl_archive_path != NULL)
+-         mtl_archive_flush(dev->mtl_archive_serializer_handle,
+-                           dev->mtl_archive_path);
++         kk_flush_archive(dev);
+       mtl_release(dev->mtl_archive_serializer_handle);
+       mtl_release(dev->mtl_archive_handle);
+       free(dev->mtl_archive_path);
+@@ -350,7 +384,12 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+          dev->mtl_archive_path = kk_make_archive_path();
+          dev->mtl_archive_serializer_handle =
+             mtl_new_archive_serializer(dev->mtl_handle);
+-         if (dev->mtl_archive_path != NULL)
++         /* No archive yet (first run) is not an error. One Metal cannot
++          * load (corrupt, or cut short by a writer that predates
++          * kk_flush_archive) comes back NULL and is ignored: pipelines
++          * compile without lookups, and this device's flush replaces it. */
++         if (dev->mtl_archive_path != NULL &&
++             access(dev->mtl_archive_path, R_OK) == 0)
+             dev->mtl_archive_handle =
+                mtl_load_archive(dev->mtl_handle, dev->mtl_archive_path);
+       }
+-- 
+2.54.0 (Apple Git-157)
+

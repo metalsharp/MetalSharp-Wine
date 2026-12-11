@@ -1,0 +1,199 @@
+From b0372e1f258298a9e86bb7ff5c474ce8653cc6a9 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 07:26:49 -0700
+Subject: [PATCH 44/52] kk: keep the caller's allocator out of the deferred
+ translation job
+
+kk_compile_shaders_deferred stored the pAllocator of the compile call in
+the job, and the job used it after vkCreate*Pipelines had returned: the
+generated shells (passthrough GS, empty FS) were allocated and destroyed
+with it on a pool thread. An application allocator is only valid for the
+duration of the call it is passed to, so that calls into callbacks the
+application may already have torn down. The orphan path had the
+opposite mismatch: shells allocated with pAllocator were freed by the
+job's thread with the device's allocator.
+
+kk_shader_destroy with an application allocator and a pending job
+waited with kk_compile_wait on the job's program, which is another
+shader: if the program had been destroyed (orphaned) meanwhile, its
+compiling thread frees it as soon as the compile is done, while the
+destroying thread is still reading it in kk_compile_wait.
+
+- Drop kk_program_job::alloc; the job allocates and frees the generated
+  shells with the device's allocator.
+- Only defer when the compile call uses the device's allocator, so every
+  shell the job or its thread frees was allocated with it. The runtime
+  compiles pipeline shaders with the device's allocator, so every
+  pipeline still defers.
+- In kk_shader_destroy with an application allocator, wait for a stage
+  shell of another program's job with kk_program_job_wait_locked, which
+  waits on the shell being destroyed (nothing else frees it) until the
+  job has detached it, and moves the program to the head of the queue if
+  it is still queued. The program shell itself still waits for its own
+  compile with kk_compile_wait, which covers the job. The job runner and
+  the job cancel now broadcast compile_cnd after detaching, so the
+  waiter wakes as soon as the translation is done rather than after the
+  Metal compile.
+- A shell counts as pending while it is attached to its job (shell->job
+  set) rather than while !job->done; the two are only different inside
+  the runner's critical section today.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kosmickrisp/vulkan/kk_shader.c | 66 ++++++++++++++++++++++--------
+ 1 file changed, 50 insertions(+), 16 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index c52f06a..0808fd6 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -984,7 +984,6 @@ struct kk_program_job {
+    bool has_gfx_state;
+    struct kk_deferred_gfx_state gfx;
+    enum kk_feature_key features;
+-   const VkAllocationCallbacks *alloc;
+    const struct vk_pipeline_robustness_state *vertex_robustness;
+    bool need_empty_fs;
+    struct kk_shader *program;
+@@ -998,6 +997,8 @@ static void
+ kk_free_program_job(struct kk_device *dev, struct kk_program_job *job);
+ static void
+ kk_cancel_program_job(struct kk_device *dev, struct kk_shader *s);
++static void
++kk_program_job_wait_locked(struct kk_device *dev, struct kk_shader *shader);
+ 
+ static void
+ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
+@@ -1016,28 +1017,33 @@ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
+     * may not outlive this call, so with one the destroy still waits. */
+    const bool device_alloc = pAllocator == NULL || pAllocator == &dev->vk.alloc;
+    mtx_lock(&dev->compile_mtx);
+-   struct kk_program_job *job = shader->job;
+-   const bool job_pending = job != NULL && !job->done;
+-   struct kk_shader *program = job_pending ? job->program : NULL;
++   /* A shell stays attached to its deferred job until the job has run and
++    * detached it (kk_run_program_job, kk_cancel_program_job). A program
++    * shell with a job attached is always queued or compiling. */
++   const bool job_attached = shader->job != NULL;
+    const bool compiling =
+       (shader->compile_queued || shader->compile_running) && !shader->compile_done;
+-   if ((job_pending || compiling) && device_alloc) {
++   if ((job_attached || compiling) && device_alloc) {
+       /* The thread running the job (or the compile) frees this shell; the
+        * job always runs to completion, so a cache-shared shell is never
+        * left half-translated. */
+       shader->job_orphaned = true;
+-      if (shader == program || compiling)
++      if (compiling || (job_attached && shader == shader->job->program))
+          shader->compile_orphaned = true;
+       mtx_unlock(&dev->compile_mtx);
+       return;
+    }
++   if (job_attached && shader != shader->job->program) {
++      /* Application allocator, stage shell of a program that is not this
++       * one: wait until the job has detached this shell. It waits on this
++       * shell only, which nothing else frees: the program may be
++       * destroyed and freed by its compiling thread meanwhile. */
++      kk_program_job_wait_locked(dev, shader);
++   }
+    mtx_unlock(&dev->compile_mtx);
+-   if (job_pending) {
+-      /* Application allocator: wait for the whole program (translation and
+-       * Metal compile), then free. Only locals are used after the wait:
+-       * the job may be freed by its runner meanwhile. */
+-      (void) kk_compile_wait(dev, program);
+-   } else if (compiling) {
++   if (compiling) {
++      /* Application allocator: wait for the whole program (its deferred
++       * translation and the Metal compile), then free. */
+       (void) kk_compile_wait(dev, shader);
+    }
+ 
+@@ -2785,6 +2791,7 @@ kk_cancel_program_job(struct kk_device *dev, struct kk_shader *s)
+       if (shell != job->program && shell->job_orphaned)
+          orphans[orphan_count++] = shell;
+    }
++   cnd_broadcast(&dev->compile_cnd);
+    mtx_unlock(&dev->compile_mtx);
+    for (uint32_t i = 0; i < job->app_shaders; ++i)
+       ralloc_free(job->nir_shaders[i]);
+@@ -2793,6 +2800,24 @@ kk_cancel_program_job(struct kk_device *dev, struct kk_shader *s)
+       kk_shader_free(dev, orphans[i], &dev->vk.alloc);
+ }
+ 
++/* Waits (compile_mtx held) until the deferred job attached to a stage
++ * shell has run and detached it, which only takes the translation, not the
++ * program's Metal compile. The job runs with its program: one that is
++ * still queued goes to the head of the queue so that the next free worker
++ * takes it. While the shell is attached its job, and the job's program,
++ * are alive (both are freed after the detach). */
++static void
++kk_program_job_wait_locked(struct kk_device *dev, struct kk_shader *shader)
++{
++   while (shader->job != NULL) {
++      struct kk_shader *program = shader->job->program;
++      if (program->compile_queued && !program->compile_running &&
++          !program->compile_done)
++         kk_compile_push_front_locked(dev, program);
++      cnd_wait(&dev->compile_cnd, &dev->compile_mtx);
++   }
++}
++
+ /* Runs a deferred translation job: lowers and translates every stage,
+  * builds the passthrough GS / empty FS if needed, links varyings, then
+  * gathers the pipeline state into the program. The Metal pipelines are
+@@ -2911,7 +2936,7 @@ kk_run_program_job(struct kk_device *dev, struct kk_shader *s,
+             i > 0 ? job->nir_shaders[i - 1]->info.cull_distance_array_size : 0,
+          .robustness = job->vertex_robustness,
+          .state = state,
+-         .pAllocator = job->alloc,
++         .pAllocator = &dev->vk.alloc,
+          .shader_out = &job->shaders[i],
+          .apply_wa19 = apply_wa19,
+          .preallocated = job->shaders[i],
+@@ -2938,7 +2963,7 @@ kk_run_program_job(struct kk_device *dev, struct kk_shader *s,
+    /* Generated shells have been gathered into the program; free them. */
+    for (uint32_t i = 0; i < total; ++i) {
+       if (job->generated[i] && job->shaders[i] != NULL) {
+-         kk_shader_destroy(&dev->vk, job->shaders[i], job->alloc);
++         kk_shader_destroy(&dev->vk, job->shaders[i], &dev->vk.alloc);
+          job->shaders[i] = NULL;
+       }
+    }
+@@ -2958,6 +2983,9 @@ kk_run_program_job(struct kk_device *dev, struct kk_shader *s,
+       if (shell != job->program && shell->job_orphaned)
+          orphans[orphan_count++] = shell;
+    }
++   /* Wake threads waiting for a shell to be detached
++    * (kk_program_job_wait_locked) */
++   cnd_broadcast(&dev->compile_cnd);
+    mtx_unlock(&dev->compile_mtx);
+    for (uint32_t i = 0; i < orphan_count; ++i)
+       kk_shader_free(dev, orphans[i], &dev->vk.alloc);
+@@ -3092,7 +3120,6 @@ kk_compile_shaders_deferred(struct vk_device *device, uint32_t shader_count,
+    job->has_gfx_state = state != NULL;
+    kk_deferred_gfx_state_init(&job->gfx, state);
+    job->features = features;
+-   job->alloc = pAllocator;
+    job->vertex_robustness = &rs_none;
+    job->need_empty_fs =
+       state && infos[shader_count - 1u].stage != MESA_SHADER_FRAGMENT;
+@@ -3211,7 +3238,14 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+                    struct vk_shader **shaders_out)
+ {
+    struct kk_device *dev = container_of(device, struct kk_device, vk);
+-   if (dev->async_translate && shader_count <= KK_MAX_PROGRAM_STAGES) {
++   /* The job allocates and frees shells after this call has returned, and
++    * a thread that is not the caller's frees the shells destroyed while it
++    * is pending; both use the device's allocator. An application allocator
++    * is only valid for the duration of the call, so with one translate
++    * here. (The runtime compiles pipeline shaders with the device's.) */
++   const bool device_alloc = pAllocator == NULL || pAllocator == &dev->vk.alloc;
++   if (dev->async_translate && device_alloc &&
++       shader_count <= KK_MAX_PROGRAM_STAGES) {
+       /* Defer only while the pool can keep up. Under a creation burst
+        * (level load) every deferred program queues behind hundreds of
+        * others, so first draws systematically hit unready programs and
+-- 
+2.54.0 (Apple Git-157)
+

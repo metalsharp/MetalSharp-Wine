@@ -1,0 +1,120 @@
+From 0e75c93b72cb3487732914ffab630b19a992f3c6 Mon Sep 17 00:00:00 2001
+From: Jonathan Goyvaerts <jonathan.goyvaerts@gmail.com>
+Date: Sun, 22 Nov 2026 11:47:14 -0300
+Subject: [PATCH 081/142] Windows: forget DEP-promoted ranges that are freed or
+ become executable
+
+With DEP disabled, readable memory is executable too. Such ranges are
+recorded in DEPPromotedIntervals, and the write trap protects them as
+PAGE_READONLY and PAGE_READWRITE instead of the executable variants.
+Freeing or unmapping memory removed the range from the executable
+intervals but not from DEPPromotedIntervals, and a promoted range that
+was made executable in its own right stayed there as well. Executable
+memory at such an address then lost its execute permission to the write
+trap, and enabling DEP again would remove it from the executable
+intervals.
+
+Remove a range from DEPPromotedIntervals wherever it leaves the
+executable intervals or becomes executable without DEP's help.
+
+Signed-off-by: Jonathan Goyvaerts <jonathan.goyvaerts@gmail.com>
+---
+ Source/Windows/Common/InvalidationTracker.cpp |  1 +
+ .../tests/smc/section_views_dep.32.cpp        | 56 ++++++++++++++++---
+ 2 files changed, 48 insertions(+), 9 deletions(-)
+
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 1630addbb2a..2baffd6e6c1 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -225,6 +225,7 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
+     XIntervals.Remove({SectionBase, SectionBase + SectionSize});
+     RWXIntervals.Remove({SectionBase, SectionBase + SectionSize});
+     InlineSMCIntervals.Remove({SectionBase, SectionBase + SectionSize});
++    DEPPromotedIntervals.Remove({SectionBase, SectionBase + SectionSize});
+     UnmappingSection = {SectionBase, SectionBase + SectionSize};
+   }
+   InvalidateIntervalInternalLocked(SectionBase, SectionSize);
+diff --git a/unittests/FEXMingwTests/tests/smc/section_views_dep.32.cpp b/unittests/FEXMingwTests/tests/smc/section_views_dep.32.cpp
+index f59377d6a95..7f0fd1192a0 100644
+--- a/unittests/FEXMingwTests/tests/smc/section_views_dep.32.cpp
++++ b/unittests/FEXMingwTests/tests/smc/section_views_dep.32.cpp
+@@ -4,28 +4,66 @@
+ #include <cstring>
+ #include <windows.h>
+ 
++#include "placeholder_views.h"
++
++using Fn = uint32_t (*)();
++static constexpr SIZE_T ViewSize = 0x10000;
++static constexpr uint8_t Code[] = {0xb8, 0x7b, 0, 0, 0, 0xc3}; // mov eax, 123; ret
++
++static bool DisableDEP() {
++  // Wine's SetProcessDEPPolicy(0) passes no flags, which its NtSetInformationProcess refuses, so set them directly.
++  static const bool Disabled = [] {
++    using SetInfoFn = LONG(WINAPI*)(HANDLE, ULONG, void*, ULONG);
++    auto NtSetInformationProcess = reinterpret_cast<SetInfoFn>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetInformationProcess"));
++    ULONG Flags = 2; // MEM_EXECUTE_OPTION_ENABLE
++    return NtSetInformationProcess && !NtSetInformationProcess(GetCurrentProcess(), 34 /* ProcessExecuteFlags */, &Flags, sizeof(Flags));
++  }();
++  return Disabled;
++}
++
+ // With DEP off, readable memory is executable, including views of non-image sections mapped afterwards.
+ TEST_CASE("A readable view runs with DEP disabled") {
+-  // Wine's SetProcessDEPPolicy(0) passes no flags, which its NtSetInformationProcess refuses, so set them directly.
+-  using SetInfoFn = LONG(WINAPI*)(HANDLE, ULONG, void*, ULONG);
+-  auto NtSetInformationProcess = reinterpret_cast<SetInfoFn>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetInformationProcess"));
+-  REQUIRE(NtSetInformationProcess);
+-  ULONG Flags = 2; // MEM_EXECUTE_OPTION_ENABLE
+-  if (NtSetInformationProcess(GetCurrentProcess(), 34 /* ProcessExecuteFlags */, &Flags, sizeof(Flags))) {
++  if (!DisableDEP()) {
+     SKIP("DEP can't be disabled in this process");
+   }
+-  HANDLE Section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, 0x10000, nullptr);
++  HANDLE Section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, ViewSize, nullptr);
+   REQUIRE(Section);
+   auto* RW = MapViewOfFile(Section, FILE_MAP_WRITE, 0, 0, 0);
+   auto* R = MapViewOfFile(Section, FILE_MAP_READ, 0, 0, 0);
+   REQUIRE(RW);
+   REQUIRE(R);
+ 
+-  const uint8_t Code[] = {0xb8, 0x7b, 0, 0, 0, 0xc3}; // mov eax, 123; ret
+   memcpy(RW, Code, sizeof(Code));
+-  CHECK(reinterpret_cast<uint32_t (*)()>(R)() == 123);
++  CHECK(reinterpret_cast<Fn>(R)() == 123);
+ 
+   UnmapViewOfFile(R);
+   UnmapViewOfFile(RW);
+   CloseHandle(Section);
+ }
++
++// Executable only because DEP is off, the readable view's range must be forgotten with the view. Otherwise the executable
++// view mapped there next is trapped for writes as if it was not executable either, and loses its execute permission.
++TEST_CASE("An executable view keeps its protection where a readable view was unmapped") {
++  if (!DisableDEP()) {
++    SKIP("DEP can't be disabled in this process");
++  }
++  HANDLE Section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, ViewSize, nullptr);
++  REQUIRE(Section);
++  auto* X = PlaceholderViews::Reserve(ViewSize);
++  REQUIRE(X);
++
++  REQUIRE(PlaceholderViews::Map(Section, X, ViewSize, PAGE_READWRITE));
++  memcpy(X, Code, sizeof(Code));
++  CHECK(reinterpret_cast<Fn>(X)() == 123);
++  PlaceholderViews::Unmap(X);
++
++  // Running code from a writable view traps writes to it, keeping it executable.
++  REQUIRE(PlaceholderViews::Map(Section, X, ViewSize, PAGE_EXECUTE_READWRITE));
++  CHECK(reinterpret_cast<Fn>(X)() == 123);
++  MEMORY_BASIC_INFORMATION Info {};
++  REQUIRE(VirtualQuery(X, &Info, sizeof(Info)));
++  CHECK(Info.Protect == PAGE_EXECUTE_READ);
++
++  PlaceholderViews::Release(X);
++  CloseHandle(Section);
++}
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,109 @@
+From 42c8c5b181ff2c0bf34eddcf1196ef0c8dc40a6c Mon Sep 17 00:00:00 2001
+From: Catalin <catalinb13@gmail.com>
+Date: Thu, 10 Dec 2026 15:13:48 +0200
+Subject: [PATCH 30/52] kk: depth/stencil states with the pipeline; inline
+ compiles free orphaned programs (steamac 0063)
+
+Hand-ported onto 3c253c7f: DS state built at creation (kk_compile_shaders/deserialize) via kk_create_ds_state, removed from kk_compile_graphics_pipeline; bind no longer waits (graphics or compute); steal path in kk_compile_wait frees orphans like the never-queued path.
+---
+ src/kosmickrisp/vulkan/kk_shader.c | 40 +++++++++++++++++++-----------
+ 1 file changed, 26 insertions(+), 14 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 6904d40..399044a 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -1833,6 +1833,18 @@ kk_compile_ds_state(struct kk_device *device, struct kk_shader_info *info)
+    return state;
+ }
+ 
++/* The depth/stencil state is independent of the selected program. Build it
++ * once on the plain VS at creation (kk_compile_shaders,
++ * kk_deserialize_shader), where binding reads it, even when only a later
++ * program is queued. Binding must not wait for Metal compilation, and pool
++ * threads must not write state that binding reads. */
++static void
++kk_create_ds_state(struct kk_device *dev, struct kk_shader *vs)
++{
++   if (vs->info.stage == MESA_SHADER_VERTEX && vs->info.vs.has_ds)
++      vs->pipeline.gfx.ds_handle = kk_compile_ds_state(dev, &vs->info);
++}
++
+ static void
+ kk_gather_ds_info(const struct vk_depth_stencil_state *ds, bool has_depth,
+                   bool has_stencil, struct kk_shader_info *info)
+@@ -2057,11 +2069,6 @@ kk_compile_graphics_pipeline(struct kk_device *device, mtl_compiler *compiler,
+       return VK_ERROR_INVALID_SHADER_NV;
+    }
+ 
+-   /* The depth/stencil state is bound on its own, so it is needed whether
+-    * the render pipeline is compiled here or found shared below. */
+-   if (vs->info.vs.has_ds) {
+-      pipe->gfx.ds_handle = kk_compile_ds_state(device, &vs->info);
+-   }
+ 
+    /* A render pipeline built from the same two programs and state is the same
+     * Metal pipeline (kk_metal_pipelines_init) */
+@@ -2435,7 +2442,12 @@ kk_compile_wait(struct kk_device *dev, struct kk_shader *s)
+       s->compile_done = true;
+       dev->compile_pending--;
+       cnd_broadcast(&dev->compile_cnd);
++      const bool orphaned = s->compile_orphaned;
+       mtx_unlock(&dev->compile_mtx);
++      /* Destroyed while this thread compiled it (kk_shader_destroy): the
++       * thread that compiles a program frees it, as the worker does */
++      if (orphaned)
++         kk_shader_free(dev, s, &dev->vk.alloc);
+       return result;
+    }
+    while (!s->compile_done && (s->compile_queued || s->compile_running))
+@@ -2610,6 +2622,7 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+     */
+    if (shaders[0]->vk.stage != MESA_SHADER_COMPUTE)
+       gather_graphics_pipeline_create_info(state, shaders, total_shaders);
++   kk_create_ds_state(dev, shaders[0]);
+ 
+    /* The Metal pipelines are compiled by the pool; failures surface at first
+     * use (kk_compile_wait), not here. */
+@@ -2733,8 +2746,10 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
+ 
+    /* The Metal pipelines are compiled by the pool; failures surface at
+     * first use, not here. */
+-   if (info.stage == MESA_SHADER_COMPUTE || info.stage == MESA_SHADER_VERTEX)
++   if (info.stage == MESA_SHADER_COMPUTE || info.stage == MESA_SHADER_VERTEX) {
++      kk_create_ds_state(dev, shader);
+       kk_compile_enqueue(dev, shader);
++   }
+ 
+    *shader_out = &shader->vk;
+ 
+@@ -2749,8 +2764,6 @@ void
+ kk_cmd_bind_compute_shader(struct kk_cmd_buffer *cmd, struct kk_shader *shader)
+ {
+    cmd->state.shaders[MESA_SHADER_COMPUTE] = shader;
+-   if (unlikely(!p_atomic_read(&shader->pipeline_ready)))
+-      (void) kk_compile_wait(kk_cmd_buffer_device(cmd), shader);
+ }
+ 
+ static void
+@@ -2765,12 +2778,11 @@ kk_cmd_bind_graphics_shader(struct kk_cmd_buffer *cmd,
+    if (stage != MESA_SHADER_VERTEX)
+       return;
+ 
+-   /* The program (and with it its depth/stencil state) is compiled in the
+-    * background (kk_compile_pool_init); binding is its first use. Waiting here
+-    * keeps a pipeline with static depth/stencil state from being taken for a
+-    * dynamic one, whose state the application never sets. */
+-   if (unlikely(!p_atomic_read(&shader->pipeline_ready)))
+-      (void) kk_compile_wait(kk_cmd_buffer_device(cmd), shader);
++   /* The program is compiled in the background (kk_compile_pool_init) and
++    * draws wait for it at flush time; its depth/stencil state was built with
++    * the pipeline (kk_create_ds_state), so binding does not wait: a pipeline
++    * with static depth/stencil state must not be taken for a dynamic one,
++    * whose state the application never sets. */
+ 
+    bool requires_dynamic_depth_stencil = shader->pipeline.gfx.ds_handle == NULL;
+    if (cmd->state.gfx.is_depth_stencil_dynamic) {
+-- 
+2.54.0 (Apple Git-157)
+

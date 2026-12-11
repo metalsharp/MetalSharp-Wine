@@ -1,0 +1,97 @@
+From 0bc2f4ca8796664dc37df91df2367f055417a125 Mon Sep 17 00:00:00 2001
+From: Simon Scherer <git69566@pinebound.com>
+Date: Fri, 7 Aug 2026 12:45:59 +0200
+Subject: [PATCH 125/142] OpcodeDispatcher: Preserve VIP, VIF, VM, IOPL, IF and
+ clear RF for popf. Clear VM and RF for pushf
+
+(cherry picked from commit d8a01feb22806a0696e90ab75bfd7151e5535ce0)
+---
+ .../Interface/Core/OpcodeDispatcher.cpp       | 21 +++++++++++++++++--
+ .../Source/Interface/Core/OpcodeDispatcher.h  |  2 +-
+ .../Interface/Core/OpcodeDispatcher/Flags.cpp |  7 +++++--
+ 3 files changed, 25 insertions(+), 5 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 65d76a1809d..80bd68cf071 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -3792,7 +3792,10 @@ void OpDispatchBuilder::BSWAPOp(OpcodeArgs) {
+ void OpDispatchBuilder::PUSHFOp(OpcodeArgs) {
+   const auto Size = OpSizeFromSrc(Op);
+ 
+-  Push(Size, GetPackedRFLAG());
++  // VM, RF cleared to 0
++  constexpr uint32_t FlagsMask = ~((1U << FEXCore::X86State::RFLAG_VM_LOC) | (1U << FEXCore::X86State::RFLAG_RF_LOC));
++
++  Push(Size, GetPackedRFLAG(FlagsMask));
+ }
+ 
+ void OpDispatchBuilder::POPFOp(OpcodeArgs) {
+@@ -3805,7 +3808,21 @@ void OpDispatchBuilder::POPFOp(OpcodeArgs) {
+ 
+   Src = _Or(OpSize::i64Bit, Src, Constant(0x202));
+ 
+-  SetPackedRFLAG(false, Src);
++  // FEX always executes at CPL 3 and IOPL < CPL:
++  // VIP, VIF, VM, IOPL, IF unchanged
++  uint32_t FlagsMask =
++    ~((1U << FEXCore::X86State::RFLAG_VIP_LOC) | (1U << FEXCore::X86State::RFLAG_VIF_LOC) | (1U << FEXCore::X86State::RFLAG_VM_LOC) |
++      (1U << FEXCore::X86State::RFLAG_IOPL_LOC) | (1U << FEXCore::X86State::RFLAG_RF_LOC));
++
++  // ID, AC unchanged
++  if (Size == OpSize::i16Bit) {
++    FlagsMask &= ~((1U << FEXCore::X86State::RFLAG_ID_LOC) | (1U << FEXCore::X86State::RFLAG_AC_LOC));
++  }
++
++  SetPackedRFLAG(false, Src, FlagsMask);
++
++  // RF cleared to 0
++  SetRFLAG<FEXCore::X86State::RFLAG_RF_LOC>(Constant(0));
+ 
+   auto NewRIP = GetRelocatedPC(Op);
+   ExitFunction(NewRIP, BranchHint::CheckTF);
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index 07d607ea100..44d9a1f6249 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -1160,7 +1160,7 @@ public:
+   void InvalidOp(OpcodeArgs);
+   void NoExecOp(OpcodeArgs);
+ 
+-  void SetPackedRFLAG(bool Lower8, Ref Src);
++  void SetPackedRFLAG(bool Lower8, Ref Src, uint32_t FlagsMask = ~0U);
+   Ref GetPackedRFLAG(uint32_t FlagsMask = ~0U);
+ 
+   void SetMultiblock(bool _Multiblock) {
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp
+index 264b37f6f5d..878a1a17b29 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp
+@@ -37,7 +37,7 @@ void OpDispatchBuilder::ZeroPF_AF() {
+   SetAF(0);
+ }
+ 
+-void OpDispatchBuilder::SetPackedRFLAG(bool Lower8, Ref Src) {
++void OpDispatchBuilder::SetPackedRFLAG(bool Lower8, Ref Src, uint32_t FlagsMask) {
+   size_t NumFlags = FlagOffsets.size();
+   if (Lower8) {
+     // Calculate flags early.
+@@ -52,11 +52,14 @@ void OpDispatchBuilder::SetPackedRFLAG(bool Lower8, Ref Src) {
+   for (size_t i = 0; i < NumFlags; ++i) {
+     const auto FlagOffset = FlagOffsets[i];
+ 
++    if (!((1U << FlagOffset) & FlagsMask)) {
++      // Leave current flag value unchanged
++      continue;
++    }
+     if (APFLG() && (FlagOffset == FEXCore::X86State::RFLAG_AF_RAW_LOC || FlagOffset == FEXCore::X86State::RFLAG_PF_RAW_LOC)) {
+       // Inserted into NZCV after the loop.
+       continue;
+     }
+-
+     if (FlagOffset == FEXCore::X86State::RFLAG_AF_RAW_LOC) {
+       // AF is in bit 4 architecturally, and we need to store it to bit 4 of our
+       // AF register, with garbage in the other bits. The extract is deferred.
+-- 
+2.54.0 (Apple Git-157)
+

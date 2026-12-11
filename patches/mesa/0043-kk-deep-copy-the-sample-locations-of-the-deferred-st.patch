@@ -1,0 +1,68 @@
+From 99340159b323121d8462a4c418df82e2c42d23ac Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 07:26:49 -0700
+Subject: [PATCH 43/52] kk: deep-copy the sample locations of the deferred
+ state snapshot
+
+The comment on kk_deferred_gfx_state says the sub-structs of
+vk_graphics_pipeline_state have no pointers of their own, so copying
+each one by value is enough. vk_multisample_state has one:
+sample_locations. For static sample locations it points at
+vk_graphics_pipeline_all_state::ms_sample_locations, and for a pipeline
+that is not a library vk_create_graphics_pipeline keeps that struct on
+its stack, so the snapshot's pointer dangles once vkCreateGraphicsPipelines
+returns, while the job that reads the snapshot is still pending.
+
+Nothing in the translation reads the sample locations today, so this is
+latent, but the snapshot is handed to the lowering passes as a complete
+vk_graphics_pipeline_state. Copy the sample locations into the snapshot
+and point its multisample state at the copy, and make the comment say
+what is copied and why.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kosmickrisp/vulkan/kk_shader.c | 14 +++++++++++---
+ 1 file changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 3f00dce..c52f06a 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -902,9 +902,12 @@ static void kk_shader_free(struct kk_device *dev, struct kk_shader *shader,
+ /* A pipeline's graphics state, snapshotted for deferred translation: the
+  * create state is owned by the caller only for the duration of
+  * vkCreateGraphicsPipelines, while translation runs on the pool afterwards.
+- * Every sub-struct of vk_graphics_pipeline_state is a value (inline
+- * arrays, no pointers of its own in this runtime), so a memcpy per
+- * accessed sub-struct suffices. */
++ * The sub-structs of vk_graphics_pipeline_state are values (inline
++ * arrays), so a copy of each one suffices, except for one pointer of their
++ * own: vk_multisample_state::sample_locations. It points into the
++ * runtime's vk_graphics_pipeline_all_state, which is on the stack of
++ * vk_create_graphics_pipeline for a pipeline that is not a library, so it
++ * is copied too and the snapshot repointed at the copy. */
+ struct kk_deferred_gfx_state {
+    struct vk_graphics_pipeline_state state;
+    struct vk_vertex_input_state vi;
+@@ -915,6 +918,7 @@ struct kk_deferred_gfx_state {
+    struct vk_rasterization_state rs;
+    struct vk_fragment_shading_rate_state fsr;
+    struct vk_multisample_state ms;
++   struct vk_sample_locations_state ms_sample_locations;
+    struct vk_depth_stencil_state ds;
+    struct vk_color_blend_state cb;
+    struct vk_input_attachment_location_state ial;
+@@ -951,6 +955,10 @@ kk_deferred_gfx_state_init(struct kk_deferred_gfx_state *d,
+    COPY(mv)
+    COPY(rp)
+ #undef COPY
++   if (d->ms.sample_locations != NULL) {
++      d->ms_sample_locations = *d->ms.sample_locations;
++      d->ms.sample_locations = &d->ms_sample_locations;
++   }
+ }
+ 
+ /* Deferred translation of one pipeline's programs: lowering and NIR-to-MSL
+-- 
+2.54.0 (Apple Git-157)
+

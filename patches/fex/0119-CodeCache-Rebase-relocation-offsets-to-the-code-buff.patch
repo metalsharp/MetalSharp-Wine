@@ -1,0 +1,128 @@
+From 3b664237fbf7034274605e0a4bf1f14f9b2e5696 Mon Sep 17 00:00:00 2001
+From: Utkarsh Dalal <dalal.utkarsh@gmail.com>
+Date: Wed, 28 Oct 2026 20:02:48 +0530
+Subject: [PATCH 119/142] CodeCache: Rebase relocation offsets to the code
+ buffer when serializing
+
+Since ad3939a44 ("Avoid double offset relocations") relocation offsets
+are relative to their compile unit. That suits the disk cache, which
+stores one unit at a time, but code cache generation and validation
+collect relocations across all units of a binary and apply them to the
+whole code buffer. Every unit's relocations ended up applied to the
+first pages of the buffer, and the list was no longer sorted, which
+breaks the per-page grouping in LoadCache.
+
+Rebase the offsets by the unit's code buffer offset when generating a
+cache and in Validate, sort the serialized list by offset, and pass the
+staging window offset from the lazy finalization path on Linux.
+
+(cherry picked from commit 90ad4e97367a68ce8d90d151118acfc7cdfae82c)
+---
+ FEXCore/Source/Interface/Context/Context.h  |  4 +++-
+ FEXCore/Source/Interface/Core/CodeCache.cpp | 19 ++++++++++++++-----
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp   |  7 +++++++
+ 3 files changed, 24 insertions(+), 6 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 6ba71528ade..fc08405dad2 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -123,11 +123,13 @@ public:
+    *
+    * @param GuestDelta Guest address offset to apply to RIP-relative data
+    * @param ForStorage True for serializing data (producing deterministic output); false for de-serializing it (resolving dynamic symbols)
++   * @param CodeOffset Offset of Code within the buffer that relocation offsets are relative to
+    *
+    * @return Returns true on success
+    */
+   [[nodiscard]]
+-  bool ApplyCodeRelocations(uint64_t GuestDelta, std::span<std::byte> Code, std::span<const CPU::Relocation> Relocations, bool ForStorage);
++  bool ApplyCodeRelocations(uint64_t GuestDelta, std::span<std::byte> Code, std::span<const CPU::Relocation> Relocations, bool ForStorage,
++                            uint64_t CodeOffset = 0);
+ 
+   // Same but on disk cache packed relocations
+   [[nodiscard]]
+diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
+index f52b6e32aea..c562854e48a 100644
+--- a/FEXCore/Source/Interface/Core/CodeCache.cpp
++++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
+@@ -312,6 +312,8 @@ bool CodeCache::SaveData(Core::InternalThreadState& Thread, int fd, const Execut
+   auto Relocations = Thread.CPUBackend->TakeRelocations(SourceBinary.FileStartVA);
+   fextl::vector<uint32_t> BlockStartOffsets;
+   CodeBuffer->CollectBlockStartOffsets(BlockStartOffsets);
++  // Loading groups relocations by code page, which requires them to be sorted by offset
++  std::ranges::stable_sort(Relocations, std::less {}, [](const CPU::Relocation& Reloc) { return Reloc.Header.Offset; });
+ 
+   // Write file header
+   CodeCacheHeader header {};
+@@ -446,15 +448,21 @@ void CodeCache::Validate(const ExecutableFileSectionInfo& Section, fextl::set<ui
+     std::as_writable_bytes(std::span {NewCodeBuffer->GetBufferBase(), NewCodeBuffer->GetBufferBase() + NewCodeBuffer->UsableSize()})
+       .subspan(0, CachedCode.size_bytes());
+ 
++  fextl::vector<CPU::Relocation> NewRelocations;
+   while (!GuestBlocks.empty()) {
+     auto [CompiledBlocks, _, _2, _3, _4] = ValidationCTX->CompileCode(ValidationThread.get(), *GuestBlocks.begin(), 0 /* TODO: Set MaxInst? */);
+     for (auto& Entry : CompiledBlocks.EntryPoints) {
+       GuestBlocks.erase(Entry.first);
+     }
++
++    // Relocation offsets are relative to their compile unit; rebase them to the CodeBuffer start
++    for (auto& Reloc : ValidationThread->CPUBackend->TakeRelocations(Section.FileStartVA)) {
++      Reloc.Header.Offset += CompiledBlocks.HostCodeOffset;
++      NewRelocations.push_back(Reloc);
++    }
+   }
+ 
+   // Patch FEX-internal function addresses with values from the main Context to ensure the code blocks are comparable
+-  auto NewRelocations = ValidationThread->CPUBackend->TakeRelocations(Section.FileStartVA);
+   NewRelocations.erase(std::remove_if(NewRelocations.begin(), NewRelocations.end(), [](const CPU::Relocation& Reloc) {
+     return Reloc.Header.Type != CPU::RelocationTypes::RELOC_NAMED_SYMBOL_LITERAL && Reloc.Header.Type != CPU::RelocationTypes::RELOC_NAMED_THUNK_MOVE;
+   }));
+@@ -641,13 +649,14 @@ bool CodeCache::ApplyPackedCodeRelocations(uint64_t GuestEntry, std::span<std::b
+ }
+ 
+ bool CodeCache::ApplyCodeRelocations(uint64_t GuestEntry, std::span<std::byte> Code,
+-                                     std::span<const FEXCore::CPU::Relocation> EntryRelocations, bool ForStorage) {
++                                     std::span<const FEXCore::CPU::Relocation> EntryRelocations, bool ForStorage, uint64_t CodeOffset) {
+   FEXCore::Allocator::ScopedJITWrite JITWrite;
+   CPU::Arm64Emitter Emitter(&CTX, Code.data(), Code.size_bytes());
+   for (size_t j = 0; j < EntryRelocations.size(); ++j) {
+     const FEXCore::CPU::Relocation& Reloc = EntryRelocations[j];
+-    LOGMAN_THROW_A_FMT(Reloc.Header.Offset < Code.size_bytes(), "Invalid relocation offset");
+-    Emitter.SetCursorOffset(Reloc.Header.Offset);
++    LOGMAN_THROW_A_FMT(Reloc.Header.Offset >= CodeOffset, "Invalid relocation offset");
++    LOGMAN_THROW_A_FMT(Reloc.Header.Offset - CodeOffset < Code.size_bytes(), "Invalid relocation offset");
++    Emitter.SetCursorOffset(Reloc.Header.Offset - CodeOffset);
+ 
+     switch (Reloc.Header.Type) {
+     case FEXCore::CPU::RelocationTypes::RELOC_NAMED_SYMBOL_LITERAL: {
+@@ -1028,7 +1037,7 @@ void CodeCache::FinalizeCodePages(MappedCodeCacheFile& Code, std::span<std::byte
+   auto StagingSpan = std::span {Staging, Size};
+   for (size_t i = StartPage; i < EndPage; ++i) {
+     auto PageRelocations = SpanPageRelocations(Code, i);
+-    (void)ApplyCodeRelocations(Code.GuestBase, StagingSpan, PageRelocations, false);
++    (void)ApplyCodeRelocations(Code.GuestBase, StagingSpan, PageRelocations, false, StartOffset);
+     Code.LoadedPages[i] = true;
+   }
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index ed32bbfe0e9..156b38021cc 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -1567,6 +1567,13 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+     memcpy(AllocatedInfo.BufferAllocationOffset, TempCodeBuffer, CodeData.Size);
+   }
+ 
++  // Relocations accumulate across compile units while generating a code cache, so make them relative to the CodeBuffer base
++  if (CTX->GetCodeCache().IsGeneratingCache) {
++    for (auto& Relocation : std::span {Relocations}.subspan(PrevNumAllocations)) {
++      Relocation.Header.Offset += CodeData.HostCodeOffset;
++    }
++  }
++
+   TempCodeBufferAllocator.DelayedDisownBuffer();
+ 
+   ClearICache(CodeBegin, CodeOnlySize);
+-- 
+2.54.0 (Apple Git-157)
+

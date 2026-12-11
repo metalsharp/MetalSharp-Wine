@@ -1,0 +1,270 @@
+From 8a3928dceb81e66a40579993efdfa65fdc96c2a9 Mon Sep 17 00:00:00 2001
+From: AxxzyWasTaken <axxzytte@gmail.com>
+Date: Mon, 30 Nov 2026 20:34:51 +0000
+Subject: [PATCH 113/142] LookupCache/JIT: make L1 lookup cache 2-way
+ set-associative
+
+Convert the per-thread L1 block lookup cache from direct-mapped to 2-way
+set-associative within the same 128 KB - 16 MB memory budget (32-byte L1Set
+pairs fitting inside one 64-byte cache line).
+
+In large binaries with heavy indirect-call working sets, direct-mapped L1
+conflict misses repeatedly bounce into Dispatcher::NoBlock (paying full FPR
+spill/fill and FPCR serialization). Probing Way 0 first keeps the Way 0 hit
+path at zero extra executed instructions while resolving 2-way conflicts in
+3 instructions (ldp+sub+cbz) from the same cache line.
+
+C++ AddL1Entry (held under Shared->Lock) demotes Way 0 to Way 1 on insert;
+the lockless L2->L1 fill in Dispatcher writes only Way 0 to avoid any race
+with concurrent cross-thread InvalidateCache.
+
+Bump DiskCache::FormatVersion from 49 to 50 (rebased past #63) and update
+InstructionCountCI BinaryCacheVersion expectations for the ExitFunction L1
+lookup codegen change.
+
+(cherry picked from commit 2aaea06bfea6b87e50455844de8dde080654640d)
+---
+ FEXCore/Source/Interface/Core/DiskCache.h     |  2 +-
+ .../Interface/Core/Dispatcher/Dispatcher.cpp  |  9 +--
+ .../Source/Interface/Core/JIT/BranchOps.cpp   | 23 +++++--
+ FEXCore/Source/Interface/Core/LookupCache.cpp |  4 +-
+ FEXCore/Source/Interface/Core/LookupCache.h   | 69 +++++++++++++------
+ 5 files changed, 72 insertions(+), 35 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index 459f1a78faf..b22cdc5c1dd 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -254,7 +254,7 @@ namespace DiskCache {
+   // The current version of the diskcache.
+   // This must be changed any time codegen changes occur!
+   // Be aware of the impact of changing this frequently!
+-  static constexpr uint16_t FormatVersion = 40;
++  static constexpr uint16_t FormatVersion = 41;
+ 
+   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
+ 
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index e3d9da1fae5..87504ed3752 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -276,15 +276,16 @@ void Dispatcher::EmitDispatcher() {
+ 
+       // If we've made it here then we have a real compiled block
+       {
+-        // update L1 cache
++        // update 2-way L1 cache (Way 0 only here; lockless path must not copy Way 0 -> Way 1
++        // to avoid resurrecting an entry concurrently cleared by cross-thread InvalidateCache).
+         ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+ 
+-        // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
++        // Calculate (tmp1 + ((ripreg & L1_SETS_MASK) << 5)) for the 32-byte set.
+         // L1Mask is pre-shifted.
+-        and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg.R(), ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++        and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg.R(), ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::L1Set)));
+         add(TMP1, TMP1, TMP2);
+ 
+-        stp<ARMEmitter::IndexType::OFFSET>(TMP4, RipReg, TMP1);
++        stp<ARMEmitter::IndexType::OFFSET>(TMP4, RipReg, TMP1, 0);
+ 
+         // Jump to the block
+         br(TMP4);
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index 5bc97c019ff..1ada29fa936 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -323,19 +323,30 @@ DEF_OP(ExitFunction) {
+       return;
+     }
+ 
+-    // L1 Cache: probe inline and fall straight through on hit.
++    // 2-way set-associative L1 Cache: probe inline and fall straight through on hit.
+     // DispatcherLoopTop miss fallback lives out-of-line in PendingL1ColdStubs.
++    ARMEmitter::ForwardLabel Way0Hit;
++    ARMEmitter::ForwardLabel L1Done;
+     ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+ 
+-    // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
++    // Calculate (tmp1 + ((ripreg & L1_SETS_MASK) << 5)) for the 32-byte set.
+     // L1Mask is pre-shifted.
+-    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::L1Set)));
+     add(TMP1, TMP1, TMP2);
+ 
+-    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
++    // Probe Way 0 (MRU). Note: sub+cbz used over cmp+br to preserve flags.
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP3, TMP1, 0);
++    sub(TMP3, TMP3, RipReg.X());
++    (void)cbz(ARMEmitter::Size::i64Bit, TMP3, &Way0Hit);
+ 
+-    // Note: sub+cbnz used over cmp+br to preserve flags.
+-    sub(TMP1, TMP1, RipReg.X());
++    // Probe Way 1 in the same 64-byte cache line on Way 0 miss.
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP3, TMP1, sizeof(LookupCache::LookupCacheEntry));
++    sub(TMP3, TMP3, RipReg.X());
++    b_OrRestart(&L1Done);
++
++    (void)Bind(&Way0Hit);
++    (void)Bind(&L1Done);
++    mov(ARMEmitter::Size::i64Bit, TMP1, TMP3);
+ 
+     const bool IsCall = Op->Hint == IR::BranchHint::Call;
+     PendingL1ColdStubs.emplace_back(PendingL1ColdStub {.RipReg = RipReg, .IsCall = IsCall});
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.cpp b/FEXCore/Source/Interface/Core/LookupCache.cpp
+index bd05edcf697..2abe547dd62 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.cpp
++++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
+@@ -63,10 +63,10 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
+ 
+   if (DynamicL1Cache()) {
+     // Start at minimum size when dynamic.
+-    L1PointerMask = MIN_L1_ENTRIES - 1;
++    L1PointerMask = MIN_L1_SETS - 1;
+   } else {
+     // Start at maximum instead.
+-    L1PointerMask = MAX_L1_ENTRIES - 1;
++    L1PointerMask = MAX_L1_SETS - 1;
+   }
+ }
+ 
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 8c5df2b1249..fca6f5db345 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -171,6 +171,13 @@ public:
+     uintptr_t GuestCode;
+   };
+ 
++  static constexpr size_t L1_WAYS = 2;
++  struct L1Set {
++    LookupCacheEntry Ways[L1_WAYS];
++  };
++  static_assert(sizeof(L1Set) == L1_WAYS * sizeof(LookupCacheEntry));
++  static_assert(sizeof(L1Set) == 32);
++
+   LookupCache(FEXCore::Context::ContextImpl* CTX);
+   ~LookupCache();
+ 
+@@ -182,10 +189,13 @@ public:
+   }
+ 
+   uintptr_t FindBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
+-    // Try L1, no lock needed
+-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
+-    if (L1Entry.GuestCode == Address) {
+-      return L1Entry.HostCode;
++    // Try 2-way L1, no lock needed
++    auto& L1Bucket = reinterpret_cast<L1Set*>(L1Pointer)[Address & L1PointerMask];
++    if (L1Bucket.Ways[0].GuestCode == Address) {
++      return L1Bucket.Ways[0].HostCode;
++    }
++    if (L1Bucket.Ways[1].GuestCode == Address) {
++      return L1Bucket.Ways[1].HostCode;
+     }
+ 
+     // L2 and L3 need to be locked
+@@ -210,9 +220,8 @@ public:
+           auto BlockPointers = reinterpret_cast<LookupCacheEntry*>(LocalPagePointer);
+ 
+           if (BlockPointers[PageOffset].GuestCode == Address) {
+-            L1Entry.GuestCode = Address;
+-            L1Entry.HostCode = BlockPointers[PageOffset].HostCode;
+-            HostPtr = L1Entry.HostCode;
++            HostPtr = BlockPointers[PageOffset].HostCode;
++            AddL1Entry(Address, HostPtr);
+           }
+         }
+       }
+@@ -254,7 +263,7 @@ public:
+           FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1Pointer), CurrentL1Entries * sizeof(LookupCacheEntry), false);
+ 
+           CurrentL1Entries <<= 1;
+-          L1PointerMask = CurrentL1Entries - 1;
++          L1PointerMask = (CurrentL1Entries / L1_WAYS) - 1;
+ 
+           // Update the thread's L1 pointer mask to increase how much cache it uses.
+           // Since we're in C-code, this is safe to update here.
+@@ -266,7 +275,7 @@ public:
+       } else if (AveragePerSecond < DynamicL1CacheDecreaseCountHeuristic()) {
+         if (CurrentL1Entries > MIN_L1_ENTRIES) {
+           CurrentL1Entries >>= 1;
+-          L1PointerMask = CurrentL1Entries - 1;
++          L1PointerMask = (CurrentL1Entries / L1_WAYS) - 1;
+ 
+           // Madvise the entries that we are dropping. Gives the memory back to the OS.
+           LookupCacheEntry* FirstZeroL1Entry = &reinterpret_cast<LookupCacheEntry*>(L1Pointer)[CurrentL1Entries];
+@@ -321,13 +330,16 @@ public:
+ 
+   // Invalidates L1/L2 for a given guest block
+   void InvalidateCache(uint64_t Address, const LookupCacheWriteLockToken& lk) {
+-    // Do L1
+-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
+-    if (L1Entry.GuestCode == Address) {
+-      L1Entry.GuestCode = 0;
+-      // Leave L1Entry.HostCode as is, so that concurrent lookups won't read a null pointer
+-      // This is a soft guarantee for cross thread invalidation, as atomics are not used
+-      // and it hasn't been thoroughly tested
++    // Do 2-way L1
++    auto& L1Bucket = reinterpret_cast<L1Set*>(L1Pointer)[Address & L1PointerMask];
++    for (auto& Way : L1Bucket.Ways) {
++      if (Way.GuestCode == Address) {
++        Way.GuestCode = 0;
++        // Leave Way.HostCode as is, so that concurrent lookups won't read a null pointer
++        // This is a soft guarantee for cross thread invalidation, as atomics are not used
++        // and it hasn't been thoroughly tested
++      }
++    }
+     }
+ 
+     if (!DisableL2Cache()) {
+@@ -394,7 +406,7 @@ public:
+     return L1Pointer;
+   }
+   uintptr_t GetScaledL1PointerMask() const {
+-    return L1PointerMask << FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry));
++    return L1PointerMask << FEXCore::ilog2(sizeof(LookupCache::L1Set));
+   }
+   uintptr_t GetPagePointer() const {
+     return PagePointer;
+@@ -416,9 +428,20 @@ public:
+ 
+ private:
+   void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
+-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[GuestAddress & L1PointerMask];
+-    L1Entry.GuestCode = GuestAddress;
+-    L1Entry.HostCode = HostCode;
++    auto& L1Bucket = reinterpret_cast<L1Set*>(L1Pointer)[GuestAddress & L1PointerMask];
++    if (L1Bucket.Ways[0].GuestCode == GuestAddress) {
++      L1Bucket.Ways[0].HostCode = HostCode;
++      return;
++    }
++    if (L1Bucket.Ways[0].GuestCode != 0) {
++      // Demote previous MRU entry to Way 1 (whether replacing Way 1 or promoting a Way 1 hit).
++      L1Bucket.Ways[1] = L1Bucket.Ways[0];
++    } else if (L1Bucket.Ways[1].GuestCode == GuestAddress) {
++      // Avoid duplicate entries if Way 0 was previously invalidated.
++      L1Bucket.Ways[1].GuestCode = 0;
++    }
++    L1Bucket.Ways[0].HostCode = HostCode;
++    L1Bucket.Ways[0].GuestCode = GuestAddress;
+   }
+ 
+   void CacheBlockMapping(uint64_t Address, const GuestToHostMap::BlockEntry& Entry, bool L1Only, const LookupCacheBaseLockToken& lk) {
+@@ -486,10 +509,12 @@ private:
+ 
+   size_t TotalCacheSize;
+ 
+-  // Start with 8k entries in L1 to give 128KB of L1 cache to each thread.
+-  // Max out at 1 million entries to give each thread 16MB of L1 cache maximum.
++  // Start with 8k entries (4k 2-way sets) in L1 to give 128KB of L1 cache to each thread.
++  // Max out at 1 million entries (512k 2-way sets) to give each thread 16MB of L1 cache maximum.
+   constexpr static size_t MIN_L1_ENTRIES = 8 * 1024;        // Must be a power of 2
+   constexpr static size_t MAX_L1_ENTRIES = 1 * 1024 * 1024; // Must be a power of 2
++  constexpr static size_t MIN_L1_SETS = MIN_L1_ENTRIES / L1_WAYS;
++  constexpr static size_t MAX_L1_SETS = MAX_L1_ENTRIES / L1_WAYS;
+ 
+   constexpr static size_t CODE_SIZE = 128 * 1024 * 1024;
+   constexpr static size_t SIZE_PER_PAGE = FEXCore::Utils::FEX_PAGE_SIZE * sizeof(LookupCacheEntry);
+-- 
+2.54.0 (Apple Git-157)
+
