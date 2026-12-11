@@ -1,0 +1,31 @@
+From 76b171a18872dbf2c67b7511cd208992611dd279 Mon Sep 17 00:00:00 2001
+From: DjDeveloperr <hey@djdev.me>
+Date: Wed, 2 Dec 2026 05:53:55 -0500
+Subject: [PATCH 090/142] InstcountCI: set FlagOpts_APFLG BinaryCacheVersion to
+ 49
+
+FlagM/FlagOpts_APFLG.json came in with #50 at cache version 48, after
+this branch bumped every other fixture. Move it to 49 so it matches
+DiskCache::FormatVersion.
+
+Signed-off-by: DjDeveloperr <hey@djdev.me>
+---
+ unittests/InstructionCountCI/FlagM/FlagOpts_APFLG.json | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/unittests/InstructionCountCI/FlagM/FlagOpts_APFLG.json b/unittests/InstructionCountCI/FlagM/FlagOpts_APFLG.json
+index 48927ee2378..2dc8884265a 100644
+--- a/unittests/InstructionCountCI/FlagM/FlagOpts_APFLG.json
++++ b/unittests/InstructionCountCI/FlagM/FlagOpts_APFLG.json
+@@ -11,7 +11,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 48
++    "BinaryCacheVersion": 49
+   },
+   "Instructions": {
+     "APFLG cmp -1; je": {
+-- 
+2.54.0 (Apple Git-157)
+

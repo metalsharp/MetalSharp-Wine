@@ -1,0 +1,95 @@
+From ef83b7b924a23255f7bb59263a529136766ed82f Mon Sep 17 00:00:00 2001
+From: Ryan Houdek <Sonicadvance1@gmail.com>
+Date: Tue, 13 Oct 2026 17:46:57 -0700
+Subject: [PATCH 135/142] Dispatcher: Adds unused synchronous dispatch handler
+
+(cherry picked from commit 461b286a8ad964a6f0b264a2807cff91b5eb82b4)
+---
+ .../Interface/Core/Dispatcher/Dispatcher.cpp  | 21 +++++++++++++++++++
+ .../Interface/Core/Dispatcher/Dispatcher.h    |  1 +
+ FEXCore/include/FEXCore/Core/CoreState.h      |  8 ++++++-
+ 3 files changed, 29 insertions(+), 1 deletion(-)
+
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 5d3e433c234..01c30e0f475 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -597,6 +597,26 @@ void Dispatcher::EmitDispatcher() {
+     }
+   }
+ 
++  {
++    // Faultless synchronous signal.
++    // Some games abuse SIGILL/SIGTRAP/SIGSEGV heavily and the fault overhead is visible.
++    // Instead of double faulting, clean up state and jump to the frontend to handle this.
++    // `FEXCore::Core::CpuStateFrame::SynchronousFaultData` needs to be setup at this point.
++    GuestSignal_SynchronousFault = GetCursorAddress<uint64_t>();
++
++    SpillStaticRegs(TMP1);
++
++    ldr(ARMEmitter::XReg::x0, &l_CTX);
++    mov(ARMEmitter::XReg::x1, STATE);
++    ldr(ARMEmitter::XReg::x2, STATE_PTR(CpuStateFrame, Pointers.SynchronousExceptionHandler));
++
++    if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
++      GenerateIndirectRuntimeCall<void, void*, void*>(ARMEmitter::Reg::r2);
++    } else {
++      br(ARMEmitter::Reg::r2);
++    }
++  }
++
+   {
+     ThreadPauseHandlerAddressSpillSRA = GetCursorAddress<uint64_t>();
+     SpillStaticRegs(TMP1);
+@@ -2914,6 +2934,7 @@ void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread)
+     Ptrs.GuestSignal_SIGILL = GuestSignal_SIGILL;
+     Ptrs.GuestSignal_SIGTRAP = GuestSignal_SIGTRAP;
+     Ptrs.GuestSignal_SIGSEGV = GuestSignal_SIGSEGV;
++    Ptrs.GuestSignal_SynchronousFault = GuestSignal_SynchronousFault;
+     Ptrs.SignalReturnHandler = SignalHandlerReturnAddress;
+     Ptrs.SignalReturnHandlerRT = SignalHandlerReturnAddressRT;
+     Ptrs.LUDIVHandler = LUDIVHandlerAddress;
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+index 8e2232d26e7..4c2a453168b 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+@@ -90,6 +90,7 @@ private:
+   uint64_t GuestSignal_SIGILL {};
+   uint64_t GuestSignal_SIGTRAP {};
+   uint64_t GuestSignal_SIGSEGV {};
++  uint64_t GuestSignal_SynchronousFault {};
+ #ifdef ARCHITECTURE_arm64ec
+   Arm64ECFastLeafAddresses Arm64ECFastLeaves {};
+ #endif
+diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+index 208fd7ef2be..accf05dc1ff 100644
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -401,10 +401,15 @@ struct JITPointers {
+   uint64_t RDRANDFallback {};
+   uint64_t ProcessorIDFallback {};
+   uint64_t ThunkCallbackRet {};
+-  uint64_t SynchronousExceptionHandler {};
+ 
++  /**
++   * @name Frontend handler pointers.
++   * @{ */
+   // Handles returning/calling ARM64EC code from the JIT, expects the target PC in TMP3
+   uint64_t ExitFunctionEC {};
++  // Handles a synchronous exception without faulting to jump in to the handler. Frontend specific.
++  uint64_t SynchronousExceptionHandler {};
++  /**  @} */
+ 
+   FallbackABIInfo FallbackHandlerPointers[FallbackHandlerIndex::OPINDEX_MAX];
+   uint64_t NamedVectorConstantPointers[FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_CONST_POOL_MAX];
+@@ -426,6 +431,7 @@ struct JITPointers {
+   uint64_t GuestSignal_SIGILL {};
+   uint64_t GuestSignal_SIGTRAP {};
+   uint64_t GuestSignal_SIGSEGV {};
++  uint64_t GuestSignal_SynchronousFault {};
+   uint64_t SignalReturnHandler {};
+   uint64_t SignalReturnHandlerRT {};
+   uint64_t L2Pointer {};
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,7 +1,7 @@
-From bc2c0fa918a8c7b4dce932d1d66e90e5935253aa Mon Sep 17 00:00:00 2001
+From 40ce9d70da973504d7f8d738ebc3280633806e8a Mon Sep 17 00:00:00 2001
 From: Jacek Caban <jacek@codeweavers.com>
 Date: Fri, 13 Nov 2026 23:27:32 +0100
-Subject: [PATCH 07/12] WOW64: Enable AVX support
+Subject: [PATCH 060/142] WOW64: Enable AVX support
 
 ---
  Source/Windows/Common/CPUFeatures.cpp |  5 -----
@@ -108,5 +108,5 @@ index 33bee6fe0e2..5d57d3dd1f7 100644
  typedef struct _IMAGE_VOLATILE_METADATA {
    ULONG Size;
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

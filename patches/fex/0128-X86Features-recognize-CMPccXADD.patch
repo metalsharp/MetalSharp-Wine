@@ -1,0 +1,33 @@
+From a88402582fba3b6c8c7b53d81e1ee1856dfeda40 Mon Sep 17 00:00:00 2001
+From: Laine Taffin Altman <alexanderaltman@me.com>
+Date: Mon, 7 Dec 2026 22:05:35 -0800
+Subject: [PATCH 128/142] X86Features: recognize CMPccXADD
+
+(cherry picked from commit f3d81f4c00db8cd3358e935dbbe341b4d95d46dd)
+---
+ Source/Common/X86Features.h | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/Source/Common/X86Features.h b/Source/Common/X86Features.h
+index 684c75754ac..f442d30411e 100644
+--- a/Source/Common/X86Features.h
++++ b/Source/Common/X86Features.h
+@@ -44,6 +44,7 @@ public:
+       if (data_7.eax >= 1) {
+         auto data_7_1 = cpuid(0x7, 0x1);
+         Feat_avx_vnni = Feat_avx && (data_7_1.eax & (1U << 4));
++        Feat_cmpccxadd = data_7_1.eax & (1U << 7);
+       }
+     }
+ 
+@@ -85,6 +86,7 @@ public:
+   bool Feat_clflopt {};
+   bool Feat_fsgsbase {};
+   bool Feat_avx_vnni {};
++  bool Feat_cmpccxadd {};
+ 
+ private:
+   struct cpuid_data {
+-- 
+2.54.0 (Apple Git-157)
+

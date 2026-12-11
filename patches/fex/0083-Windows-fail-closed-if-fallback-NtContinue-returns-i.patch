@@ -1,0 +1,29 @@
+From 8f53d807c2dee1da8b7a17272cb20c3e38eefc55 Mon Sep 17 00:00:00 2001
+From: Erik Bourget <erik@ebourget.net>
+Date: Tue, 24 Nov 2026 15:03:35 -0500
+Subject: [PATCH 083/142] Windows: fail closed if fallback NtContinue returns
+ in APFLG probe
+
+If both the primary and fallback ContinueFn calls return in HandleAPFLGProbeException, abort via ERROR_AND_DIE_FMT rather than returning true so the synthetic SIGILL cannot continue normal dispatch.
+
+Signed-off-by: Erik Bourget <erik@ebourget.net>
+---
+ Source/Windows/Common/CPUFeatures.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/Source/Windows/Common/CPUFeatures.cpp b/Source/Windows/Common/CPUFeatures.cpp
+index bad80151c7b..51b0e774641 100644
+--- a/Source/Windows/Common/CPUFeatures.cpp
++++ b/Source/Windows/Common/CPUFeatures.cpp
+@@ -230,7 +230,7 @@ bool CPUFeatures::HandleAPFLGProbeException(const EXCEPTION_RECORD* Exception, A
+   NativeContext->Cpsr &= ~Probe->ExpectedBits;
+   NativeContext->Pc = Probe->FailPc;
+   ContinueFn(NativeContext, FALSE);
+-  return true;
++  ERROR_AND_DIE_FMT("FEX: Failed to resume after Wine APFLG CPSR probe exception");
+ }
+ 
+ __attribute__((noinline)) bool CPUFeatures::ProbeWineAPFLGExceptionRoundTrip() {
+-- 
+2.54.0 (Apple Git-157)
+

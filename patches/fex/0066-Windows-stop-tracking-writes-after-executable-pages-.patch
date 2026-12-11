@@ -1,0 +1,93 @@
+From f0493e1e42f6eccbddab5b036d2803a596bc3e37 Mon Sep 17 00:00:00 2001
+From: Diljit Singh <hey@djdev.me>
+Date: Tue, 20 Oct 2026 01:32:57 -0400
+Subject: [PATCH 066/142] Windows: stop tracking writes after executable pages
+ become read-only
+
+Remove an interval from writable-code tracking when a successful protection
+notification leaves it executable but no longer writable. Internal tracking
+protection changes suppress callbacks, so these notifications reflect the
+application's requested protection.
+
+Otherwise the emulator consumes application write faults, restores write
+access, and never delivers the expected exception to the application.
+
+Add a standalone x64 Windows regression using executable code, VirtualProtect,
+and a vectored exception handler. The original reports zero application
+faults and fails; the candidate reports exactly one and passes on M5 user4k,
+M2 user4k, and M2 muvm with native 4 KiB pages. Native mapping/protection controls
+pass 1,000 cycles and 5,000 expected faults in all three environments.
+
+This fixes the permission regression; SCP still hangs before Unity in a
+five-minute startup test and remains unqualified.
+
+(cherry picked from commit 9abfbe8fbbed3d521c5c909f8a48daf7087006ff)
+(cherry picked from commit 51533e92e4cf524d115b254a00aff1b5e16ac4e9)
+---
+ Source/Windows/Common/InvalidationTracker.cpp |  2 +
+ unittests/FEXWindowsTests/protect-rx.c        | 40 +++++++++++++++++++
+ 2 files changed, 42 insertions(+)
+ create mode 100644 unittests/FEXWindowsTests/protect-rx.c
+
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 181f0bc4893..f512ea3f64d 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -63,6 +63,8 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
+       if (EffectiveRWX) {
+         LogMan::Msg::DFmt("Add SMC interval: {:X} - {:X}", AlignedBase, AlignedBase + AlignedSize);
+         RWXIntervals.Insert(ProtInterval);
++      } else {
++        RWXIntervals.Remove(ProtInterval);
+       }
+       if (DEPDisabled && !HasExec) {
+         DEPPromotedIntervals.Insert(ProtInterval);
+diff --git a/unittests/FEXWindowsTests/protect-rx.c b/unittests/FEXWindowsTests/protect-rx.c
+new file mode 100644
+index 00000000000..35b09c74e1e
+--- /dev/null
++++ b/unittests/FEXWindowsTests/protect-rx.c
+@@ -0,0 +1,40 @@
++#include <windows.h>
++#include <stdio.h>
++static volatile LONG faults;
++static unsigned char* page;
++static LONG CALLBACK handler(EXCEPTION_POINTERS* ex) {
++  if (ex->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || ex->ExceptionRecord->NumberParameters < 2 ||
++      ex->ExceptionRecord->ExceptionInformation[0] != 1 || ex->ExceptionRecord->ExceptionInformation[1] != (ULONG_PTR)(page + 128)) {
++    return EXCEPTION_CONTINUE_SEARCH;
++  }
++  DWORD old;
++  InterlockedIncrement(&faults);
++  if (!VirtualProtect(page, 4096, PAGE_EXECUTE_READWRITE, &old)) {
++    return EXCEPTION_CONTINUE_SEARCH;
++  }
++  return EXCEPTION_CONTINUE_EXECUTION;
++}
++int main(void) {
++  page = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
++  if (!page) {
++    return 2;
++  }
++  const unsigned char code[] = {0xb8, 0x7b, 0, 0, 0, 0xc3};
++  CopyMemory(page, code, sizeof(code));
++  if (((int (*)(void))page)() != 123) {
++    return 3;
++  }
++  DWORD old;
++  if (!VirtualProtect(page, 4096, PAGE_EXECUTE_READ, &old)) {
++    return 4;
++  }
++  void* veh = AddVectoredExceptionHandler(1, handler);
++  if (!veh) {
++    return 5;
++  }
++  *(volatile unsigned char*)(page + 128) = 42;
++  printf("write_faults=%ld value=%u\n", faults, page[128]);
++  RemoveVectoredExceptionHandler(veh);
++  VirtualFree(page, 0, MEM_RELEASE);
++  return faults == 1 ? 0 : 1;
++}
+-- 
+2.54.0 (Apple Git-157)
+

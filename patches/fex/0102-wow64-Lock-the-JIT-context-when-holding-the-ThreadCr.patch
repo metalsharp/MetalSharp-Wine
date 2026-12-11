@@ -1,0 +1,58 @@
+From 3fc9471a28df8190a06db259622288a787102986 Mon Sep 17 00:00:00 2001
+From: Ryan Houdek <Sonicadvance1@gmail.com>
+Date: Tue, 8 Dec 2026 16:39:56 -0800
+Subject: [PATCH 102/142] wow64: Lock the JIT context when holding the
+ ThreadCreationMutex
+
+Ensures that when WINE tries to NtSuspendThread that it uses cooperative
+suspend during this trying time. Making sure the ThreadCreationMutex
+isn't permanently locked.
+
+Fixes #6216
+
+(cherry picked from commit 74270a77e87baa1d5b0b82c1405154f970c8ade8)
+---
+ Source/Windows/WOW64/Module.cpp | 13 ++++++++++---
+ 1 file changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 0291450429a..4b78ff94837 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -469,6 +469,8 @@ __attribute__((naked)) extern "C" uint64_t SEHFrameTrampoline1Args(void* Arg0, v
+       ".seh_endproc;");
+ }
+ 
++// Calls a 2-argument function `Func` setting the parent unwind frame information to the given SP and PC
++
+ // Calls a 2-argument function `Func` setting the parent unwind frame information to the given SP and PC
+ __attribute__((naked)) extern "C" uint64_t SEHFrameTrampoline2Args(void* Arg0, void* Arg1, void* Func, uint64_t Sp, uint64_t Pc) {
+   asm(".seh_proc SEHFrameTrampoline2Args;"
+@@ -563,6 +565,7 @@ public:
+ FEX_DEFINE_WINE_APFLG_CPSR_PROBE(ProbeWineAPFLGCPSR, "NtContinue")
+ 
+ 
++
+ void BTCpuProcessInit() {
+   FEX::Windows::InitCRTProcess();
+   FEX::Windows::SetupThreadHandlers();
+@@ -1033,9 +1036,13 @@ void BTCpuNotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After,
+ 
+   // See arm64ec `BTCpu64NotifyReadFile` for why this like this.
+   if (!After) {
+-    std::scoped_lock Lock(ThreadCreationMutex);
+-    std::scoped_lock CodeLock(CTX->GetCodeInvalidationMutex());
+-    InvalidationTracker->BeginUntrackedWriteLocked(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
++    Context::LockJITContext(Context::NeedStateSave::False);
++    {
++      std::scoped_lock Lock(ThreadCreationMutex);
++      std::scoped_lock CodeLock(CTX->GetCodeInvalidationMutex());
++      InvalidationTracker->BeginUntrackedWriteLocked(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
++    }
++    Context::UnlockJITContext();
+   } else if (Status == STATUS_SUCCESS) {
+     Context::LockJITContext(Context::NeedStateSave::False);
+     {
+-- 
+2.54.0 (Apple Git-157)
+

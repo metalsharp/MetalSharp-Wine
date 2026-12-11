@@ -1,0 +1,314 @@
+From 076af35184e87721f7e940c0ee76337806e393db Mon Sep 17 00:00:00 2001
+From: Kamel Ahmed Mostafa <160814802+KamelAhmed01@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 19:26:25 +0200
+Subject: [PATCH 124/142] OpcodeDispatcher: raise #DE (SIGFPE / X86_TRAPNO_DE)
+ on DIV and IDIV zero/overflow
+
+(cherry picked from commit ac148df7f38dc1e4a392382a3e42d6f2b5cf4e28)
+---
+ .../Interface/Core/OpcodeDispatcher.cpp       | 170 +++++++++++++++---
+ .../Source/Interface/Core/OpcodeDispatcher.h  |   1 +
+ .../include/FEXCore/Core/SignalDelegator.h    |   2 +
+ .../LinuxSyscalls/SignalDelegator.cpp         |   5 +
+ Source/Windows/Common/Exception.h             |  12 ++
+ 5 files changed, 164 insertions(+), 26 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 7a5710d239f..65d76a1809d 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -3830,6 +3830,30 @@ void OpDispatchBuilder::NEGOp(OpcodeArgs) {
+   }
+ }
+ 
++void OpDispatchBuilder::EmitDivideErrorBranch(FEXCore::X86Tables::DecodedOp Op, Ref FaultCond) {
++  CalculateDeferredFlags();
++  auto ContinueBlock = CreateNewCodeBlockAfter(GetCurrentBlock());
++  auto FaultBlock = CreateNewCodeBlockAtEnd();
++  CondJump(FaultCond, _InlineConstant(0), FaultBlock, ContinueBlock, CondClass::NEQ, OpSize::i64Bit);
++
++  SetCurrentCodeBlock(FaultBlock);
++  StartNewBlock();
++  const auto GPRSize = GetGPROpSize();
++  Ref FaultRIP = GetRelocatedPC(Op, -Op->InstSize);
++  _StoreContextGPR(GPRSize, FaultRIP, offsetof(FEXCore::Core::CPUState, rip));
++  Break(
++    IR::BreakDefinition {
++      .ErrorRegister = 0,
++      .Signal = Core::FAULT_SIGFPE,
++      .TrapNumber = X86State::X86_TRAPNO_DE,
++      .si_code = 1, // FPE_INTDIV
++    },
++    FaultRIP);
++
++  SetCurrentCodeBlock(ContinueBlock);
++  StartNewBlock();
++}
++
+ void OpDispatchBuilder::DIVOp(OpcodeArgs) {
+   const auto GPRSize = GetGPROpSize();
+   auto Size = OpSizeFromSrc(Op);
+@@ -3843,31 +3867,62 @@ void OpDispatchBuilder::DIVOp(OpcodeArgs) {
+     return;
+   }
+ 
++  Ref Zero = Constant(0);
++  Ref One = Constant(1);
+   Ref Quotient = _AllocateGPR(true);
+   Ref Remainder = _AllocateGPR(true);
+ 
+   if (Size == OpSize::i8Bit) {
+-    Ref Src1 = LoadGPRRegister(X86State::REG_RAX, OpSize::i16Bit);
++    Ref OldRAX = LoadGPRRegister(X86State::REG_RAX);
++    Ref Src1 = _Bfe(OpSize::i32Bit, 16, 0, OldRAX);
++    Ref Upper = _Bfe(OpSize::i32Bit, 8, 8, Src1);
++    Ref Div8 = _Bfe(OpSize::i32Bit, 8, 0, Divisor);
++    Ref FaultCond = Select01(OpSize::i32Bit, CondClass::UGE, Upper, Div8);
+ 
+-    _UDiv(OpSize::i16Bit, Src1, Invalid(), Divisor, Quotient, Remainder);
++    Ref SafeSrc1 = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::NEQ, FaultCond, Zero, Zero, Src1);
++    Ref SafeDiv = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::NEQ, FaultCond, Zero, One, Div8);
++    _UDiv(OpSize::i16Bit, SafeSrc1, Invalid(), SafeDiv, Quotient, Remainder);
+ 
+     // AX[15:0] = concat<URem[7:0]:UDiv[7:0]>
+     auto ResultAX = _Bfi(GPRSize, 8, 8, Quotient, Remainder);
+-    StoreGPRRegister(X86State::REG_RAX, ResultAX, OpSize::i16Bit);
+-  } else {
+-    Ref Src1 = LoadGPRRegister(X86State::REG_RAX);
+-    Ref Src2 = LoadGPRRegister(X86State::REG_RDX);
++    Ref NewRAX = _Bfi(GPRSize, 16, 0, OldRAX, ResultAX);
++    Ref FinalRAX = _Select(GPRSize, OpSize::i64Bit, CondClass::NEQ, FaultCond, Zero, OldRAX, NewRAX);
++    StoreGPRRegister(X86State::REG_RAX, FinalRAX);
+ 
+-    _UDiv(Size, Src1, Src2, Divisor, Quotient, Remainder);
++    EmitDivideErrorBranch(Op, FaultCond);
++  } else {
++    Ref OldRAX = LoadGPRRegister(X86State::REG_RAX);
++    Ref OldRDX = LoadGPRRegister(X86State::REG_RDX);
++    Ref FaultCond {};
++    if (Size == OpSize::i16Bit) {
++      Ref Upper = _Bfe(OpSize::i32Bit, 16, 0, OldRDX);
++      Ref Div16 = _Bfe(OpSize::i32Bit, 16, 0, Divisor);
++      FaultCond = Select01(OpSize::i32Bit, CondClass::UGE, Upper, Div16);
++    } else {
++      FaultCond = Select01(Size, CondClass::UGE, OldRDX, Divisor);
++    }
+ 
+-    if (Size == OpSize::i32Bit) {
+-      Quotient = _Bfe(OpSize::i32Bit, IR::OpSizeAsBits(Size), 0, Quotient);
+-      Remainder = _Bfe(OpSize::i32Bit, IR::OpSizeAsBits(Size), 0, Remainder);
+-      Size = OpSize::iInvalid;
++    Ref SafeSrc1 = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::NEQ, FaultCond, Zero, Zero, OldRAX);
++    Ref SafeSrc2 = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::NEQ, FaultCond, Zero, Zero, OldRDX);
++    Ref SafeDiv = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::NEQ, FaultCond, Zero, One, Divisor);
++    _UDiv(Size, SafeSrc1, SafeSrc2, SafeDiv, Quotient, Remainder);
++
++    Ref NewRAX = Quotient;
++    Ref NewRDX = Remainder;
++    if (Size == OpSize::i16Bit) {
++      NewRAX = _Bfi(GPRSize, 16, 0, OldRAX, Quotient);
++      NewRDX = _Bfi(GPRSize, 16, 0, OldRDX, Remainder);
++    } else if (Size == OpSize::i32Bit) {
++      NewRAX = _Bfe(OpSize::i64Bit, 32, 0, Quotient);
++      NewRDX = _Bfe(OpSize::i64Bit, 32, 0, Remainder);
+     }
+ 
+-    StoreGPRRegister(X86State::REG_RAX, Quotient, Size);
+-    StoreGPRRegister(X86State::REG_RDX, Remainder, Size);
++    Ref FinalRAX = _Select(GPRSize, OpSize::i64Bit, CondClass::NEQ, FaultCond, Zero, OldRAX, NewRAX);
++    Ref FinalRDX = _Select(GPRSize, OpSize::i64Bit, CondClass::NEQ, FaultCond, Zero, OldRDX, NewRDX);
++    StoreGPRRegister(X86State::REG_RAX, FinalRAX);
++    StoreGPRRegister(X86State::REG_RDX, FinalRDX);
++
++    EmitDivideErrorBranch(Op, FaultCond);
+   }
+ }
+ 
+@@ -3884,33 +3939,96 @@ void OpDispatchBuilder::IDIVOp(OpcodeArgs) {
+     return;
+   }
+ 
++  Ref Zero = Constant(0);
++  Ref One = Constant(1);
+   Ref Quotient = _AllocateGPR(true);
+   Ref Remainder = _AllocateGPR(true);
+ 
+   if (Size == OpSize::i8Bit) {
+-    Ref Src1 = LoadGPRRegister(X86State::REG_RAX);
+-    Src1 = _Sbfe(OpSize::i64Bit, 16, 0, Src1);
++    Ref OldRAX = LoadGPRRegister(X86State::REG_RAX);
++    Ref Src1 = _Sbfe(OpSize::i64Bit, 16, 0, OldRAX);
+     Divisor = _Sbfe(OpSize::i64Bit, 8, 0, Divisor);
+ 
++    Ref DivZero = Select01(OpSize::i64Bit, CondClass::EQ, Divisor, Zero);
+     _Div(OpSize::i64Bit, Src1, Invalid(), Divisor, Quotient, Remainder);
++    Ref TruncQ = _Sbfe(OpSize::i64Bit, 8, 0, Quotient);
++    Ref QOvf = Select01(OpSize::i64Bit, CondClass::NEQ, Quotient, TruncQ);
++    Ref FaultCond = _Or(OpSize::i64Bit, DivZero, QOvf);
+ 
+     // AX[15:0] = concat<URem[7:0]:UDiv[7:0]>
+     auto ResultAX = _Bfi(GPRSize, 8, 8, Quotient, Remainder);
+-    StoreGPRRegister(X86State::REG_RAX, ResultAX, OpSize::i16Bit);
+-  } else {
+-    Ref Src1 = LoadGPRRegister(X86State::REG_RAX);
+-    Ref Src2 = LoadGPRRegister(X86State::REG_RDX);
++    Ref NewRAX = _Bfi(GPRSize, 16, 0, OldRAX, ResultAX);
++    Ref FinalRAX = _Select(GPRSize, OpSize::i64Bit, CondClass::NEQ, FaultCond, Zero, OldRAX, NewRAX);
++    StoreGPRRegister(X86State::REG_RAX, FinalRAX);
+ 
+-    _Div(Size, Src1, Src2, Divisor, Quotient, Remainder);
++    EmitDivideErrorBranch(Op, FaultCond);
++  } else {
++    Ref OldRAX = LoadGPRRegister(X86State::REG_RAX);
++    Ref OldRDX = LoadGPRRegister(X86State::REG_RDX);
++    Ref FaultCond {};
++
++    if (Size == OpSize::i64Bit) {
++      Ref DivZero = Select01(OpSize::i64Bit, CondClass::EQ, Divisor, Zero);
++      Ref NIsNeg = _Lshr(OpSize::i64Bit, OldRDX, Constant(63));
++      Ref NegLo = _Sub(OpSize::i64Bit, Zero, OldRAX);
++      Ref LoIsZero = Select01(OpSize::i64Bit, CondClass::EQ, OldRAX, Zero);
++      Ref NegHi = _Add(OpSize::i64Bit, _Not(OpSize::i64Bit, OldRDX), LoIsZero);
++      Ref AbsLo = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::NEQ, NIsNeg, Zero, NegLo, OldRAX);
++      Ref AbsHi = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::NEQ, NIsNeg, Zero, NegHi, OldRDX);
++
++      Ref DIsNeg = _Lshr(OpSize::i64Bit, Divisor, Constant(63));
++      Ref NegD = _Sub(OpSize::i64Bit, Zero, Divisor);
++      Ref AbsD = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::NEQ, DIsNeg, Zero, NegD, Divisor);
++
++      Ref QNeg = _Xor(OpSize::i64Bit, NIsNeg, DIsNeg);
++      Ref LimitHi = _Lshr(OpSize::i64Bit, AbsD, Constant(1));
++      Ref LimitLoBase = _Lshl(OpSize::i64Bit, AbsD, Constant(63));
++      Ref LimitLoBias = _Add(OpSize::i64Bit, LimitLoBase, AbsD);
++      Ref LimitLo = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::NEQ, QNeg, Zero, LimitLoBias, LimitLoBase);
++
++      Ref HiGt = Select01(OpSize::i64Bit, CondClass::UGT, AbsHi, LimitHi);
++      Ref HiEq = Select01(OpSize::i64Bit, CondClass::EQ, AbsHi, LimitHi);
++      Ref LoGe = Select01(OpSize::i64Bit, CondClass::UGE, AbsLo, LimitLo);
++      Ref Ovf = _Or(OpSize::i64Bit, HiGt, _And(OpSize::i64Bit, HiEq, LoGe));
++      FaultCond = _Or(OpSize::i64Bit, DivZero, Ovf);
++
++      Ref SafeSrc1 = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::NEQ, FaultCond, Zero, Zero, OldRAX);
++      Ref SafeSrc2 = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::NEQ, FaultCond, Zero, Zero, OldRDX);
++      Ref SafeDiv = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::NEQ, FaultCond, Zero, One, Divisor);
++      _Div(Size, SafeSrc1, SafeSrc2, SafeDiv, Quotient, Remainder);
++    } else if (Size == OpSize::i16Bit) {
++      Ref Div16 = _Sbfe(OpSize::i64Bit, 16, 0, Divisor);
++      Ref DivZero = Select01(OpSize::i64Bit, CondClass::EQ, Div16, Zero);
++      _Div(Size, OldRAX, OldRDX, Divisor, Quotient, Remainder);
++      Ref Q32 = _Sbfe(OpSize::i64Bit, 32, 0, Quotient);
++      Ref Q16 = _Sbfe(OpSize::i64Bit, 16, 0, Quotient);
++      Ref QOvf = Select01(OpSize::i64Bit, CondClass::NEQ, Q32, Q16);
++      FaultCond = _Or(OpSize::i64Bit, DivZero, QOvf);
++    } else {
++      Ref Div32 = _Sbfe(OpSize::i64Bit, 32, 0, Divisor);
++      Ref DivZero = Select01(OpSize::i64Bit, CondClass::EQ, Div32, Zero);
++      _Div(Size, OldRAX, OldRDX, Divisor, Quotient, Remainder);
++      Ref Q32 = _Sbfe(OpSize::i64Bit, 32, 0, Quotient);
++      Ref QOvf = Select01(OpSize::i64Bit, CondClass::NEQ, Quotient, Q32);
++      FaultCond = _Or(OpSize::i64Bit, DivZero, QOvf);
++    }
+ 
+-    if (Size == OpSize::i32Bit) {
+-      Quotient = _Bfe(OpSize::i32Bit, IR::OpSizeAsBits(Size), 0, Quotient);
+-      Remainder = _Bfe(OpSize::i32Bit, IR::OpSizeAsBits(Size), 0, Remainder);
+-      Size = OpSize::iInvalid;
++    Ref NewRAX = Quotient;
++    Ref NewRDX = Remainder;
++    if (Size == OpSize::i16Bit) {
++      NewRAX = _Bfi(GPRSize, 16, 0, OldRAX, Quotient);
++      NewRDX = _Bfi(GPRSize, 16, 0, OldRDX, Remainder);
++    } else if (Size == OpSize::i32Bit) {
++      NewRAX = _Bfe(OpSize::i64Bit, 32, 0, Quotient);
++      NewRDX = _Bfe(OpSize::i64Bit, 32, 0, Remainder);
+     }
+ 
+-    StoreGPRRegister(X86State::REG_RAX, Quotient, Size);
+-    StoreGPRRegister(X86State::REG_RDX, Remainder, Size);
++    Ref FinalRAX = _Select(GPRSize, OpSize::i64Bit, CondClass::NEQ, FaultCond, Zero, OldRAX, NewRAX);
++    Ref FinalRDX = _Select(GPRSize, OpSize::i64Bit, CondClass::NEQ, FaultCond, Zero, OldRDX, NewRDX);
++    StoreGPRRegister(X86State::REG_RAX, FinalRAX);
++    StoreGPRRegister(X86State::REG_RDX, FinalRDX);
++
++    EmitDivideErrorBranch(Op, FaultCond);
+   }
+ }
+ 
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index 0cdcecbe352..07d607ea100 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -923,6 +923,7 @@ public:
+   void Insertq(OpcodeArgs);
+ 
+   void BreakOp(OpcodeArgs, FEXCore::IR::BreakDefinition BreakDefinition);
++  void EmitDivideErrorBranch(FEXCore::X86Tables::DecodedOp Op, Ref FaultCond);
+   void UnimplementedOp(OpcodeArgs);
+   void PermissionRestrictedOp(OpcodeArgs);
+ 
+diff --git a/FEXCore/include/FEXCore/Core/SignalDelegator.h b/FEXCore/include/FEXCore/Core/SignalDelegator.h
+index 8468e5c9659..63cfdfce4f6 100644
+--- a/FEXCore/include/FEXCore/Core/SignalDelegator.h
++++ b/FEXCore/include/FEXCore/Core/SignalDelegator.h
+@@ -16,10 +16,12 @@ namespace Core {
+     FAULT_SIGSEGV = SIGSEGV,
+     FAULT_SIGTRAP = SIGTRAP,
+     FAULT_SIGILL = SIGILL,
++    FAULT_SIGFPE = SIGFPE,
+ #else
+     FAULT_SIGSEGV = 11,
+     FAULT_SIGTRAP = 5,
+     FAULT_SIGILL = 4,
++    FAULT_SIGFPE = 8,
+ #endif
+   };
+ } // namespace Core
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+index 72f42204773..928ebd995b5 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+@@ -677,6 +677,11 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
+     return;
+   }
+ 
++  if (Thread->CurrentFrame->SynchronousFaultData.FaultToTopAndGeneratedException &&
++      Thread->CurrentFrame->SynchronousFaultData.Signal == FEXCore::Core::FAULT_SIGFPE) {
++    Signal = SIGFPE;
++  }
++
+   // Check for masked signals
+   if (ThreadObject->SignalInfo.CurrentSignalMask.Val & (1ULL << (Signal - 1)) && IsAsyncSignal(&SigInfo, Signal)) {
+     // This signal is masked, must defer until the guest updates the signal mask.
+diff --git a/Source/Windows/Common/Exception.h b/Source/Windows/Common/Exception.h
+index 2002dfeda6a..a7a65b8460e 100644
+--- a/Source/Windows/Common/Exception.h
++++ b/Source/Windows/Common/Exception.h
+@@ -17,6 +17,12 @@ static inline EXCEPTION_RECORD ReconstructExceptionRecordFromSynchronousFault(FE
+   // Need to translate exception record in synchronous fault handler.
+   switch (Fault.Signal) {
+   case FEXCore::Core::FAULT_SIGILL: Record.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION; break;
++  case FEXCore::Core::FAULT_SIGFPE:
++    switch (Fault.TrapNo) {
++    case FEXCore::X86State::X86_TRAPNO_DE: Record.ExceptionCode = EXCEPTION_INT_DIVIDE_BY_ZERO; break;
++    default: LogMan::Msg::EFmt("Unknown SIGFPE trap: {}", Fault.TrapNo); break;
++    }
++    break;
+   case FEXCore::Core::FAULT_SIGTRAP:
+     switch (Fault.TrapNo) {
+     case FEXCore::X86State::X86_TRAPNO_DB: Record.ExceptionCode = EXCEPTION_SINGLE_STEP; break;
+@@ -47,6 +53,12 @@ static inline EXCEPTION_RECORD HandleGuestException(FEXCore::Core::CpuStateFrame
+ 
+   switch (Fault.Signal) {
+   case FEXCore::Core::FAULT_SIGILL: Dst.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION; return Dst;
++  case FEXCore::Core::FAULT_SIGFPE:
++    switch (Fault.TrapNo) {
++    case FEXCore::X86State::X86_TRAPNO_DE: Dst.ExceptionCode = EXCEPTION_INT_DIVIDE_BY_ZERO; return Dst;
++    default: LogMan::Msg::EFmt("Unknown SIGFPE trap: {}", Fault.TrapNo); break;
++    }
++    break;
+   case FEXCore::Core::FAULT_SIGTRAP:
+     switch (Fault.TrapNo) {
+     case FEXCore::X86State::X86_TRAPNO_DB: Dst.ExceptionCode = EXCEPTION_SINGLE_STEP; return Dst;
+-- 
+2.54.0 (Apple Git-157)
+

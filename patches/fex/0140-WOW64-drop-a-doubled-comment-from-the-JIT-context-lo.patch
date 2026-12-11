@@ -1,0 +1,27 @@
+From 79a293fa32855130f5f18e06b47d3b0ae8b30c2e Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 07:09:45 -0700
+Subject: [PATCH 140/142] WOW64: drop a doubled comment from the JIT context
+ lock re-port
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Source/Windows/WOW64/Module.cpp | 2 --
+ 1 file changed, 2 deletions(-)
+
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 21bbbacee40..4f58d426bed 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -469,8 +469,6 @@ __attribute__((naked)) extern "C" uint64_t SEHFrameTrampoline1Args(void* Arg0, v
+       ".seh_endproc;");
+ }
+ 
+-// Calls a 2-argument function `Func` setting the parent unwind frame information to the given SP and PC
+-
+ // Calls a 2-argument function `Func` setting the parent unwind frame information to the given SP and PC
+ __attribute__((naked)) extern "C" uint64_t SEHFrameTrampoline2Args(void* Arg0, void* Arg1, void* Func, uint64_t Sp, uint64_t Pc) {
+   asm(".seh_proc SEHFrameTrampoline2Args;"
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,10 +1,13 @@
-From 1fbb4f68d09b4b64de18fa2fa538d01b70cc67f6 Mon Sep 17 00:00:00 2001
-From: Ryan Houdek <Sonicadvance1@gmail.com>
+From 42e80f07f373f9babd4c3d4c9b02e63b16e220f8 Mon Sep 17 00:00:00 2001
+From: Justin Becker <jubecker@nvidia.com>
 Date: Mon, 12 Oct 2026 12:49:14 -0700
-Subject: [PATCH 01/12] Merge pull request #6024 from
- javelina-pkwy/fix/stat-nullptr
+Subject: [PATCH 054/142] Windows: Stat of nullptr should not abort
 
 Linux: Return EFAULT for stat() of a null path
+
+FEX-Emu/FEX#6024, ported to MetalSharp's FEX by Catalin.
+
+Co-authored-by: Catalin <catalinb13@gmail.com>
 ---
  .../LinuxEmulation/LinuxSyscalls/Syscalls.h   |  4 ++
  .../LinuxEmulation/LinuxSyscalls/x32/FD.cpp   | 14 ++++++
@@ -319,5 +322,5 @@ index 00000000000..25127997cd7
 +  CHECK_ENOENT(::syscall(SYS_statfs, "/does/not/exist", nullptr));
 +}
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

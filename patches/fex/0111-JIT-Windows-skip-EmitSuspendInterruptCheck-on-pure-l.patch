@@ -1,0 +1,462 @@
+From b133231dac7610a820b4352470af5e6417984ae1 Mon Sep 17 00:00:00 2001
+From: AxxzyWasTaken <axxzytte@gmail.com>
+Date: Sun, 6 Dec 2026 08:16:10 +0000
+Subject: [PATCH 111/142] JIT/Windows: skip EmitSuspendInterruptCheck on pure
+ leaf-RET DAG multiblocks
+
+Detect pure leaf-RET DAG multiblocks (zero intra-block back-edges, at least one indirect BranchHint::Return exit, and every exit strictly indirect Return / native ARM64EC non-Call exit / Syscall / Break / CallbackReturn, with !SingleInst && !CheckTF && !BLOCK_DEBUGGING) and skip EmitSuspendInterruptCheck() at their entry on Windows (ARM64EC and WOW64).
+
+Soundness guards:
+- Forged push+ret infinite loops through leaf-RET DAGs: on _WIN32, the out-of-line RET CallRetStack-miss cold stub checks SuspendDoorbell; if nonzero, it stores RipReg into Frame->State.rip and branches to a dedicated 1-instruction brk #0xCAFE stub inside the Dispatcher (Pointers.SuspendTrapHandler, placed inside [DispatcherBegin, DispatcherEnd) so IsDispatcherAddress(Pc) is true and RestoreRIPFromHostPC returns Frame->State.rip = RipReg with post-RET RSP intact).
+- Intra-multiblock spin loops calling leaf-RET DAGs (e.g. while (!leaf_fn()) {}): AnalyzeMultiblockSuspend marks back-edge targets lying on a cycle containing a CALL (IsCallLoopBackEdgeTarget) so those loop headers run one SuspendDoorbell check per iteration without adding checks to pure compute loops.
+- Add unit tests in unittests/APITests/ColdBranchStubs.cpp covering RET/L1 cold stubs, truncated CALL b/br HW RAS safety, leaf-RET DAG / call-loop suspend analysis, and Dispatcher RestoreRIPFromHostPC behavior.
+
+Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
+(cherry picked from commit ee67aa32c69b3f4743122781eb7aefdb98976e5a)
+---
+ .../Interface/Core/Dispatcher/Dispatcher.cpp  |  14 ++
+ .../Interface/Core/Dispatcher/Dispatcher.h    |   3 +
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp     |  75 ++++--
+ FEXCore/Source/Interface/Core/JIT/JITClass.h  |   3 +-
+ .../Interface/Core/JIT/SuspendAnalysis.h      | 228 ++++++++++++++++++
+ FEXCore/include/FEXCore/Core/CoreState.h      |   7 +
+ 6 files changed, 303 insertions(+), 27 deletions(-)
+ create mode 100644 FEXCore/Source/Interface/Core/JIT/SuspendAnalysis.h
+
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 13a043110b5..e3d9da1fae5 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -741,6 +741,17 @@ void Dispatcher::EmitDispatcher() {
+     };
+     Arm64ECFastLeaves = EmitArm64ECFastLeaves(*this, Offsets, CTX->HostFeatures.SupportsAtomics);
+   }
++#endif
++#ifdef _WIN32
++  {
++    // Dedicated 1-instruction `brk #0xCAFE` stub inside [DispatcherBegin, DispatcherEnd)
++    // for out-of-line RET CallRetStack-miss suspend traps. Because IsDispatcherAddress(Pc)
++    // is true here, RestoreRIPFromHostPC returns Frame->State.rip (set to RipReg before
++    // branching here) without re-executing RET or corrupting guest RSP.
++    static constexpr uint16_t SuspendMagic {0xCAFE};
++    SuspendTrapHandlerAddress = GetCursorAddress<uint64_t>();
++    brk(SuspendMagic);
++  }
+ #endif
+   (void)Bind(&l_CTX);
+   dc64(reinterpret_cast<uintptr_t>(CTX));
+@@ -2817,6 +2828,9 @@ void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread)
+     Ptrs.FastLeafEnterCS = Arm64ECFastLeaves.FastLeafEnterCS;
+     Ptrs.FastLeafLeaveCS = Arm64ECFastLeaves.FastLeafLeaveCS;
+ #endif
++#ifdef _WIN32
++    Ptrs.SuspendTrapHandler = SuspendTrapHandlerAddress;
++#endif
+ 
+     // Fill in the fallback handlers
+     InterpreterOps::FillFallbackIndexPointers(Ptrs.FallbackHandlerPointers, &ABIPointers[0]);
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+index eaeec7074ff..8e2232d26e7 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+@@ -93,6 +93,9 @@ private:
+ #ifdef ARCHITECTURE_arm64ec
+   Arm64ECFastLeafAddresses Arm64ECFastLeaves {};
+ #endif
++#ifdef _WIN32
++  uint64_t SuspendTrapHandlerAddress {};
++#endif
+ 
+   uint64_t PauseReturnInstruction {};
+   std::array<uint64_t, FallbackABI::FABI_UNKNOWN> ABIPointers {};
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 67c2e5aba63..edb9db65103 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -1050,32 +1050,18 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+   RequiresFarARM64Jumps = false;
+   SSANodeMultiplier = 24;
+ 
+-#ifdef _WIN32
+-  IsCallReturnBlock.assign(IR->GetHeader()->BlockCount, 0);
+-  if (!CheckTF && !Context::BLOCK_DEBUGGING) {
+-    for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
+-      auto BlockIROp = BlockHeader->CW<FEXCore::IR::IROp_CodeBlock>();
+-      if (BlockIROp->Last == BlockIROp->Begin) {
+-        continue;
+-      }
+-      auto CodeLast = IR->at(BlockIROp->Last);
+-      auto [LastNode, LastOp] = CodeLast();
+-      if (LastOp->Op == IR::OP_ENDBLOCK) {
+-        --CodeLast;
+-      }
+-      auto [ExitNode, ExitOp] = CodeLast();
+-      if (ExitOp->Op == IR::OP_EXITFUNCTION) {
+-        auto ExitFnOp = ExitOp->C<IR::IROp_ExitFunction>();
+-        if (ExitFnOp->Hint == IR::BranchHint::Call && !ExitFnOp->CallReturnBlock.IsInvalid()) {
+-          auto ReturnBlock = IR->GetOp<FEXCore::IR::IROp_CodeBlock>(ExitFnOp->CallReturnBlock);
+-          if (ReturnBlock->EntryPoint && ReturnBlock->GuestEntryOffset != 0) {
+-            IsCallReturnBlock[ReturnBlock->ID] = 1;
+-          }
+-        }
+-      }
+-    }
+-  }
++  fextl::vector<uint32_t> BlockOrder;
++  AnalyzeMultiblockSuspend(
++    IR, Entry, SingleInst, CheckTF, Context::BLOCK_DEBUGGING,
++    [](uint64_t InlineRIP) -> bool {
++#ifdef ARCHITECTURE_arm64ec
++      return InlineRIP < EC_CODE_BITMAP_MAX_ADDRESS && RtlIsEcCode(InlineRIP);
++#else
++      (void)InlineRIP;
++      return false;
+ #endif
++    },
++    BlockOrder, SuspendAnalysis);
+ 
+   // Prepare restart via long jump in case branch encoding fails.
+   // This uses UncheckedLongJump since we don't implement std::longjmp in WoA setups
+@@ -1224,7 +1210,19 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+         DebugData->GuestOpcodes.push_back({BlockIROp->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
+ 
+ #ifdef _WIN32
+-        if (!CheckTF && IsCallReturnBlock[BlockIROp->ID]) {
++        if (!CheckTF && SuspendAnalysis.IsCallLoopBackEdgeTarget[BlockIROp->ID]) {
++          // Defer SuspendDoorbell check to BindOrRestart(Target) directly below so both
++          // initial entry and back-edges of loops calling pure leaf-RET DAGs execute a
++          // single suspend check without duplicating it.
++          CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
++          EmitEntryPoint(JITCodeHeaderLabel, false, /*CheckSuspend=*/false);
++        } else if (!CheckTF && SuspendAnalysis.IsPureLeafRetDAG) {
++          // Pure leaf-RET DAG multiblock: bounded straight-line/forward-only execution
++          // ending in RET (or native EC exit / syscall / break). Skip SuspendDoorbell at
++          // entry; forged push+ret loops are guarded in PendingRetMissStubs.
++          CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
++          EmitEntryPoint(JITCodeHeaderLabel, false, /*CheckSuspend=*/false);
++        } else if (!CheckTF && SuspendAnalysis.IsCallReturnBlock[BlockIROp->ID]) {
+           // Internal CallRetStack fast return path: update InlineJITBlockHeader (+ SpillSlots)
+           // and skip EmitSuspendInterruptCheck (callee already checked). External entries into
+           // this RIP route through a cold stub at the end of the multiblock that updates
+@@ -1253,6 +1251,15 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+       PendingTargetLabel = nullptr;
+ 
+       BindOrRestart(Target);
++#ifdef _WIN32
++      if (!CheckTF && SuspendAnalysis.IsCallLoopBackEdgeTarget[BlockIROp->ID]) {
++        if (!BlockIROp->EntryPoint) {
++          DebugData->GuestOpcodes.push_back({BlockIROp->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
++        }
++        EmitSuspendInterruptCheck();
++      }
++#endif
++
+     }
+ 
+     bool AFPEnabled = !EmitAFPState;
+@@ -1367,6 +1374,21 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+     // sentinel from an invalid/truncated call (exit via br).
+     mov(TMP4, TMP2);
+ 
++#ifdef _WIN32
++    // Soundness guard against forged `push addr; ret` infinite loops through pure leaf-RET
++    // DAGs: check SuspendDoorbell on CallRetStack miss. If nonzero, store RipReg into
++    // State.rip and branch to the Dispatcher's 1-instruction `brk #0xCAFE` stub (where
++    // IsDispatcherAddress(Pc) is true, so RestoreRIPFromHostPC returns Frame->State.rip =
++    // RipReg without re-executing RET or corrupting guest RSP).
++    ARMEmitter::ForwardLabel l_NoSuspend;
++    ldr(TMP1.W(), STATE, (offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage.InternalData.SuspendDoorbell) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState)));
++    (void)cbz(ARMEmitter::Size::i32Bit, TMP1, &l_NoSuspend);
++    str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
++    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.SuspendTrapHandler));
++    br(TMP2);
++    (void)Bind(&l_NoSuspend);
++#endif
++
+     // L1 Cache
+     ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+     eor(ARMEmitter::Size::i64Bit, TMP3, RipReg, RipReg, ARMEmitter::ShiftType::LSR, LookupCache::L1_HASH_SHIFT);
+@@ -1578,6 +1600,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+ }
+ 
+ 
++
+ CPUBackend::CompiledCode Arm64JITCore::LoadCachedCode(std::span<const uint8_t> HostBytes) {
+   // we stored it aligned, better still be?
+   LOGMAN_THROW_A_FMT(HostBytes.size() % 16 == 0, "Needs to be 16B aligned!");
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index b723213be96..9b1021b9d19 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -11,6 +11,7 @@ $end_info$
+ #include "Interface/Core/CPUBackend.h"
+ #include "Interface/Core/Dispatcher/Dispatcher.h"
+ #include "Interface/Core/JIT/Relocations.h"
++#include "Interface/Core/JIT/SuspendAnalysis.h"
+ #include "Interface/IR/IR.h"
+ #include "Interface/IR/IntrusiveIRList.h"
+ #include "Interface/IR/RegisterAllocationData.h"
+@@ -172,7 +173,7 @@ private:
+     ARMEmitter::BiDirectionalLabel* InternalTarget;
+   };
+   fextl::vector<PendingExternalEntryStub> PendingExternalEntryStubs;
+-  fextl::vector<uint8_t> IsCallReturnBlock;
++  MultiblockSuspendAnalysis SuspendAnalysis;
+ #endif
+ 
+   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
+diff --git a/FEXCore/Source/Interface/Core/JIT/SuspendAnalysis.h b/FEXCore/Source/Interface/Core/JIT/SuspendAnalysis.h
+new file mode 100644
+index 00000000000..6d0786b95ce
+--- /dev/null
++++ b/FEXCore/Source/Interface/Core/JIT/SuspendAnalysis.h
+@@ -0,0 +1,228 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include "Interface/IR/IR.h"
++#include "Interface/IR/IntrusiveIRList.h"
++
++#include <FEXCore/fextl/vector.h>
++
++#include <cstdint>
++#include <utility>
++
++namespace FEXCore::CPU {
++
++struct MultiblockSuspendAnalysis {
++  // True iff the multiblock has no intra-block back-edges, has at least one indirect
++  // BranchHint::Return exit, and every exit is strictly an indirect BranchHint::Return,
++  // a native ARM64EC non-Call exit, or a JIT-exiting op (Syscall / Break / CallbackReturn).
++  bool IsPureLeafRetDAG {};
++
++  // Indexed by IROp_CodeBlock::ID:
++  fextl::vector<uint8_t> IsBackEdgeTarget;
++  fextl::vector<uint8_t> IsCallReturnBlock;
++  // Back-edge targets that lie on an intra-multiblock cycle containing a CALL, so loops
++  // calling pure leaf-RET DAGs still check SuspendDoorbell once per iteration.
++  fextl::vector<uint8_t> IsCallLoopBackEdgeTarget;
++};
++
++template<typename NativeExitPred>
++inline void AnalyzeMultiblockSuspend(const IR::IRListView* IR, uint64_t Entry, bool SingleInst, bool CheckTF, bool BlockDebugging,
++                                     NativeExitPred&& IsNativeECExit, fextl::vector<uint32_t>& BlockOrder,
++                                     MultiblockSuspendAnalysis& Out) {
++  const uint32_t BlockCount = IR->GetHeader()->BlockCount;
++  BlockOrder.assign(BlockCount, ~0U);
++  Out.IsBackEdgeTarget.assign(BlockCount, 0);
++  Out.IsCallReturnBlock.assign(BlockCount, 0);
++  Out.IsCallLoopBackEdgeTarget.assign(BlockCount, 0);
++  Out.IsPureLeafRetDAG = false;
++
++  if (BlockCount == 0) {
++    return;
++  }
++
++  fextl::vector<uint8_t> HasGuestOffsetOrEntry(BlockCount, 0);
++  uint32_t Order = 0;
++  for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
++    const auto* BlockIROp = BlockHeader->C<IR::IROp_CodeBlock>();
++    BlockOrder[BlockIROp->ID] = Order++;
++    if (BlockIROp->EntryPoint || BlockIROp->GuestEntryOffset != 0) {
++      HasGuestOffsetOrEntry[BlockIROp->ID] = 1;
++    }
++  }
++
++  auto IsInlineRIP = [&](const IR::OrderedNodeWrapper& WNode, uint64_t* Value) -> bool {
++    if (WNode.IsImmediate()) {
++      return false;
++    }
++    const auto* OpHeader = IR->GetOp<IR::IROp_Header>(WNode);
++    if (OpHeader->Op == IR::IROps::OP_INLINECONSTANT) {
++      if (Value) {
++        *Value = OpHeader->C<IR::IROp_InlineConstant>()->Constant;
++      }
++      return true;
++    }
++    if (OpHeader->Op == IR::IROps::OP_INLINEENTRYPOINTOFFSET) {
++      if (Value) {
++        const auto* OffOp = OpHeader->C<IR::IROp_InlineEntrypointOffset>();
++        const uint64_t Mask = (OpHeader->Size == IR::OpSize::i32Bit) ? 0xFFFF'FFFFULL : ~0ULL;
++        *Value = (Entry + OffOp->Offset) & Mask;
++      }
++      return true;
++    }
++    return false;
++  };
++
++  bool HasAnyBackEdge = false;
++  bool HasAnyCall = false;
++  bool HasIndirectReturn = false;
++  bool AllBlocksLeafEligible = !SingleInst && !CheckTF && !BlockDebugging;
++
++  struct EdgePair {
++    uint32_t Count {};
++    uint32_t Dst[2] {};
++  };
++  fextl::vector<EdgePair> Succs(BlockCount);
++  fextl::vector<uint8_t> IsCallBlock(BlockCount, 0);
++  fextl::vector<std::pair<uint32_t, uint32_t>> BackEdges;
++
++  auto AddEdge = [&](uint32_t SrcID, uint32_t DstID, bool CheckBackEdge) {
++    if (Succs[SrcID].Count < 2) {
++      Succs[SrcID].Dst[Succs[SrcID].Count++] = DstID;
++    }
++    if (CheckBackEdge && BlockOrder[DstID] <= BlockOrder[SrcID]) {
++      Out.IsBackEdgeTarget[DstID] = 1;
++      HasAnyBackEdge = true;
++      BackEdges.emplace_back(SrcID, DstID);
++    }
++  };
++
++  for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
++    const auto* BlockIROp = BlockHeader->C<IR::IROp_CodeBlock>();
++    const uint32_t SrcID = BlockIROp->ID;
++    if (BlockIROp->Last == BlockIROp->Begin) {
++      AllBlocksLeafEligible = false;
++      continue;
++    }
++    auto CodeLast = IR->at(BlockIROp->Last);
++    auto [LastNode, LastOp] = CodeLast();
++    if (LastOp->Op == IR::OP_ENDBLOCK) {
++      --CodeLast;
++    }
++    auto [ExitNode, ExitOp] = CodeLast();
++    if (ExitOp->Op == IR::OP_JUMP) {
++      const auto* DstBlock = IR->GetOp<IR::IROp_CodeBlock>(ExitOp->C<IR::IROp_Jump>()->TargetBlock);
++      AddEdge(SrcID, DstBlock->ID, /*CheckBackEdge=*/true);
++    } else if (ExitOp->Op == IR::OP_CONDJUMP) {
++      const auto* CondJumpOp = ExitOp->C<IR::IROp_CondJump>();
++      const auto* TrueBlock = IR->GetOp<IR::IROp_CodeBlock>(CondJumpOp->TrueBlock);
++      const auto* FalseBlock = IR->GetOp<IR::IROp_CodeBlock>(CondJumpOp->FalseBlock);
++      AddEdge(SrcID, TrueBlock->ID, /*CheckBackEdge=*/true);
++      AddEdge(SrcID, FalseBlock->ID, /*CheckBackEdge=*/true);
++    } else if (ExitOp->Op == IR::OP_EXITFUNCTION) {
++      const auto* ExitFnOp = ExitOp->C<IR::IROp_ExitFunction>();
++      if (ExitFnOp->Hint == IR::BranchHint::Call) {
++        AllBlocksLeafEligible = false;
++        HasAnyCall = true;
++        IsCallBlock[SrcID] = 1;
++        if (!CheckTF && !BlockDebugging && !ExitFnOp->CallReturnBlock.IsInvalid()) {
++          const auto* ReturnBlock = IR->GetOp<IR::IROp_CodeBlock>(ExitFnOp->CallReturnBlock);
++          if (ReturnBlock->EntryPoint && ReturnBlock->GuestEntryOffset != 0) {
++            Out.IsCallReturnBlock[ReturnBlock->ID] = 1;
++          }
++          AddEdge(SrcID, ReturnBlock->ID, /*CheckBackEdge=*/false);
++        }
++      } else if (ExitFnOp->Hint == IR::BranchHint::Return) {
++        uint64_t InlineRIP {};
++        if (!IsInlineRIP(ExitFnOp->NewRIP, &InlineRIP)) {
++          HasIndirectReturn = true;
++        } else if (!IsNativeECExit(InlineRIP)) {
++          // A constant-folded direct RET bypasses CallRetStack/RetMissStub; do not treat as leaf-RET DAG.
++          AllBlocksLeafEligible = false;
++        }
++      } else if (ExitFnOp->Hint == IR::BranchHint::None) {
++        uint64_t InlineRIP {};
++        if (!IsInlineRIP(ExitFnOp->NewRIP, &InlineRIP) || !IsNativeECExit(InlineRIP)) {
++          AllBlocksLeafEligible = false;
++        }
++      } else {
++        // BranchHint::CheckTF or unknown hint.
++        AllBlocksLeafEligible = false;
++      }
++    } else if (ExitOp->Op == IR::OP_SYSCALL || ExitOp->Op == IR::OP_BREAK || ExitOp->Op == IR::OP_CALLBACKRETURN) {
++      // Exits JIT cleanly (syscall/exception/callback return).
++    } else {
++      AllBlocksLeafEligible = false;
++    }
++  }
++
++  Out.IsPureLeafRetDAG = AllBlocksLeafEligible && !HasAnyBackEdge && HasIndirectReturn;
++
++  if (!CheckTF && !BlockDebugging && HasAnyBackEdge && HasAnyCall) {
++    fextl::vector<fextl::vector<uint32_t>> Preds(BlockCount);
++    for (uint32_t u = 0; u < BlockCount; ++u) {
++      for (uint32_t i = 0; i < Succs[u].Count; ++i) {
++        Preds[Succs[u].Dst[i]].push_back(u);
++      }
++    }
++
++    fextl::vector<uint8_t> FwdVis(BlockCount, 0);
++    fextl::vector<uint8_t> BwdVis(BlockCount, 0);
++    fextl::vector<uint32_t> Queue;
++    Queue.reserve(BlockCount);
++
++    for (const auto& [SrcID, DstID] : BackEdges) {
++      if (Out.IsCallLoopBackEdgeTarget[DstID]) {
++        continue;
++      }
++
++      FwdVis.assign(BlockCount, 0);
++      Queue.clear();
++      FwdVis[DstID] = 1;
++      Queue.push_back(DstID);
++      for (size_t q = 0; q < Queue.size(); ++q) {
++        const uint32_t Cur = Queue[q];
++        for (uint32_t i = 0; i < Succs[Cur].Count; ++i) {
++          const uint32_t Nxt = Succs[Cur].Dst[i];
++          if (!FwdVis[Nxt]) {
++            FwdVis[Nxt] = 1;
++            Queue.push_back(Nxt);
++          }
++        }
++      }
++
++      BwdVis.assign(BlockCount, 0);
++      Queue.clear();
++      bool CycleHasCall = false;
++      if (FwdVis[SrcID]) {
++        BwdVis[SrcID] = 1;
++        Queue.push_back(SrcID);
++        for (size_t q = 0; q < Queue.size(); ++q) {
++          const uint32_t Cur = Queue[q];
++          if (IsCallBlock[Cur]) {
++            CycleHasCall = true;
++            break;
++          }
++          for (uint32_t Prev : Preds[Cur]) {
++            if (FwdVis[Prev] && !BwdVis[Prev]) {
++              BwdVis[Prev] = 1;
++              Queue.push_back(Prev);
++            }
++          }
++        }
++      }
++
++      if (CycleHasCall) {
++        if (HasGuestOffsetOrEntry[DstID]) {
++          Out.IsCallLoopBackEdgeTarget[DstID] = 1;
++        } else {
++          // Defensive fallback: if a cycle back-edge target has no guest instruction offset,
++          // keep inline suspend checks on post-CALL returns in this multiblock.
++          Out.IsCallReturnBlock.assign(BlockCount, 0);
++          break;
++        }
++      }
++    }
++  }
++}
++
++} // namespace FEXCore::CPU
+diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+index 477ba1b492b..068e52a3d83 100644
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -452,6 +452,13 @@ struct JITPointers {
+   uint64_t FastLeafLeaveCS {};
+   uint64_t WineQpcArm64Info {};
+ #endif
++
++#ifdef _WIN32
++  // Dedicated 1-instruction `brk #0xCAFE` stub inside the Dispatcher for out-of-line
++  // RET CallRetStack-miss suspend traps (keeps IsDispatcherAddress(Pc) true so
++  // RestoreRIPFromHostPC returns Frame->State.rip = RipReg with post-RET RSP intact).
++  uint64_t SuspendTrapHandler {};
++#endif
+ };
+ 
+ // Each guest JIT frame has one of these
+-- 
+2.54.0 (Apple Git-157)
+
