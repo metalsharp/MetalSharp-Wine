@@ -63,6 +63,7 @@ float windowUpscale() {
     static const float factor = [] {
         MetalFxSettings settings;
         settings.winemetalgl = std::getenv("WINEMETALGL_METALFX");
+#if TARGET_OS_OSX  // (Wine runs on macOS; iOS has no CGDisplay.)
         using MetalFxScale = double (*)();
         using MetalFxSize = int (*)(unsigned, unsigned, unsigned*, unsigned*);
         if (auto wine = reinterpret_cast<MetalFxScale>(dlsym(RTLD_DEFAULT, "ntdll_get_metalfx_scale"))) {
@@ -80,6 +81,7 @@ float windowUpscale() {
                 CGDisplayModeRelease(mode);
             }
         }
+#endif
         settings.swapchain = std::getenv("DXMT_METALFX_SPATIAL_SWAPCHAIN");
         settings.config = std::getenv("DXMT_CONFIG");
         if (const char* file = std::getenv("DXMT_CONFIG_FILE")) {
