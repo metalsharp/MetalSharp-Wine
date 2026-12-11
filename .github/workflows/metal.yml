@@ -20,21 +20,20 @@ concurrency:
 
 jobs:
   gpu-tests:
-    # Every macOS the driver gates features on, and every Apple GPU family:
-    # the runners' GPU is a virtual one, so the earlier families are
-    # simulated (WINEMETALGL_GPU_FAMILY, core/gpu_family.h), which turns off
-    # the features those lack and runs the GPU tests through the fallbacks.
+    # Every macOS the driver gates features on, and every Apple GPU family.
+    # The runners' GPU is a virtual one, so the earlier families are
+    # simulated (WINEMETALGL_GPU_FAMILY, core/gpu_family.h): the features
+    # they lack are off and the GPU tests go through the fallbacks. The suite
+    # takes seconds, so each job runs it once per family after one build.
     # 4.7.0 crashed on M1 to M4 with macOS 26 (#141), which no job ran.
-    name: Metal GPU tests (${{ matrix.os }}, ${{ matrix.family == '0' && 'runner GPU' || format('Apple{0}', matrix.family) }})
+    name: Metal GPU tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [macos-15, macos-26]
-        family: ['0', '9', '8', '7']
     env:
       CMAKE_BUILD_PARALLEL_LEVEL: 4
-      WINEMETALGL_GPU_FAMILY: ${{ matrix.family }}
     steps:
       - name: Check out source
         uses: actions/checkout@v7
@@ -46,16 +45,29 @@ jobs:
         run: cmake --build build/host --parallel 4
 
       - name: Show the Metal device
-        # The core's view of it: its Apple family after WINEMETALGL_GPU_FAMILY,
-        # and the fallbacks it takes. The runners' virtual GPU takes those of
-        # docs/unsupported.md#macos-15 (lodBias=0, offsets16=1), and every GPU
-        # test is required with them.
+        # The core's view of it, as itself and as each simulated family. The
+        # runners' virtual GPU takes the fallbacks of
+        # docs/unsupported.md#macos-15 (lodBias=0, offsets16=1), and every
+        # GPU test is required with them.
         run: |
-          WINEMETALGL_LOG=2 ./build/host/wmgl_gpu_tests gpu_version_string 2>&1 | grep -E "winemetalgl:(info: device|warn: WINEMETALGL_GPU_FAMILY)"
+          for family in 0 9 8 7; do
+            WINEMETALGL_GPU_FAMILY=$family WINEMETALGL_LOG=2 ./build/host/wmgl_gpu_tests gpu_version_string 2>&1 | grep "winemetalgl:info: device"
+          done
 
-      - name: Run the GPU tests
+      - name: Run the GPU tests on the runner's GPU
         run: ./build/host/wmgl_gpu_tests
 
+      - name: Run the GPU tests as Apple9 (M3, M4)
+        if: ${{ !cancelled() }}
+        run: WINEMETALGL_GPU_FAMILY=9 ./build/host/wmgl_gpu_tests
+
+      - name: Run the GPU tests as Apple8 (M2)
+        if: ${{ !cancelled() }}
+        run: WINEMETALGL_GPU_FAMILY=8 ./build/host/wmgl_gpu_tests
+
+      - name: Run the GPU tests as Apple7 (M1)
+        if: ${{ !cancelled() }}
+        run: WINEMETALGL_GPU_FAMILY=7 ./build/host/wmgl_gpu_tests
+
       - name: Run the draw overhead benchmark
-        if: matrix.family == '0'
         run: WMGL_BENCH=300 ./build/host/wmgl_gpu_tests bench_draw_overhead
