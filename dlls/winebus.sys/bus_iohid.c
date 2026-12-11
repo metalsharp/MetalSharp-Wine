@@ -423,6 +423,7 @@ static void handle_DeviceMatchingCallback(void *context, IOReturn result, void *
     struct iohid_device *impl;
     USAGE_AND_PAGE usages;
     CFStringRef str;
+    IOReturn ret;
 
     usages.UsagePage = CFNumberToDWORD(IOHIDDeviceGetProperty(IOHIDDevice, CFSTR(kIOHIDPrimaryUsagePageKey)));
     usages.Usage = CFNumberToDWORD(IOHIDDeviceGetProperty(IOHIDDevice, CFSTR(kIOHIDPrimaryUsageKey)));
@@ -457,9 +458,14 @@ static void handle_DeviceMatchingCallback(void *context, IOReturn result, void *
 
     if (desc.bus_type == BUS_TYPE_USB) get_usb_device_info(IOHIDDeviceGetService(IOHIDDevice), &desc);
 
-    if (IOHIDDeviceOpen(IOHIDDevice, 0) != kIOReturnSuccess)
+    if ((ret = IOHIDDeviceOpen(IOHIDDevice, 0)) != kIOReturnSuccess)
     {
-        ERR("Failed to open HID device %p (vid %04x, pid %04x)\n", IOHIDDevice, desc.vid, desc.pid);
+        const char *reason = "";
+        if (ret == kIOReturnExclusiveAccess) reason = ", another program has seized it";
+        else if (ret == kIOReturnNotPermitted || ret == kIOReturnNotPrivileged)
+            reason = ", it needs the Input Monitoring permission";
+        ERR("Failed to open HID device %p (vid %04x, pid %04x), error %#x%s\n", IOHIDDevice,
+            desc.vid, desc.pid, ret, reason);
         return;
     }
     IOHIDDeviceScheduleWithRunLoop(IOHIDDevice, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
