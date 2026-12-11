@@ -133,7 +133,8 @@ desktop driver:
 - `GL_ARB_sample_locations`: Metal positions samples in sixteenths of a
   pixel, the same in every pixel (the pixel grid is 1 x 1).
 - `GL_ARB_texture_filter_minmax` and `GL_EXT_depth_bounds_test` need
-  macOS 26 and are not advertised before it.
+  macOS 26 and an Apple10 GPU, and are not advertised on earlier OS
+  versions or GPUs.
 - `GL_EXT_raster_multisample` is not advertised. It rasterizes with several
   samples into a single-sample framebuffer, writing each fragment that covers
   any sample. Metal rasterizes with the sample count of the attachments, and

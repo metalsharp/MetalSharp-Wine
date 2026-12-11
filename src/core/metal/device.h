@@ -36,7 +36,7 @@ struct DeviceCaps {
     // RGBA16Uint there).
     bool uint32Multisample = false;
     bool samplerBorderColor = false;
-    // MTLSamplerDescriptor.lodBias that works (macOS 26). Without it, samplers with a
+    // MTLSamplerDescriptor.lodBias that works (macOS 26, Apple10). Without it, samplers with a
     // TEXTURE_LOD_BIAS are filtered in the shader (core/shader/border.h).
     // WINEMETALGL_SAMPLER_LOD_BIAS=0 turns it off, to test that path.
     bool samplerLodBias = false;
@@ -49,8 +49,8 @@ struct DeviceCaps {
     bool drawOffsets16 = false;
     bool primitiveId = false;
     bool rasterOrderGroups = false;
-    bool samplerReduction = false;      // MTLSamplerDescriptor.reductionMode (macOS 26)
-    bool depthBounds = false;           // setDepthTestMinBound:maxBound: (macOS 26)
+    bool samplerReduction = false;      // MTLSamplerDescriptor.reductionMode (macOS 26, Apple10)
+    bool depthBounds = false;           // setDepthTestMinBound:maxBound: (macOS 26, Apple10)
     bool programmableSamplePositions = false;  // render passes' setSamplePositions:count: (GL_ARB_sample_locations)     // fragment shader interlock (GL_ARB_fragment_shader_interlock)
     uint32_t maxTextureSize2D = 16384;
     uint32_t maxTextureSize3D = 2048;
