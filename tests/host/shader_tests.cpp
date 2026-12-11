@@ -191,6 +191,19 @@ TEST(shader_legacy_sampler_named_texture) {
     CHECK(r.ok);
     CHECK(findUniform(r, "texture") != nullptr);
     CHECK(findUniform(r, "textureLod") != nullptr);
+    // Other types too, in any stage: a texture matrix named texture, read
+    // next to a texture lookup (fate/stay night REMASTERED, issue #134).
+    LinkInput matrix;
+    matrix.shaders.push_back({Stage::Vertex, "#version 120\nuniform mat4 texture;\nuniform sampler2D heights;\n"
+                                             "attribute vec4 pos;\nvarying vec4 uv;\n"
+                                             "void main() { uv = texture * pos;\n"
+                                             "    gl_Position = pos + texture2DLod(heights, pos.xy, 0.0); }\n"});
+    matrix.shaders.push_back({Stage::Fragment, "#version 120\nvarying vec4 uv;\nuniform sampler2D s;\n"
+                                               "void main() { float texture = uv.w;\n"
+                                               "    gl_FragColor = texture2D(s, uv.xy) * texture; }\n"});
+    LinkResult m = link(matrix);
+    if (!m.ok) std::fprintf(stderr, "%s\n", m.log.c_str());
+    CHECK(m.ok);
     // texture() itself, called (GLSL 1.30) or named by a macro, stays the function.
     CompileResult called = compile(Stage::Fragment, "#version 130\nuniform sampler2D t; in vec2 uv;\n"
                                                     "#define TEX texture\n"
