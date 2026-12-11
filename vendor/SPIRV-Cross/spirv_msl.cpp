@@ -6687,12 +6687,13 @@ void CompilerMSL::emit_custom_functions()
 			statement("ulong active = ulong(simd_vote::vote_t(simd_active_threads_mask()));");
 			statement("T result = identity;");
 			statement("bool any = false;");
-			statement("for (ushort i = 0; i < 64; i++)");
+			// Every lane shuffles every lane's value (Apple SIMD-groups are 32 wide), then keeps the
+			// active ones before it: a shuffle under a per-lane condition read inactive lanes on
+			// the GPU of macOS virtual machines.
+			statement("for (ushort i = 0; i < 32; i++)");
 			begin_scope();
-			statement("if (((active >> i) & 1ul) == 0ul)");
-			statement("    continue;");
 			statement("T v = spvGroupShuffle(value, i);");
-			statement("if (i < lane || (inclusive && i == lane))");
+			statement("if (((active >> i) & 1ul) != 0ul && (i < lane || (inclusive && i == lane)))");
 			begin_scope();
 			statement("result = any ? op(result, v) : v;");
 			statement("any = true;");
