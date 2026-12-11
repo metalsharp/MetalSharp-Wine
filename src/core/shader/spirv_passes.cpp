@@ -323,9 +323,26 @@ namespace {
 // (GL_NV_shader_atomic_float's imageAtomicAdd and imageAtomicExchange) use,
 // directly or through an access chain into an array of them; empty if one is
 // passed to a function (the pass leaves such a module alone).
-std::set<uint32_t> floatAtomicImages(const std::vector<uint32_t>& spirv, std::map<uint32_t, uint32_t>* originOut = nullptr) {
+std::string spirvString(const uint32_t* words, uint32_t count) {
+    std::string s;
+    for (uint32_t k = 0; k < count; ++k)
+        for (int b = 0; b < 4; ++b) {
+            const char c = static_cast<char>((words[k] >> (8 * b)) & 0xff);
+            if (!c) return s;
+            s += c;
+        }
+    return s;
+}
+
+// `named`: also the r32f image variables of these names (OpName), used by
+// float atomics in other stages. `failed`: set when an image the pass would
+// retype is passed to a function (the result is then empty).
+std::set<uint32_t> floatAtomicImages(const std::vector<uint32_t>& spirv, std::map<uint32_t, uint32_t>* originOut = nullptr,
+                                     const std::set<std::string>& named = {}, bool* failed = nullptr) {
     std::set<uint32_t> result;
     if (spirv.size() < 5) return result;
+    std::map<uint32_t, std::string> names;
+    std::map<uint32_t, std::vector<uint32_t>> types;  // image, array and pointer types
     std::map<uint32_t, uint32_t> floatTypes, pointers;  // float type -> width; pointer type -> pointee
     std::map<uint32_t, spv::StorageClass> pointerStorage;
     std::set<uint32_t> variables;
@@ -335,7 +352,10 @@ std::set<uint32_t> floatAtomicImages(const std::vector<uint32_t>& spirv, std::ma
         const uint32_t count = spirv[i] >> 16, op = spirv[i] & 0xffff;
         if (!count || i + count > spirv.size()) return {};
         const uint32_t* w = &spirv[i];
+        if ((op == spv::OpTypeImage || op == spv::OpTypeArray || op == spv::OpTypeRuntimeArray) && count >= 3)
+            types[w[1]].assign(w, w + count);
         switch (op) {
+        case spv::OpName: if (count >= 3 && !named.empty()) names[w[1]] = spirvString(w + 2, count - 2); break;
         case spv::OpTypeFloat: if (count >= 3) floatTypes[w[1]] = w[2]; break;
         case spv::OpTypePointer:
             if (count >= 4) {
@@ -347,6 +367,17 @@ std::set<uint32_t> floatAtomicImages(const std::vector<uint32_t>& spirv, std::ma
             if (count >= 4 && w[3] == spv::StorageClassUniformConstant) {
                 variables.insert(w[2]);
                 origin[w[2]] = w[2];
+                // A variable of the names: an r32f image or (arrays of) them.
+                if (auto name = names.find(w[2]); name != names.end() && named.count(name->second)) {
+                    auto pointee = pointers.find(w[1]);
+                    uint32_t type = pointee == pointers.end() ? 0 : pointee->second;
+                    while (types.count(type) && (types[type][0] & 0xffff) != spv::OpTypeImage) type = types[type][2];
+                    if (auto image = types.find(type); image != types.end() && image->second.size() >= 9 &&
+                                                         floatTypes.count(image->second[2]) &&
+                                                         floatTypes[image->second[2]] == 32 &&
+                                                         image->second[8] == spv::ImageFormatR32f)
+                        result.insert(w[2]);
+                }
             }
             break;
         case spv::OpLoad: case spv::OpAccessChain: case spv::OpInBoundsAccessChain: case spv::OpCopyObject:
@@ -371,18 +402,36 @@ std::set<uint32_t> floatAtomicImages(const std::vector<uint32_t>& spirv, std::ma
         i += count;
     }
     for (uint32_t v : called)
-        if (result.count(v)) return {};
+        if (result.count(v)) {
+            if (failed) *failed = true;
+            return {};
+        }
     if (originOut) *originOut = origin;
     return result;
 }
 
 }  // namespace
 
-std::set<uint32_t> floatAtomicImageVariables(const std::vector<uint32_t>& spirv) { return floatAtomicImages(spirv); }
+std::set<uint32_t> floatAtomicImageVariables(const std::vector<uint32_t>& spirv, const std::set<std::string>& named) {
+    return floatAtomicImages(spirv, nullptr, named);
+}
 
-std::vector<uint32_t> retypeFloatAtomicImages(std::vector<uint32_t> spirv) {
+std::set<std::string> floatAtomicImageNames(const std::vector<uint32_t>& spirv) {
+    const std::set<uint32_t> images = floatAtomicImages(spirv);
+    std::set<std::string> result;
+    if (images.empty()) return result;
+    for (size_t i = 5; i < spirv.size();) {
+        const uint32_t count = spirv[i] >> 16, op = spirv[i] & 0xffff;
+        if (!count) break;
+        if (op == spv::OpName && count >= 3 && images.count(spirv[i + 1])) result.insert(spirvString(&spirv[i + 2], count - 2));
+        i += count;
+    }
+    return result;
+}
+
+std::vector<uint32_t> retypeFloatAtomicImages(std::vector<uint32_t> spirv, const std::set<std::string>& named, bool* failed) {
     std::map<uint32_t, uint32_t> origin;
-    const std::set<uint32_t> images = floatAtomicImages(spirv, &origin);
+    const std::set<uint32_t> images = floatAtomicImages(spirv, &origin, named, failed);
     if (images.empty()) return spirv;
     auto fromImage = [&](uint32_t id) {
         auto it = origin.find(id);
@@ -394,10 +443,16 @@ std::vector<uint32_t> retypeFloatAtomicImages(std::vector<uint32_t> spirv) {
     std::map<uint32_t, std::pair<uint32_t, uint32_t>> vectors;  // vector type -> (component, count)
     uint32_t uintType = 0;
     std::set<uint32_t> pointerTypes, readCounts{4};  // pointer types of retyped ids; uint vector sizes reads need
+    std::map<uint32_t, size_t> typeAt;  // type id -> its instruction's position
+    size_t firstImage = spirv.size();   // the first retyped variable's position
     for (size_t i = 5; i < spirv.size();) {
         const uint32_t count = spirv[i] >> 16, op = spirv[i] & 0xffff;
         const uint32_t* w = &spirv[i];
-        if (op >= spv::OpTypeVoid && op <= spv::OpTypeForwardPointer && count >= 2) typeWords[w[1]].assign(w, w + count);
+        if (op >= spv::OpTypeVoid && op <= spv::OpTypeForwardPointer && count >= 2) {
+            typeWords[w[1]].assign(w, w + count);
+            typeAt[w[1]] = i;
+        }
+        if (op == spv::OpVariable && count >= 3 && images.count(w[2])) firstImage = std::min(firstImage, i);
         if (op == spv::OpTypeInt && count >= 4 && w[2] == 32 && w[3] == 0 && !uintType) uintType = w[1];
         if (op == spv::OpTypeVector && count >= 4) vectors[w[1]] = {w[2], w[3]};
         if ((op == spv::OpVariable || op == spv::OpAccessChain || op == spv::OpInBoundsAccessChain || op == spv::OpCopyObject) &&
@@ -419,13 +474,25 @@ std::vector<uint32_t> retypeFloatAtomicImages(std::vector<uint32_t> spirv) {
         words[0] = static_cast<uint32_t>(words.size()) << 16 | words[0];
         declarations.insert(declarations.end(), words.begin(), words.end());
     };
+    // uint and its vectors the module declares after the first retyped
+    // variable (where the declarations go) move up to them.
+    std::set<uint32_t> moved;
     if (!uintType) {
         uintType = bound++;
         declare({spv::OpTypeInt, uintType, 32, 0});
+    } else if (typeAt[uintType] > firstImage) {
+        declare({spv::OpTypeInt, uintType, 32, 0});
+        moved.insert(uintType);
     }
     std::map<uint32_t, uint32_t> uintVectors;  // component count -> uint vector type
     for (const auto& [vector, shape] : vectors)
-        if (shape.first == uintType && !uintVectors.count(shape.second)) uintVectors[shape.second] = vector;
+        if (shape.first == uintType && !uintVectors.count(shape.second)) {
+            uintVectors[shape.second] = vector;
+            if (typeAt[vector] > firstImage) {
+                declare({spv::OpTypeVector, vector, uintType, shape.second});
+                moved.insert(vector);
+            }
+        }
     for (uint32_t n : readCounts)
         if (!uintVectors.count(n)) {
             uintVectors[n] = bound++;
@@ -462,6 +529,7 @@ std::vector<uint32_t> retypeFloatAtomicImages(std::vector<uint32_t> spirv) {
         const uint32_t count = spirv[i] >> 16, op = spirv[i] & 0xffff;
         std::vector<uint32_t> w(spirv.begin() + static_cast<long>(i), spirv.begin() + static_cast<long>(i + count));
         i += count;
+        if ((op == spv::OpTypeInt || op == spv::OpTypeVector) && count >= 2 && moved.count(w[1])) continue;
         if (op == spv::OpVariable && count >= 4 && images.count(w[2]) && !declared) {
             out.insert(out.end(), declarations.begin(), declarations.end());
             declared = true;

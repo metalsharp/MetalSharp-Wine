@@ -4,6 +4,7 @@
 #include <set>
 #include <utility>
 
+#include "core/limits.h"
 #include "core/shader/border.h"
 #include "core/shader/compiler.h"
 #include "core/shader/glsl_upgrade.h"
@@ -1683,4 +1684,120 @@ TEST(mesh_shader_payload_size) {
              208u);
     // 64 booleans: 128 bytes.
     CHECK_EQ(payloadSize("struct Payload { bool flags[64]; };\n", "    payload.flags[63] = true;\n"), 128u);
+}
+
+// 64-bit atomics in two stages of a program all take the lock table: an add
+// whose result is unused (two 32-bit atomics alone) is not atomic with the
+// other stage's locked exchange. Alone in its program it keeps its fast path.
+TEST(int64_atomics_program_wide_locks) {
+    const std::string block = "#extension GL_ARB_gpu_shader_int64 : require\n#extension GL_NV_shader_atomic_int64 : require\n"
+                              "layout(std430, binding = 0) buffer B { uint64_t count; uint64_t last; };\n";
+    const std::string vs = "#version 460 core\n" + block +
+                           "layout(location = 0) in vec2 p;\nvoid main() { atomicAdd(count, 1ul); gl_Position = vec4(p, 0.0, 1.0); }\n";
+    const std::string fsAtomic = "#version 460 core\n" + block +
+                                 "out vec4 o;\nvoid main() { o = vec4(float(atomicExchange(last, 1ul))); }\n";
+    const std::string fsPlain = "#version 460 core\nout vec4 o;\nvoid main() { o = vec4(1.0); }\n";
+    // (A split atomic's function declares the lock table too, unused.)
+    auto split = [](const LinkResult& r, Stage s) {
+        return r.stages[static_cast<int>(s)].msl.find("spvAtomic64Split(reinterpret_cast") != std::string::npos;
+    };
+    LinkInput both;
+    both.shaders = {{Stage::Vertex, vs}, {Stage::Fragment, fsAtomic}};
+    const LinkResult mixed = link(both);
+    if (!mixed.ok) std::fprintf(stderr, "%s\n", mixed.log.c_str());
+    CHECK(mixed.ok);
+    CHECK(!split(mixed, Stage::Vertex));
+    CHECK(mixed.stages[static_cast<int>(Stage::Vertex)].atomic64Locks);
+    CHECK(mixed.stages[static_cast<int>(Stage::Fragment)].atomic64Locks);
+    LinkInput alone;
+    alone.shaders = {{Stage::Vertex, vs}, {Stage::Fragment, fsPlain}};
+    const LinkResult single = link(alone);
+    CHECK(single.ok);
+    CHECK(split(single, Stage::Vertex));
+}
+
+// Without a Metal 3 GPU (the GPU of macOS 15 virtual machines), shaders
+// requiring GL_NV_shader_atomic_int64 or GL_ARB_bindless_texture do not
+// compile, and shaders enabling them do not get their features.
+TEST(metal3_extensions_elsewhere) {
+    const std::string body = "layout(local_size_x = 1) in;\n"
+                             "layout(std430, binding = 0) buffer B { uint64_t v; };\n"
+                             "void main() { atomicAdd(v, 1ul); }\n";
+    const std::string require = "#version 460\n#extension GL_ARB_gpu_shader_int64 : require\n"
+                                "#extension GL_NV_shader_atomic_int64 : require\n" + body;
+    const std::string enable = "#version 460\n#extension GL_ARB_gpu_shader_int64 : require\n"
+                               "#extension GL_NV_shader_atomic_int64 : enable\n" + body;
+    const std::string bindless = "#version 460\n#extension GL_ARB_bindless_texture : require\n"
+                                 "layout(local_size_x = 1) in;\nlayout(bindless_sampler) uniform sampler2D s;\n"
+                                 "layout(std430, binding = 0) buffer B { vec4 o; };\n"
+                                 "void main() { o = textureLod(s, vec2(0.5), 0.0); }\n";
+    CHECK(compile(Stage::Compute, require).ok);
+    CHECK(compile(Stage::Compute, bindless).ok);
+    wmgl::limits::metal3().store(false);
+    const CompileResult required = compile(Stage::Compute, require + " ");
+    const CompileResult enabled = compile(Stage::Compute, enable + " ");
+    const CompileResult handles = compile(Stage::Compute, bindless + " ");
+    wmgl::limits::metal3().store(true);
+    CHECK(!required.ok);
+    CHECK(required.log.find("GL_NV_shader_atomic_int64' is not supported") != std::string::npos);
+    CHECK(!enabled.ok);
+    CHECK(!handles.ok);
+}
+
+// GL_ARB_bindless_texture in one stage of a program: a sampler uniform the
+// other stage also declares links, as one handle both stages read.
+TEST(bindless_in_one_stage) {
+    LinkInput in;
+    in.shaders = {{Stage::Vertex, "#version 460\n#extension GL_ARB_bindless_texture : require\nlayout(location = 0) in vec2 p;\n"
+                                  "uniform sampler2D t;\nout vec4 c;\nvoid main() { c = textureLod(t, p, 0.0); gl_Position = vec4(p, 0.0, 1.0); }\n"},
+                  {Stage::Fragment, "#version 460\nuniform sampler2D t;\nin vec4 c;\nout vec4 o;\nvoid main() { o = c + texture(t, vec2(0.5)); }\n"}};
+    const LinkResult r = link(in);
+    CHECK(r.ok);
+    CHECK_EQ(r.uniforms.size(), size_t{1});
+    if (r.uniforms.size() == 1) {
+        CHECK_EQ(r.uniforms[0].handleSlot, 0);
+        CHECK_EQ(r.uniforms[0].stageMask, (1u << static_cast<int>(Stage::Vertex)) | (1u << static_cast<int>(Stage::Fragment)));
+    }
+}
+
+// An r32f image float atomics use in one stage is r32ui in the others (its
+// slot binds an R32Uint view), and a module declaring uint after the image
+// still validates (the pass moves uint up).
+TEST(float_atomic_image_other_stages) {
+    LinkInput in;
+    in.shaders = {{Stage::Vertex, "#version 460 core\nlayout(location = 0) in vec2 position;\nlayout(r32f, binding = 0) uniform image2D img;\nout float v;\n"
+                                  "void main() { v = imageLoad(img, ivec2(0, 0)).r; gl_Position = vec4(position, 0.0, 1.0); }\n"},
+                  {Stage::Fragment, "#version 460 core\n#extension GL_NV_shader_atomic_float : require\nlayout(r32f, binding = 0) uniform image2D img;\n"
+                                    "in float v;\nout vec4 color;\nvoid main() { imageAtomicAdd(img, ivec2(1, 0), 1.0); color = vec4(v / 4.0, 0.0, 0.0, 1.0); }\n"}};
+    const LinkResult r = link(in);
+    CHECK(r.ok);
+    CHECK_EQ(r.images.size(), size_t{1});
+    if (!r.images.empty()) CHECK_EQ(r.images[0].format, static_cast<GLenum>(GL_R32UI));
+    const std::string& vertex = r.stages[static_cast<int>(Stage::Vertex)].msl;
+    CHECK(vertex.find("texture2d<uint") != std::string::npos);
+    CHECK(vertex.find("texture2d<float, access::read_write> img") == std::string::npos);
+}
+
+// GL_ARB_compute_variable_group_size: comments neither declare a variable
+// size nor use gl_WorkGroupSize.
+TEST(variable_group_size_comments) {
+    LinkInput variable;
+    variable.shaders = {{Stage::Compute, "#version 460\n#extension GL_ARB_compute_variable_group_size : require\n"
+                                         "// gl_WorkGroupSize is undefined here: use gl_LocalGroupSizeARB\n"
+                                         "layout(local_size_variable) in;\n"
+                                         "layout(std430, binding = 0) buffer B { uvec3 size; };\n"
+                                         "/* gl_LocalGroupSizeARB */ void main() { size = gl_LocalGroupSizeARB; }\n"}};
+    const LinkResult a = link(variable);
+    CHECK(a.ok);
+    CHECK(a.computeVariableGroupSize);
+    LinkInput fixed;
+    fixed.shaders = {{Stage::Compute, "#version 460\n#extension GL_ARB_compute_variable_group_size : enable\n"
+                                      "// was: layout(local_size_variable) in;\n"
+                                      "layout(local_size_x = 8) in;\n"
+                                      "layout(std430, binding = 0) buffer B { uvec3 size; };\n"
+                                      "void main() { size = gl_WorkGroupSize; }\n"}};
+    const LinkResult b = link(fixed);
+    CHECK(b.ok);
+    CHECK(!b.computeVariableGroupSize);
+    CHECK_EQ(b.computeLocalSize[0], 8);
 }

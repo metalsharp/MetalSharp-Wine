@@ -1418,6 +1418,29 @@ std::string insertAfterDirectives(const std::string& source, const std::string& 
     return source.substr(0, insertAt) + text + "#line " + std::to_string(lineValue) + "\n" + source.substr(insertAt);
 }
 
+// The source with its comments' characters (newlines aside) as spaces: the
+// same length and lines, for matching the code alone by position.
+std::string blankComments(const std::string& source) {
+    std::string out = source;
+    for (size_t i = 0; i + 1 < out.size();) {
+        if (out[i] == '/' && out[i + 1] == '/') {
+            // To the end of the line (a backslash-newline continues it).
+            for (; i < out.size(); ++i) {
+                if (out[i] == '\n' && (i == 0 || source[i - 1] != '\\')) break;
+                if (out[i] != '\n') out[i] = ' ';
+            }
+        } else if (out[i] == '/' && out[i + 1] == '*') {
+            const size_t end = source.find("*/", i + 2);
+            const size_t stop = end == std::string::npos ? out.size() : end + 2;
+            for (; i < stop; ++i)
+                if (out[i] != '\n') out[i] = ' ';
+        } else {
+            ++i;
+        }
+    }
+    return out;
+}
+
 std::string raiseComputeVersion(Stage stage, const std::string& source);
 std::string relaxBitcastConstants(const std::string& source);
 
@@ -2535,13 +2558,23 @@ std::string raiseComputeVersion(Stage stage, const std::string& source) {
     // gl_LocalGroupSizeARB a hidden uniform that becomes the kernel's
     // threads-per-threadgroup (variableGroupSizeAsBuiltin), each dispatch's
     // group size. Its declaration marks the program (kLocalGroupSizeDeclaration).
+    // (Matched in the code, not its comments.)
     if (variableGroupSize) {
         static const std::regex kVariable(R"(layout\s*\(\s*local_size_variable\s*\)\s*in\s*;)");
-        if (std::regex_search(raised, kVariable)) {
-            raised = std::regex_replace(raised, kVariable, std::string("layout(local_size_x = 1) in; ") + kLocalGroupSizeDeclaration,
-                                        std::regex_constants::format_first_only);
+        std::smatch declaration;
+        const std::string code = blankComments(raised);
+        if (std::regex_search(code, declaration, kVariable)) {
             static const std::regex kUse(R"(\bgl_LocalGroupSizeARB\b)");
-            raised = std::regex_replace(raised, kUse, kLocalGroupSizeName);
+            std::vector<std::pair<size_t, size_t>> uses;
+            for (auto it = std::sregex_iterator(code.begin(), code.end(), kUse); it != std::sregex_iterator(); ++it)
+                uses.emplace_back(static_cast<size_t>(it->position(0)), static_cast<size_t>(it->length(0)));
+            const size_t at = static_cast<size_t>(declaration.position(0)), length = static_cast<size_t>(declaration.length(0));
+            // From the end, so earlier positions hold.
+            for (auto use = uses.rbegin(); use != uses.rend(); ++use)
+                if (use->first > at) raised.replace(use->first, use->second, kLocalGroupSizeName);
+            raised.replace(at, length, std::string("layout(local_size_x = 1) in; ") + kLocalGroupSizeDeclaration);
+            for (auto use = uses.rbegin(); use != uses.rend(); ++use)
+                if (use->first < at) raised.replace(use->first, use->second, kLocalGroupSizeName);
         }
     }
     if (stage != Stage::Compute || version.number >= 420 || cull) return raised;
@@ -2687,9 +2720,44 @@ CompileResult compile(Stage stage, const std::string& source) {
 
 namespace {
 
-CompileResult compileUncached(Stage stage, const std::string& original) {
+// The extensions of Metal 3 GPUs (limits::metal3) on other GPUs: a shader
+// requiring one does not compile, and one enabling it gets a warning and
+// none of its features (GLSL 4.60 section 3.3). Their directives become
+// comments.
+bool withoutMetal3Extensions(std::string& source, std::string& log) {
+    if (limits::metal3().load()) return true;
+    static const std::regex kDirective(
+        R"(^[ \t]*#[ \t]*extension[ \t]+(GL_NV_shader_atomic_int64|GL_EXT_shader_atomic_int64|GL_ARB_bindless_texture)[ \t]*:[ \t]*(\w+))");
+    std::string out;
+    size_t at = 0;
+    bool ok = true;
+    while (at < source.size()) {
+        size_t end = source.find('\n', at);
+        if (end == std::string::npos) end = source.size();
+        std::string line = source.substr(at, end - at);
+        std::smatch m;
+        if (std::regex_search(line, m, kDirective) && m[2] != "disable") {
+            if (m[2] == "require") {
+                log += "ERROR: extension '" + m[1].str() + "' is not supported on this GPU\n";
+                ok = false;
+            } else {
+                log += "WARNING: extension '" + m[1].str() + "' is not supported on this GPU\n";
+            }
+            line = "// " + line;
+        }
+        out += line;
+        if (end < source.size()) out += '\n';
+        at = end + 1;
+    }
+    source = std::move(out);
+    return ok;
+}
+
+CompileResult compileUncached(Stage stage, const std::string& given) {
     initGlslang();
     CompileResult result;
+    std::string original = given;
+    if (!withoutMetal3Extensions(original, result.log)) return result;
     // Subroutines are lowered first: glslang does not implement them.
     const SubroutineLowering subroutines = lowerSubroutines(stage, spliceLineContinuations(original));
     if (!subroutines.ok) {
@@ -3754,7 +3822,7 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
                 result.computeVariableGroupSize = true;
                 // "gl_WorkGroupSize" is no constant then (a compile-time error).
                 static const std::regex kWorkGroupSize(R"(\bgl_WorkGroupSize\b)");
-                if (std::regex_search(p.source, kWorkGroupSize)) {
+                if (std::regex_search(blankComments(p.source), kWorkGroupSize)) {
                     result.log += "ERROR: 'gl_WorkGroupSize' : undefined with a variable local group size (local_size_variable)\n";
                     return result;
                 }
@@ -4160,6 +4228,16 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
         result.geometryInvocations = geometry->invocations;
     }
 
+    // The images float atomics use in any stage (or the program's, for an
+    // emulation kernel): r32ui in every stage (retypeFloatAtomicImages).
+    std::set<std::string> programFloatAtomicImages = input.floatAtomicImages;
+    for (int s = 0; s < kStageCount; ++s)
+        if (result.stages[s].present)
+            for (const std::string& name : floatAtomicImageNames(result.stages[s].spirv)) programFloatAtomicImages.insert(name);
+    bool retypeFailed = false;
+    auto retypeFloatAtomicImagesOf = [&](std::vector<uint32_t> spirv) {
+        return retypeFloatAtomicImages(std::move(spirv), programFloatAtomicImages, &retypeFailed);
+    };
     // Program-wide interface, built from the first stage that declares each resource.
     // Default uniform block members.
     std::map<std::string, int> blockIndexByName;
@@ -4401,7 +4479,7 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
         }
         // Images (GL 4.2 image load/store): uniforms whose values are image units.
         // An r32f image float atomics use binds as r32ui (retypeFloatAtomicImages).
-        const std::set<uint32_t> floatAtomicImages = floatAtomicImageVariables(result.stages[s].spirv);
+        const std::set<uint32_t> floatAtomicImages = floatAtomicImageVariables(result.stages[s].spirv, programFloatAtomicImages);
         for (const auto& image : resources.storage_images) {
             const spirv_cross::SPIRType& type = compiler.get_type(image.type_id);
             const spirv_cross::SPIRType& base = compiler.get_type(image.base_type_id);
@@ -4946,7 +5024,11 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
             // Doubles become soft-float code (fp64.h); no-op without them.
             std::vector<uint32_t> spirv =
                 int64VaryingsAsWords(inferStorageImageAccess(mergeAliasedVertexInputs(
-                    retypeFloatAtomicImages(flattenArraysOfArrays(cubeStorageImagesAs2DArrays(lowerGatherOffsets(rectImagesAs2D(stage.spirv))))))));
+                    retypeFloatAtomicImagesOf(flattenArraysOfArrays(cubeStorageImagesAs2DArrays(lowerGatherOffsets(rectImagesAs2D(stage.spirv))))))));
+            if (retypeFailed) {
+                result.log += "error: an image float atomics use is passed to a function in another stage\n";
+                return result;
+            }
             if (!lowerFp64(spirv, result.log)) return result;
             BorderMsl msl(std::move(spirv));
             msl.renameMetalFunctionObjects();
@@ -4969,8 +5051,9 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
                 if (std::find(capabilities.begin(), capabilities.end(), spv::CapabilityInt64Atomics) != capabilities.end())
                     mslOptions.set_msl_version(3, 2);
             }
-            mslOptions.atomic64_lock_buffer_index = kSlotAtomic64Locks;
+            mslOptions.atomic64_lock_buffer_index = atomic64LockSlot(static_cast<Stage>(s));
             mslOptions.native_atomic64_min_max = limits::nativeAtomic64MinMax().load();
+            mslOptions.atomic64_locks_only = input.atomic64Locked;
             // Apple GPUs' SIMD-groups are 32 wide (GL_SUBGROUP_SIZE_KHR):
             // vertex functions, which have no width attribute, use it too.
             mslOptions.fixed_subgroup_size = 32;
@@ -5347,11 +5430,6 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
             stage.msl = fenceTextureAtomics(finishFp64Msl(msl.compile()));
             addDefaultBorderMacros(stage.msl);
             stage.atomic64Locks = stage.msl.find("spvAtomic64Locks") != std::string::npos;
-            // A vertex function capturing transform feedback has its control block at the same index.
-            if (stage.atomic64Locks && s == static_cast<int>(Stage::Vertex) && !input.transformFeedbackVaryings.empty()) {
-                result.log = "error: 64-bit atomics in a vertex shader whose outputs transform feedback captures are not supported\n";
-                return result;
-            }
             stage.sharedMemoryBlocks = 0;
             if (s == static_cast<int>(Stage::Compute)) {
                 // Shared variables past Metal's threadgroup memory: in a buffer.
@@ -5541,6 +5619,8 @@ bool buildGeometryEmulation(const LinkInput& input, const GeometryShaderInfo& in
     LinkInput kernelInput;
     kernelInput.shaders = {{Stage::Compute, sources.compute}};
     kernelInput.internal = true;
+    kernelInput.atomic64Locked = input.atomic64Locked;
+    kernelInput.floatAtomicImages = input.floatAtomicImages;
     LinkResult kernel = linkImpl(kernelInput, nullptr);
     if (!kernel.ok) {
         result.log += "error: internal error building the geometry shader kernel:\n" + kernel.log;
@@ -5607,6 +5687,8 @@ bool buildTessellationEmulation(const LinkInput& input, const TessellationLink& 
         LinkInput kernelInput;
         kernelInput.shaders = {{Stage::Compute, control.kernel}};
         kernelInput.internal = true;
+        kernelInput.atomic64Locked = input.atomic64Locked;
+        kernelInput.floatAtomicImages = input.floatAtomicImages;
         LinkResult kernel = linkImpl(kernelInput, nullptr);
         if (!kernel.ok) {
             result.log += "error: internal error building the tessellation control kernel:\n" + kernel.log;
@@ -5630,6 +5712,8 @@ bool buildTessellationEmulation(const LinkInput& input, const TessellationLink& 
     // the evaluation stage declares them without and is hashed the same way
     // (as the geometry pass-through).
     evaluationInput.separable = input.separable;
+    evaluationInput.atomic64Locked = input.atomic64Locked;
+    evaluationInput.floatAtomicImages = input.floatAtomicImages;
     evaluationInput.shaders = {{Stage::Vertex, input.separable ? stripHashedLocations(vertex) : vertex}};
     if (!t.geometryGlsl.empty())
         evaluationInput.shaders.push_back({Stage::Geometry, input.separable ? stripHashedLocations(t.geometryGlsl) : t.geometryGlsl});
@@ -5689,17 +5773,73 @@ LinkInput withGeometryPrimitiveId(const LinkInput& input) {
     return out;
 }
 
+// GL_ARB_bindless_texture enabled in some stages of a program: every stage
+// enables it. A stage that enables it gathers its sampler and image uniforms
+// into the default uniform block as handles (bound to units until a handle
+// is set), and the same uniform an opaque binding in another stage would not
+// link (glslang's iomapper): the other stages read theirs the same way.
+LinkInput withBindlessEverywhere(const LinkInput& input) {
+    static const std::regex kEnabled(R"((^|\n)[ \t]*#[ \t]*extension[ \t]+GL_ARB_bindless_texture[ \t]*:[ \t]*(enable|require|warn)\b)");
+    bool any = false, all = true;
+    for (const ShaderSource& shader : input.shaders) {
+        const bool enabled = std::regex_search(shader.source, kEnabled);
+        any |= enabled;
+        all &= enabled;
+    }
+    if (!any || all) return input;
+    LinkInput out = input;
+    for (ShaderSource& shader : out.shaders)
+        if (!std::regex_search(shader.source, kEnabled))
+            shader.source = insertAfterDirectives(shader.source, "#extension GL_ARB_bindless_texture : enable\n",
+                                                  parseGlslVersion(shader.source).number);
+    return out;
+}
+
 }  // namespace
 
 namespace {
 
+// The module declares the Int64Atomics capability (glslang does for any
+// 64-bit atomic).
+static bool declaresInt64Atomics(const std::vector<uint32_t>& spirv) {
+    for (size_t i = 5; i < spirv.size();) {
+        const uint32_t count = spirv[i] >> 16, op = spirv[i] & 0xffff;
+        if (count == 0) break;
+        if (op == spv::OpCapability && count >= 2 && i + 1 < spirv.size() && spirv[i + 1] == spv::CapabilityInt64Atomics)
+            return true;
+        // Capabilities come first in a module.
+        if (op != spv::OpCapability) break;
+        i += count;
+    }
+    return false;
+}
+
 LinkResult linkUncached(const LinkInput& original) {
-    const LinkInput input = withGeometryPrimitiveId(original);
+    LinkInput input = withBindlessEverywhere(withGeometryPrimitiveId(original));
     GeometryShaderInfo geometry;
     LinkResult geometryCapture;
     TessellationLink tessellation;
     LinkResult result = linkImpl(input, nullptr, &geometry, &geometryCapture, &tessellation);
     if (!result.ok) return result;
+    // 64-bit atomics in more than one stage: all of them take the locks
+    // (LinkInput::atomic64Locked), in this link and the emulations'.
+    if (!input.atomic64Locked) {
+        int stages = 0;
+        for (const StageOutput& stage : result.stages)
+            if (stage.present && declaresInt64Atomics(stage.spirv)) ++stages;
+        if (stages > 1) {
+            input.atomic64Locked = true;
+            geometry = {};
+            geometryCapture = {};
+            tessellation = {};
+            result = linkImpl(input, nullptr, &geometry, &geometryCapture, &tessellation);
+            if (!result.ok) return result;
+        }
+    }
+    // The emulations' kernels retype the images other stages' float atomics use.
+    for (const StageOutput& stage : result.stages)
+        if (stage.present)
+            for (const std::string& name : floatAtomicImageNames(stage.spirv)) input.floatAtomicImages.insert(name);
     if (result.stages[static_cast<int>(Stage::TessEval)].present) {
         // The evaluation executable captures transform feedback and runs the
         // geometry shader (if any); the program's vertex stage feeds patches.
@@ -5755,7 +5895,9 @@ std::string linkKey(const LinkInput& input) {
     addNumber(input.transformFeedbackMode);
     addNumber(uint64_t{input.es});
     addNumber(uint64_t{input.separable} | uint64_t{input.internal} << 1 | uint64_t{input.captureLayout} << 2 |
-              uint64_t{input.spirv} << 3 | uint64_t{input.spirvUnnamed} << 4);
+              uint64_t{input.spirv} << 3 | uint64_t{input.spirvUnnamed} << 4 | uint64_t{input.atomic64Locked} << 5);
+    addNumber(input.floatAtomicImages.size());
+    for (const std::string& name : input.floatAtomicImages) add(name);
     return key;
 }
 
@@ -5915,6 +6057,8 @@ bool buildGeometryPieces(const LinkInput& vertexInput, const std::string& geomet
     LinkInput kernelInput;
     kernelInput.shaders = {{Stage::Compute, sources.compute}};
     kernelInput.internal = true;
+    kernelInput.atomic64Locked = vertexInput.atomic64Locked;
+    kernelInput.floatAtomicImages = vertexInput.floatAtomicImages;
     kernelSlots = linkImpl(kernelInput, nullptr);
     if (!kernelSlots.ok) {
         log += "error: internal error building the geometry shader kernel:\n" + kernelSlots.log;

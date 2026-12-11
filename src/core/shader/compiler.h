@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -36,8 +37,15 @@ constexpr uint32_t kMaxVertexBufferSlots = 10;
 constexpr uint32_t kSlotXfbControl = 30;       // buffer 30: transform feedback capture control
 // Buffer 30 of a function with 64-bit atomics (GL_NV_shader_atomic_int64):
 // 65536 zeroed uints, the spin locks that emulate the atomics Metal lacks.
-// A vertex function capturing transform feedback cannot have both.
+// A vertex function's is buffer 29, as buffer 30 is its transform feedback
+// control block when its outputs are captured: its atomics are on storage
+// blocks, whose argument buffer (kSlotStorageBlocks) leaves it 8 vertex
+// buffers, 20..27.
 constexpr uint32_t kSlotAtomic64Locks = 30;
+constexpr uint32_t kSlotVertexAtomic64Locks = 29;
+constexpr uint32_t atomic64LockSlot(Stage stage) {
+    return stage == Stage::Vertex ? kSlotVertexAtomic64Locks : kSlotAtomic64Locks;
+}
 constexpr size_t kAtomic64LockBytes = 65536 * 4;
 // Fragment functions bind no transform feedback buffers: buffer 16 of a
 // fragment function counting its invocations (fragmentCountingInvocations).
@@ -147,6 +155,14 @@ struct LinkInput {
     // GL_ARB_gl_spirv: the shaders are SPIR-V modules translated to GLSL
     // (spirv_input.h); `spirvUnnamed`: one of them has no debug names.
     bool spirv = false, spirvUnnamed = false;
+    // Every 64-bit buffer atomic takes the lock table (atomic64_locks_only):
+    // set where more than one stage of the program has 64-bit atomics, whose
+    // other forms are not atomic with the locked ones.
+    bool atomic64Locked = false;
+    // The r32f images float atomics use in the program (by name): r32ui in
+    // every stage that declares one, as their slots bind R32Uint views
+    // (retypeFloatAtomicImages). Set for the emulations' kernels.
+    std::set<std::string> floatAtomicImages;
     // OpenGL ES: the first stage's input interface and the last stage's
     // output interface (EsCompileResult), which program pipelines compare.
     std::map<std::string, std::string> esInputInterface, esOutputInterface;
@@ -293,7 +309,7 @@ struct SamplerSlotInfo {
 
 struct StageOutput {
     bool present = false;
-    bool atomic64Locks = false;  // 64-bit atomics: the function takes the lock table at kSlotAtomic64Locks
+    bool atomic64Locks = false;  // 64-bit atomics: the function takes the lock table (atomic64LockSlot())
     std::string msl;
     std::string mslNoRaster;  // vertex stage: variant returning void (rasterization disabled)
     std::string entryPoint;

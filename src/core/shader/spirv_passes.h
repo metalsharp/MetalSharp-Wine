@@ -41,8 +41,15 @@ std::vector<uint32_t> inferStorageImageAccess(std::vector<uint32_t> spirv);
 // float operands; the MSL backend casts their bits and loops a
 // compare-exchange for the add). Its slot binds an R32Uint view of the
 // texture (floatAtomicImageVariables names the variables).
-std::vector<uint32_t> retypeFloatAtomicImages(std::vector<uint32_t> spirv);
-std::set<uint32_t> floatAtomicImageVariables(const std::vector<uint32_t>& spirv);
+// `named`: the names of images float atomics use in other stages of the
+// program, retyped here as well (their slots bind R32Uint views). `failed`
+// (if given) is set when one of those images is passed to a function: the
+// module is left alone.
+std::vector<uint32_t> retypeFloatAtomicImages(std::vector<uint32_t> spirv, const std::set<std::string>& named = {},
+                                              bool* failed = nullptr);
+std::set<uint32_t> floatAtomicImageVariables(const std::vector<uint32_t>& spirv, const std::set<std::string>& named = {});
+// The names of the images float atomics use (OpName).
+std::set<std::string> floatAtomicImageNames(const std::vector<uint32_t>& spirv);
 
 // GL_ARB_gpu_shader_int64 varyings: Metal's stage inputs and outputs have no
 // 64-bit integers. A vertex output or fragment input holding them becomes a

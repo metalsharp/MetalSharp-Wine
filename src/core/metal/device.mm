@@ -48,7 +48,9 @@ Device::Device() {
 #else
     caps_.depth24Stencil8 = false;  // iOS has no Depth24Unorm_Stencil8
 #endif
-    caps_.meshShaders = [device_ supportsFamily:MTLGPUFamilyMetal3];
+    caps_.metal3 = [device_ supportsFamily:MTLGPUFamilyMetal3];
+    limits::metal3().store(caps_.metal3);
+    caps_.meshShaders = caps_.metal3;
     // Metal feature set tables: Apple9 GPUs take 2^20 - 1 threadgroups to a
     // mesh grid, Apple10 2^22 - 1, earlier ones 1024 (MTLGPUFamilyApple9 and
     // Apple10 by value: older SDKs lack the names).

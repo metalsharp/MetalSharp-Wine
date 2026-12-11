@@ -15,6 +15,9 @@ struct DeviceCaps {
     int bcAstcDifference = 3;            // how far (of 255) BC2 and BC3 kept as ASTC may be off (WINEMETALGL_BC_ASTC_DIFFERENCE)
     bool depth24Stencil8 = false;       // never on Apple GPUs; emulated with D32F_S8
     bool meshShaders = false;           // Metal 3 mesh pipelines (geometry-shader emulation)
+    // A Metal 3 GPU: resource IDs (bindless handles) and MSL 3.2's device
+    // fences (64-bit atomics). Not the GPU of macOS 15 virtual machines.
+    bool metal3 = false;
     // Threadgroups an object function may launch in one mesh grid
     // (maxTotalThreadgroupsPerMeshGrid; GL_EXT_mesh_shader's mesh work groups per task work group).
     uint32_t meshGridThreadgroups = 1024;

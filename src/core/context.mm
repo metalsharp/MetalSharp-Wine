@@ -278,8 +278,9 @@ void Context::initStrings() {
         for (const char* name : {"GL_ARB_gpu_shader_int64", "GL_ARB_shader_ballot"}) extensions_.push_back(name);
     if (version >= 40 && version < 46) extensions_.push_back("GL_ARB_shader_group_vote");
     if (version >= 43)
-        for (const char* name : {"GL_KHR_shader_subgroup", "GL_NV_shader_atomic_int64", "GL_NV_shader_atomic_float"})
-            extensions_.push_back(name);
+        for (const char* name : {"GL_KHR_shader_subgroup", "GL_NV_shader_atomic_float"}) extensions_.push_back(name);
+    // (Their emulation takes MSL 3.2's device fences: Metal 3 GPUs.)
+    if (version >= 43 && Device::get().caps().metal3) extensions_.push_back("GL_NV_shader_atomic_int64");
     // Sparse buffers (issue #137), allocated whole (api/buffer.mm).
     if (version >= 44) extensions_.push_back("GL_ARB_sparse_buffer");
     // Compute group sizes chosen per dispatch (issue #139): Metal takes the
@@ -295,7 +296,7 @@ void Context::initStrings() {
     if (version >= 41) extensions_.push_back("GL_ARB_shader_viewport_layer_array");
     // Texture and image handles (issues #137 and #139): Metal resource IDs in
     // a heap shaders index (core/bindless.h).
-    if (version >= 40) extensions_.push_back("GL_ARB_bindless_texture");
+    if (version >= 40 && Device::get().caps().metal3) extensions_.push_back("GL_ARB_bindless_texture");
     // Task and mesh shaders (issue #138): Metal's object and mesh functions.
     if (version >= 45 && Device::get().caps().meshShaders) extensions_.push_back("GL_EXT_mesh_shader");
     // Sampling sRGB textures without decoding: wined3d renders to sRGB

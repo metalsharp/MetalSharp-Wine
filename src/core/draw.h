@@ -483,6 +483,9 @@ private:
     };
     std::vector<PendingShadow> imageShadows_;
     void prepareImageShadows(LinkedProgram& program);
+    // A shadow the draw reads (and writes, `write`): copied in now, back
+    // after the draw (finishImageShadows) if any binding writes it.
+    void pendImageShadow(const ImageShadow& shadow, bool write);
     void finishImageShadows();
     struct ImageShadowScope {
         DrawState& draw;

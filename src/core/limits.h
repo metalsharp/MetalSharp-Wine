@@ -35,6 +35,12 @@ constexpr GLint kSparseBufferPageSize = 65536;
 // 64-bit unsigned atomic min and max on device buffers (Apple8 and later):
 // the shader compiler uses them for 64-bit atomics instead of locks where it
 // can (GL_NV_shader_atomic_int64).
+// A Metal 3 GPU (DeviceCaps::metal3): shaders may use the extensions only
+// those offer (GL_NV_shader_atomic_int64, GL_ARB_bindless_texture).
+inline std::atomic<bool>& metal3() {
+    static std::atomic<bool> supported{true};
+    return supported;
+}
 inline std::atomic<bool>& nativeAtomic64MinMax() {
     static std::atomic<bool> supported{false};
     return supported;

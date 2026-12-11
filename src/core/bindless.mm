@@ -52,7 +52,10 @@ GLenum bindlessImageType(const Texture& texture, bool layered) {
     }
 }
 
-BindlessRegistry::BindlessRegistry() { handles_.emplace_back(); }
+BindlessRegistry::BindlessRegistry() {
+    handles_.emplace_back();
+    generations_.push_back(0);
+}
 
 BindlessRegistry::~BindlessRegistry() = default;
 
@@ -68,9 +71,11 @@ uint32_t BindlessRegistry::add(std::unique_ptr<BindlessHandle> handle) {
         index = free_.back();
         free_.pop_back();
         handles_[index] = std::move(handle);
+        ++generations_[index];
     } else {
         index = static_cast<uint32_t>(handles_.size());
         handles_.push_back(std::move(handle));
+        generations_.push_back(1);
     }
     dirty_ = true;
     return index;
@@ -120,20 +125,7 @@ bool BindlessRegistry::refresh(Context& ctx, BindlessHandle& h) {
         unit.layer = h.layer;
         unit.access = GL_READ_WRITE;
         unit.format = h.format;
-        ImageShadow shadow;
-        view = imageView(ctx, unit, h.type, 0, &shadow);
-        if (shadow.shadow) {
-            // A shadow copy (a slice of a 3D texture, R32 atomics on a texture
-            // of another format) is only kept in step around draws that bind
-            // the image unit.
-            static bool warned = false;
-            if (!warned) {
-                warned = true;
-                WMGL_WARN(Draw, "bindless image handle of texture %u needs a shadow copy, which handles do not support",
-                          tex.name);
-            }
-            view = nil;
-        }
+        view = imageView(ctx, unit, h.type, 0, &h.shadow);
         if (!view) view = dummyImage(h.type);
     }
     h.source = storageOf(tex);
@@ -146,7 +138,7 @@ bool BindlessRegistry::refresh(Context& ctx, BindlessHandle& h) {
 uint64_t BindlessRegistry::textureHandle(Context& ctx, Texture& texture, Sampler* sampler) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = textureHandles_.find({&texture, sampler});
-    if (it != textureHandles_.end()) return it->second;
+    if (it != textureHandles_.end()) return valueOf(it->second);
     auto h = std::make_unique<BindlessHandle>();
     h->kind = BindlessHandle::Kind::Texture;
     h->texture = &texture;
@@ -156,7 +148,7 @@ uint64_t BindlessRegistry::textureHandle(Context& ctx, Texture& texture, Sampler
     if (sampler) ++sampler->handleRefs;
     const uint32_t index = add(std::move(h));
     textureHandles_[{&texture, sampler}] = index;
-    return index;
+    return valueOf(index);
 }
 
 uint64_t BindlessRegistry::imageHandle(Context& ctx, Texture& texture, GLint level, bool layered, GLint layer,
@@ -164,7 +156,7 @@ uint64_t BindlessRegistry::imageHandle(Context& ctx, Texture& texture, GLint lev
     std::lock_guard<std::mutex> lock(mutex_);
     const auto key = std::make_tuple(static_cast<const Texture*>(&texture), level, layered, layer, format);
     auto it = imageHandles_.find(key);
-    if (it != imageHandles_.end()) return it->second;
+    if (it != imageHandles_.end()) return valueOf(it->second);
     auto h = std::make_unique<BindlessHandle>();
     h->kind = BindlessHandle::Kind::Image;
     h->texture = &texture;
@@ -177,31 +169,45 @@ uint64_t BindlessRegistry::imageHandle(Context& ctx, Texture& texture, GLint lev
     ++texture.handleRefs;
     const uint32_t index = add(std::move(h));
     imageHandles_[key] = index;
-    return index;
+    return valueOf(index);
 }
 
 BindlessHandle* BindlessRegistry::find(uint64_t value, bool image) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (value == 0 || value >= handles_.size()) return nullptr;
-    BindlessHandle* h = handles_[static_cast<size_t>(value)].get();
+    return findLocked(value, image);
+}
+
+BindlessHandle* BindlessRegistry::findLocked(uint64_t value, bool image) {
+    const uint32_t index = static_cast<uint32_t>(value);
+    if (index == 0 || index >= handles_.size() || value >> 32 != generations_[index]) return nullptr;
+    BindlessHandle* h = handles_[index].get();
     if (!h || h->isUnit() || h->isImage() != image) return nullptr;
     return h;
 }
 
-void BindlessRegistry::makeResident(Context& ctx, uint64_t value, GLenum access) {
+bool BindlessRegistry::makeResident(Context& ctx, uint64_t value, bool image, GLenum access) {
     std::lock_guard<std::mutex> lock(mutex_);
-    const uint32_t index = static_cast<uint32_t>(value);
-    if (ctx.residentHandles.emplace(index, access).second) ++handles_[index]->residentContexts;
+    BindlessHandle* h = findLocked(value, image);
+    if (!h || !ctx.residentHandles.emplace(static_cast<uint32_t>(value), access).second) return false;
+    ++h->residentContexts;
     ++ctx.residentVersion;
+    return true;
 }
 
-void BindlessRegistry::makeNonResident(Context& ctx, uint64_t value) {
+bool BindlessRegistry::makeNonResident(Context& ctx, uint64_t value, bool image) {
     std::lock_guard<std::mutex> lock(mutex_);
     const uint32_t index = static_cast<uint32_t>(value);
-    if (!ctx.residentHandles.erase(index)) return;
+    BindlessHandle* h = findLocked(value, image);
+    if (!h || !ctx.residentHandles.erase(index)) return false;
     ++ctx.residentVersion;
-    BindlessHandle& h = *handles_[index];
-    if (--h.residentContexts == 0 && h.orphaned) remove(index);
+    if (--h->residentContexts == 0 && h->orphaned) remove(index);
+    return true;
+}
+
+bool BindlessRegistry::resident(Context& ctx, uint64_t value, bool image, bool& valid) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    valid = findLocked(value, image) != nullptr;
+    return valid && ctx.residentHandles.count(static_cast<uint32_t>(value)) != 0;
 }
 
 void BindlessRegistry::contextGone(Context& ctx) {
@@ -214,35 +220,33 @@ void BindlessRegistry::contextGone(Context& ctx) {
     ctx.residentHandles.clear();
 }
 
-void BindlessRegistry::deleted(const Texture* texture) {
+void BindlessRegistry::deleted(Context& ctx, const Texture* texture) {
     std::lock_guard<std::mutex> lock(mutex_);
-    for (uint32_t i = 1; i < handles_.size(); ++i) {
-        BindlessHandle* h = handles_[i].get();
-        if (!h || h->texture.get() != texture) continue;
-        if (h->isUnit()) {
-            std::erase_if(unitHandles_, [&](const auto& e) { return e.second == i; });
-            remove(i);
-        } else if (h->residentContexts == 0) {
-            remove(i);
-        } else {
-            h->orphaned = true;
-        }
-    }
+    deletedLocked(ctx, [&](const BindlessHandle& h) { return h.texture.get() == texture; });
 }
 
-void BindlessRegistry::deleted(const Sampler* sampler) {
+void BindlessRegistry::deleted(Context& ctx, const Sampler* sampler) {
     std::lock_guard<std::mutex> lock(mutex_);
+    deletedLocked(ctx, [&](const BindlessHandle& h) { return h.sampler.get() == sampler; });
+}
+
+void BindlessRegistry::deletedLocked(Context& ctx, const std::function<bool(const BindlessHandle&)>& uses) {
     for (uint32_t i = 1; i < handles_.size(); ++i) {
         BindlessHandle* h = handles_[i].get();
-        if (!h || h->sampler.get() != sampler) continue;
+        if (!h || !uses(*h)) continue;
         if (h->isUnit()) {
             std::erase_if(unitHandles_, [&](const auto& e) { return e.second == i; });
             remove(i);
-        } else if (h->residentContexts == 0) {
-            remove(i);
-        } else {
-            h->orphaned = true;
+            continue;
         }
+        // Non-resident in the deleting context (ARB_bindless_texture: "the
+        // handles ... are made non-resident in the current context").
+        if (ctx.residentHandles.erase(i)) {
+            ++ctx.residentVersion;
+            --h->residentContexts;
+        }
+        if (h->residentContexts == 0) remove(i);
+        else h->orphaned = true;
     }
 }
 
@@ -299,15 +303,18 @@ void BindlessRegistry::use(Context& ctx, BindlessHandle& h, GLenum access, std::
 }
 
 id<MTLBuffer> BindlessRegistry::prepare(Context& ctx, const std::vector<std::pair<uint32_t, GLenum>>& units,
-                                        std::vector<id<MTLTexture>>& read, std::vector<id<MTLTexture>>& written) {
+                                        std::vector<id<MTLTexture>>& read, std::vector<id<MTLTexture>>& written,
+                                        std::vector<std::pair<ImageShadow, bool>>& shadows) {
     std::lock_guard<std::mutex> lock(mutex_);
     read.clear();
     written.clear();
+    shadows.clear();
     for (const auto& [index, access] : ctx.residentHandles) {
         if (index >= handles_.size() || !handles_[index]) continue;
         BindlessHandle& h = *handles_[index];
         if (refresh(ctx, h)) dirty_ = true;
         use(ctx, h, access, read, written);
+        if (h.view && h.shadow.shadow == h.view) shadows.emplace_back(h.shadow, access != GL_READ_ONLY);
     }
     for (const auto& [index, access] : units)
         if (index < handles_.size() && handles_[index]) use(ctx, *handles_[index], access, read, written);

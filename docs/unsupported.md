@@ -44,8 +44,10 @@ CPU instead.
 
 That GPU is not a Metal 3 device either. A fragment or compute shader is
 limited to 16 samplers there, not 32 (the samplers past the 16th are
-textures in an argument buffer), and geometry shaders run as passes, not as
-mesh functions.
+textures in an argument buffer), geometry shaders run as passes, not as
+mesh functions, and `GL_EXT_mesh_shader`, `GL_ARB_bindless_texture` and
+`GL_NV_shader_atomic_int64` are not offered (they take Metal 3's resource
+IDs, mesh functions and device fences).
 
 ### Double precision
 
@@ -108,11 +110,23 @@ desktop driver:
 - `GL_NV_shader_atomic_int64`: Metal has only non-returning unsigned 64-bit
   `min` and `max` on device memory (Apple8 and later). Other 64-bit atomics
   take one of 65536 spin locks, or two 32-bit atomics where that is exact,
-  and are slower than on GPUs with native 64-bit atomics.
+  and are slower than on GPUs with native 64-bit atomics. When more than one
+  stage of a program uses 64-bit atomics, all of them take the locks. Many
+  invocations contending for the same few words (a compare-and-swap loop on
+  one counter from every fragment, say) serialise on one lock: a large enough
+  draw or dispatch runs into Metal's GPU timeout and is lost.
+- `GL_KHR_shader_subgroup`: inclusive and exclusive scans other than sums and
+  products, and clustered reductions over clusters other than 4 lanes (or
+  the whole subgroup), have no Metal function: each lane combines its
+  subgroup's values one lane at a time, which costs up to 32 shuffles.
 - `GL_NV_shader_atomic_float`: adds to shared variables and to `r32f`
   images are compare-and-swap loops.
 - `GL_ARB_sparse_buffer`: buffers are allocated whole; committing and
   uncommitting pages changes nothing (`SPARSE_BUFFER_PAGE_SIZE_ARB` is 64 KB).
+  A sparse buffer is therefore no larger than a Metal buffer can be (the
+  device's `maxBufferLength`): `glBufferStorage` of a larger one fails with
+  `GL_OUT_OF_MEMORY`, and its whole size counts against the GPU's memory
+  budget although pages Metal never touches take no memory.
 - `GL_ARB_fragment_shader_interlock`: critical sections are Metal raster
   order groups, which order per pixel: the unordered and sample-interlock
   forms are ordered per pixel too.

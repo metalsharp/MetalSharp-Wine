@@ -16,6 +16,7 @@
 
 #import <Metal/Metal.h>
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -23,6 +24,7 @@
 #include <vector>
 
 #include "core/objects.h"
+#include "core/texture_storage.h"
 
 namespace wmgl {
 
@@ -51,6 +53,10 @@ struct BindlessHandle {
     id<MTLTexture> view = nil;
     id<MTLSamplerState> samplerState = nil;
     id source = nil;
+    // An image the texture's storage has no view for (a slice of a 3D
+    // texture, R32 atomics on a texture of another format): `view` is the
+    // shadow, which draws copy in and back (BindlessRegistry::prepare).
+    ImageShadow shadow;
     int residentContexts = 0;
     // Its texture or sampler name was deleted: it goes when no context has it resident.
     bool orphaned = false;
@@ -67,17 +73,23 @@ public:
     // made on first use; 0 (with the GL error set) when it cannot be.
     uint64_t textureHandle(Context& ctx, Texture& texture, Sampler* sampler);
     uint64_t imageHandle(Context& ctx, Texture& texture, GLint level, bool layered, GLint layer, GLenum format);
-    // The handle of `value`, if it is one the application was given.
+    // The handle of `value`, if it is one the application was given (and
+    // still names it). Not for use after another thread may delete it.
     BindlessHandle* find(uint64_t value, bool image);
 
-    // Residency in one context (Context::residentHandles).
-    void makeResident(Context& ctx, uint64_t value, GLenum access);
-    void makeNonResident(Context& ctx, uint64_t value);
+    // Residency in one context (Context::residentHandles, by index): false
+    // (GL_INVALID_OPERATION) if `value` is not a live handle of the kind, or
+    // is already resident (makeResident) or not resident (makeNonResident).
+    bool makeResident(Context& ctx, uint64_t value, bool image, GLenum access);
+    bool makeNonResident(Context& ctx, uint64_t value, bool image);
+    // Whether `value` is resident in `ctx`; false with `valid` false if it is not a live handle.
+    bool resident(Context& ctx, uint64_t value, bool image, bool& valid);
     void contextGone(Context& ctx);
 
-    // A texture or sampler name was deleted: its handles go (once no context has them resident).
-    void deleted(const Texture* texture);
-    void deleted(const Sampler* sampler);
+    // A texture or sampler name was deleted in `ctx`: its handles are made
+    // non-resident there, and go once no context has them resident.
+    void deleted(Context& ctx, const Texture* texture);
+    void deleted(Context& ctx, const Sampler* sampler);
     // Whether a buffer texture with handles reads `buffer` (glBufferData is
     // then an error).
     bool referencesBuffer(const Buffer* buffer);
@@ -103,19 +115,29 @@ public:
     // command buffer being recorded, and returns the heap with the views the
     // draw makes resident: read (`read`) or written (`written`). `units` are
     // the draw's bound-mode handles, with their image units' access.
+    // `shadows`: the resident image handles' shadows, and whether the draw
+    // may write them (the draw copies them in, and the written ones back).
     id<MTLBuffer> prepare(Context& ctx, const std::vector<std::pair<uint32_t, GLenum>>& units,
-                          std::vector<id<MTLTexture>>& read, std::vector<id<MTLTexture>>& written);
+                          std::vector<id<MTLTexture>>& read, std::vector<id<MTLTexture>>& written,
+                          std::vector<std::pair<ImageShadow, bool>>& shadows);
 
 private:
     bool refresh(Context& ctx, BindlessHandle& handle);  // true if the entry changed
+    // A handle value: the index in the low word (all shaders read), and in
+    // the high word the index's generation, so a handle kept past its
+    // texture's deletion names nothing once the index is reused.
+    uint64_t valueOf(uint32_t index) const { return uint64_t{generations_[index]} << 32 | index; }
+    BindlessHandle* findLocked(uint64_t value, bool image);
     uint32_t add(std::unique_ptr<BindlessHandle> handle);
     void remove(uint32_t index);
+    void deletedLocked(Context& ctx, const std::function<bool(const BindlessHandle&)>& uses);
     void use(Context& ctx, BindlessHandle& handle, GLenum access, std::vector<id<MTLTexture>>& read,
              std::vector<id<MTLTexture>>& written);
 
     std::mutex mutex_;
     std::vector<std::unique_ptr<BindlessHandle>> handles_;  // by index; [0] stays empty
     std::vector<uint32_t> free_;
+    std::vector<uint32_t> generations_;  // by index
     std::map<std::pair<const Texture*, const Sampler*>, uint32_t> textureHandles_;
     std::map<std::tuple<const Texture*, GLint, bool, GLint, GLenum>, uint32_t> imageHandles_;
     std::map<UnitKey, uint32_t> unitHandles_;

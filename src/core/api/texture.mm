@@ -1623,6 +1623,7 @@ void texStorage(Context& ctx, int dims, GLenum target, GLsizei levels, GLenum in
     Texture* tex = proxy ? ctx.proxyTextures[textureTargetIndex(base)].get() : boundTexture(ctx, base);
     if (!tex || (!proxy && tex->name == 0)) return ctx.setError(GL_INVALID_OPERATION);
     if (!proxy && tex->immutable) return ctx.setError(GL_INVALID_OPERATION);
+    if (!proxy && tex->handleRefs) return ctx.setError(GL_INVALID_OPERATION);  // GL_ARB_bindless_texture
     if (!formatAllowedOnTarget(*info, base)) return ctx.setError(GL_INVALID_OPERATION);
     const bool oneDArray = base == GL_TEXTURE_1D_ARRAY;
     const bool arrays = base == GL_TEXTURE_2D_ARRAY || base == GL_TEXTURE_CUBE_MAP_ARRAY;
@@ -1728,7 +1729,7 @@ void DeleteTextures(Context& ctx, GLsizei n, const GLuint* textures) {
         }
         if (tex) {
             unbindTextureEverywhere(ctx, tex.get());
-            ctx.share().bindless().deleted(tex.get());
+            ctx.share().bindless().deleted(ctx, tex.get());
         }
     }
 }
@@ -3034,7 +3035,7 @@ void DeleteSamplers(Context& ctx, GLsizei count, const GLuint* samplers) {
             sampler = ctx.share().samplers.remove(samplers[i]);
         }
         if (!sampler) continue;
-        ctx.share().bindless().deleted(sampler.get());
+        ctx.share().bindless().deleted(ctx, sampler.get());
         for (TextureUnit& unit : ctx.state.textureUnits)
             if (unit.sampler.get() == sampler.get()) unit.sampler = nullptr;
         ctx.markDirty(kDirtyTextures);

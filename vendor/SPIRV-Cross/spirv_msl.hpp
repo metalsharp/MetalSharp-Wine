@@ -387,6 +387,11 @@ public:
 		// is one of these with an unused result.
 		bool native_atomic64_min_max = false;
 
+		// WineMetalGL: every 64-bit buffer atomic takes the lock table, also where its result is
+		// unused. Two 32-bit atomics or a native min or max are not atomic with an emulated atomic
+		// on the same memory, so the stages of one program that both use 64-bit atomics agree.
+		bool atomic64_locks_only = false;
+
 		// Enables use of "fma" intrinsic for invariant float math
 		bool invariant_float_math = false;
 
@@ -784,6 +789,7 @@ protected:
 		SPVFuncImplSubgroupBallotFindMSB,
 		SPVFuncImplSubgroupBallotBitCount,
 		SPVFuncImplSubgroupAllEqual,
+		SPVFuncImplSubgroupEmulated, // WineMetalGL: scans and clusters Metal has no functions for
 		SPVFuncImplSubgroupShuffle,
 		SPVFuncImplSubgroupShuffleXor,
 		SPVFuncImplSubgroupShuffleUp,

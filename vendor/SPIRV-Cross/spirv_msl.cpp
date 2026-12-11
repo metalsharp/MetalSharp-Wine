@@ -6003,7 +6003,9 @@ void CompilerMSL::emit_custom_functions()
 			end_scope();
 			statement("");
 			// The lock is taken and released in the same loop iteration, so lanes of one SIMD-group
-			// contending for a lock cannot deadlock each other.
+			// contending for a lock cannot deadlock each other. Of the lanes that want the first
+			// waiting lane's lock, only that lane tries for it: 32 lanes spinning on one lock (a
+			// compare-and-swap loop on one counter) took so long that draws hit Metal's GPU timeout.
 			auto emit_locked = [&](const char *memory, const char *fence) {
 				statement(memory, " atomic_uint *w = reinterpret_cast<", memory, " atomic_uint *>(p);");
 				statement("ulong old = 0;");
@@ -6011,7 +6013,9 @@ void CompilerMSL::emit_custom_functions()
 				statement("while (!done)");
 				begin_scope();
 				statement("uint expected = 0u;");
-				statement("if (atomic_compare_exchange_weak_explicit(lock, &expected, 1u, memory_order_relaxed, memory_order_relaxed))");
+				statement("uint key = uint(reinterpret_cast<ulong>(lock));");
+				statement("bool turn = simd_broadcast_first(key) != key || simd_is_first();");
+				statement("if (turn && atomic_compare_exchange_weak_explicit(lock, &expected, 1u, memory_order_relaxed, memory_order_relaxed))");
 				begin_scope();
 				statement(fence);
 				statement("old = ulong(atomic_load_explicit(&w[0], memory_order_relaxed)) | "
@@ -6648,6 +6652,73 @@ void CompilerMSL::emit_custom_functions()
 				          "extract_bits(0xFFFFFFFF, 0, (uint)max((int)gl_SubgroupInvocationID - 32, 0)), uint2(0));");
 			}
 			statement("return spvPopCount4(ballot & mask);");
+			end_scope();
+			statement("");
+			break;
+
+		case SPVFuncImplSubgroupEmulated:
+			// WineMetalGL: subgroup scans of min, max and the bitwise and logical operations, which
+			// Metal has no functions for, and clustered reductions of any cluster size (Metal's
+			// quad functions are clusters of 4). Each lane combines the values of the active lanes
+			// before it (scans) or in its cluster, in lane order.
+			statement("struct spvGroupAdd { template<typename T> T operator()(T a, T b) const { return a + b; } };");
+			statement("struct spvGroupMul { template<typename T> T operator()(T a, T b) const { return a * b; } };");
+			statement("struct spvGroupMin { template<typename T> T operator()(T a, T b) const { return min(a, b); } };");
+			statement("struct spvGroupMax { template<typename T> T operator()(T a, T b) const { return max(a, b); } };");
+			statement("struct spvGroupAnd { template<typename T> T operator()(T a, T b) const { return a & b; } };");
+			statement("struct spvGroupOr { template<typename T> T operator()(T a, T b) const { return a | b; } };");
+			statement("struct spvGroupXor { template<typename T> T operator()(T a, T b) const { return a ^ b; } };");
+			statement("struct spvGroupLogicalAnd { template<typename T> T operator()(T a, T b) const { return a && b; } };");
+			statement("struct spvGroupLogicalOr { template<typename T> T operator()(T a, T b) const { return a || b; } };");
+			statement("struct spvGroupLogicalXor { template<typename T> T operator()(T a, T b) const { return a != b; } };");
+			statement("");
+			statement("template<typename T> inline T spvGroupShuffle(T v, ushort lane) { return simd_shuffle(v, lane); }");
+			statement("template<> inline bool spvGroupShuffle(bool v, ushort lane) { return !!simd_shuffle((ushort)v, lane); }");
+			statement("template<uint N> inline vec<bool, N> spvGroupShuffle(vec<bool, N> v, ushort lane) { return vec<bool, N>(simd_shuffle((vec<ushort, N>)v, lane)); }");
+			// Metal shuffles 32-bit and narrower values: 64-bit ones as two halves.
+			statement("template<> inline ulong spvGroupShuffle(ulong v, ushort lane) { return as_type<ulong>(simd_shuffle(as_type<uint2>(v), lane)); }");
+			statement("template<> inline long spvGroupShuffle(long v, ushort lane) { return as_type<long>(simd_shuffle(as_type<uint2>(v), lane)); }");
+			statement("template<uint N> inline vec<ulong, N> spvGroupShuffle(vec<ulong, N> v, ushort lane) { vec<ulong, N> r; for (uint i = 0; i < N; i++) r[i] = spvGroupShuffle(ulong(v[i]), lane); return r; }");
+			statement("template<uint N> inline vec<long, N> spvGroupShuffle(vec<long, N> v, ushort lane) { vec<long, N> r; for (uint i = 0; i < N; i++) r[i] = spvGroupShuffle(long(v[i]), lane); return r; }");
+			statement("");
+			statement("template<typename T, typename Op>");
+			statement("inline T spvSubgroupScanEmulated(T value, T identity, uint lane, bool inclusive, Op op)");
+			begin_scope();
+			statement("ulong active = ulong(simd_vote::vote_t(simd_active_threads_mask()));");
+			statement("T result = identity;");
+			statement("bool any = false;");
+			statement("for (ushort i = 0; i < 64; i++)");
+			begin_scope();
+			statement("if (((active >> i) & 1ul) == 0ul)");
+			statement("    continue;");
+			statement("T v = spvGroupShuffle(value, i);");
+			statement("if (i < lane || (inclusive && i == lane))");
+			begin_scope();
+			statement("result = any ? op(result, v) : v;");
+			statement("any = true;");
+			end_scope();
+			end_scope();
+			statement("return result;");
+			end_scope();
+			statement("");
+			statement("template<typename T, typename Op>");
+			statement("inline T spvSubgroupClusteredEmulated(T value, uint lane, uint size, Op op)");
+			begin_scope();
+			statement("ulong active = ulong(simd_vote::vote_t(simd_active_threads_mask()));");
+			statement("uint first = lane & ~(size - 1u);");
+			statement("T result = value;");
+			statement("bool any = false;");
+			statement("for (uint i = 0; i < size; i++)");
+			begin_scope();
+			statement("uint l = first + i;");
+			statement("T v = spvGroupShuffle(value, ushort(l));");
+			statement("if (l < 64u && ((active >> l) & 1ul) != 0ul)");
+			begin_scope();
+			statement("result = any ? op(result, v) : v;");
+			statement("any = true;");
+			end_scope();
+			end_scope();
+			statement("return result;");
 			end_scope();
 			statement("");
 			break;
@@ -10256,12 +10327,20 @@ bool CompilerMSL::maybe_emit_array_assignment(uint32_t id_lhs, uint32_t id_rhs)
 // WineMetalGL: which way the shader's 64-bit atomics can go (Atomic64Mode).
 void CompilerMSL::analyze_atomic64_mode()
 {
+	if (msl_options.atomic64_locks_only)
+		return;
 	// Every word any instruction takes as an operand (literals too, which only makes this more
 	// cautious), other than a 64-bit atomic's own result: a 64-bit atomic whose result isn't among
 	// them has an unused result.
 	std::unordered_set<uint32_t> operands;
 	bool min_max = true, split = true, any = false;
 	ir.for_each_typed_id<SPIRBlock>([&](uint32_t, SPIRBlock &block) {
+		// The parser keeps these outside the block's ops: a returned value, a branch's or switch's
+		// condition, and the values a phi takes.
+		operands.insert(block.return_value);
+		operands.insert(block.condition);
+		for (auto &phi : block.phi_variables)
+			operands.insert(phi.local_variable);
 		for (auto &i : block.ops)
 		{
 			auto *ops = stream(i);
@@ -16336,6 +16415,94 @@ void CompilerMSL::emit_subgroup_op(const Instruction &i)
 	if (scope != ScopeSubgroup)
 		SPIRV_CROSS_THROW("Only subgroup scope is supported.");
 
+	// WineMetalGL: a scan or clustered reduction Metal has no function for (SPVFuncImplSubgroupEmulated).
+	// `functor` names the operation (spvGroupMin, ...); `cast` the integer type a signed or unsigned
+	// operation reads its operand as (SPIRType::Unknown: as it is).
+	auto emit_emulated_group_op = [&](const char *functor, GroupOperation operation, SPIRType::BaseType cast) {
+		const uint32_t value = ops[op_idx];
+		const auto &type = get<SPIRType>(result_type);
+		auto value_type = expression_type(value);
+		std::string arg = to_unpacked_expression(value);
+		SPIRType op_type = type;
+		if (cast != SPIRType::Unknown && type.basetype != cast)
+			op_type.basetype = cast;
+		if (cast != SPIRType::Unknown && value_type.basetype != cast)
+		{
+			auto cast_type = value_type;
+			cast_type.basetype = cast;
+			arg = bitcast_glsl_op(cast_type, value_type) + "(" + arg + ")";
+		}
+		const std::string t = type_to_glsl(op_type);
+		const std::string lane = to_expression(builtin_subgroup_invocation_id_id);
+		std::string expr;
+		if (operation == GroupOperationClusteredReduce)
+		{
+			const uint32_t size = evaluate_constant_u32(ops[op_idx + 1]);
+			expr = join("spvSubgroupClusteredEmulated(", arg, ", ", lane, ", ", size, "u, ", functor, "())");
+		}
+		else
+		{
+			// The identity (the first active lane's exclusive scan).
+			const bool is_float = op_type.basetype == SPIRType::Float || op_type.basetype == SPIRType::Half;
+			const bool is_signed = op_type.basetype == SPIRType::Int || op_type.basetype == SPIRType::Short ||
+			                       op_type.basetype == SPIRType::SByte || op_type.basetype == SPIRType::Int64;
+			// The largest and smallest values of the integer type.
+			std::string largest, smallest;
+			switch (op_type.width)
+			{
+			case 8:
+				largest = is_signed ? "127" : "255";
+				smallest = is_signed ? "(-127 - 1)" : "0";
+				break;
+			case 16:
+				largest = is_signed ? "32767" : "65535";
+				smallest = is_signed ? "(-32767 - 1)" : "0";
+				break;
+			case 64:
+				largest = is_signed ? "9223372036854775807l" : "18446744073709551615ul";
+				smallest = is_signed ? "(-9223372036854775807l - 1l)" : "0";
+				break;
+			default:
+				largest = is_signed ? "2147483647" : "4294967295u";
+				smallest = is_signed ? "(-2147483647 - 1)" : "0";
+				break;
+			}
+			std::string identity = "0";
+			const std::string f = functor;
+			if (f == "spvGroupMin")
+				identity = is_float ? "INFINITY" : largest;
+			else if (f == "spvGroupMax")
+				identity = is_float ? "-INFINITY" : smallest;
+			else if (f == "spvGroupAnd")
+				identity = "~0";
+			else if (f == "spvGroupLogicalAnd")
+				identity = "true";
+			else if (f == "spvGroupLogicalOr" || f == "spvGroupLogicalXor")
+				identity = "false";
+			else if (f == "spvGroupMul")
+				identity = "1";
+			expr = join("spvSubgroupScanEmulated(", arg, ", ", t, "(", identity, "), ", lane, ", ",
+			            operation == GroupOperationInclusiveScan ? "true" : "false", ", ", functor, "())");
+		}
+		if (op_type.basetype != type.basetype)
+			expr = bitcast_glsl_op(type, op_type) + "(" + expr + ")";
+		emit_op(result_type, id, expr, should_forward(value));
+		inherit_expression_dependencies(id, value);
+	};
+	// The cluster sizes Metal has a function for: 4 (quad_), 32 and up (simd_), and 1 (the value).
+	auto native_cluster = [&]() -> uint32_t { return evaluate_constant_u32(ops[op_idx + 1]); };
+	// A cluster of one lane: the value (as the result's type).
+	auto emit_cluster_of_one = [&]() {
+		const uint32_t value = ops[op_idx];
+		const auto &type = get<SPIRType>(result_type);
+		const auto &value_type = expression_type(value);
+		std::string expr = to_unpacked_expression(value);
+		if (value_type.basetype != type.basetype)
+			expr = bitcast_glsl_op(type, value_type) + "(" + expr + ")";
+		emit_op(result_type, id, expr, should_forward(value));
+		inherit_expression_dependencies(id, value);
+	};
+
 	switch (op)
 	{
 	case OpGroupNonUniformElect:
@@ -16436,9 +16603,10 @@ void CompilerMSL::emit_subgroup_op(const Instruction &i)
 		break;
 
 		// clang-format off
-#define MSL_GROUP_OP(op, msl_op) \
+#define MSL_GROUP_OP(op, msl_op, fn) \
 case OpGroupNonUniform##op: \
 	{ \
+		const char *functor = fn; \
 		auto operation = static_cast<GroupOperation>(ops[op_idx++]); \
 		if (operation == GroupOperationReduce) \
 			emit_unary_func_op(result_type, id, ops[op_idx], "simd_" #msl_op); \
@@ -16448,81 +16616,94 @@ case OpGroupNonUniform##op: \
 			emit_unary_func_op(result_type, id, ops[op_idx], "simd_prefix_exclusive_" #msl_op); \
 		else if (operation == GroupOperationClusteredReduce) \
 		{ \
-			/* Only cluster sizes of 4 are supported. */ \
-			uint32_t cluster_size = evaluate_constant_u32(ops[op_idx + 1]); \
-			if (cluster_size != 4) \
-				SPIRV_CROSS_THROW("Metal only supports quad ClusteredReduce."); \
-			emit_unary_func_op(result_type, id, ops[op_idx], "quad_" #msl_op); \
+			/* WineMetalGL: other cluster sizes than 4 emulated. */ \
+			uint32_t cluster_size = native_cluster(); \
+			if (cluster_size == 4) \
+				emit_unary_func_op(result_type, id, ops[op_idx], "quad_" #msl_op); \
+			else if (cluster_size >= 32) \
+				emit_unary_func_op(result_type, id, ops[op_idx], "simd_" #msl_op); \
+			else if (cluster_size == 1) \
+				emit_cluster_of_one(); \
+			else \
+				emit_emulated_group_op(functor, operation, SPIRType::Unknown); \
 		} \
 		else \
 			SPIRV_CROSS_THROW("Invalid group operation."); \
 		break; \
 	}
-	MSL_GROUP_OP(FAdd, sum)
-	MSL_GROUP_OP(FMul, product)
-	MSL_GROUP_OP(IAdd, sum)
-	MSL_GROUP_OP(IMul, product)
+	MSL_GROUP_OP(FAdd, sum, "spvGroupAdd")
+	MSL_GROUP_OP(FMul, product, "spvGroupMul")
+	MSL_GROUP_OP(IAdd, sum, "spvGroupAdd")
+	MSL_GROUP_OP(IMul, product, "spvGroupMul")
 #undef MSL_GROUP_OP
 	// The others, unfortunately, don't support InclusiveScan or ExclusiveScan.
 
-#define MSL_GROUP_OP(op, msl_op) \
+#define MSL_GROUP_OP(op, msl_op, fn) \
 case OpGroupNonUniform##op: \
 	{ \
+		const char *functor = fn; \
 		auto operation = static_cast<GroupOperation>(ops[op_idx++]); \
 		if (operation == GroupOperationReduce) \
 			emit_unary_func_op(result_type, id, ops[op_idx], "simd_" #msl_op); \
-		else if (operation == GroupOperationInclusiveScan) \
-			SPIRV_CROSS_THROW("Metal doesn't support InclusiveScan for OpGroupNonUniform" #op "."); \
-		else if (operation == GroupOperationExclusiveScan) \
-			SPIRV_CROSS_THROW("Metal doesn't support ExclusiveScan for OpGroupNonUniform" #op "."); \
+		else if (operation == GroupOperationInclusiveScan || operation == GroupOperationExclusiveScan) \
+			emit_emulated_group_op(functor, operation, SPIRType::Unknown); \
 		else if (operation == GroupOperationClusteredReduce) \
 		{ \
-			/* Only cluster sizes of 4 are supported. */ \
-			uint32_t cluster_size = evaluate_constant_u32(ops[op_idx + 1]); \
-			if (cluster_size != 4) \
-				SPIRV_CROSS_THROW("Metal only supports quad ClusteredReduce."); \
-			emit_unary_func_op(result_type, id, ops[op_idx], "quad_" #msl_op); \
+			/* WineMetalGL: other cluster sizes than 4 emulated. */ \
+			uint32_t cluster_size = native_cluster(); \
+			if (cluster_size == 4) \
+				emit_unary_func_op(result_type, id, ops[op_idx], "quad_" #msl_op); \
+			else if (cluster_size >= 32) \
+				emit_unary_func_op(result_type, id, ops[op_idx], "simd_" #msl_op); \
+			else if (cluster_size == 1) \
+				emit_cluster_of_one(); \
+			else \
+				emit_emulated_group_op(functor, operation, SPIRType::Unknown); \
 		} \
 		else \
 			SPIRV_CROSS_THROW("Invalid group operation."); \
 		break; \
 	}
 
-#define MSL_GROUP_OP_CAST(op, msl_op, type) \
+#define MSL_GROUP_OP_CAST(op, msl_op, type, fn) \
 case OpGroupNonUniform##op: \
 	{ \
+		const char *functor = fn; \
 		auto operation = static_cast<GroupOperation>(ops[op_idx++]); \
 		if (operation == GroupOperationReduce) \
 			emit_unary_func_op_cast(result_type, id, ops[op_idx], "simd_" #msl_op, type, type); \
-		else if (operation == GroupOperationInclusiveScan) \
-			SPIRV_CROSS_THROW("Metal doesn't support InclusiveScan for OpGroupNonUniform" #op "."); \
-		else if (operation == GroupOperationExclusiveScan) \
-			SPIRV_CROSS_THROW("Metal doesn't support ExclusiveScan for OpGroupNonUniform" #op "."); \
+		else if (operation == GroupOperationInclusiveScan || operation == GroupOperationExclusiveScan) \
+			emit_emulated_group_op(functor, operation, type); \
 		else if (operation == GroupOperationClusteredReduce) \
 		{ \
-			/* Only cluster sizes of 4 are supported. */ \
-			uint32_t cluster_size = evaluate_constant_u32(ops[op_idx + 1]); \
-			if (cluster_size != 4) \
-				SPIRV_CROSS_THROW("Metal only supports quad ClusteredReduce."); \
-			emit_unary_func_op_cast(result_type, id, ops[op_idx], "quad_" #msl_op, type, type); \
+			/* WineMetalGL: other cluster sizes than 4 emulated. */ \
+			uint32_t cluster_size = native_cluster(); \
+			if (cluster_size == 4) \
+				emit_unary_func_op_cast(result_type, id, ops[op_idx], "quad_" #msl_op, type, type); \
+			else if (cluster_size >= 32) \
+				emit_unary_func_op_cast(result_type, id, ops[op_idx], "simd_" #msl_op, type, type); \
+			else if (cluster_size == 1) \
+				emit_cluster_of_one(); \
+			else \
+				emit_emulated_group_op(functor, operation, type); \
 		} \
 		else \
 			SPIRV_CROSS_THROW("Invalid group operation."); \
 		break; \
 	}
 
-	MSL_GROUP_OP(FMin, min)
-	MSL_GROUP_OP(FMax, max)
-	MSL_GROUP_OP_CAST(SMin, min, int_type)
-	MSL_GROUP_OP_CAST(SMax, max, int_type)
-	MSL_GROUP_OP_CAST(UMin, min, uint_type)
-	MSL_GROUP_OP_CAST(UMax, max, uint_type)
-	MSL_GROUP_OP(BitwiseAnd, and)
-	MSL_GROUP_OP(BitwiseOr, or)
-	MSL_GROUP_OP(BitwiseXor, xor)
-	MSL_GROUP_OP(LogicalAnd, and)
-	MSL_GROUP_OP(LogicalOr, or)
-	MSL_GROUP_OP(LogicalXor, xor)
+	MSL_GROUP_OP(FMin, min, "spvGroupMin")
+	MSL_GROUP_OP(FMax, max, "spvGroupMax")
+	MSL_GROUP_OP_CAST(SMin, min, int_type, "spvGroupMin")
+	MSL_GROUP_OP_CAST(SMax, max, int_type, "spvGroupMax")
+	MSL_GROUP_OP_CAST(UMin, min, uint_type, "spvGroupMin")
+	MSL_GROUP_OP_CAST(UMax, max, uint_type, "spvGroupMax")
+	MSL_GROUP_OP(BitwiseAnd, and, "spvGroupAnd")
+	MSL_GROUP_OP(BitwiseOr, or, "spvGroupOr")
+	MSL_GROUP_OP(BitwiseXor, xor, "spvGroupXor")
+	MSL_GROUP_OP(LogicalAnd, and, "spvGroupLogicalAnd")
+	MSL_GROUP_OP(LogicalOr, or, "spvGroupLogicalOr")
+	MSL_GROUP_OP(LogicalXor, xor, "spvGroupLogicalXor")
 		// clang-format on
 #undef MSL_GROUP_OP
 #undef MSL_GROUP_OP_CAST
@@ -17589,6 +17770,16 @@ bool CompilerMSL::OpCodePreprocessor::handle(Op opcode, const uint32_t *args, ui
 			needs_subgroup_invocation_id = true;
 		break;
 
+	// WineMetalGL: the emulated scans and clusters (SPVFuncImplSubgroupEmulated) take the lane.
+	case OpGroupNonUniformFAdd: case OpGroupNonUniformFMul: case OpGroupNonUniformIAdd: case OpGroupNonUniformIMul:
+	case OpGroupNonUniformFMin: case OpGroupNonUniformFMax: case OpGroupNonUniformSMin: case OpGroupNonUniformSMax:
+	case OpGroupNonUniformUMin: case OpGroupNonUniformUMax: case OpGroupNonUniformBitwiseAnd:
+	case OpGroupNonUniformBitwiseOr: case OpGroupNonUniformBitwiseXor: case OpGroupNonUniformLogicalAnd:
+	case OpGroupNonUniformLogicalOr: case OpGroupNonUniformLogicalXor:
+		if (get_spv_func_impl(opcode, args) == SPVFuncImplSubgroupEmulated)
+			needs_subgroup_invocation_id = true;
+		break;
+
 	case OpArrayLength:
 	{
 		auto *var = compiler.maybe_get_backing_variable(args[2]);
@@ -17857,6 +18048,28 @@ CompilerMSL::SPVFuncImpl CompilerMSL::OpCodePreprocessor::get_spv_func_impl(Op o
 	case OpGroupNonUniformAllEqual:
 	case OpSubgroupAllEqualKHR:
 		return SPVFuncImplSubgroupAllEqual;
+
+	// WineMetalGL: scans other than sums and products, and clusters other than quads (sizes 1
+	// and 32 and up are the value and the whole SIMD-group).
+	case OpGroupNonUniformFAdd: case OpGroupNonUniformFMul: case OpGroupNonUniformIAdd: case OpGroupNonUniformIMul:
+	case OpGroupNonUniformFMin: case OpGroupNonUniformFMax: case OpGroupNonUniformSMin: case OpGroupNonUniformSMax:
+	case OpGroupNonUniformUMin: case OpGroupNonUniformUMax: case OpGroupNonUniformBitwiseAnd:
+	case OpGroupNonUniformBitwiseOr: case OpGroupNonUniformBitwiseXor: case OpGroupNonUniformLogicalAnd:
+	case OpGroupNonUniformLogicalOr: case OpGroupNonUniformLogicalXor:
+	{
+		const auto operation = static_cast<GroupOperation>(args[3]);
+		const bool sum_or_product = opcode == OpGroupNonUniformFAdd || opcode == OpGroupNonUniformFMul ||
+		                            opcode == OpGroupNonUniformIAdd || opcode == OpGroupNonUniformIMul;
+		if ((operation == GroupOperationInclusiveScan || operation == GroupOperationExclusiveScan) && !sum_or_product)
+			return SPVFuncImplSubgroupEmulated;
+		if (operation == GroupOperationClusteredReduce)
+		{
+			const uint32_t size = compiler.evaluate_constant_u32(args[5]);
+			if (size != 1 && size != 4 && size < 32)
+				return SPVFuncImplSubgroupEmulated;
+		}
+		break;
+	}
 
 	case OpGroupNonUniformShuffle:
 		return SPVFuncImplSubgroupShuffle;

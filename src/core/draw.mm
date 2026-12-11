@@ -709,7 +709,8 @@ size_t DrawState::vertexBufferSlots(LinkedProgram& program) {
     // A vertex function's storage block argument buffer (storage blocks and
     // atomic counter buffers) takes slot 28.
     const size_t vertex = static_cast<size_t>(Stage::Vertex);
-    if (!program.link.stages[vertex].storageArgs.empty())
+    // (Its 64-bit atomics' lock table, which needs storage blocks, slot 29.)
+    if (!program.link.stages[vertex].storageArgs.empty() || program.link.stages[vertex].atomic64Locks)
         return shader::kSlotStorageBlocks - shader::kSlotFirstVertexBuffer;
     return shader::kMaxVertexBufferSlots;
 }
@@ -1487,8 +1488,14 @@ void DrawState::bindUniforms(id<MTLRenderCommandEncoder> encoder, LinkedProgram&
         }
         bindStorageBlocks(encoder, program, s);
         if (program.link.stages[s].atomic64Locks) {
-            if (vertex) [encoder setVertexBuffer:atomic64Locks() offset:0 atIndex:shader::kSlotAtomic64Locks];
-            else [encoder setFragmentBuffer:atomic64Locks() offset:0 atIndex:shader::kSlotAtomic64Locks];
+            if (vertex) {
+                [encoder setVertexBuffer:atomic64Locks() offset:0 atIndex:shader::kSlotVertexAtomic64Locks];
+                encoderState_.vertexBuffersSet = std::min<uint8_t>(
+                    encoderState_.vertexBuffersSet,
+                    static_cast<uint8_t>(shader::kSlotVertexAtomic64Locks - shader::kSlotFirstVertexBuffer));
+            }
+            else
+                [encoder setFragmentBuffer:atomic64Locks() offset:0 atIndex:shader::kSlotAtomic64Locks];
         }
     }
 }
@@ -1907,8 +1914,8 @@ void DrawState::resolveHandleUniforms(Program& p, std::vector<std::pair<uint32_t
             if (unit && unit->texture) {
                 ImageShadow shadow;
                 view = imageView(ctx_, *unit, slot.type, 0, &shadow);
-                if (shadow.shadow) view = nil;  // shadow copies are kept in step only for image uniforms
                 access = unit->access;
+                if (view && shadow.shadow) pendImageShadow(shadow, access != GL_READ_ONLY);
             }
             Texture* texture = view && unit ? unit->texture.get() : nullptr;
             if (!view) view = dummyImage(slot.type);
@@ -1965,7 +1972,9 @@ void DrawState::prepareBindless(LinkedProgram& program) {
         resolved[s] = owner;
         resolveHandleUniforms(*owner, units);
     }
-    bindlessHeap_ = ctx_.share().bindless().prepare(ctx_, units, bindlessRead_, bindlessWritten_);
+    std::vector<std::pair<ImageShadow, bool>> shadows;
+    bindlessHeap_ = ctx_.share().bindless().prepare(ctx_, units, bindlessRead_, bindlessWritten_, shadows);
+    for (const auto& [shadow, write] : shadows) pendImageShadow(shadow, write);
 }
 
 void DrawState::prepareImageShadows(LinkedProgram& program) {
@@ -1977,19 +1986,20 @@ void DrawState::prepareImageShadows(LinkedProgram& program) {
         if (unit < 0 || unit >= ContextState::kMaxImageUnits) continue;
         const ImageUnit& u = ctx_.state.imageUnits[unit];
         const shader::ImageSlotInfo& slot = program.link.images[i];
-        PendingShadow entry;
-        if (!imageView(ctx_, u, slot.type, slot.format, &entry.shadow) || !entry.shadow.shadow) continue;
-        bool known = false;
-        for (PendingShadow& other : imageShadows_)
-            if (other.shadow.shadow == entry.shadow.shadow) {
-                other.write = other.write || u.access != GL_READ_ONLY;
-                known = true;
-            }
-        if (known) continue;
-        entry.write = u.access != GL_READ_ONLY;
-        copyImageShadow(ctx_, entry.shadow, true);
-        imageShadows_.push_back(entry);
+        ImageShadow shadow;
+        if (!imageView(ctx_, u, slot.type, slot.format, &shadow) || !shadow.shadow) continue;
+        pendImageShadow(shadow, u.access != GL_READ_ONLY);
     }
+}
+
+void DrawState::pendImageShadow(const ImageShadow& shadow, bool write) {
+    for (PendingShadow& other : imageShadows_)
+        if (other.shadow.shadow == shadow.shadow) {
+            other.write = other.write || write;
+            return;
+        }
+    copyImageShadow(ctx_, shadow, true);
+    imageShadows_.push_back({shadow, write});
 }
 
 void DrawState::finishImageShadows() {

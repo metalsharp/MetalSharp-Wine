@@ -102,18 +102,14 @@ GLuint64 GetTextureSamplerHandleARB(Context& ctx, GLuint texture, GLuint sampler
 void MakeTextureHandleResidentARB(Context& ctx, GLuint64 handle) {
     if (!enabled(ctx, "glMakeTextureHandleResidentARB")) return;
     BindlessRegistry& registry = ctx.share().bindless();
-    if (!registry.find(handle, false) || ctx.residentHandles.count(static_cast<uint32_t>(handle)))
-        return ctx.setError(GL_INVALID_OPERATION);
-    registry.makeResident(ctx, handle, GL_READ_ONLY);
+    if (!registry.makeResident(ctx, handle, false, GL_READ_ONLY)) return ctx.setError(GL_INVALID_OPERATION);
     ctx.markDirty(kDirtyTextures);
 }
 
 void MakeTextureHandleNonResidentARB(Context& ctx, GLuint64 handle) {
     if (!enabled(ctx, "glMakeTextureHandleNonResidentARB")) return;
     BindlessRegistry& registry = ctx.share().bindless();
-    if (!registry.find(handle, false) || !ctx.residentHandles.count(static_cast<uint32_t>(handle)))
-        return ctx.setError(GL_INVALID_OPERATION);
-    registry.makeNonResident(ctx, handle);
+    if (!registry.makeNonResident(ctx, handle, false)) return ctx.setError(GL_INVALID_OPERATION);
     ctx.markDirty(kDirtyTextures);
 }
 
@@ -164,37 +160,31 @@ void MakeImageHandleResidentARB(Context& ctx, GLuint64 handle, GLenum access) {
     if (!enabled(ctx, "glMakeImageHandleResidentARB")) return;
     if (access != GL_READ_ONLY && access != GL_WRITE_ONLY && access != GL_READ_WRITE) return ctx.setError(GL_INVALID_ENUM);
     BindlessRegistry& registry = ctx.share().bindless();
-    if (!registry.find(handle, true) || ctx.residentHandles.count(static_cast<uint32_t>(handle)))
-        return ctx.setError(GL_INVALID_OPERATION);
-    registry.makeResident(ctx, handle, access);
+    if (!registry.makeResident(ctx, handle, true, access)) return ctx.setError(GL_INVALID_OPERATION);
     ctx.markDirty(kDirtyTextures);
 }
 
 void MakeImageHandleNonResidentARB(Context& ctx, GLuint64 handle) {
     if (!enabled(ctx, "glMakeImageHandleNonResidentARB")) return;
     BindlessRegistry& registry = ctx.share().bindless();
-    if (!registry.find(handle, true) || !ctx.residentHandles.count(static_cast<uint32_t>(handle)))
-        return ctx.setError(GL_INVALID_OPERATION);
-    registry.makeNonResident(ctx, handle);
+    if (!registry.makeNonResident(ctx, handle, true)) return ctx.setError(GL_INVALID_OPERATION);
     ctx.markDirty(kDirtyTextures);
 }
 
 GLboolean IsTextureHandleResidentARB(Context& ctx, GLuint64 handle) {
     if (!enabled(ctx, "glIsTextureHandleResidentARB")) return GL_FALSE;
-    if (!ctx.share().bindless().find(handle, false)) {
-        ctx.setError(GL_INVALID_OPERATION);
-        return GL_FALSE;
-    }
-    return ctx.residentHandles.count(static_cast<uint32_t>(handle)) ? GL_TRUE : GL_FALSE;
+    bool valid = false;
+    const bool resident = ctx.share().bindless().resident(ctx, handle, false, valid);
+    if (!valid) ctx.setError(GL_INVALID_OPERATION);
+    return resident ? GL_TRUE : GL_FALSE;
 }
 
 GLboolean IsImageHandleResidentARB(Context& ctx, GLuint64 handle) {
     if (!enabled(ctx, "glIsImageHandleResidentARB")) return GL_FALSE;
-    if (!ctx.share().bindless().find(handle, true)) {
-        ctx.setError(GL_INVALID_OPERATION);
-        return GL_FALSE;
-    }
-    return ctx.residentHandles.count(static_cast<uint32_t>(handle)) ? GL_TRUE : GL_FALSE;
+    bool valid = false;
+    const bool resident = ctx.share().bindless().resident(ctx, handle, true, valid);
+    if (!valid) ctx.setError(GL_INVALID_OPERATION);
+    return resident ? GL_TRUE : GL_FALSE;
 }
 
 }  // namespace wmgl::api

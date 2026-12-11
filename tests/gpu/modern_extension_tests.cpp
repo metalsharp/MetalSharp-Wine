@@ -117,7 +117,7 @@ void main() {
 // GL_NV_shader_atomic_int64: 64-bit atomics on storage buffers and shared
 // memory (compute_rasterizer's depth test is an atomicMin of depth << 32 | id).
 GPU_TEST_VERSION(gpu_int64_atomics, 46) {
-    CHECK(advertised("GL_NV_shader_atomic_int64"));
+    if (!advertised("GL_NV_shader_atomic_int64")) return;  // Metal 3 GPUs
     GLuint p = computeProgram(R"(#version 460 core
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_NV_shader_atomic_int64 : require
@@ -348,6 +348,7 @@ void main() {
 // an unused result, natively on GPUs that have 64-bit atomic min and max,
 // many invocations to a few words.
 GPU_TEST_VERSION(gpu_int64_atomic_min_only, 46) {
+    if (!advertised("GL_NV_shader_atomic_int64")) return;  // Metal 3 GPUs
     GLuint p = computeProgram(R"(#version 460 core
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_NV_shader_atomic_int64 : require
@@ -378,6 +379,7 @@ void main() {
 // 64-bit atomics whose results are used take the lock table: every
 // invocation of many groups gets a distinct previous value.
 GPU_TEST_VERSION(gpu_int64_atomics_contended, 46) {
+    if (!advertised("GL_NV_shader_atomic_int64")) return;  // Metal 3 GPUs
     GLuint p = computeProgram(R"(#version 460 core
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_NV_shader_atomic_int64 : require
@@ -412,6 +414,7 @@ void main() {
 // 64-bit atomics in a fragment shader: one add per pixel with the result
 // unused (two 32-bit atomics), and an exchange whose result is used (locks).
 GPU_TEST_VERSION(gpu_int64_atomics_fragment, 46) {
+    if (!advertised("GL_NV_shader_atomic_int64")) return;  // Metal 3 GPUs
     GLuint p = gpu::program("#version 460 core\nlayout(location = 0) in vec2 position;\n"
                             "void main() { gl_Position = vec4(position, 0.0, 1.0); }\n",
                             "#version 460 core\n#extension GL_ARB_gpu_shader_int64 : require\n"
@@ -876,7 +879,7 @@ void main() { total = gl_WorkGroupSize.x; })", false);
 // storage buffer) by overlapping fragments of one draw, ordered by the
 // interlock (Metal raster order groups): no update is lost.
 GPU_TEST_VERSION(gpu_fragment_shader_interlock, 46) {
-    CHECK(advertised("GL_ARB_fragment_shader_interlock"));
+    if (!advertised("GL_ARB_fragment_shader_interlock")) return;  // raster order groups
     const char* vs = R"(#version 460 core
 layout(location = 0) in vec2 pos;
 void main() { gl_Position = vec4(pos, 0.0, 1.0); })";
@@ -1530,7 +1533,7 @@ bool nearColor(const float* got, float r, float g, float b, float a) {
 }  // namespace
 
 GPU_TEST_VERSION(gpu_bindless_texture, 46) {
-    CHECK(advertised("GL_ARB_bindless_texture"));
+    if (!advertised("GL_ARB_bindless_texture")) return;  // Metal 3 GPUs
     BindlessProcs gl;
     const GLuint a = solidTexture(GL_TEXTURE_2D, 255, 0, 0, 255), b = solidTexture(GL_TEXTURE_2D, 0, 255, 0, 255),
                  c = solidTexture(GL_TEXTURE_2D, 0, 0, 255, 255), d = solidTexture(GL_TEXTURE_2D, 255, 255, 0, 255),
@@ -1705,6 +1708,7 @@ void main() {
 // handle, a handle passed from the vertex stage as a flat varying, and a
 // handle uniform switched to bound mode and back.
 GPU_TEST_VERSION(gpu_bindless_texture_draw, 46) {
+    if (!advertised("GL_ARB_bindless_texture")) return;  // Metal 3 GPUs
     BindlessProcs gl;
     const GLuint green = solidTexture(GL_TEXTURE_2D, 0, 255, 0, 255), red = solidTexture(GL_TEXTURE_2D, 255, 0, 0, 255);
     GLuint depth = 0;
@@ -1825,6 +1829,7 @@ void main() { color = texture(passed, vec2(0.5)); }
 // Handles of other targets: a layered cube map image (stored and sized
 // through the handle), a 2D array texture and a buffer texture.
 GPU_TEST_VERSION(gpu_bindless_texture_targets, 46) {
+    if (!advertised("GL_ARB_bindless_texture")) return;  // Metal 3 GPUs
     BindlessProcs gl;
     GLuint cube = 0, array = 0, bufferTexture = 0, texels = 0;
     glGenTextures(1, &cube);
@@ -1903,5 +1908,579 @@ void main() {
     glDeleteBuffers(1, &handles);
     glDeleteBuffers(1, &out);
     glDeleteProgram(q);
+    CHECK_GL();
+}
+
+// 64-bit atomics whose result a function returns (the parser keeps a returned
+// value outside the block's instructions), and 64-bit atomics in each stage:
+// a vertex shader with a geometry shader or with transform feedback (which
+// both capture its outputs), a geometry shader and a tessellation evaluation
+// shader.
+GPU_TEST_VERSION(gpu_int64_atomics_stages, 46) {
+    if (!advertised("GL_NV_shader_atomic_int64")) return;  // Metal 3 GPUs
+    {
+        GLuint p = computeProgram(R"(#version 460 core
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_NV_shader_atomic_int64 : require
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer B { uint64_t head; uint64_t highest; uint slots[]; };
+uint64_t allocate(uint64_t n) { return atomicAdd(head, n); }
+uint64_t raise(uint64_t v) { return atomicMax(highest, v); }
+void main() {
+    uint at = uint(allocate(1ul));
+    uint64_t before = raise(uint64_t(gl_GlobalInvocationID.x) + 1ul);
+    atomicAdd(slots[at], before <= 256ul ? 1u : 100u);
+})");
+        std::vector<uint32_t> data(4 + 256, 0);
+        GLuint b = storageBuffer(0, data);
+        glUseProgram(p);
+        glDispatchCompute(4, 1, 1);
+        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+        const std::vector<uint32_t> got = readBuffer<uint32_t>(b, data.size());
+        CHECK_EQ(got[0], 256u);
+        CHECK_EQ(got[2], 256u);
+        bool once = true;
+        for (int k = 0; k < 256; ++k) once &= got[4 + k] == 1u;
+        CHECK(once);
+        glDeleteBuffers(1, &b);
+        glDeleteProgram(p);
+    }
+
+    // Counts the invocations (an add whose result is unused) and exchanges a
+    // value whose result is used (the lock table).
+    const char* counting = R"(
+layout(std430, binding = 0) buffer B { uint64_t count; uint64_t last; uint64_t seen; };
+void count64(uint64_t v) {
+    atomicAdd(count, 1ul);
+    uint64_t was = atomicExchange(last, v);
+    atomicOr(seen, was == 0ul ? 0ul : 1ul);
+}
+)";
+    auto source = [&](const char* head, const char* body) {
+        return std::string(head) + counting + body;
+    };
+    const char* int64Head = "#version 460 core\n#extension GL_ARB_gpu_shader_int64 : require\n"
+                            "#extension GL_NV_shader_atomic_int64 : require\n";
+    const std::string vsAtomic = source(int64Head, R"(layout(location = 0) in vec2 pos;
+out vec4 color;
+void main() { count64(uint64_t(gl_VertexID) + 1ul); color = vec4(0.0, 1.0, 0.0, 1.0); gl_Position = vec4(pos, 0.0, 1.0); })");
+    const char* vsPlain = R"(#version 460 core
+layout(location = 0) in vec2 pos;
+out vec4 color;
+void main() { color = vec4(0.0, 1.0, 0.0, 1.0); gl_Position = vec4(pos, 0.0, 1.0); })";
+    const char* gsPlain = R"(#version 460 core
+layout(triangles) in;
+layout(triangle_strip, max_vertices = 3) out;
+in vec4 color[];
+out vec4 gcolor;
+void main() {
+    for (int i = 0; i < 3; ++i) { gcolor = color[i]; gl_Position = gl_in[i].gl_Position; EmitVertex(); }
+})";
+    const std::string gsAtomic = source(int64Head, R"(layout(triangles) in;
+layout(triangle_strip, max_vertices = 3) out;
+in vec4 color[];
+out vec4 gcolor;
+void main() {
+    count64(uint64_t(gl_PrimitiveIDIn) + 1ul);
+    for (int i = 0; i < 3; ++i) { gcolor = color[i]; gl_Position = gl_in[i].gl_Position; EmitVertex(); }
+})");
+    const char* fsVertex = "#version 460 core\nin vec4 color;\nout vec4 o;\nvoid main() { o = color; }\n";
+    const char* fsGeometry = "#version 460 core\nin vec4 gcolor;\nout vec4 o;\nvoid main() { o = gcolor; }\n";
+    auto run = [&](GLuint p, GLenum mode, GLsizei first, GLsizei count, uint64_t atLeast, const char* what) {
+        std::vector<uint64_t> data(3, 0);
+        GLuint b = storageBuffer(0, data);
+        glUseProgram(p);
+        GLuint vao = gpu::quad();
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDrawArrays(mode, first, count);
+        if (mode == GL_PATCHES) glDrawArrays(mode, first + 1, count);
+        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+        const std::vector<uint64_t> got = readBuffer<uint64_t>(b, 3);
+        const std::vector<uint8_t> px = gpu::readRGBA8(32, 32, 1, 1);
+        const uint8_t green[4] = {0, 255, 0, 255};
+        if (got[0] < atLeast || got[1] == 0 || got[2] != 1 || !gpu::near(px.data(), green))
+            std::fprintf(stderr, "  %s: count %llu last %llu seen %llu pixel %u %u %u\n", what,
+                         static_cast<unsigned long long>(got[0]), static_cast<unsigned long long>(got[1]),
+                         static_cast<unsigned long long>(got[2]), px[0], px[1], px[2]);
+        CHECK(got[0] >= atLeast);
+        CHECK(got[1] != 0);
+        CHECK_EQ(got[2], 1ull);
+        CHECK(gpu::near(px.data(), green));
+        glDeleteVertexArrays(1, &vao);
+        glDeleteBuffers(1, &b);
+    };
+
+    GLuint p = programOf({{GL_VERTEX_SHADER, vsAtomic.c_str()}, {GL_GEOMETRY_SHADER, gsPlain}, {GL_FRAGMENT_SHADER, fsGeometry}});
+    run(p, GL_TRIANGLE_STRIP, 0, 4, 4, "vertex with a geometry shader");
+    glDeleteProgram(p);
+
+    p = programOf({{GL_VERTEX_SHADER, vsPlain}, {GL_GEOMETRY_SHADER, gsAtomic.c_str()}, {GL_FRAGMENT_SHADER, fsGeometry}});
+    run(p, GL_TRIANGLE_STRIP, 0, 4, 2, "geometry");
+    glDeleteProgram(p);
+
+    const char* tcs = R"(#version 460 core
+layout(vertices = 3) out;
+in vec4 color[];
+out vec4 tcolor[];
+void main() {
+    tcolor[gl_InvocationID] = color[gl_InvocationID];
+    gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position;
+    gl_TessLevelInner[0] = 1.0;
+    gl_TessLevelOuter[0] = gl_TessLevelOuter[1] = gl_TessLevelOuter[2] = 1.0;
+})";
+    const std::string tesAtomic = source(int64Head, R"(layout(triangles) in;
+in vec4 tcolor[];
+out vec4 gcolor;
+void main() {
+    count64(uint64_t(gl_PrimitiveID) + 1ul);
+    gcolor = tcolor[0];
+    gl_Position = gl_TessCoord.x * gl_in[0].gl_Position + gl_TessCoord.y * gl_in[1].gl_Position +
+                  gl_TessCoord.z * gl_in[2].gl_Position;
+})");
+    p = programOf({{GL_VERTEX_SHADER, vsPlain}, {GL_TESS_CONTROL_SHADER, tcs}, {GL_TESS_EVALUATION_SHADER, tesAtomic.c_str()},
+                   {GL_FRAGMENT_SHADER, fsGeometry}});
+    glPatchParameteri(GL_PATCH_VERTICES, 3);
+    run(p, GL_PATCHES, 0, 3, 6, "tessellation evaluation");
+    glDeleteProgram(p);
+
+    // Transform feedback of the vertex shader's outputs.
+    p = glCreateProgram();
+    for (const auto& [kind, src] : {std::pair<GLenum, const char*>{GL_VERTEX_SHADER, vsAtomic.c_str()},
+                                    std::pair<GLenum, const char*>{GL_FRAGMENT_SHADER, fsVertex}}) {
+        GLuint s = glCreateShader(kind);
+        glShaderSource(s, 1, &src, nullptr);
+        glCompileShader(s);
+        glAttachShader(p, s);
+        glDeleteShader(s);
+    }
+    const char* varyings[] = {"color"};
+    glTransformFeedbackVaryings(p, 1, varyings, GL_INTERLEAVED_ATTRIBS);
+    glLinkProgram(p);
+    GLint linked = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        char log[4096] = {};
+        glGetProgramInfoLog(p, sizeof(log), nullptr, log);
+        std::fprintf(stderr, "  transform feedback link failed:\n%s\n", log);
+    }
+    CHECK(linked);
+    if (linked) {
+        GLuint xfb = 0;
+        glGenBuffers(1, &xfb);
+        glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, xfb);
+        glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, 6 * 16, nullptr, GL_DYNAMIC_READ);
+        std::vector<uint64_t> data(3, 0);
+        GLuint b = storageBuffer(0, data);
+        glUseProgram(p);
+        GLuint vao = gpu::quad();
+        glBeginTransformFeedback(GL_TRIANGLES);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glEndTransformFeedback();
+        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+        const std::vector<uint64_t> got = readBuffer<uint64_t>(b, 3);
+        CHECK(got[0] >= 3);
+        CHECK(got[1] != 0);
+        CHECK_EQ(got[2], 1ull);
+        float captured[12] = {};
+        glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, xfb);
+        glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof(captured), captured);
+        CHECK(captured[1] == 1.0f && captured[5] == 1.0f && captured[11] == 1.0f);
+        glDeleteVertexArrays(1, &vao);
+        glDeleteBuffers(1, &b);
+        glDeleteBuffers(1, &xfb);
+    }
+    glDeleteProgram(p);
+    CHECK_GL();
+}
+
+// A vertex shader's 64-bit add whose result is unused (two 32-bit atomics
+// alone) and a fragment shader's add whose result is used (the lock table),
+// on the same counter over many draws: the program's stages all take the
+// locks and every update counts. (The race this prevents is rare on the GPU;
+// the host test int64_atomics_program_wide_locks checks the stages agree.)
+GPU_TEST_VERSION(gpu_int64_atomics_mixed_stages, 46) {
+    if (!advertised("GL_NV_shader_atomic_int64")) return;  // Metal 3 GPUs
+    const char* head = "#version 460 core\n#extension GL_ARB_gpu_shader_int64 : require\n"
+                       "#extension GL_NV_shader_atomic_int64 : require\n"
+                       "layout(std430, binding = 0) buffer B { uint64_t counter; uint64_t wrapped; };\n";
+    const std::string vs = std::string(head) +
+                           "layout(location = 0) in vec2 position;\n"
+                           "void main() { atomicAdd(counter, 0x100000000ul); gl_Position = vec4(position, 0.0, 1.0); }\n";
+    const std::string fs = std::string(head) +
+                           "out vec4 o;\nvoid main() {\n"
+                           "    uint64_t was = atomicAdd(counter, 1ul);\n"
+                           "    if ((was & 0xfffffffful) == 0xfffffffful) atomicAdd(wrapped, 1ul);\n"
+                           "    o = vec4(1.0);\n}\n";
+    GLuint p = gpu::program(vs.c_str(), fs.c_str());
+    std::vector<uint64_t> data(2, 0);
+    GLuint b = storageBuffer(0, data);
+    glUseProgram(p);
+    GLuint vao = gpu::quad();
+    const uint64_t draws = 64;
+    for (uint64_t d = 0; d < draws; ++d) glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    const std::vector<uint64_t> got = readBuffer<uint64_t>(b, 2);
+    CHECK_EQ(got[0] & 0xffffffffull, draws * 64 * 64);
+    CHECK((got[0] >> 32) >= draws * 4);
+    CHECK_EQ(got[1], 0ull);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &b);
+    glDeleteProgram(p);
+    CHECK_GL();
+}
+
+// Deleting a texture makes its handles non-resident in the deleting context,
+// and they name nothing afterwards (a new handle is another value, also where
+// it reuses the heap entry). Image handles and bound-mode image uniforms of a
+// bindless shader that need a shadow copy (one slice of a 3D texture) are
+// read and written through it.
+GPU_TEST_VERSION(gpu_bindless_lifetime_and_shadows, 46) {
+    if (!advertised("GL_ARB_bindless_texture")) return;  // Metal 3 GPUs
+    BindlessProcs gl;
+    GLuint a = solidTexture(GL_TEXTURE_2D, 255, 0, 0, 255);
+    const GLuint64 ha = gl.getTextureHandle(a);
+    gl.makeResident(ha);
+    CHECK(gl.isResident(ha) == GL_TRUE);
+    CHECK_GL();
+    glDeleteTextures(1, &a);
+    CHECK(gl.isResident(ha) == GL_FALSE);
+    CHECK(glGetError() == GL_INVALID_OPERATION);
+    gl.makeResident(ha);
+    CHECK(glGetError() == GL_INVALID_OPERATION);
+    gl.makeNonResident(ha);
+    CHECK(glGetError() == GL_INVALID_OPERATION);
+    GLuint b = solidTexture(GL_TEXTURE_2D, 0, 255, 0, 255);
+    const GLuint64 hb = gl.getTextureHandle(b);
+    CHECK(hb != 0 && hb != ha);
+    CHECK(gl.isResident(hb) == GL_FALSE);
+    CHECK(gl.isResident(ha) == GL_FALSE);
+    CHECK(glGetError() == GL_INVALID_OPERATION);
+    CHECK_GL();
+    glDeleteTextures(1, &b);
+
+    // A 4x4x4 texture whose slice k is (k * 60, 0, 0, 255).
+    GLuint volume = 0;
+    glGenTextures(1, &volume);
+    glBindTexture(GL_TEXTURE_3D, volume);
+    glTexStorage3D(GL_TEXTURE_3D, 1, GL_RGBA8, 4, 4, 4);
+    std::vector<uint8_t> texels(4 * 4 * 4 * 4);
+    for (int z = 0; z < 4; ++z)
+        for (int i = 0; i < 16; ++i) {
+            uint8_t* t = &texels[(z * 16 + i) * 4];
+            t[0] = static_cast<uint8_t>(z * 60), t[1] = 0, t[2] = 0, t[3] = 255;
+        }
+    glTexSubImage3D(GL_TEXTURE_3D, 0, 0, 0, 0, 4, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, texels.data());
+    const GLuint64 slice2 = gl.getImageHandle(volume, 0, GL_FALSE, 2, GL_RGBA8);
+    CHECK(slice2 != 0);
+    gl.makeImageResident(slice2, GL_READ_WRITE);
+    CHECK_GL();
+    const GLuint p = computeProgram(R"(#version 460 core
+#extension GL_ARB_bindless_texture : require
+layout(local_size_x = 1) in;
+layout(bindless_image, rgba8) uniform image2D handled;
+layout(rgba8, binding = 3) uniform image2D bound;
+layout(std430, binding = 0) buffer Out { vec4 seen[2]; };
+void main() {
+    seen[0] = imageLoad(handled, ivec2(0, 0));
+    seen[1] = imageLoad(bound, ivec2(0, 0));
+    imageStore(handled, ivec2(1, 1), vec4(0.0, 1.0, 0.0, 1.0));
+    imageStore(bound, ivec2(2, 2), vec4(0.0, 0.0, 1.0, 1.0));
+})");
+    glUseProgram(p);
+    gl.uniformHandle(glGetUniformLocation(p, "handled"), slice2);
+    glBindImageTexture(3, volume, 0, GL_FALSE, 1, GL_READ_WRITE, GL_RGBA8);
+    std::vector<float> zero(8, 0.0f);
+    GLuint out = storageBuffer(0, zero);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_ALL_BARRIER_BITS);
+    CHECK_GL();
+    const std::vector<float> seen = readBuffer<float>(out, 8);
+    CHECK(nearColor(&seen[0], 120.0f / 255.0f, 0.0f, 0.0f, 1.0f));
+    CHECK(nearColor(&seen[4], 60.0f / 255.0f, 0.0f, 0.0f, 1.0f));
+    std::vector<uint8_t> after(texels.size());
+    glBindTexture(GL_TEXTURE_3D, volume);
+    glGetTexImage(GL_TEXTURE_3D, 0, GL_RGBA, GL_UNSIGNED_BYTE, after.data());
+    auto texel = [&](int x, int y, int z) { return &after[((z * 4 + y) * 4 + x) * 4]; };
+    const uint8_t green[4] = {0, 255, 0, 255}, blue[4] = {0, 0, 255, 255};
+    CHECK(std::memcmp(texel(1, 1, 2), green, 4) == 0);
+    CHECK(std::memcmp(texel(2, 2, 1), blue, 4) == 0);
+    CHECK(texel(0, 0, 2)[0] == 120 && texel(1, 1, 1)[0] == 60 && texel(1, 1, 3)[0] == 180 && texel(2, 2, 0)[0] == 0);
+    gl.makeImageNonResident(slice2);
+    glDeleteBuffers(1, &out);
+    glDeleteProgram(p);
+    glDeleteTextures(1, &volume);
+    CHECK_GL();
+}
+
+// The subgroup operations Metal has no function for: scans of min, max and
+// the bitwise and logical operations, and clustered reductions of 1, 2, 8,
+// 16 and 32 lanes, also over the active lanes of divergent code.
+GPU_TEST_VERSION(gpu_khr_shader_subgroup_emulated, 46) {
+    constexpr int kColumns = 17;
+    GLuint p = computeProgram(R"(#version 460 core
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer B { uint r[64][17]; };
+void main() {
+    uint i = gl_SubgroupInvocationID;
+    uint l = gl_LocalInvocationIndex;
+    uint v = (l * 2654435761u) ^ (l << 7);
+    float f = float(v % 1000u) - 500.0;
+    int s = int(v % 2000u) - 1000;
+    bool b = (v & 4u) != 0u;
+    r[l][0] = subgroupInclusiveMin(v);
+    r[l][1] = subgroupExclusiveMax(v);
+    r[l][2] = subgroupInclusiveAnd(v | 0xf0000000u);
+    r[l][3] = subgroupExclusiveOr(v);
+    r[l][4] = subgroupInclusiveXor(v);
+    r[l][5] = floatBitsToUint(subgroupInclusiveMin(f));
+    r[l][6] = floatBitsToUint(subgroupExclusiveMax(f));
+    r[l][7] = uint(subgroupInclusiveMin(s));
+    r[l][8] = uint(subgroupInclusiveAnd(b)) + 2u * uint(subgroupExclusiveOr(b)) + 4u * uint(subgroupInclusiveXor(b));
+    r[l][9] = subgroupClusteredAdd(v & 0xffu, 8u);
+    r[l][10] = subgroupClusteredMax(v, 2u);
+    r[l][11] = uint(subgroupClusteredMin(s, 16u));
+    r[l][12] = subgroupClusteredXor(v, 1u);
+    r[l][13] = subgroupClusteredAdd(v & 0xffu, 32u);
+    r[l][14] = i % 3u != 0u ? subgroupInclusiveMax(v) : 0xdeadbeefu;
+    r[l][15] = i % 2u == 0u ? subgroupClusteredAdd(v & 0xffu, 8u) : 0xdeadbeefu;
+    r[l][16] = subgroupExclusiveMin(uvec2(v, ~v)).y;
+})");
+    std::vector<uint32_t> data(64 * kColumns, 0);
+    GLuint buffer = storageBuffer(0, data);
+    glUseProgram(p);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    const std::vector<uint32_t> got = readBuffer<uint32_t>(buffer, data.size());
+    auto value = [](uint32_t l) { return (l * 2654435761u) ^ (l << 7); };
+    auto asFloat = [&](uint32_t l) { return static_cast<float>(value(l) % 1000u) - 500.0f; };
+    auto asInt = [&](uint32_t l) { return static_cast<int32_t>(value(l) % 2000u) - 1000; };
+    auto asBool = [&](uint32_t l) { return (value(l) & 4u) != 0; };
+    auto bits = [](float x) { uint32_t u; std::memcpy(&u, &x, 4); return u; };
+    int wrong = 0;
+    for (uint32_t l = 0; l < 64; ++l) {
+        const uint32_t i = l % 32, first = l - i;
+        uint32_t want[kColumns] = {};
+        uint32_t inMin = ~0u, exMax = 0, inAnd = ~0u, exOr = 0, inXor = 0;
+        float inMinF = INFINITY, exMaxF = -INFINITY;
+        int32_t inMinI = INT32_MAX;
+        bool inAndB = true, exOrB = false, inXorB = false;
+        uint32_t divMax = 0, exMinY = ~0u;
+        for (uint32_t k = first; k <= l; ++k) {
+            const bool before = k < l;
+            inMin = std::min(inMin, value(k));
+            inAnd &= value(k) | 0xf0000000u;
+            inXor ^= value(k);
+            inMinF = std::min(inMinF, asFloat(k));
+            inMinI = std::min(inMinI, asInt(k));
+            inAndB = inAndB && asBool(k);
+            inXorB = inXorB != asBool(k);
+            if (before) {
+                exMax = std::max(exMax, value(k));
+                exOr |= value(k);
+                exMaxF = std::max(exMaxF, asFloat(k));
+                exOrB = exOrB || asBool(k);
+                exMinY = std::min(exMinY, ~value(k));
+            }
+            if ((k - first) % 3 != 0) divMax = std::max(divMax, value(k));
+        }
+        auto cluster = [&](uint32_t size, auto&& op, auto start, auto&& of, bool evenOnly) {
+            auto acc = start;
+            const uint32_t base = first + (i & ~(size - 1));
+            for (uint32_t k = base; k < base + size; ++k)
+                if (!evenOnly || (k - first) % 2 == 0) acc = op(acc, of(k));
+            return acc;
+        };
+        const auto add = [](uint32_t a, uint32_t b) { return a + b; };
+        const auto low = [&](uint32_t k) { return value(k) & 0xffu; };
+        want[0] = inMin;
+        want[1] = exMax;
+        want[2] = inAnd;
+        want[3] = exOr;
+        want[4] = inXor;
+        want[5] = bits(inMinF);
+        want[6] = bits(exMaxF);
+        want[7] = static_cast<uint32_t>(inMinI);
+        want[8] = uint32_t{inAndB} + 2u * uint32_t{exOrB} + 4u * uint32_t{inXorB};
+        want[9] = cluster(8, add, 0u, low, false);
+        want[10] = cluster(2, [](uint32_t a, uint32_t b) { return std::max(a, b); }, 0u, value, false);
+        want[11] = static_cast<uint32_t>(cluster(16, [](int32_t a, int32_t b) { return std::min(a, b); }, INT32_MAX, asInt, false));
+        want[12] = value(l);
+        want[13] = cluster(32, add, 0u, low, false);
+        want[14] = i % 3 != 0 ? divMax : 0xdeadbeefu;
+        want[15] = i % 2 == 0 ? cluster(8, add, 0u, low, true) : 0xdeadbeefu;
+        want[16] = exMinY;
+        for (int c = 0; c < kColumns; ++c)
+            if (got[l * kColumns + c] != want[c] && wrong++ < 12)
+                std::fprintf(stderr, "  lane %u column %d: %08x, want %08x\n", l, c, got[l * kColumns + c], want[c]);
+    }
+    CHECK_EQ(wrong, 0);
+    glDeleteBuffers(1, &buffer);
+    glDeleteProgram(p);
+    CHECK_GL();
+}
+
+// GL_ARB_bindless_texture in one stage of a program: the sampler uniform
+// both stages declare (bindless_sampler in one) takes a unit and a handle,
+// and both stages read it.
+GPU_TEST_VERSION(gpu_bindless_one_stage, 46) {
+    if (!advertised("GL_ARB_bindless_texture")) return;  // Metal 3 GPUs
+    BindlessProcs gl;
+    const GLuint green = solidTexture(GL_TEXTURE_2D, 0, 255, 0, 255), red = solidTexture(GL_TEXTURE_2D, 255, 0, 0, 255);
+    const GLuint64 handle = gl.getTextureHandle(green);
+    gl.makeResident(handle);
+    // A (mutable) texture with handles keeps its images' sizes and formats.
+    GLuint mutableTexture = 0;
+    glGenTextures(1, &mutableTexture);
+    glBindTexture(GL_TEXTURE_2D, mutableTexture);
+    const uint8_t texel[4] = {0, 0, 255, 255};
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    const GLuint64 mutableHandle = gl.getTextureHandle(mutableTexture);
+    CHECK(mutableHandle != 0);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 2, 2);
+    CHECK_EQ(glGetError(), static_cast<GLenum>(GL_INVALID_OPERATION));
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    CHECK_EQ(glGetError(), static_cast<GLenum>(GL_INVALID_OPERATION));
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+    CHECK_GL();
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glDeleteTextures(1, &mutableTexture);
+    const GLuint p = programOf({{GL_VERTEX_SHADER, R"(#version 460 core
+#extension GL_ARB_bindless_texture : require
+layout(location = 0) in vec2 position;
+layout(bindless_sampler) uniform sampler2D t;
+out vec4 c;
+void main() {
+    c = textureLod(t, vec2(0.5), 0.0) * 0.5;
+    gl_Position = vec4(position, 0.0, 1.0);
+})"},
+                                {GL_FRAGMENT_SHADER, R"(#version 460 core
+uniform sampler2D t;
+in vec4 c;
+out vec4 color;
+void main() { color = c + texture(t, vec2(0.5)) * 0.5; })"}});
+    CHECK(p != 0);
+    glUseProgram(p);
+    const GLint t = glGetUniformLocation(p, "t");
+    glUniform1i(t, 1);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, red);
+    glActiveTexture(GL_TEXTURE0);
+    CHECK_GL();
+    GLuint vao = gpu::quad();
+    auto drawn = [&] {
+        glClearColor(0, 0, 0, 0);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        return gpu::readRGBA8(32, 32, 1, 1);
+    };
+    std::vector<uint8_t> px = drawn();
+    const uint8_t fromUnit[4] = {255, 0, 0, 255}, fromHandle[4] = {0, 255, 0, 255};
+    CHECK(gpu::near(px.data(), fromUnit));
+    gl.uniformHandle(t, handle);
+    px = drawn();
+    CHECK(gpu::near(px.data(), fromHandle));
+    CHECK_GL();
+    gl.makeNonResident(handle);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(p);
+    const GLuint textures[] = {green, red};
+    glDeleteTextures(2, textures);
+    CHECK_GL();
+}
+
+// An r32f image the fragment stage's float atomics use (an R32Uint view)
+// read in the vertex stage too, which then reads it as r32ui.
+GPU_TEST_VERSION(gpu_float_atomics_image_stages, 46) {
+    if (!advertised("GL_NV_shader_atomic_float")) return;
+    GLint vertexImages = 0;
+    glGetIntegerv(GL_MAX_VERTEX_IMAGE_UNIFORMS, &vertexImages);
+    if (vertexImages < 1) return;
+    const GLuint p = programOf({{GL_VERTEX_SHADER, R"(#version 460 core
+layout(location = 0) in vec2 position;
+layout(r32f, binding = 0) uniform image2D img;
+out float v;
+void main() {
+    v = imageLoad(img, ivec2(0, 0)).r;
+    gl_Position = vec4(position, 0.0, 1.0);
+})"},
+                                {GL_FRAGMENT_SHADER, R"(#version 460 core
+#extension GL_NV_shader_atomic_float : require
+layout(r32f, binding = 0) uniform image2D img;
+in float v;
+out vec4 color;
+void main() {
+    imageAtomicAdd(img, ivec2(1, 0), 1.0);
+    color = vec4(v / 4.0, 0.0, 0.0, 1.0);
+})"}});
+    CHECK(p != 0);
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32F, 2, 1);
+    const float initial[2] = {3.0f, 0.0f};
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 1, GL_RED, GL_FLOAT, initial);
+    glBindImageTexture(0, tex, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32F);
+    glUseProgram(p);
+    GLint viewport[4] = {};
+    glGetIntegerv(GL_VIEWPORT, viewport);
+    GLuint vao = gpu::quad();
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+    const std::vector<uint8_t> px = gpu::readRGBA8(viewport[2] / 2, viewport[3] / 2, 1, 1);
+    const uint8_t want[4] = {191, 0, 0, 255};
+    CHECK(gpu::near(px.data(), want));
+    float texels[2] = {};
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, texels);
+    CHECK_EQ(texels[0], 3.0f);
+    CHECK_EQ(texels[1], static_cast<float>(viewport[2] * viewport[3]));
+    glDeleteVertexArrays(1, &vao);
+    glDeleteTextures(1, &tex);
+    glDeleteProgram(p);
+    CHECK_GL();
+}
+
+// Exclusive scans' first lanes: the identity of the operation for the type
+// (64-bit integers included).
+GPU_TEST_VERSION(gpu_khr_shader_subgroup_scan_identities, 46) {
+    GLuint p = computeProgram(R"(#version 460 core
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_subgroup_extended_types_int64 : require
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) buffer B { uint64_t r[32][4]; };
+void main() {
+    uint l = gl_LocalInvocationIndex;
+    r[l][0] = subgroupExclusiveMin(uint64_t(l) + 5ul);
+    r[l][1] = uint64_t(subgroupExclusiveMin(int64_t(l) - 7l));
+    r[l][2] = uint64_t(subgroupExclusiveMax(int64_t(l) - 7l));
+    r[l][3] = subgroupExclusiveAnd(uint64_t(l) | 0xff00000000000000ul);
+})");
+    if (!p) return;
+    std::vector<uint64_t> data(32 * 4, 0);
+    GLuint buffer = storageBuffer(0, data);
+    glUseProgram(p);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    const std::vector<uint64_t> got = readBuffer<uint64_t>(buffer, data.size());
+    CHECK_EQ(got[0], ~uint64_t{0});
+    CHECK_EQ(got[1], static_cast<uint64_t>(INT64_MAX));
+    CHECK_EQ(got[2], static_cast<uint64_t>(INT64_MIN));
+    CHECK_EQ(got[3], ~uint64_t{0});
+    for (uint32_t l = 1; l < 32; ++l) {
+        CHECK_EQ(got[l * 4 + 0], uint64_t{5});
+        CHECK_EQ(got[l * 4 + 1], static_cast<uint64_t>(int64_t{-7}));
+        CHECK_EQ(got[l * 4 + 2], static_cast<uint64_t>(static_cast<int64_t>(l) - 8));
+        uint64_t all = ~uint64_t{0};
+        for (uint32_t k = 0; k < l; ++k) all &= uint64_t{k} | 0xff00000000000000ull;
+        CHECK_EQ(got[l * 4 + 3], all);
+    }
+    glDeleteBuffers(1, &buffer);
+    glDeleteProgram(p);
     CHECK_GL();
 }
