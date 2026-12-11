@@ -137,7 +137,8 @@ CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostFeatures::HostTypeEnum 
 
   CPUFeaturesFromRegistry Features(Key);
 
-  uint64_t CTR = ReadRegU64(Key, "CP 5801");
+  // CTR_EL0 from the registry, as macOS traps EL0 reads of it.
+  uint64_t CTR = Features.CTRReg;
   uint64_t MIDR = ReadRegU64(Key, "CP 4000");
 
   FEXCore::HostFeatures HostFeatures = {};
