@@ -71,7 +71,7 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
     L1PointerMask = MAX_L1_SETS - 1;
   }
 
-  CommitBackingMemory(L1Pointer, (L1PointerMask + 1) * sizeof(LookupCacheEntry));
+  CommitBackingMemory(L1Pointer, (L1PointerMask + 1) * sizeof(L1Set));
 }
 
 LookupCache::~LookupCache() {
@@ -169,7 +169,7 @@ void LookupCache::ClearThreadLocalCaches(const LookupCacheWriteLockToken&) {
   // TODO: Preserve code cache entries?
   // Clear L1 and L2 by clearing the full cache.
   DecommitBackingMemory(PagePointer, TotalCacheSize);
-  CommitBackingMemory(L1Pointer, (L1PointerMask + 1) * sizeof(LookupCacheEntry));
+  CommitBackingMemory(L1Pointer, (L1PointerMask + 1) * sizeof(L1Set));
 
   // TODO: Rename this member to avoid confusion with code caching
   CachedCodePages.clear();

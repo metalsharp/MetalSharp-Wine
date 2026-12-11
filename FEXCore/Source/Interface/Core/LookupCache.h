@@ -282,7 +282,6 @@ public:
     const bool L2Enabled = !DisableL2Cache();
     LookupCacheEntry* L2Slot = nullptr;
 
-// refused_by: container_member · collision: `FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1P…` +1 more
     if (L2Enabled) [[unlikely]] {
       const auto PageIndex = (Address & (VirtualMemSize - 1)) >> 12;
       const auto PageOffset = Address & 0x0FFFU;
@@ -324,7 +323,6 @@ public:
         }
       }
 
-// refused_by: container_member · collision: `FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1P…` +1 more
       HostPtr = Entry.HostCode;
       FromL3 = true;
     }
@@ -498,7 +496,6 @@ public:
 
 private:
   void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
-// refused_by: container_member · collision: none (2 contested hunk(s), neither side deleted the other's lines)
     auto& L1Bucket = reinterpret_cast<L1Set*>(L1Pointer)[HashL1Index(GuestAddress) & L1PointerMask];
     if (L1Bucket.Ways[0].GuestCode == GuestAddress) {
       L1Bucket.Ways[0].HostCode = HostCode;
@@ -511,7 +508,6 @@ private:
       // Avoid duplicate entries if Way 0 was previously invalidated.
       L1Bucket.Ways[1].GuestCode = 0;
     }
-// refused_by: container_member · collision: none (2 contested hunk(s), neither side deleted the other's lines)
     L1Bucket.Ways[0].HostCode = HostCode;
     L1Bucket.Ways[0].GuestCode = GuestAddress;
   }
