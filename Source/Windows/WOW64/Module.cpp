@@ -470,8 +470,6 @@ __attribute__((naked)) extern "C" uint64_t SEHFrameTrampoline1Args(void* Arg0, v
 }
 
 // Calls a 2-argument function `Func` setting the parent unwind frame information to the given SP and PC
-
-// Calls a 2-argument function `Func` setting the parent unwind frame information to the given SP and PC
 __attribute__((naked)) extern "C" uint64_t SEHFrameTrampoline2Args(void* Arg0, void* Arg1, void* Func, uint64_t Sp, uint64_t Pc) {
   asm(".seh_proc SEHFrameTrampoline2Args;"
       "stp x3, x4, [sp, #-0x10]!;"
