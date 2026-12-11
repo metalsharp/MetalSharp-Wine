@@ -1,7 +1,7 @@
-From ca6af8c29681e43d8d94c1fc01e40028abf8feac Mon Sep 17 00:00:00 2001
+From 0ff4522ff8e1994b8dd079071f152e45ab6f7597 Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 14:21:19 +0200
-Subject: [PATCH 22/41] kk: emulate sampler min/max reduction before Apple10
+Subject: [PATCH 22/52] kk: emulate sampler min/max reduction before Apple10
  (steamac 0029)
 
 Hand-ported onto 3c253c7f (after 0035, order inverted vs steamac): 10/17 files clean, 4 via patch+fuzz with small adaptations (Nov all_usage/clamped-lod sites, KK_FEAT_IMAGE_VIEW_MIN_LOD_EMULATED rename, kk_bo.c already sparse-aware upstream). MSL_TEX_FLAG_MINMAX now set by nir_to_msl for minmax fetches (stub define from 0035 commit replaced by real one - dedupe if duplicated). Makes EXT_sampler_filter_minmax unconditional-ish (Apple10+ native, emulated below) -> filterMinmaxSingleComponentFormats true -> Tiled Tier 2 -> FL_12_0.
@@ -691,5 +691,5 @@ index f8a4b2c..c60c80a 100644
    'kk_nir_lower_vbo.h',
    'kk_nir_lower_vbo.c',
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

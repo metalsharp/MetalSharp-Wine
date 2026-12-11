@@ -1,7 +1,7 @@
-From 99b1e5df119a472f62d1f35a3d2d554f466d06e0 Mon Sep 17 00:00:00 2001
+From e4c94c5ee98551198da95be22dc6bdbd85d21bdf Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 14:45:41 +0200
-Subject: [PATCH 26/41] kk: hash all graphics state a pipeline's shaders are
+Subject: [PATCH 26/52] kk: hash all graphics state a pipeline's shaders are
  built from (steamac 0054)
 
 Hand-ported onto 3c253c7f: clip_clamp hunk adapted around the 0055 force_robustness insert. Correctness for the device/disk shader caches: depth/stencil formats, color attachment count+map, alpha states and clip/clamp now key the shader hash.
@@ -99,5 +99,5 @@ index 9e791b9..5fcfef4 100644
        kk_make_feature_key(enabled_features, pdev);
     _mesa_blake3_update(&blake3_ctx, &feature_key, sizeof(feature_key));
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

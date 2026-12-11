@@ -1,7 +1,7 @@
-From e68448577b7aa94f8084ac10436961e498c2481f Mon Sep 17 00:00:00 2001
+From d496670ede28bea891700d8cc0662c4ff7806bbb Mon Sep 17 00:00:00 2001
 From: steamac <steamac@fxgam.es>
 Date: Fri, 6 Nov 2026 19:00:00 +0000
-Subject: [PATCH 41/41] kosmickrisp: materialize deep selection predicates
+Subject: [PATCH 40/52] kosmickrisp: materialize deep selection predicates
  (STEAMAC-G)
 
 Release event 949d5c67abf54e7ab94d34cfd24ece16 reports bracket nesting
@@ -158,5 +158,5 @@ index c0dffb6..89ea076 100644
                 continue;
              def = &intr->def;
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

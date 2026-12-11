@@ -1,7 +1,7 @@
-From c2ad2790f9a45d4b01d0eeafd1e9136b30d42be2 Mon Sep 17 00:00:00 2001
+From 6e98fb940dbf6ca0fe0db4eda6895bc31df290dd Mon Sep 17 00:00:00 2001
 From: georgii pl <gp@fx.gl>
 Date: Fri, 11 Dec 2026 14:09:08 +0200
-Subject: [PATCH 38/41] util: only the last thread leaving the fallback barrier
+Subject: [PATCH 37/52] util: only the last thread leaving the fallback barrier
  returns true
 
 On platforms without pthread barriers (macOS) util_barrier_wait returned true
@@ -78,5 +78,5 @@ index 475256b..40ff250 100644
     mtx_t mutex;
     cnd_t condvar;
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

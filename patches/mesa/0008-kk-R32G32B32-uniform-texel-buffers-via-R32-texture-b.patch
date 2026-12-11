@@ -1,7 +1,7 @@
-From 0e5bebcc0403277af913d06ecf171c0f059988f0 Mon Sep 17 00:00:00 2001
+From 974bbb7a6ed9f3cf9b84b1a38760ae745cca12c7 Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 13:41:21 +0200
-Subject: [PATCH 08/41] kk: R32G32B32 uniform texel buffers via R32 texture
+Subject: [PATCH 08/52] kk: R32G32B32 uniform texel buffers via R32 texture
  buffers (steamac 0042)
 
 Metal has no 3-component pixel formats: R32G32B32 texel buffer views (vkd3d-proton structured buffers) now create R32 texture buffers of three texels per element, texel_offset flagged KK_TEXEL_BUFFER_RGB32; NIR texel fetch reads texels 3x+offset+{0,1,2} (alpha 1) and txs divides by 3. Formats no texture buffer can back (no Metal format, no texel read support) still create textureless views reading as null descriptors instead of dereferencing the missing format.
@@ -329,5 +329,5 @@ index b58bd21..22c2c5b 100644
  #define KK_MAX_VIEWPORTS                 16
  #define KK_MAX_DESCRIPTOR_SIZE           64
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

@@ -1,7 +1,7 @@
-From a24c0725f0842751843d74d647a23be9d191d2ac Mon Sep 17 00:00:00 2001
+From ad39b49fa16d49454ac833883e1b76b5c9200b0d Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 14:54:06 +0200
-Subject: [PATCH 27/41] kk: share compiled pipeline states between equal
+Subject: [PATCH 27/52] kk: share compiled pipeline states between equal
  pipelines (steamac 0052)
 
 Hand-ported onto 3c253c7f adapted to November structure (single program per pipeline, no kk_digest_program): per-device render/compute key tables (library pointers canonical via kk_get_msl_library single-flight placeholders in kk_get_msl_library), single-flight find/publish with cnd waits, builders take the device compiler explicitly. Destroy order: pool drains before tables finish.
@@ -781,5 +781,5 @@ index 7d0a424..3632635 100644
  kk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness)
  {
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

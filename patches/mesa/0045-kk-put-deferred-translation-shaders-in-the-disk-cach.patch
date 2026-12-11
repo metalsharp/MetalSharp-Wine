@@ -1,0 +1,242 @@
+From ee1b346151baf3bae88d9cfbb2921531420087de Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 07:26:49 -0700
+Subject: [PATCH 45/52] kk: put deferred-translation shaders in the disk cache
+
+kk_shader_serialize returned false while a shell's deferred translation
+job was pending. The runtime serializes a new pipeline shader for the
+disk cache only once, in vk_pipeline_cache_add_object, on the creating
+thread right after compile returns, which is when the job is almost
+always still pending. So no shader translated by the job ever reached
+the disk cache, and every run translated those pipelines again.
+MESA_KK_SERIALIZE_WAIT=1 did not help with a job that was queued but
+not started yet (it only joined one whose program was compile_running),
+and joined with kk_compile_wait, which also waits for the Metal compile.
+
+Serialize is not only called by vkGetPipelineCacheData: with the disk
+cache enabled (the default) vk_pipeline_cache_add_object calls it for
+every new shader during vkCreate*Pipelines. Waiting there by default
+would put the translation back on the creating thread, which is exactly
+what the deferral takes off it. So the default does not wait:
+
+- A serialize call on a pending shell marks it (job_cache_put) and
+  returns false, as before.
+- Once the job has translated the program, before detaching the shells,
+  it writes each marked shell with the same blob format and puts it in
+  the device's disk cache under the key the runtime gave the shader
+  (vk_shader_init_cache_obj), which is what add_object would have done.
+  The shells stay attached while that runs, so a concurrent destroy
+  only marks them; job->done is set first, so a serialize call from then
+  on writes the shell itself.
+- MESA_KK_SERIALIZE_WAIT=1 now waits for the translation only, whether
+  the job is queued (its program is moved to the head of the queue) or
+  running, using kk_program_job_wait_locked, and then writes the shell.
+  MESA_VK_VALIDATE_SHADER_BINARIES implies it: vk_shader_recreate
+  serializes every shader right after compile and asserts on failure.
+
+What is still left out by default: a vkGetPipelineCacheData call made
+while a job is pending skips that shell (it is in the disk cache once
+the job is done). The job's put uses the physical device's disk cache,
+which is the one add_object uses for every cache kk creates.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kosmickrisp/vulkan/kk_shader.c | 131 +++++++++++++++++++++--------
+ src/kosmickrisp/vulkan/kk_shader.h |   3 +
+ 2 files changed, 99 insertions(+), 35 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 0808fd6..3edace6 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -33,6 +33,8 @@
+ #include "vk_nir_convert_ycbcr.h"
+ #include "vk_pipeline.h"
+ 
++#include "util/disk_cache.h"
++
+ static const nir_shader_compiler_options *
+ kk_get_nir_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
+                    UNUSED const struct vk_pipeline_robustness_state *rs)
+@@ -999,6 +1001,8 @@ static void
+ kk_cancel_program_job(struct kk_device *dev, struct kk_shader *s);
+ static void
+ kk_program_job_wait_locked(struct kk_device *dev, struct kk_shader *shader);
++static void
++kk_shader_disk_cache_put(struct kk_device *dev, struct kk_shader *shader);
+ 
+ static void
+ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
+@@ -2968,13 +2972,33 @@ kk_run_program_job(struct kk_device *dev, struct kk_shader *s,
+       }
+    }
+ 
++   /* Translation is done: from here on kk_shader_serialize writes the
++    * shells itself. Shells it was called on while the job was pending were
++    * left out of the disk cache (job_cache_put); put them in now. They
++    * stay attached until that is done, so a destroy meanwhile only marks
++    * them. */
++   struct kk_shader *cache_puts[KK_MAX_PROGRAM_STAGES];
++   uint32_t cache_put_count = 0;
++   mtx_lock(&dev->compile_mtx);
++   job->done = true;
++   for (uint32_t i = 0; i < total; ++i) {
++      struct kk_shader *shell = job->shaders[i];
++      if (shell == NULL || shell->job != job || !shell->job_cache_put)
++         continue;
++      shell->job_cache_put = false;
++      if (result == VK_SUCCESS)
++         cache_puts[cache_put_count++] = shell;
++   }
++   mtx_unlock(&dev->compile_mtx);
++   for (uint32_t i = 0; i < cache_put_count; ++i)
++      kk_shader_disk_cache_put(dev, cache_puts[i]);
++
+    /* Detach every shell from the job and free the non-program shells that
+     * were destroyed while the job ran (job_orphaned). The program shell is
+     * freed by the compiling thread's existing orphan path. */
+    struct kk_shader *orphans[KK_MAX_PROGRAM_STAGES];
+    uint32_t orphan_count = 0;
+    mtx_lock(&dev->compile_mtx);
+-   job->done = true;
+    for (uint32_t i = 0; i < total; ++i) {
+       struct kk_shader *shell = job->shaders[i];
+       if (shell == NULL || shell->job != job)
+@@ -3479,42 +3503,10 @@ kk_msl_serialize(const struct msl_compile_data *data, struct blob *blob)
+    blob_write_bytes(blob, data->code, code_length);
+ }
+ 
++/* Writes a translated shader; false for one whose translation failed. */
+ static bool
+-kk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader,
+-                    struct blob *blob)
++kk_shader_write(const struct kk_shader *shader, struct blob *blob)
+ {
+-   struct kk_shader *shader = container_of(vk_shader, struct kk_shader, vk);
+-
+-   /* Deferred translation (kk_program_job) runs on the pool: this shell's
+-    * info/MSL are only written once its job has run. While the job is
+-    * pending, return false (the runtime treats that as "do not cache"):
+-    * joining a running job here stalls the creating thread until
+-    * translation and the Metal compile finish, which re-serializes
+-    * pipeline-creation bursts onto that thread and stretches the load
+-    * freeze over the whole burst. MESA_KK_SERIALIZE_WAIT=1 joins a running
+-    * job instead, so the cache stores the synchronous blob (A/B). */
+-   {
+-      static int serialize_wait = -1;
+-      if (serialize_wait == -1) {
+-         const char *env = getenv("MESA_KK_SERIALIZE_WAIT");
+-         serialize_wait = env != NULL && strcmp(env, "0") != 0 ? 1 : 0;
+-      }
+-      struct kk_device *dev = container_of(vk_dev, struct kk_device, vk);
+-      struct kk_shader *program = NULL;
+-      bool done = true, running = false;
+-      mtx_lock(&dev->compile_mtx);
+-      if (shader->job != NULL) {
+-         done = shader->job->done;
+-         program = shader->job->program;
+-         running = program->compile_running;
+-      }
+-      mtx_unlock(&dev->compile_mtx);
+-      if (!done) {
+-         if (!serialize_wait || !running ||
+-             kk_compile_wait(dev, program) != VK_SUCCESS)
+-            return false;
+-      }
+-   }
+    if (shader->msl_data[shader->info.stage].code == NULL)
+       return false;
+ 
+@@ -3531,6 +3523,75 @@ kk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader,
+    return !blob->out_of_memory;
+ }
+ 
++/* Puts a shader whose serialize ran while its deferred translation was
++ * pending in the disk cache, under the key the runtime gave it
++ * (vk_shader_init_cache_obj), as vk_pipeline_cache_add_object would have
++ * if that serialize had succeeded. Runs on the thread of the job. */
++static void
++kk_shader_disk_cache_put(struct kk_device *dev, struct kk_shader *shader)
++{
++   struct disk_cache *disk_cache = dev->vk.physical->disk_cache;
++   const struct vk_pipeline_cache_object *obj = &shader->vk.pipeline.cache_obj;
++   if (disk_cache == NULL || obj->key_size == 0)
++      return;
++
++   struct blob blob;
++   blob_init(&blob);
++   if (kk_shader_write(shader, &blob) && !blob.out_of_memory) {
++      cache_key key;
++      disk_cache_compute_key(disk_cache, obj->key_data, obj->key_size, key);
++      disk_cache_put(disk_cache, key, blob.data, blob.size, NULL);
++   }
++   blob_finish(&blob);
++}
++
++static bool
++kk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader,
++                    struct blob *blob)
++{
++   struct kk_shader *shader = container_of(vk_shader, struct kk_shader, vk);
++   struct kk_device *dev = container_of(vk_dev, struct kk_device, vk);
++
++   /* Deferred translation (kk_program_job) runs on the pool: this shell's
++    * info/MSL are only written once its job has run.
++    *
++    * The runtime serializes a new shader on the creating thread right after
++    * compile returns, to put it in the disk cache
++    * (vk_pipeline_cache_add_object), as well as when the application
++    * writes a pipeline cache (vkGetPipelineCacheData). Waiting for the
++    * translation in the first case would put it back on the creating
++    * thread, which is what the deferral takes off it. So by default a
++    * pending shell is not written here (false: the runtime leaves it out),
++    * and the job puts it in the disk cache itself once it is translated
++    * (job_cache_put, kk_shader_disk_cache_put). A pipeline cache the
++    * application writes before then leaves the shell out.
++    *
++    * MESA_KK_SERIALIZE_WAIT=1 instead waits for the translation (not the
++    * Metal compile), whether the job is queued or running, and writes the
++    * shell here. So does MESA_VK_VALIDATE_SHADER_BINARIES, which
++    * serializes every shader right after compile and needs it to succeed
++    * (vk_shader_recreate). */
++   static int serialize_wait = -1;
++   if (serialize_wait == -1) {
++      const char *env = getenv("MESA_KK_SERIALIZE_WAIT");
++      serialize_wait = (env != NULL && strcmp(env, "0") != 0) ||
++                       vk_validate_shader_binaries();
++   }
++
++   mtx_lock(&dev->compile_mtx);
++   if (shader->job != NULL && !shader->job->done) {
++      if (!serialize_wait) {
++         shader->job_cache_put = true;
++         mtx_unlock(&dev->compile_mtx);
++         return false;
++      }
++      kk_program_job_wait_locked(dev, shader);
++   }
++   mtx_unlock(&dev->compile_mtx);
++
++   return kk_shader_write(shader, blob);
++}
++
+ static VkResult
+ kk_msl_deserialize(struct blob_reader *blob, struct msl_compile_data *data)
+ {
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+index 531f5d5..ba27cd4 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -179,6 +179,9 @@ struct kk_shader {
+     * non-program shells, the compiling thread frees the program. */
+    struct kk_program_job *job;
+    bool job_orphaned;
++   /* Serialized while its job was pending, which left it out of the disk
++    * cache: the job puts it there once translated (compile_mtx). */
++   bool job_cache_put;
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(kk_shader, vk.base, VkShaderEXT,
+-- 
+2.54.0 (Apple Git-157)
+

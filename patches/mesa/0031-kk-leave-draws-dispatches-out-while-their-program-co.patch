@@ -1,7 +1,7 @@
-From 31728c7aa6088c462678f7b962a14075e25af92b Mon Sep 17 00:00:00 2001
+From adc22d3d6fbd0d1fadd7585f5a1658bf9371369c Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 15:17:14 +0200
-Subject: [PATCH 31/41] kk: leave draws/dispatches out while their program
+Subject: [PATCH 31/52] kk: leave draws/dispatches out while their program
  compiles (steamac 0106+0107)
 
 Hand-ported onto 3c253c7f adapted to November structure (waits at flush, not kk_cmd_shader_pipeline; no replay field): per-command-buffer 2ms budget (MESA_KK_COMPILE_WAIT_MS, MESA_KK_ASYNC_DRAWS/DISPATCHES=0 disables), push-to-front priority, counted compile activity export. Draws/dispatches of one-time-submit frame buffers skip instead of freezing the submitting thread; correctness-critical compute-only submissions still wait.
@@ -310,5 +310,5 @@ index 486935f..046c53d 100644
  /* The device's shared Metal pipeline states (kk_shader.c) */
  void kk_metal_pipelines_init(struct kk_device *dev);
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

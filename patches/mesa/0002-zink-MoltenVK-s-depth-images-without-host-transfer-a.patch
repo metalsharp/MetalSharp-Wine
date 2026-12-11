@@ -1,7 +1,7 @@
-From dfb6fa337a5d44fb65aa8578ce77cf8e4032379a Mon Sep 17 00:00:00 2001
+From 6f08797039ad020191750ac208f2986c0bfd3842 Mon Sep 17 00:00:00 2001
 From: Avery Felts <averyfelts@aol.com>
 Date: Sun, 22 Nov 2026 17:23:32 -0700
-Subject: [PATCH 02/41] zink: MoltenVK's depth images without host transfer, at
+Subject: [PATCH 02/52] zink: MoltenVK's depth images without host transfer, at
  run time
 
 zink already leaves VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT off images on MoltenVK,
@@ -36,5 +36,5 @@ index 678f455..35fa49b 100644
        ret = VKSCR(GetPhysicalDeviceImageFormatProperties)(screen->pdev, ici->format, ici->imageType,
                                                     ici->tiling, ici->usage, ici->flags, &image_props);
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

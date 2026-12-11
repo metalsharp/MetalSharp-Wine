@@ -1,0 +1,44 @@
+From b8b401e6fcb6bd32509ee163c1cd33c7de51632d Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 07:06:59 -0700
+Subject: [PATCH 134/142] ARM64EC: don't hold ThreadsLock across fast-leaf code
+ invalidation
+
+NotifyMemoryProtect took InvalidationTracker::ThreadsLock exclusively
+around RevokeArm64ECFastLeavesInRangeLocked, which invalidates the
+leaves' pages through InvalidateAlignedInterval: that takes the code
+invalidation mutex and then ThreadsLock again, shared, on the same
+thread, so a protection change to writable over a fast leaf hung the
+process. ThreadsLock is the last lock taken; the revoke now takes it
+itself, after the invalidation, only to repoint the thread frames, as
+thread start does.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Source/Windows/ARM64EC/Module.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index d72932ba38e..c7a96889afa 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -630,6 +630,8 @@ void RevokeArm64ECFastLeavesInRangeLocked(uint64_t Address, uint64_t Size) {
+   }
+ 
+   if (AnyRevoked) {
++    // `ThreadsLock` is taken last, after the code invalidation above (which takes it itself), as where threads are added.
++    std::unique_lock ThreadsMapLock(InvalidationTracker->ThreadsLock);
+     for (auto& [TID, Thread] : Threads) {
+       ApplyFastLeafPointersToFrame(Thread->CurrentFrame);
+     }
+@@ -1298,7 +1300,6 @@ void NotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After,
+     const ULONG BaseProt = NewProt & 0xFF;
+     if (BaseProt == PAGE_READWRITE || BaseProt == PAGE_WRITECOPY || BaseProt == PAGE_EXECUTE_READWRITE ||
+         BaseProt == PAGE_EXECUTE_WRITECOPY) {
+-      std::unique_lock Lock(InvalidationTracker->ThreadsLock);
+       RevokeArm64ECFastLeavesInRangeLocked(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
+     }
+     InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt);
+-- 
+2.54.0 (Apple Git-157)
+

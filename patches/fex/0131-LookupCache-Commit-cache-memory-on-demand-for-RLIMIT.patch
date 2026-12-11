@@ -1,0 +1,233 @@
+From f4ac3a6e72407c2043cbbdd15adece4fc16810ce Mon Sep 17 00:00:00 2001
+From: Justin Becker <jubecker@nvidia.com>
+Date: Mon, 12 Oct 2026 14:38:58 -0700
+Subject: [PATCH 131/142] LookupCache: Commit cache memory on demand for
+ RLIMIT_DATA
+
+---
+ FEXCore/Source/Interface/Core/LookupCache.cpp | 15 +++++---
+ FEXCore/Source/Interface/Core/LookupCache.h   | 37 +++++++++++++++++++
+ .../include/FEXCore/Utils/AllocatorHooks.h    | 25 ++++++++++---
+ 3 files changed, 67 insertions(+), 10 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.cpp b/FEXCore/Source/Interface/Core/LookupCache.cpp
+index b081b1042b6..7e204947320 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.cpp
++++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
+@@ -40,6 +40,8 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
+   // At 64GB of virtual memory this will allocate 128MB of virtual memory space
+   PagePointer = reinterpret_cast<uintptr_t>(FEXCore::Allocator::VirtualAlloc(TotalCacheSize, false, false));
+   LOGMAN_THROW_A_FMT(PagePointer != -1ULL, "Failed to allocate PagePointer");
++  LOGMAN_THROW_A_FMT((TotalCacheSize % CACHE_COMMIT_SIZE) == 0, "LookupCache size must be a multiple of CACHE_COMMIT_SIZE");
++  CommittedGranules.resize(TotalCacheSize / CACHE_COMMIT_SIZE);
+ 
+   // Disable THP on the Lookup cache.
+   FEXCore::Allocator::VirtualTHPControl(reinterpret_cast<const void*>(PagePointer), TotalCacheSize, FEXCore::Allocator::THPControl::Disable);
+@@ -68,6 +70,8 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
+     // Start at maximum instead.
+     L1PointerMask = MAX_L1_SETS - 1;
+   }
++
++  CommitBackingMemory(L1Pointer, (L1PointerMask + 1) * sizeof(LookupCacheEntry));
+ }
+ 
+ LookupCache::~LookupCache() {
+@@ -81,8 +85,7 @@ LookupCache::~LookupCache() {
+ void LookupCache::ClearL2Cache(const FEXCore::LookupCacheBaseLockToken& lk) {
+   // Clear out the page memory
+   // PagePointer and PageMemory are sequential with each other. Clear both at once.
+-  FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer),
+-                                      ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + CODE_SIZE, false);
++  DecommitBackingMemory(PagePointer, ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + CODE_SIZE);
+   AllocateOffset = 0;
+ }
+ 
+@@ -130,10 +133,11 @@ void LookupCache::UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Threa
+   if (AveragePerSecond >= DynamicL1CacheIncreaseCountHeuristic()) {
+     if (CurrentL1Entries < MAX_L1_ENTRIES) {
+       // Entries whose address has the new mask bit set would be unreachable by InvalidateCache
+-      FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1Pointer), CurrentL1Entries * sizeof(LookupCacheEntry), false);
++      DecommitBackingMemory(L1Pointer, CurrentL1Entries * sizeof(LookupCacheEntry));
+ 
+       CurrentL1Entries <<= 1;
+       L1PointerMask = (CurrentL1Entries / L1_WAYS) - 1;
++      CommitBackingMemory(L1Pointer, CurrentL1Entries * sizeof(LookupCacheEntry));
+ 
+       // Update the thread's L1 pointer mask to increase how much cache it uses.
+       // Since we're in C-code, this is safe to update here.
+@@ -150,7 +154,7 @@ void LookupCache::UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Threa
+       // Madvise the entries that we are dropping. Gives the memory back to the OS.
+       LookupCacheEntry* FirstZeroL1Entry = &reinterpret_cast<LookupCacheEntry*>(L1Pointer)[CurrentL1Entries];
+       size_t ZeroMemorySize = (MAX_L1_ENTRIES - CurrentL1Entries) * sizeof(LookupCacheEntry);
+-      FEXCore::Allocator::VirtualDontNeed(FirstZeroL1Entry, ZeroMemorySize, false);
++      DecommitBackingMemory(reinterpret_cast<uintptr_t>(FirstZeroL1Entry), ZeroMemorySize);
+ 
+       // Update the thread's L1 pointer mask to decrease how much cache it uses.
+       // Since we're in C-code, this is safe to update here.
+@@ -164,7 +168,8 @@ void LookupCache::UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Threa
+ void LookupCache::ClearThreadLocalCaches(const LookupCacheWriteLockToken&) {
+   // TODO: Preserve code cache entries?
+   // Clear L1 and L2 by clearing the full cache.
+-  FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer), TotalCacheSize, false);
++  DecommitBackingMemory(PagePointer, TotalCacheSize);
++  CommitBackingMemory(L1Pointer, (L1PointerMask + 1) * sizeof(LookupCacheEntry));
+ 
+   // TODO: Rename this member to avoid confusion with code caching
+   CachedCodePages.clear();
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 975212d3f5c..dcb3477d95c 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -12,6 +12,7 @@
+ #include <FEXCore/fextl/vector.h>
+ #include <FEXCore/fextl/memory_resource.h>
+ 
++#include <algorithm>
+ #include <cstdint>
+ #include <span>
+ #include <stddef.h>
+@@ -272,6 +273,7 @@ public:
+     const bool L2Enabled = !DisableL2Cache();
+     LookupCacheEntry* L2Slot = nullptr;
+ 
++// refused_by: container_member · collision: `FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1P…` +1 more
+     if (L2Enabled) [[unlikely]] {
+       const auto PageIndex = (Address & (VirtualMemSize - 1)) >> 12;
+       const auto PageOffset = Address & 0x0FFFU;
+@@ -313,6 +315,7 @@ public:
+         }
+       }
+ 
++// refused_by: container_member · collision: `FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1P…` +1 more
+       HostPtr = Entry.HostCode;
+       FromL3 = true;
+     }
+@@ -488,6 +491,7 @@ public:
+ 
+ private:
+   void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
++// refused_by: container_member · collision: none (2 contested hunk(s), neither side deleted the other's lines)
+     auto& L1Bucket = reinterpret_cast<L1Set*>(L1Pointer)[GuestAddress & L1PointerMask];
+     if (L1Bucket.Ways[0].GuestCode == GuestAddress) {
+       L1Bucket.Ways[0].HostCode = HostCode;
+@@ -500,6 +504,7 @@ private:
+       // Avoid duplicate entries if Way 0 was previously invalidated.
+       L1Bucket.Ways[1].GuestCode = 0;
+     }
++// refused_by: container_member · collision: none (2 contested hunk(s), neither side deleted the other's lines)
+     L1Bucket.Ways[0].HostCode = HostCode;
+     L1Bucket.Ways[0].GuestCode = GuestAddress;
+   }
+@@ -532,6 +537,7 @@ private:
+           CacheBlockMapping(FullAddress, Entry, false, lk);
+           return;
+         }
++        CommitBackingMemory(reinterpret_cast<uintptr_t>(&Pointers[Address]), sizeof(uintptr_t));
+         Pointers[Address] = NewPageBacking;
+         LocalPagePointer = NewPageBacking;
+       }
+@@ -556,8 +562,37 @@ private:
+     }
+ 
+     AllocateOffset = NewEnd;
++    CommitBackingMemory(PageMemory + NewBase, SIZE_PER_PAGE);
+     return PageMemory + NewBase;
+   }
++  // The L1 and L2 tables are allocated uncommitted, so that we can commit on demand.
++  // CommittedGranules tracks what is already committed so redundant commits don't cost a syscall.
++  void CommitBackingMemory(uintptr_t Address, size_t Size) {
++    const auto Begin = FEXCore::AlignDown(Address - PagePointer, CACHE_COMMIT_SIZE) / CACHE_COMMIT_SIZE;
++    const auto End = FEXCore::AlignUp(Address + Size - PagePointer, CACHE_COMMIT_SIZE) / CACHE_COMMIT_SIZE;
++
++    for (auto Granule = Begin; Granule < End; ++Granule) {
++      if (CommittedGranules[Granule]) {
++        continue;
++      }
++
++      if (!FEXCore::Allocator::VirtualCommit(reinterpret_cast<void*>(PagePointer + Granule * CACHE_COMMIT_SIZE), CACHE_COMMIT_SIZE)) {
++        ERROR_AND_DIE_FMT("LookupCache: Failed to commit backing memory.");
++      }
++      CommittedGranules[Granule] = true;
++    }
++  }
++
++  void DecommitBackingMemory(uintptr_t Address, size_t Size) {
++    FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(Address), Size, false);
++
++    const auto Begin = FEXCore::AlignDown(Address - PagePointer, CACHE_COMMIT_SIZE) / CACHE_COMMIT_SIZE;
++    const auto End = FEXCore::AlignUp(Address + Size - PagePointer, CACHE_COMMIT_SIZE) / CACHE_COMMIT_SIZE;
++    std::fill(CommittedGranules.begin() + Begin, CommittedGranules.begin() + End, false);
++  }
++
++  // Bitmap to track which memory has been committed, so that we can avoid redundant syscalls.
++  fextl::vector<bool> CommittedGranules;
+ 
+   // Maps from a page index to all blocks in the page that have at some point been fetched into L1/L2
+   fextl::map<uint64_t, fextl::robin_set<uint64_t>> CachedCodePages;
+@@ -578,6 +613,8 @@ private:
+ 
+   constexpr static size_t CODE_SIZE = 128 * 1024 * 1024;
+   constexpr static size_t SIZE_PER_PAGE = FEXCore::Utils::FEX_PAGE_SIZE * sizeof(LookupCacheEntry);
++  // 1MB commit size is a reasonable compromise between overcommitting, and syscall overhead.
++  constexpr static size_t CACHE_COMMIT_SIZE = 1024 * 1024;
+   constexpr static size_t MAX_L1_SIZE = MAX_L1_ENTRIES * sizeof(LookupCacheEntry);
+ 
+   size_t AllocateOffset {};
+diff --git a/FEXCore/include/FEXCore/Utils/AllocatorHooks.h b/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
+index 1c8fc0efc8e..39d0de5f2c9 100644
+--- a/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
++++ b/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
+@@ -148,6 +148,10 @@ inline void VirtualDontNeed(void* Ptr, size_t Size, bool Recommit = true) {
+   }
+ }
+ 
++inline bool VirtualCommit(void* Ptr, size_t Size) {
++  return ::VirtualAlloc(Ptr, Size, MEM_COMMIT, PAGE_READWRITE) != nullptr;
++}
++
+ inline bool VirtualProtect(void* Ptr, size_t Size, ProtectOptions options) {
+   DWORD prot {PAGE_NOACCESS};
+ 
+@@ -179,14 +183,18 @@ FEX_DEFAULT_VISIBILITY extern MMAP_Hook mmap;
+ FEX_DEFAULT_VISIBILITY extern MUNMAP_Hook munmap;
+ FEX_DEFAULT_VISIBILITY extern void VirtualName(const char* Name, void* Ptr, size_t Size);
+ 
+-// All commit parameters are ignored here, they are unnecessary as Linux supports overcommit
++// Linux supports overcommit, which generally speaking means we can allocate
++// memory without bound, however some apps expect VmData to be roughly accurate,
++// so we we should only commit memory when actually needed, and just reserve it otehrwise.
+ 
+-inline void* VirtualAlloc(size_t Size, bool Execute = false, bool Commit = true) {
+-  return FEXCore::Allocator::mmap(nullptr, Size, PROT_READ | PROT_WRITE | (Execute ? PROT_EXEC : 0), MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++inline void* VirtualAlloc(void* Base, size_t Size, bool Execute = false, bool Commit = true) {
++  int Prot = PROT_READ | (Commit ? PROT_WRITE : 0);
++  Prot |= (Commit && Execute) ? PROT_EXEC : 0;
++  return FEXCore::Allocator::mmap(Base, Size, Prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+ }
+ 
+-inline void* VirtualAlloc(void* Base, size_t Size, bool Execute = false, bool Commit = true) {
+-  return FEXCore::Allocator::mmap(Base, Size, PROT_READ | PROT_WRITE | (Execute ? PROT_EXEC : 0), MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++inline void* VirtualAlloc(size_t Size, bool Execute = false, bool Commit = true) {
++  return VirtualAlloc(nullptr, Size, Execute, Commit);
+ }
+ 
+ inline void FlushCodeWrites(const void*, size_t) {}
+@@ -225,8 +233,15 @@ inline void VirtualFree(void* Ptr, size_t Size) {
+   FEXCore::Allocator::munmap(Ptr, Size);
+ }
+ inline void VirtualDontNeed(void* Ptr, size_t Size, bool Recommit = true) {
++  if (!Recommit) {
++    // Decommit the pages.
++    ::mprotect(Ptr, Size, PROT_READ);
++  }
+   ::madvise(reinterpret_cast<void*>(Ptr), Size, MADV_DONTNEED);
+ }
++inline bool VirtualCommit(void* Ptr, size_t Size) {
++  return ::mprotect(Ptr, Size, PROT_READ | PROT_WRITE) == 0;
++}
+ inline bool VirtualProtect(void* Ptr, size_t Size, ProtectOptions options) {
+   int prot {PROT_NONE};
+   if ((options & ProtectOptions::Read) == ProtectOptions::Read) {
+-- 
+2.54.0 (Apple Git-157)
+

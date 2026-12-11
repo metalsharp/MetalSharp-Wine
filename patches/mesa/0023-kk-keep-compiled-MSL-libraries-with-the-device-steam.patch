@@ -1,7 +1,7 @@
-From f7d7994abb0dad824f3e2eea6151378ddf3fa3ae Mon Sep 17 00:00:00 2001
+From 0a635acc0f9d53136cfdf5d34a5a334006a3dbc2 Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 14:25:23 +0200
-Subject: [PATCH 23/41] kk: keep compiled MSL libraries with the device
+Subject: [PATCH 23/52] kk: keep compiled MSL libraries with the device
  (steamac 0050)
 
 Hand-ported onto 3c253c7f: kk_shader.c via patch+fuzz; kk_device.c create-side adapted to November fail-label structure.
@@ -165,5 +165,5 @@ index fa90d30..fd52751 100644
        result = VK_ERROR_INVALID_SHADER_NV;
        goto destroy_vertex;
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 
