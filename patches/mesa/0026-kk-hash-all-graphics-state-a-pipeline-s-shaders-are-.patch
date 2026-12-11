@@ -1,8 +1,8 @@
-From e2b75719c23cf071fa93fa619cdba43e1e2b698c Mon Sep 17 00:00:00 2001
+From 99b1e5df119a472f62d1f35a3d2d554f466d06e0 Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 14:45:41 +0200
-Subject: [PATCH] kk: hash all graphics state a pipeline's shaders are built
- from (steamac 0054)
+Subject: [PATCH 26/41] kk: hash all graphics state a pipeline's shaders are
+ built from (steamac 0054)
 
 Hand-ported onto 3c253c7f: clip_clamp hunk adapted around the 0055 force_robustness insert. Correctness for the device/disk shader caches: depth/stencil formats, color attachment count+map, alpha states and clip/clamp now key the shader hash.
 ---
@@ -10,10 +10,10 @@ Hand-ported onto 3c253c7f: clip_clamp hunk adapted around the 0055 force_robustn
  1 file changed, 42 insertions(+), 1 deletion(-)
 
 diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
-index ed34e19..f326ad3 100644
+index 9e791b9..5fcfef4 100644
 --- a/src/kosmickrisp/vulkan/kk_shader.c
 +++ b/src/kosmickrisp/vulkan/kk_shader.c
-@@ -120,6 +120,12 @@ kk_populate_vs_key(struct kk_vs_key *key,
+@@ -128,6 +128,12 @@ kk_populate_vs_key(struct kk_vs_key *key,
     key->vi = *state->vi;
  }
  
@@ -26,7 +26,7 @@ index ed34e19..f326ad3 100644
  struct kk_fs_key {
     VkFormat color_formats[MESA_VK_MAX_COLOR_ATTACHMENTS];
     struct vk_color_blend_state color_blend;
-@@ -132,6 +138,16 @@ struct kk_fs_key {
+@@ -140,6 +146,16 @@ struct kk_fs_key {
     bool dynamic_input_attachment_map;
     uint8_t depth_input_att;
     uint8_t stencil_input_att;
@@ -43,7 +43,7 @@ index ed34e19..f326ad3 100644
  };
  
  static void
-@@ -156,6 +172,8 @@ kk_populate_fs_key(struct kk_fs_key *key,
+@@ -164,6 +180,8 @@ kk_populate_fs_key(struct kk_fs_key *key,
        key->rasterization_samples = state->ms->rasterization_samples;
        key->static_sample_mask = state->ms->sample_mask;
        key->sample_shading_enable = state->ms->sample_shading_enable;
@@ -52,7 +52,7 @@ index ed34e19..f326ad3 100644
     }
  
     /* Depth writes are removed unless there's an actual attachment */
-@@ -170,6 +188,12 @@ kk_populate_fs_key(struct kk_fs_key *key,
+@@ -178,6 +196,12 @@ kk_populate_fs_key(struct kk_fs_key *key,
        state->ial ? state->ial->stencil_att : MESA_VK_ATTACHMENT_NO_INDEX;
     key->dynamic_input_attachment_map =
        BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP);
@@ -65,7 +65,7 @@ index ed34e19..f326ad3 100644
  }
  
  enum kk_feature_key {
-@@ -214,7 +238,14 @@ kk_hash_graphics_state(struct vk_physical_device *device,
+@@ -222,7 +246,14 @@ kk_hash_graphics_state(struct vk_physical_device *device,
        _mesa_blake3_update(&blake3_ctx, &key, sizeof(key));
     }
  
@@ -81,7 +81,7 @@ index ed34e19..f326ad3 100644
        struct kk_fs_key key;
        kk_populate_fs_key(&key, state);
        _mesa_blake3_update(&blake3_ctx, &key, sizeof(key));
-@@ -223,6 +254,16 @@ kk_hash_graphics_state(struct vk_physical_device *device,
+@@ -231,6 +262,16 @@ kk_hash_graphics_state(struct vk_physical_device *device,
                            sizeof(state->mv->view_mask));
     }
  

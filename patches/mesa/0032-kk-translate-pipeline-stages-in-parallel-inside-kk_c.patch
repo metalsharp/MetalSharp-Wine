@@ -1,0 +1,339 @@
+From 95a24952486836d48e78d822cf7029f4abceb111 Mon Sep 17 00:00:00 2001
+From: Catalin <catalinb13@gmail.com>
+Date: Fri, 11 Dec 2026 01:01:55 +0200
+Subject: [PATCH 32/41] kk: translate pipeline stages in parallel inside
+ kk_compile_shaders, with large compile stacks
+
+Ported from steamac's parallel-translation work via mesa-kk 3ab5adf plus
+5cc4d1f's 16 MiB compile-worker stacks (deep NIR recursion vs 512 KiB macOS
+secondary stacks). The deferred-translation variant (a37b2fd) is not taken:
+it crashed under burst load; kk_shader translation stays synchronous in
+create, parallelized across stages. Restores the 0032 slot dropped when the
+deferral export was reverted. (5cc4d1f's nir_src_rewrite hunk is 0035's
+texel-fetch fix arriving via the deferral revert; it stays in 0035.)
+---
+ src/kosmickrisp/vulkan/kk_shader.c | 248 +++++++++++++++++++++--------
+ 1 file changed, 186 insertions(+), 62 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 2724d9a..493a8a3 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -1153,7 +1153,7 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
+ 
+ static VkResult
+ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
+-                  struct kk_shader *prev_stage,
++                  unsigned prev_num_cull_distances,
+                   const struct vk_pipeline_robustness_state *robustness,
+                   const struct vk_graphics_pipeline_state *state,
+                   const VkAllocationCallbacks *pAllocator,
+@@ -1185,8 +1185,7 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
+ 
+    gather_shader_info(shader, nir, state);
+ 
+-   unsigned num_cull_distances =
+-      prev_stage ? prev_stage->info.num_cull_distances : 0;
++   unsigned num_cull_distances = prev_num_cull_distances;
+    /* A GS lowers clip and cull distances on its rasterization VS instead; the
+     * stage feeding it has none after linking */
+    if (stage != MESA_SHADER_GEOMETRY)
+@@ -1333,7 +1332,7 @@ kk_compile_nir_shader(struct kk_device *dev, nir_shader *nir,
+    struct kk_shader *shader = NULL;
+    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+    VkResult result =
+-      kk_compile_shader(dev, nir, NULL, &rs_none, NULL, alloc, &shader, false);
++      kk_compile_shader(dev, nir, 0, &rs_none, NULL, alloc, &shader, false);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+@@ -2370,6 +2369,26 @@ kk_compile_worker(void *data)
+    mtx_unlock(&dev->compile_mtx);
+    return 0;
+ }
++/* NIR lowering and translation recurse deeply (CF nesting, expression
++ * trees); macOS gives secondary threads 512KB stacks by default, which
++ * overflows on deep shaders and corrupts adjacent state instead of
++ * faulting cleanly. Spawn every compilation worker with a large stack. */
++static int
++kk_thread_create(thrd_t *thr, int (*func)(void *), void *arg)
++{
++#ifdef __APPLE__
++   pthread_attr_t attr;
++   if (pthread_attr_init(&attr) != 0)
++      return thrd_create(thr, func, arg);
++   pthread_attr_setstacksize(&attr, 16u << 20);
++   const int rc = pthread_create((pthread_t *)thr, &attr,
++                                 (void *(*)(void *))func, arg);
++   pthread_attr_destroy(&attr);
++   return rc == 0 ? thrd_success : thrd_nomem;
++#else
++   return thrd_create(thr, func, arg);
++#endif
++}
+ 
+ void
+ kk_compile_pool_init(struct kk_device *dev)
+@@ -2394,7 +2413,7 @@ kk_compile_pool_init(struct kk_device *dev)
+       return;
+ 
+    for (uint32_t i = 0; i != threads; i++) {
+-      if (thrd_create(&dev->compile_threads[i], kk_compile_worker, dev) !=
++      if (kk_thread_create(&dev->compile_threads[i], kk_compile_worker, dev) !=
+           thrd_success)
+          break;
+       dev->compile_thread_count++;
+@@ -2511,6 +2530,84 @@ kk_compile_wait_budget(struct kk_device *dev, struct kk_shader *s,
+    return result;
+ }
+ 
++/* Per-stage lowering and MSL translation jobs for kk_compile_shaders: stages
++ * are independent (the only cross-stage input is the previous stage's cull
++ * distance count, which comes from its NIR), so they run on threads instead
++ * of serializing pipeline creation on the caller's thread. */
++struct kk_lower_job {
++   struct kk_device *dev;
++   nir_shader *nir;
++   bool emulated_stage;
++   const struct vk_pipeline_robustness_state *robustness;
++   uint32_t set_layout_count;
++   struct vk_descriptor_set_layout *const *set_layouts;
++   const struct vk_graphics_pipeline_state *state;
++   enum kk_feature_key features;
++};
++
++static int
++kk_lower_job_run(void *data)
++{
++   struct kk_lower_job *job = data;
++   msl_preprocess_nir_workarounds(
++      job->nir, kk_device_physical(job->dev)->settings.disabled_workarounds);
++   kk_lower_nir(job->dev, job->nir, job->emulated_stage, job->robustness,
++                job->set_layout_count, job->set_layouts, job->state,
++                job->features);
++   return 0;
++}
++
++struct kk_compile_job {
++   struct kk_device *dev;
++   nir_shader *nir;
++   unsigned prev_num_cull_distances;
++   const struct vk_pipeline_robustness_state *robustness;
++   const struct vk_graphics_pipeline_state *state;
++   const VkAllocationCallbacks *pAllocator;
++   struct kk_shader **shader_out;
++   bool apply_wa19;
++   VkResult result;
++};
++
++static int
++kk_compile_job_run(void *data)
++{
++   struct kk_compile_job *job = data;
++   job->result = kk_compile_shader(job->dev, job->nir,
++                                   job->prev_num_cull_distances,
++                                   job->robustness, job->state,
++                                   job->pAllocator, job->shader_out,
++                                   job->apply_wa19);
++   return 0;
++}
++
++/* Runs count jobs (each jobs[i].run) on threads, falling back to inline when
++ * a thread cannot be created. All jobs have run when this returns. */
++typedef int (*kk_job_run_fn)(void *data);
++
++static void
++kk_run_jobs(kk_job_run_fn run, void *jobs, size_t job_stride, uint32_t count)
++{
++   thrd_t threads[16];
++   bool spawned[16];
++   bool inline_run = count > 16;
++
++   for (uint32_t i = 0; i != count; ++i) {
++      spawned[i] = false;
++      if (!inline_run &&
++          kk_thread_create(&threads[i], run,
++                      (char *)jobs + i * job_stride) == thrd_success)
++         spawned[i] = true;
++      else
++         inline_run = true;
++      if (inline_run && !spawned[i])
++         run((char *)jobs + i * job_stride);
++   }
++   for (uint32_t i = 0; i != count; ++i)
++      if (spawned[i])
++         thrd_join(threads[i], NULL);
++}
++
+ VkResult
+ kk_compile_wait(struct kk_device *dev, struct kk_shader *s)
+ {
+@@ -2616,54 +2713,67 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+                  infos[last_vtg].stage != MESA_SHADER_GEOMETRY;
+ 
+    uint32_t total_shaders = 0u;
+-   for (uint32_t i = 0u; i < shader_count; ++i) {
++   struct kk_lower_job lower_jobs[shader_count];
++   for (uint32_t i = 0u; i != shader_count; ++i) {
+       const struct vk_shader_compile_info *info = &infos[i];
+-      nir_shader *nir = info->nir;
+ 
+-      /* Stages before the tessellator or a GS run as compute */
+-      bool emulated_stage =
+-         (info->next_stage_mask & (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
+-                                  VK_SHADER_STAGE_GEOMETRY_BIT)) ||
+-         (xfb_gs && i == last_vtg);
+-
+-      msl_preprocess_nir_workarounds(nir, pdev->settings.disabled_workarounds);
+-      kk_lower_nir(dev, nir, emulated_stage, info->robustness,
+-                   info->set_layout_count, info->set_layouts, state, features);
+-
+-      if (nir->info.stage == MESA_SHADER_VERTEX)
++      if (info->stage == MESA_SHADER_VERTEX)
+          vertex_robustness = info->robustness;
+ 
+       generated[total_shaders] = false;
+-      nir_shaders[total_shaders++] = nir;
+-
+-      if (xfb_gs && i == last_vtg) {
+-         enum mesa_prim prim;
+-         if (nir->info.stage == MESA_SHADER_TESS_EVAL) {
+-            /* The TCS may supply the primitive mode or point mode. */
+-            const nir_shader *tcs = nir_shaders[total_shaders - 2u];
+-            enum tess_primitive_mode mode =
+-               nir->info.tess._primitive_mode ?: tcs->info.tess._primitive_mode;
+-            if (nir->info.tess.point_mode || tcs->info.tess.point_mode)
+-               prim = MESA_PRIM_POINTS;
+-            else if (mode == TESS_PRIMITIVE_ISOLINES)
+-               prim = MESA_PRIM_LINES;
+-            else
+-               prim = MESA_PRIM_TRIANGLES;
+-         } else {
+-            /* Adjacency is unrolled first, so this works for any topology
+-             * in the same class. */
+-            prim = u_reduced_prim(
+-               vk_topology_to_mesa(state->ia->primitive_topology));
+-         }
++      nir_shaders[total_shaders++] = info->nir;
++
++      lower_jobs[i] = (struct kk_lower_job){
++         .dev = dev,
++         .nir = info->nir,
++         /* Stages before the tessellator or a GS run as compute */
++         .emulated_stage =
++            (info->next_stage_mask & (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
++                                     VK_SHADER_STAGE_GEOMETRY_BIT)) ||
++            (xfb_gs && i == last_vtg),
++         .robustness = info->robustness,
++         .set_layout_count = info->set_layout_count,
++         .set_layouts = info->set_layouts,
++         .state = state,
++         .features = features,
++      };
++   }
++   kk_run_jobs(kk_lower_job_run, lower_jobs, sizeof(lower_jobs[0]),
++               shader_count);
++
++   if (xfb_gs) {
++      nir_shader *nir = nir_shaders[last_vtg];
++      enum mesa_prim prim;
++      if (nir->info.stage == MESA_SHADER_TESS_EVAL) {
++         /* The TCS may supply the primitive mode or point mode. */
++         const nir_shader *tcs = nir_shaders[last_vtg - 1];
++         enum tess_primitive_mode mode =
++            nir->info.tess._primitive_mode ?: tcs->info.tess._primitive_mode;
++         if (nir->info.tess.point_mode || tcs->info.tess.point_mode)
++            prim = MESA_PRIM_POINTS;
++         else if (mode == TESS_PRIMITIVE_ISOLINES)
++            prim = MESA_PRIM_LINES;
++         else
++            prim = MESA_PRIM_TRIANGLES;
++      } else {
++         /* Adjacency is unrolled first, so this works for any topology
++          * in the same class. */
++         prim = u_reduced_prim(
++            vk_topology_to_mesa(state->ia->primitive_topology));
++      }
+ 
+-         nir_shader *gs = kk_xfb_passthrough_gs(nir, prim);
+-         NIR_PASS(_, gs, nir_opt_constant_folding);
+-         NIR_PASS(_, gs, nir_io_add_intrinsic_xfb_info);
+-         nir->info.next_stage = MESA_SHADER_GEOMETRY;
++      nir_shader *gs = kk_xfb_passthrough_gs(nir, prim);
++      NIR_PASS(_, gs, nir_opt_constant_folding);
++      NIR_PASS(_, gs, nir_io_add_intrinsic_xfb_info);
++      nir->info.next_stage = MESA_SHADER_GEOMETRY;
+ 
+-         generated[total_shaders] = true;
+-         nir_shaders[total_shaders++] = gs;
+-      }
++      memmove(&nir_shaders[last_vtg + 2], &nir_shaders[last_vtg + 1],
++              (total_shaders - last_vtg - 1) * sizeof(nir_shaders[0]));
++      memmove(&generated[last_vtg + 2], &generated[last_vtg + 1],
++              (total_shaders - last_vtg - 1) * sizeof(generated[0]));
++      nir_shaders[last_vtg + 1] = gs;
++      generated[last_vtg + 1] = true;
++      total_shaders++;
+    }
+ 
+    /* Since we don't support GPL nor shader objects and Metal render pipelines
+@@ -2695,26 +2805,40 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+    nir_opt_varyings_bulk(nir_shaders, total_shaders, true, UINT32_MAX,
+                          UINT32_MAX, nir_opts, NULL, NULL);
+ 
+-   for (uint32_t i = 0; i < total_shaders; i++) {
+-      struct kk_shader *prev_stage = i > 0 ? shaders[i - 1] : NULL;
+-      result =
+-         kk_compile_shader(dev, nir_shaders[i], prev_stage, vertex_robustness,
+-                           state, pAllocator, &shaders[i], apply_wa19);
++   struct kk_compile_job compile_jobs[total_shaders];
++   for (uint32_t i = 0; i != total_shaders; ++i) {
++      shaders[i] = NULL;
++      compile_jobs[i] = (struct kk_compile_job){
++         .dev = dev,
++         .nir = nir_shaders[i],
++         .prev_num_cull_distances =
++            i > 0 ? nir_shaders[i - 1]->info.cull_distance_array_size : 0,
++         .robustness = vertex_robustness,
++         .state = state,
++         .pAllocator = pAllocator,
++         .shader_out = &shaders[i],
++         .apply_wa19 = apply_wa19,
++         .result = VK_SUCCESS,
++      };
++   }
++   kk_run_jobs(kk_compile_job_run, compile_jobs, sizeof(compile_jobs[0]),
++               total_shaders);
+ 
+-      if (result != VK_SUCCESS) {
+-         /* Clean up all the shaders before this point */
+-         for (uint32_t j = 0; j < i; j++)
++   for (uint32_t i = 0; i != total_shaders; ++i) {
++      if (compile_jobs[i].result != VK_SUCCESS) {
++         result = compile_jobs[i].result;
++         break;
++      }
++   }
++   if (result != VK_SUCCESS) {
++      for (uint32_t j = 0; j != total_shaders; ++j)
++         if (shaders[j] != NULL)
+             kk_shader_destroy(&dev->vk, shaders[j], pAllocator);
+ 
+-         /* Clean up all the NIR after this point */
+-         for (uint32_t j = i + 1; j < total_shaders; j++)
+-            ralloc_free(nir_shaders[j]);
+-
+-         /* Memset the output array */
+-         memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
++      /* Memset the output array */
++      memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
+ 
+-         return result;
+-      }
++      return result;
+    }
+ 
+    /* Compile pipeline:
+-- 
+2.56.1
+

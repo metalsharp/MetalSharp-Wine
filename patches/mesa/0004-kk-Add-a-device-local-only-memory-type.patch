@@ -1,7 +1,7 @@
-From 2b6c3555a2a45c7dbf0051e9fe842cf96348f495 Mon Sep 17 00:00:00 2001
+From c1d74dff5ccefb6945d8a3f437fc9331c237ed30 Mon Sep 17 00:00:00 2001
 From: Brian Misiak <bmisiak@me.com>
 Date: Thu, 3 Sep 2026 15:56:20 -0700
-Subject: [PATCH 1/5] kk: Add a device-local-only memory type
+Subject: [PATCH 04/41] kk: Add a device-local-only memory type
 
 KosmicKrisp only advertises one memory type, DEVICE_LOCAL | HOST_VISIBLE
 | HOST_COHERENT | HOST_CACHED. That's fine natively, but under Venus every
@@ -34,10 +34,10 @@ index 797175e..5b06b84 100644
     return VK_SUCCESS;
  }
 diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
-index a0b882c..eaebd30 100644
+index a6e4a1c..cabded5 100644
 --- a/src/kosmickrisp/vulkan/kk_physical_device.c
 +++ b/src/kosmickrisp/vulkan/kk_physical_device.c
-@@ -1209,13 +1209,22 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
+@@ -1216,13 +1216,22 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
        .used = kk_get_sysmem_heap_used,
     };
  

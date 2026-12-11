@@ -1,7 +1,7 @@
-From 4d0e3fd713761614c8dd0f23f6d827d56577cb72 Mon Sep 17 00:00:00 2001
+From 397ef498a13666939981b210ee5ca1e32b916a30 Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 13:54:41 +0200
-Subject: [PATCH 6/6] kk: Advertise VK_EXT_transform_feedback (steamac 0015)
+Subject: [PATCH 14/41] kk: Advertise VK_EXT_transform_feedback (steamac 0015)
 
 Hand-ported onto 3c253c7f. TF limits/properties already present upstream; enables ext + transformFeedback/geometryStreams features, StreamsLinesTriangles=true (poly handles multistream lines/triangles).
 ---
@@ -10,10 +10,10 @@ Hand-ported onto 3c253c7f. TF limits/properties already present upstream; enable
  2 files changed, 7 insertions(+), 2 deletions(-)
 
 diff --git a/docs/features.txt b/docs/features.txt
-index 2982061..b4f29d6 100644
+index 3b0d516..826ce8a 100644
 --- a/docs/features.txt
 +++ b/docs/features.txt
-@@ -711,7 +711,7 @@ Khronos extensions that are not part of any Vulkan version:
+@@ -712,7 +712,7 @@ Khronos extensions that are not part of any Vulkan version:
    VK_EXT_surface_maintenance1                           DONE (anv, hk, kk, lvp, nvk, panvk, pvr, radv, tu, v3dv, vn)
    VK_EXT_swapchain_colorspace                           DONE (anv, hk, kk, lvp, nvk, panvk, pvr, radv, tu, v3dv, vn)
    VK_EXT_swapchain_maintenance1                         DONE (anv, hk, kk, lvp, nvk, panvk, pvr, radv, tu, v3dv, vn)
@@ -23,7 +23,7 @@ index 2982061..b4f29d6 100644
    VK_EXT_vertex_attribute_divisor                       DONE (anv, dzn, hasvk, hk, kk, lvp, nvk, panvk, pvr, radv, tu, v3dv, vn)
    VK_EXT_vertex_attribute_robustness                    DONE (kk, panvk, vn)
 diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
-index 9f8813c..bf0c8b3 100644
+index 1008268..dd07421 100644
 --- a/src/kosmickrisp/vulkan/kk_physical_device.c
 +++ b/src/kosmickrisp/vulkan/kk_physical_device.c
 @@ -205,6 +205,7 @@ kk_get_device_extensions(const struct kk_instance *instance,

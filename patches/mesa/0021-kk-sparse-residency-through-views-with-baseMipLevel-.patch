@@ -1,8 +1,8 @@
-From 6d774ff91cca411ac9688c9d4cd16e3866d5eaad Mon Sep 17 00:00:00 2001
+From 55f793d56476171b69a2c66b297cdd8f8280013c Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 14:16:57 +0200
-Subject: [PATCH] kk: sparse residency through views with baseMipLevel > 0, and
- of gathers (steamac 0035)
+Subject: [PATCH 21/41] kk: sparse residency through views with baseMipLevel >
+ 0, and of gathers (steamac 0035)
 
 Hand-ported onto 3c253c7f: image_view residency layouts adapted to Nov (mtl_new_texture_view_with 3-arg, SAMPLED-only condition). MSL_TEX_FLAG_MINMAX defined here; its setter (sampler min-max emulation, steamac 0029) is not yet ported, so the minmax residency path is inert for now. Steamac 0033 skipped: no-op on Apple family >= 11 (already unconditional there).
 ---

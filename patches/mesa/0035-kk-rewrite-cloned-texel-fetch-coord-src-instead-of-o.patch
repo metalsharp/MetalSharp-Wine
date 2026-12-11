@@ -1,7 +1,7 @@
-From 74919241477813f5d7397bbc1d59693986227022 Mon Sep 17 00:00:00 2001
+From ea7ae50ef37207340b3faa74441c882c1af56642 Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 16:24:54 +0200
-Subject: [PATCH] kk: rewrite cloned texel-fetch coord src instead of
+Subject: [PATCH 35/41] kk: rewrite cloned texel-fetch coord src instead of
  overwriting it
 
 lower_rgb32_texel_fetch cloned the tex instruction and assigned copy->src[] directly, leaving the original coord def's use-list pointing at an instruction that no longer references it. nir_validate_shader asserts (def use-list corruption) and release builds silently miscompiled RGB32 texel fetches. Use nir_src_rewrite. Found via debug-build validate bisect in kk_nir_lower_descriptors.

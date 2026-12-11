@@ -1,8 +1,8 @@
-From 71e630995040bb559ba910b6b7caccae902dd4b4 Mon Sep 17 00:00:00 2001
+From 66eda962ad8884a41728ce02497755c472ccd717 Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 13:00:39 +0200
-Subject: [PATCH 4/5] kk: advertise fillModeNonSolid (polygonMode LINE through
- Metal's line fill)
+Subject: [PATCH 07/41] kk: advertise fillModeNonSolid (polygonMode LINE
+ through Metal's line fill)
 
 DXVK refuses devices without fillModeNonSolid, so no D3D11 game started on KosmicKrisp. Metal rasterizes triangles as lines with setTriangleFillMode: set it from the rasterization polygon mode whenever it is dirty, like the cull mode. VK_POLYGON_MODE_POINT has no Metal equivalent and is drawn as lines, as MoltenVK does.
 
@@ -19,10 +19,10 @@ Ported from steamac host/kosmickrisp 0022 onto Mesa 3c253c7f (MetalSharp rev); k
  8 files changed, 48 insertions(+)
 
 diff --git a/src/kosmickrisp/bridge/mtl_encoder.h b/src/kosmickrisp/bridge/mtl_encoder.h
-index df900fe..a7e1136 100644
+index 9d215bc..28b7de8 100644
 --- a/src/kosmickrisp/bridge/mtl_encoder.h
 +++ b/src/kosmickrisp/bridge/mtl_encoder.h
-@@ -102,6 +102,9 @@ void mtl_set_front_face_winding(mtl_render_encoder *encoder,
+@@ -107,6 +107,9 @@ void mtl_set_front_face_winding(mtl_render_encoder *encoder,
  
  void mtl_set_cull_mode(mtl_render_encoder *encoder, enum mtl_cull_mode mode);
  
@@ -33,10 +33,10 @@ index df900fe..a7e1136 100644
                                      enum mtl_visibility_result_mode mode,
                                      size_t offset);
 diff --git a/src/kosmickrisp/bridge/mtl_encoder.m b/src/kosmickrisp/bridge/mtl_encoder.m
-index ae7a06a..b0764ec 100644
+index 82a5108..71cb65e 100644
 --- a/src/kosmickrisp/bridge/mtl_encoder.m
 +++ b/src/kosmickrisp/bridge/mtl_encoder.m
-@@ -371,6 +371,16 @@ mtl_set_cull_mode(mtl_render_encoder *encoder, enum mtl_cull_mode mode)
+@@ -383,6 +383,16 @@ mtl_set_cull_mode(mtl_render_encoder *encoder, enum mtl_cull_mode mode)
     }
  }
  
@@ -54,7 +54,7 @@ index ae7a06a..b0764ec 100644
  mtl_set_visibility_result_mode(mtl_render_encoder *encoder,
                                 enum mtl_visibility_result_mode mode,
 diff --git a/src/kosmickrisp/bridge/mtl_types.h b/src/kosmickrisp/bridge/mtl_types.h
-index 26a9794..727a7dd 100644
+index 5501e3d..44c9b46 100644
 --- a/src/kosmickrisp/bridge/mtl_types.h
 +++ b/src/kosmickrisp/bridge/mtl_types.h
 @@ -235,6 +235,11 @@ enum mtl_cull_mode {
@@ -66,14 +66,14 @@ index 26a9794..727a7dd 100644
 +   MTL_TRIANGLE_FILL_MODE_LINES = 1,
 +};
 +
- enum mtl_visibility_result_mode {
-    MTL_VISIBILITY_RESULT_MODE_DISABLED = 0,
-    MTL_VISIBILITY_RESULT_MODE_BOOLEAN = 1,
+ enum mtl_visibility_options {
+    MTL_VISIBILITY_OPTION_NONE = 0,
+    MTL_VISIBILITY_OPTION_DEVICE = 1 << 0,
 diff --git a/src/kosmickrisp/bridge/stubs/mtl_encoder.c b/src/kosmickrisp/bridge/stubs/mtl_encoder.c
-index 0086502..dfcacbc 100644
+index 474f28a..3393df3 100644
 --- a/src/kosmickrisp/bridge/stubs/mtl_encoder.c
 +++ b/src/kosmickrisp/bridge/stubs/mtl_encoder.c
-@@ -185,6 +185,12 @@ mtl_set_cull_mode(mtl_render_encoder *encoder, enum mtl_cull_mode mode)
+@@ -194,6 +194,12 @@ mtl_set_cull_mode(mtl_render_encoder *encoder, enum mtl_cull_mode mode)
  {
  }
  
@@ -87,7 +87,7 @@ index 0086502..dfcacbc 100644
  mtl_set_visibility_result_mode(mtl_render_encoder *encoder,
                                 enum mtl_visibility_result_mode mode,
 diff --git a/src/kosmickrisp/bridge/vk_to_mtl_map.c b/src/kosmickrisp/bridge/vk_to_mtl_map.c
-index 7e5e6d6..0f641b2 100644
+index e63c1a0..8d0082f 100644
 --- a/src/kosmickrisp/bridge/vk_to_mtl_map.c
 +++ b/src/kosmickrisp/bridge/vk_to_mtl_map.c
 @@ -256,6 +256,20 @@ vk_front_face_to_mtl_cull_mode(enum VkCullModeFlagBits mode)
@@ -112,10 +112,10 @@ index 7e5e6d6..0f641b2 100644
  vk_resolve_mode_to_mtl_depth_resolve_filter(
     enum VkResolveModeFlagBits resolve_mode)
 diff --git a/src/kosmickrisp/bridge/vk_to_mtl_map.h b/src/kosmickrisp/bridge/vk_to_mtl_map.h
-index d16a68b..9334113 100644
+index 94a2850..bd93686 100644
 --- a/src/kosmickrisp/bridge/vk_to_mtl_map.h
 +++ b/src/kosmickrisp/bridge/vk_to_mtl_map.h
-@@ -20,6 +20,7 @@ enum mtl_sampler_reduction_mode;
+@@ -23,6 +23,7 @@ enum mtl_sampler_reduction_mode;
  enum mtl_compare_function;
  enum mtl_winding;
  enum mtl_cull_mode;
@@ -123,15 +123,15 @@ index d16a68b..9334113 100644
  enum mtl_index_type;
  enum mtl_command_queue_error;
  enum mtl_depth_resolve_filter;
-@@ -39,6 +40,7 @@ enum VkSamplerReductionMode;
+@@ -44,6 +45,7 @@ enum VkSamplerReductionMode;
  enum VkCompareOp;
  enum VkFrontFace;
  enum VkCullModeFlagBits;
 +enum VkPolygonMode;
  enum VkResolveModeFlagBits;
+ typedef uint64_t VkPipelineStageFlagBits2;
  
- /* STRUCTS */
-@@ -84,6 +86,9 @@ enum mtl_winding vk_front_face_to_mtl_winding(enum VkFrontFace face);
+@@ -90,6 +92,9 @@ enum mtl_winding vk_front_face_to_mtl_winding(enum VkFrontFace face);
  
  enum mtl_cull_mode vk_front_face_to_mtl_cull_mode(enum VkCullModeFlagBits mode);
  
@@ -142,10 +142,10 @@ index d16a68b..9334113 100644
  vk_resolve_mode_to_mtl_depth_resolve_filter(
     enum VkResolveModeFlagBits resolve_mode);
 diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
-index 126f94b..272d826 100644
+index 011ce25..0bece7a 100644
 --- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
 +++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
-@@ -1377,6 +1377,10 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+@@ -1441,6 +1441,10 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
        }
     }
  
@@ -157,7 +157,7 @@ index 126f94b..272d826 100644
     if (!(dyn->rs.rasterizer_discard_enable || gfx->is_cull_front_and_back) &&
         (IS_DIRTY(VP_VIEWPORT_COUNT) || IS_DIRTY(VP_VIEWPORTS) ||
 diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
-index 293d247..39d2e33 100644
+index d1c6a80..d172126 100644
 --- a/src/kosmickrisp/vulkan/kk_physical_device.c
 +++ b/src/kosmickrisp/vulkan/kk_physical_device.c
 @@ -231,6 +231,7 @@ kk_get_device_features(

@@ -1,7 +1,7 @@
-From cf7806870dcae86d2d808a940abb66d8919bda4e Mon Sep 17 00:00:00 2001
+From 2390c044ffb40bccfba9a30072be5f1d9e8455b0 Mon Sep 17 00:00:00 2001
 From: Willie Abrams <willie@pobox.com>
 Date: Thu, 1 Oct 2026 14:07:10 -0500
-Subject: [PATCH 5/6] kk: Implement vkCmdDrawIndirectByteCount2EXT
+Subject: [PATCH 13/41] kk: Implement vkCmdDrawIndirectByteCount2EXT
 
 Use a small kernel to turn the XFB byte counter into an indirect draw.
 Subtract counterOffset, clamp to zero and divide by vertexStride. The
@@ -41,10 +41,10 @@ index f3afac0..bf1f954 100644
  libkk_unroll_geometry(
     uint64_t index_buffer, global struct poly_heap *heap,
 diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
-index 13513c1..5df6988 100644
+index 392f057..dc2597a 100644
 --- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
 +++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
-@@ -2897,3 +2897,44 @@ kk_CmdEndTransformFeedback2EXT(
+@@ -3060,3 +3060,44 @@ kk_CmdEndTransformFeedback2EXT(
     kk_begin_end_xfb(cmd, firstCounterRange, counterRangeCount, pCounterInfos,
                      false);
  }

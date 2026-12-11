@@ -1,7 +1,7 @@
-From e968fb1ad7937764ada9b87fbdd3054fafe2a482 Mon Sep 17 00:00:00 2001
+From c00cdb57e2b68d8a37d0624b226dbd15f2d8a92c Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 17:18:04 +0200
-Subject: [PATCH] kk: MTL4 pipeline archive capture and lookup
+Subject: [PATCH 34/41] kk: MTL4 pipeline archive capture and lookup
 
 Pipelines a compiler creates are captured by an MTL4PipelineDataSetSerializer (CaptureBinaries) attached at compiler creation; on release the compiler is let go first, then the serializer flushes a binary archive to ~/.cache/kosmickrisp/archive-v1/pipelines.metallib4. Later sessions load it and pass it as lookupArchives on pipeline creation, skipping recompilation of pipeline states already in it (MoltenVK #1765 measured ~1ms vs seconds). MESA_KK_ARCHIVE=0 disables. Library (MSL->AIR) compiles are not accelerated yet.
 ---
@@ -188,7 +188,7 @@ index f0f6a61..0af6285 100644
           fprintf(stderr, "Failed to create MTLRenderPipelineState: %s\n", [error.localizedDescription UTF8String]);
        }
 diff --git a/src/kosmickrisp/bridge/mtl_types.h b/src/kosmickrisp/bridge/mtl_types.h
-index 13ba865..43d7c46 100644
+index 54e4f31..2fc3005 100644
 --- a/src/kosmickrisp/bridge/mtl_types.h
 +++ b/src/kosmickrisp/bridge/mtl_types.h
 @@ -45,6 +45,8 @@ typedef void mtl_render_pass_attachment_descriptor;
@@ -250,7 +250,7 @@ index 11af4e7..a4bbe57 100644
 +   return false;
 +}
 diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
-index 09f334d..d1621f3 100644
+index 619e38a..2d47717 100644
 --- a/src/kosmickrisp/vulkan/kk_device.c
 +++ b/src/kosmickrisp/vulkan/kk_device.c
 @@ -28,6 +28,7 @@
@@ -336,7 +336,7 @@ index 09f334d..d1621f3 100644
        result = VK_ERROR_INITIALIZATION_FAILED;
        goto fail_init;
 diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
-index 1be755f..b8f2384 100644
+index 13573c2..e93486d 100644
 --- a/src/kosmickrisp/vulkan/kk_device.h
 +++ b/src/kosmickrisp/vulkan/kk_device.h
 @@ -84,6 +84,13 @@ struct kk_device {
@@ -367,10 +367,10 @@ index 8651af3..0ada2b9 100644
        mtl_release(library);
  
 diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
-index ba35f8a..04a425b 100644
+index 493a8a3..a32a80f 100644
 --- a/src/kosmickrisp/vulkan/kk_shader.c
 +++ b/src/kosmickrisp/vulkan/kk_shader.c
-@@ -1782,7 +1782,7 @@ kk_compile_compute_pipeline(struct kk_device *device, mtl_compiler *compiler,
+@@ -1759,7 +1759,7 @@ kk_compile_compute_pipeline(struct kk_device *device, mtl_compiler *compiler,
     if (pipeline == NULL) {
        mtl_function_descriptor *function =
           mtl_new_library_function_descriptor(library, data->entrypoint_name);
@@ -379,7 +379,7 @@ index ba35f8a..04a425b 100644
                                                  local_size_threads);
        mtl_release(function);
        /* Takes the key, which this caller no longer owns */
-@@ -2147,7 +2147,7 @@ kk_compile_graphics_pipeline(struct kk_device *device, mtl_compiler *compiler,
+@@ -2122,7 +2122,7 @@ kk_compile_graphics_pipeline(struct kk_device *device, mtl_compiler *compiler,
              pipeline_descriptor, vs->info.vs.sample_count);
        }
  

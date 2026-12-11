@@ -1,7 +1,7 @@
-From d2fd5bba669af8466b47203302384569c3229920 Mon Sep 17 00:00:00 2001
+From b9319d6200229186c85a862406fed840bbbacdb5 Mon Sep 17 00:00:00 2001
 From: Catalin <catalinb13@gmail.com>
 Date: Thu, 10 Dec 2026 13:48:03 +0200
-Subject: [PATCH 1/6] kk: Support transform feedback in GS emulation (steamac
+Subject: [PATCH 09/41] kk: Support transform feedback in GS emulation (steamac
  0010)
 
 Hand-ported onto 3c253c7f (Nov Mesa already has poly XFB params and GS): kk_shader.c count/pre_gs kept when GS is xfb (kk_compile_msl gains Nov's apply_wa19 arg), geometry params XFB wiring, prefix-sum + pre-GS launch, Cmd{Bind,Begin,End}TransformFeedback2EXT. Steamac 0001 and 0002-0009 are already upstream in this tree (poly GS), so TF starts here. Adapted from steamac host/kosmickrisp 0010 (mesa!44928 series).
@@ -79,7 +79,7 @@ index 5688740..a3947fc 100644
     DEVICE(uint32_t) address;
     uint32_t value;
 diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
-index 20e5854..aed3656 100644
+index 514ed85..7fd1f1d 100644
 --- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
 +++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
 @@ -194,6 +194,18 @@ struct kk_graphics_state {
@@ -102,10 +102,10 @@ index 20e5854..aed3656 100644
     struct vk_vertex_input_state _dynamic_vi;
     struct vk_sample_locations_state _dynamic_sl;
 diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
-index 272d826..3ce7f10 100644
+index 0bece7a..2dbfeef 100644
 --- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
 +++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
-@@ -1298,6 +1298,36 @@ kk_upload_geometry_params(struct kk_cmd_buffer *cmd,
+@@ -1362,6 +1362,36 @@ kk_upload_geometry_params(struct kk_cmd_buffer *cmd,
     struct poly_geometry_params params;
     poly_geometry_params_init(&params, mode, wg_size);
  
@@ -142,7 +142,7 @@ index 272d826..3ce7f10 100644
     if (indirect) {
        /* The indirect setup kernel writes the draw and allocates from the
         * heap, including the index buffer */
-@@ -1310,6 +1340,11 @@ kk_upload_geometry_params(struct kk_cmd_buffer *cmd,
+@@ -1374,6 +1404,11 @@ kk_upload_geometry_params(struct kk_cmd_buffer *cmd,
        gfx->gs.index_count = params.draw.index_count;
        gfx->gs.instance_count = params.draw.instance_count;
  
@@ -154,7 +154,7 @@ index 272d826..3ce7f10 100644
        if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
           uint32_t size_B = gfx->gs.index_count * sizeof(uint32_t);
           params.output_index_buffer = kk_pool_alloc(cmd, size_B, 4).gpu;
-@@ -2240,6 +2275,7 @@ kk_launch_gs_prerast(struct kk_cmd_buffer *cmd,
+@@ -2339,6 +2374,7 @@ kk_launch_gs_prerast(struct kk_cmd_buffer *cmd,
           .heap = kk_heap(cmd),
           .vs_outputs = (tes ? tes : vs)->info.outputs_written,
           .prim = mode,
@@ -162,7 +162,7 @@ index 272d826..3ce7f10 100644
           .max_indices = gs->info.gs.max_indices,
           .shape = shape,
        };
-@@ -2287,6 +2323,29 @@ kk_launch_gs_prerast(struct kk_cmd_buffer *cmd,
+@@ -2386,6 +2422,29 @@ kk_launch_gs_prerast(struct kk_cmd_buffer *cmd,
        enc, vs->pipeline.gfx.pre_render[pre_render_count - 1u]);
     kk_dispatch_compute(enc, grid_gs, local_size);
  
@@ -192,7 +192,7 @@ index 272d826..3ce7f10 100644
     struct kk_draw_data rast = {
        .primitive_type = mesa_prim_to_mtl_primitive_type(gs->info.gs.mode),
     };
-@@ -2714,3 +2773,87 @@ kk_CmdDrawIndexedIndirectCount2KHR(VkCommandBuffer commandBuffer,
+@@ -2875,3 +2934,87 @@ kk_CmdDrawIndexedIndirectCount2KHR(VkCommandBuffer commandBuffer,
  
     kk_draw(cmd, &data);
  }
@@ -309,10 +309,10 @@ index 61ae85e..6a74c4e 100644
        return false;
     }
 diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
-index 2334342..9c2a8a7 100644
+index 5d47d73..45640b1 100644
 --- a/src/kosmickrisp/vulkan/kk_shader.c
 +++ b/src/kosmickrisp/vulkan/kk_shader.c
-@@ -850,6 +850,11 @@ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
+@@ -858,6 +858,11 @@ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
        }
        pipe->gfx.pre_render_count = 0u;
  
@@ -324,7 +324,7 @@ index 2334342..9c2a8a7 100644
        /* Graphics pipeline. */
        mtl_release(pipe->gfx.render);
        if (pipe->gfx.ds_handle)
-@@ -874,6 +879,10 @@ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
+@@ -882,6 +887,10 @@ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
  
     ralloc_free((void *)shader->gs_main.entrypoint_name);
     ralloc_free((void *)shader->gs_main.code);
@@ -335,7 +335,7 @@ index 2334342..9c2a8a7 100644
  
     vk_shader_free(&dev->vk, pAllocator, &shader->vk);
  }
-@@ -1154,10 +1163,19 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
+@@ -1162,10 +1171,19 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
        NIR_PASS(_, nir, poly_nir_lower_gs, &count, &rast, &pre_gs,
                 &shader->info.gs);
  
@@ -359,7 +359,7 @@ index 2334342..9c2a8a7 100644
  
        nir->info.stage = MESA_SHADER_COMPUTE;
        memset(&nir->info.cs, 0, sizeof(nir->info.cs));
-@@ -1482,6 +1500,8 @@ gather_graphics_pipeline_create_info(
+@@ -1490,6 +1508,8 @@ gather_graphics_pipeline_create_info(
  
        if (s->info.stage == MESA_SHADER_GEOMETRY) {
           kk_msl_copy(&vs->gs_main, &s->gs_main);
@@ -368,7 +368,7 @@ index 2334342..9c2a8a7 100644
           gs = s;
        }
     }
-@@ -1559,6 +1579,20 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
+@@ -1567,6 +1587,20 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
           return VK_ERROR_INVALID_SHADER_NV;
     }
  
