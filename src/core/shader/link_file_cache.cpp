@@ -285,7 +285,11 @@ const std::string& buildIdentity() {
                   std::to_string(st.st_mtimespec.tv_sec) + "." + std::to_string(st.st_mtimespec.tv_nsec);
         else
             id += " " __DATE__ " " __TIME__;
+        // What translations depend on of the device (WINEMETALGL_GPU_FAMILY
+        // changes it on one machine).
         id += limits::nativeAtomic64MinMax().load() ? " atomic64-minmax" : "";
+        id += limits::metal3().load() ? " metal3" : "";
+        id += limits::argumentSamplers().load() ? " argument-samplers" : "";
         for (const char* name : {"WINEMETALGL_TCS_LAZY_INPUTS", "WINEMETALGL_TCS_PATCHES_PER_GROUP"}) {
             const char* v = std::getenv(name);
             id += std::string(" ") + name + "=" + (v ? v : "");
