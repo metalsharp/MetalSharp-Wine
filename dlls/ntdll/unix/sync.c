@@ -109,6 +109,16 @@ static inline ULONGLONG monotonic_counter(void)
     return ticks_from_time_t( now.tv_sec ) + now.tv_usec * 10 - server_start_time;
 }
 
+/* A wait can try msync, inproc and server waits in turn, and a later one only starts once an
+ * earlier one gave up, maybe after sleeping. Give it what is left of a relative timeout. */
+static const LARGE_INTEGER *remaining_timeout( const LARGE_INTEGER *timeout, ULONGLONG start,
+                                               LARGE_INTEGER *left )
+{
+    if (!timeout || timeout->QuadPart >= 0) return timeout;
+    left->QuadPart = min( timeout->QuadPart + (LONGLONG)(monotonic_counter() - start), 0 );
+    return left;
+}
+
 #ifdef __linux__
 
 #define USE_FUTEX
@@ -2459,6 +2469,8 @@ NTSTATUS WINAPI NtWaitForMultipleObjects( DWORD count, const HANDLE *handles, WA
     SYSCALL_SMALL_ARG( alertable );
     union select_op select_op;
     UINT i, flags = SELECT_INTERRUPTIBLE;
+    ULONGLONG start = timeout && timeout->QuadPart < 0 ? monotonic_counter() : 0;
+    LARGE_INTEGER left;
     unsigned int ret;
 
     if (!count || count > MAXIMUM_WAIT_OBJECTS) return STATUS_INVALID_PARAMETER_1;
@@ -2483,14 +2495,16 @@ NTSTATUS WINAPI NtWaitForMultipleObjects( DWORD count, const HANDLE *handles, WA
         return ret;
     }
 
-    if ((ret = inproc_wait( count, handles, type, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
+    if ((ret = inproc_wait( count, handles, type, alertable,
+                            remaining_timeout( timeout, start, &left ) )) != STATUS_NOT_IMPLEMENTED)
     {
         TRACE( "-> %#x\n", ret );
         return ret;
     }
 
 #ifdef __APPLE__
-    if ((ret = msync_wait_multiple( count, handles, type, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
+    if ((ret = msync_wait_multiple( count, handles, type, alertable,
+                                    remaining_timeout( timeout, start, &left ) )) != STATUS_NOT_IMPLEMENTED)
     {
         TRACE( "-> %#x\n", ret );
         return ret;
@@ -2500,7 +2514,8 @@ NTSTATUS WINAPI NtWaitForMultipleObjects( DWORD count, const HANDLE *handles, WA
     if (alertable) flags |= SELECT_ALERTABLE;
     select_op.wait.op = type == WaitAll ? SELECT_WAIT_ALL : SELECT_WAIT;
     for (i = 0; i < count; i++) select_op.wait.handles[i] = wine_server_obj_handle( handles[i] );
-    ret = server_wait( &select_op, offsetof( union select_op, wait.handles[count] ), flags, timeout );
+    ret = server_wait( &select_op, offsetof( union select_op, wait.handles[count] ), flags,
+                       remaining_timeout( timeout, start, &left ) );
     TRACE( "-> %#x\n", ret );
     return ret;
 }
@@ -2514,6 +2529,8 @@ NTSTATUS WINAPI NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const L
     SYSCALL_SMALL_ARG( alertable );
     union select_op select_op;
     UINT flags = SELECT_INTERRUPTIBLE;
+    ULONGLONG start = timeout && timeout->QuadPart < 0 ? monotonic_counter() : 0;
+    LARGE_INTEGER left;
     unsigned int ret;
 
     TRACE( "handle %p, alertable %u, timeout %s\n", handle, alertable, debugstr_timeout(timeout) );
@@ -2548,25 +2565,29 @@ NTSTATUS WINAPI NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const L
         return ret;
     }
 
-    if ((ret = inproc_wait( 1, &handle, WaitAny, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
+    if ((ret = inproc_wait( 1, &handle, WaitAny, alertable,
+                            remaining_timeout( timeout, start, &left ) )) != STATUS_NOT_IMPLEMENTED)
     {
         TRACE( "-> %#x\n", ret );
         return ret;
     }
 
-    if ((ret = msync_wait_event( handle, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
+    if ((ret = msync_wait_event( handle, alertable,
+                                 remaining_timeout( timeout, start, &left ) )) != STATUS_NOT_IMPLEMENTED)
     {
         TRACE( "-> %#x\n", ret );
         return ret;
     }
 
-    if ((ret = msync_wait_semaphore( handle, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
+    if ((ret = msync_wait_semaphore( handle, alertable,
+                                     remaining_timeout( timeout, start, &left ) )) != STATUS_NOT_IMPLEMENTED)
     {
         TRACE( "-> %#x\n", ret );
         return ret;
     }
 
-    if ((ret = msync_wait_mutex( handle, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
+    if ((ret = msync_wait_mutex( handle, alertable,
+                                 remaining_timeout( timeout, start, &left ) )) != STATUS_NOT_IMPLEMENTED)
     {
         TRACE( "-> %#x\n", ret );
         return ret;
@@ -2575,7 +2596,8 @@ NTSTATUS WINAPI NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const L
     if (alertable) flags |= SELECT_ALERTABLE;
     select_op.wait.op = SELECT_WAIT;
     select_op.wait.handles[0] = wine_server_obj_handle( handle );
-    ret = server_wait( &select_op, offsetof( union select_op, wait.handles[1] ), flags, timeout );
+    ret = server_wait( &select_op, offsetof( union select_op, wait.handles[1] ), flags,
+                       remaining_timeout( timeout, start, &left ) );
     TRACE( "-> %#x\n", ret );
     return ret;
 }
