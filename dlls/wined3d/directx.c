@@ -1847,6 +1847,20 @@ HRESULT CDECL wined3d_adapter_get_decode_profile(struct wined3d_adapter *adapter
     return S_OK;
 }
 
+HRESULT CDECL wined3d_output_wait_vblank(const struct wined3d_output *output)
+{
+    D3DKMT_WAITFORVERTICALBLANKEVENT wait_desc;
+
+    TRACE("output %p.\n", output);
+
+    wait_desc.hAdapter = output->adapter->kmt_adapter;
+    wait_desc.hDevice = output->kmt_device;
+    wait_desc.VidPnSourceId = output->vidpn_source_id;
+    if (D3DKMTWaitForVerticalBlankEvent(&wait_desc))
+        return WINED3DERR_INVALIDCALL;
+    return WINED3D_OK;
+}
+
 HRESULT CDECL wined3d_output_get_raster_status(const struct wined3d_output *output,
         struct wined3d_raster_status *raster_status)
 {
