@@ -1505,6 +1505,13 @@ static void fkeys_apply(void)
         return clipCursorHandler.clippingCursor;
     }
 
+    - (CGRect) effectiveCursorClipRect
+    {
+        if ([clipCursorHandler respondsToSelector:@selector(effectiveCursorClipRect)])
+            return [clipCursorHandler effectiveCursorClipRect];
+        return clipCursorHandler.cursorClipRect;
+    }
+
     - (BOOL) isKeyPressed:(uint16_t)keyCode
     {
         int bits = sizeof(pressedKeyCodes[0]) * 8;
@@ -1656,9 +1663,11 @@ static void fkeys_apply(void)
                 else if (deltaY < -0.001)
                     computedPoint.y--;
 
-                // Assume cursor is pinned for now
+                // Assume cursor is pinned for now.  Test against the part of the
+                // clipping rect the cursor can reach: a confinement rect can be
+                // smaller, and a cursor held at its edge is pinned too.
                 absolute = FALSE;
-                if (!self.clippingCursor || CGRectContainsPoint(clipCursorHandler.cursorClipRect, computedPoint))
+                if (!self.clippingCursor || CGRectContainsPoint([self effectiveCursorClipRect], computedPoint))
                 {
                     const CGRect* rects;
                     NSUInteger count, i;
