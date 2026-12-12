@@ -51,6 +51,9 @@ Both builds:
   - Clears of several framebuffers and buffer copies between draws no longer cost render passes of their own, by pparanoiidd, who measured up to 20% more frames in Minecraft (metalsharp/WineMetalGL#147, #148). Clears still pending no longer slow down draws that sample textures (metalsharp/WineMetalGL#150).
   - `glMultiDrawElements` with `flat` varyings stays one batch when its index offsets are not whole triangles, as in Minecraft with Sodium and Iris: about 58 to 92 FPS in a busy world, measured by pparanoiidd (metalsharp/WineMetalGL#152).
   - A program waits for the pipeline cache at most once, for 50 ms, and no longer waits for it at exit.
+- **Mullion `c886b625`** (from `4ad2d723` above, aaf2tbz/mullion#34), for Direct3D 12 games with MetalFX, seen in Phantom Blade Zero (#209):
+  - The image no longer goes soft and sharpens again when a game's textures change size and its picture doesn't, as Unreal's do. The temporal scaler and the frame interpolator go on with the frames they have, instead of starting over.
+  - The picture no longer shrinks into the top left while a temporal scaler is made ready: only the picture is scaled then, not the whole texture it is in.
 
 ## 14.0
 
