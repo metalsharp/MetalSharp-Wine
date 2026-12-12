@@ -1,6 +1,8 @@
 // Regression tests for the /code-review of PR #1 (pending clears, buffer
 // texture hazards, mipmaps of immutable textures, vertex input layouts,
 // one-sample renderbuffers, lazy fences).
+#include <cstring>
+
 #include "gpu.h"
 
 #define WMGL_CR_FUNCS(X) \
@@ -272,5 +274,103 @@ GPU_TEST(gpu_cr_buffer_range_checks) {
     CHECK_GL();
     glUnmapBuffer(GL_COPY_WRITE_BUFFER);
     glDeleteBuffers(2, buffers);
+    CHECK_GL();
+}
+
+namespace {
+
+// A program of two shaders whose sources change after they are compiled, as
+// The Witcher 2 does to free them: it links, draws green and the shaders
+// report the new source.
+void linkCompiledShaders(const char* vs, const char* fs, const char* newSource) {
+    const GLuint p = glCreateProgram();
+    const GLenum types[2] = {GL_VERTEX_SHADER, GL_FRAGMENT_SHADER};
+    const char* const sources[2] = {vs, fs};
+    GLuint shaders[2] = {};
+    for (int i = 0; i < 2; ++i) {
+        shaders[i] = glCreateShader(types[i]);
+        glShaderSource(shaders[i], 1, &sources[i], nullptr);
+        glCompileShader(shaders[i]);
+        GLint compiled = 0;
+        glGetShaderiv(shaders[i], GL_COMPILE_STATUS, &compiled);
+        CHECK(compiled);
+        if (newSource) glShaderSource(shaders[i], 1, &newSource, nullptr);
+        else glShaderSource(shaders[i], 0, nullptr, nullptr);
+        glGetShaderiv(shaders[i], GL_COMPILE_STATUS, &compiled);
+        CHECK(compiled);  // the compile's, not the new source's
+        GLint length = -1;
+        glGetShaderiv(shaders[i], GL_SHADER_SOURCE_LENGTH, &length);
+        CHECK_EQ(length, newSource ? static_cast<GLint>(std::strlen(newSource)) + 1 : 0);
+        glAttachShader(p, shaders[i]);
+    }
+    glBindAttribLocation(p, 0, "position");
+    glLinkProgram(p);
+    GLint linked = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &linked);
+    CHECK(linked);
+    if (!linked) {
+        char log[2048] = {};
+        glGetProgramInfoLog(p, sizeof(log), nullptr, log);
+        std::fprintf(stderr, "  link failed:\n%s\n", log);
+    } else {
+        const GLuint vao = gpu::quad();
+        glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glUseProgram(p);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        CHECK(pixelIs(32, 32, kGreen));
+        glUseProgram(0);
+        glBindVertexArray(0);
+        glDeleteVertexArrays(1, &vao);
+    }
+    if (newSource) {
+        // Compiled, the new source is the shader (and does not compile).
+        glCompileShader(shaders[1]);
+        GLint compiled = 1;
+        glGetShaderiv(shaders[1], GL_COMPILE_STATUS, &compiled);
+        CHECK_EQ(compiled, 0);
+        glLinkProgram(p);
+        glGetProgramiv(p, GL_LINK_STATUS, &linked);
+        CHECK_EQ(linked, 0);
+    }
+    for (GLuint shader : shaders) glDeleteShader(shader);
+    glDeleteProgram(p);
+    CHECK_GL();
+}
+
+}  // namespace
+
+// What glShaderSource gives after a compile waits for the next compile:
+// programs link the compiled shader (GL 4.6 section 7.1).
+GPU_TEST(gpu_source_after_compile) {
+    const char* vs = "#version 330 core\nin vec2 position;\nvoid main() { gl_Position = vec4(position, 0.0, 1.0); }\n";
+    const char* fs = "#version 330 core\nout vec4 color;\nvoid main() { color = vec4(0.0, 1.0, 0.0, 1.0); }\n";
+    linkCompiledShaders(vs, fs, nullptr);
+    linkCompiledShaders(vs, fs, "not a shader");
+}
+
+GPU_TEST_ES(gpu_source_after_compile_es, 30) {
+    const char* vs = "#version 300 es\nin vec2 position;\nvoid main() { gl_Position = vec4(position, 0.0, 1.0); }\n";
+    const char* fs = "#version 300 es\nprecision mediump float;\nout vec4 color;\nvoid main() { color = vec4(0.0, 1.0, 0.0, 1.0); }\n";
+    linkCompiledShaders(vs, fs, nullptr);
+    linkCompiledShaders(vs, fs, "not a shader");
+}
+
+// An initializer on an output is its value at the start of main(): the one
+// main() leaves alone keeps it, and the one main() writes is overwritten.
+GPU_TEST(gpu_output_initializers) {
+    const GLuint p = gpu::program(
+        "#version 150\nin vec2 position;\n"
+        "out vec4 varyings[2] = vec4[2](vec4(0.0, 1.0, 0.0, 1.0),\n    vec4(1.0));\n"
+        "void main() { gl_Position = vec4(position, 0.0, 1.0); varyings[1] = vec4(0.0); }\n",
+        "#version 150\nin vec4 varyings[2];\nout vec4 color = vec4(1.0, 0.0, 0.0, 1.0);\n"
+        "void main() { color = varyings[0] + varyings[1]; }\n");
+    const GLuint vao = gpu::quad();
+    glUseProgram(p);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    CHECK(pixelIs(32, 32, kGreen));
+    glUseProgram(0);
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
     CHECK_GL();
 }

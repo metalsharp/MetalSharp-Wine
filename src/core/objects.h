@@ -500,19 +500,26 @@ public:
     GLuint name;
     GLenum type;
     Stage stage;
-    std::string source;
-    bool compiled = false;   // glCompileShader has been called since the last source change
+    std::string source;      // what glShaderSource gave last: GL_SHADER_SOURCE, and the next compile's input
     bool compileStatus = false;
     std::string infoLog;
-    // OpenGL ES contexts: the GLSL ES source as desktop GLSL, which programs
-    // link (shader::compileEs).
-    std::string desktopSource;
-    // GL_ARB_gl_spirv: the module glShaderBinary gave (SPIR_V_BINARY) and the
-    // GLSL glSpecializeShader made of it (shader/spirv_input.h).
-    bool spirv = false, specialized = false, spirvNamed = false;
+    // The compiled shader, which is what programs link: a glShaderSource
+    // after the compile changes neither it nor the compile status (GL 4.6
+    // section 7.1).
+    struct Compiled {
+        // GLSL: the source with its includes expanded and without what was
+        // tolerated; in OpenGL ES contexts as desktop GLSL
+        // (shader::compileEs); or what glSpecializeShader made of a SPIR-V
+        // module (shader/spirv_input.h).
+        std::string glsl;
+        std::string es;      // OpenGL ES contexts: the GLSL ES source
+        bool spirv = false;  // specialized from a module
+        bool spirvNamed = false;
+        std::vector<std::pair<uint32_t, std::string>> spirvUniforms;  // (location, name in glsl)
+    } compiled;
+    // GL_ARB_gl_spirv: the module glShaderBinary gave (SPIR_V_BINARY).
+    bool spirv = false, specialized = false;
     std::vector<uint32_t> spirvWords;
-    std::string spirvGlsl;
-    std::vector<std::pair<uint32_t, std::string>> spirvUniforms;  // (location, name in spirvGlsl)
     bool deletePending = false;
     int attachCount = 0;
 };
