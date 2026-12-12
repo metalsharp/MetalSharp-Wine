@@ -54,6 +54,7 @@ Both builds:
 - **Mullion `c886b625`** (from `4ad2d723` above, aaf2tbz/mullion#34), for Direct3D 12 games with MetalFX, seen in Phantom Blade Zero (#209):
   - The image no longer goes soft and sharpens again when a game's textures change size and its picture doesn't, as Unreal's do. The temporal scaler and the frame interpolator go on with the frames they have, instead of starting over.
   - The picture no longer shrinks into the top left while a temporal scaler is made ready: only the picture is scaled then, not the whole texture it is in.
+- **Games show their own details on Discord** (#247 for arm64, patch 0354; #248 for x86_64, patch 0178). A game with Discord support connects to `\\.\pipe\discord-ipc-0`, which only Discord for Windows makes. `mountmgr.sys` now makes it and passes each connection on to the Discord app on the Mac, with nothing to install in the prefix. MetalSharp's own display of the game being played (metalsharp/MetalSharp#890) steps aside meanwhile. Games on the Linux engine (`wine -linuxhost`) don't have it.
 
 ## 14.0
 
