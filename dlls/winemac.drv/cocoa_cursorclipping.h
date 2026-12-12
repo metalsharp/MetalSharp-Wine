@@ -34,8 +34,6 @@
 
     - (void) clipCursorLocation:(CGPoint*)location;
 
-    - (void) setRetinaMode:(BOOL)mode;
-
     @optional
     /* Reapply an existing clip without releasing or repositioning the cursor. */
     - (BOOL) refreshClippingCursor;

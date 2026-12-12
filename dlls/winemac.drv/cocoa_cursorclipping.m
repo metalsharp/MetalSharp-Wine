@@ -108,16 +108,6 @@ static void clip_cursor_location(CGRect cursorClipRect, CGPoint *location)
 }
 
 
-static void scale_rect_for_retina_mode(BOOL mode, CGRect *cursorClipRect)
-{
-    double scale = mode ? 0.5 : 2.0;
-    cursorClipRect->origin.x *= scale;
-    cursorClipRect->origin.y *= scale;
-    cursorClipRect->size.width *= scale;
-    cursorClipRect->size.height *= scale;
-}
-
-
 @implementation WineEventTapClipCursorHandler
 
 @synthesize clippingCursor, cursorClipRect;
@@ -385,11 +375,6 @@ static void scale_rect_for_retina_mode(BOOL mode, CGRect *cursorClipRect)
         clip_cursor_location(cursorClipRect, location);
     }
 
-    - (void) setRetinaMode:(BOOL)mode
-    {
-        scale_rect_for_retina_mode(mode, &cursorClipRect);
-    }
-
 @end
 
 
@@ -571,11 +556,6 @@ static void scale_rect_for_retina_mode(BOOL mode, CGRect *cursorClipRect)
     - (void) clipCursorLocation:(CGPoint*)location
     {
         clip_cursor_location(cursorClipRect, location);
-    }
-
-    - (void) setRetinaMode:(BOOL)mode
-    {
-        scale_rect_for_retina_mode(mode, &cursorClipRect);
     }
 
 @end
