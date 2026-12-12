@@ -113,6 +113,50 @@ static BOOL display_mode_is_supported(CGDisplayModeRef display_mode)
 }
 
 
+/***********************************************************************
+ *              display_mode_refresh
+ *
+ * MetalSharp: a mode's refresh rate in Hz. CoreGraphics gives 0 for a display that does not scan out at a fixed rate
+ * (some built-in panels, adaptive modes); that is the display's highest rate, as macOS gives it, not 60.
+ */
+static double display_mode_refresh(CGDirectDisplayID display_id, CGDisplayModeRef display_mode)
+{
+    double rate = CGDisplayModeGetRefreshRate(display_mode);
+
+    if (rate > 0) return rate;
+    rate = macdrv_get_display_max_refresh(display_id);
+    return rate > 0 ? rate : 60;
+}
+
+
+/***********************************************************************
+ *              tv_refresh
+ *
+ * For a TV-compatible rate, N*1000/1001 Hz (23.976, 29.97, 47.952, 59.94, 119.88, 143.86 Hz), returns N, else 0.
+ */
+static DWORD tv_refresh(double rate)
+{
+    long n = lround(rate * 1.001);
+
+    if (n > 1 && fabs(rate * 1.001 - n) < 0.01 && fabs(rate - n) > 0.02) return n;
+    return 0;
+}
+
+
+/***********************************************************************
+ *              windows_refresh
+ *
+ * The whole number of Hz Windows reports for a rate: the nearest one (143.98 Hz is 144), except for a TV-compatible
+ * rate, which Windows reports as N-1 (59.94 Hz is 59, 119.88 is 119) and lists as N too (Microsoft KB2006076: 59 and
+ * 60 Hz both set 59.94 Hz).
+ */
+static DWORD windows_refresh(double rate)
+{
+    DWORD n = tv_refresh(rate);
+    return n ? n - 1 : lround(rate);
+}
+
+
 static void display_mode_to_devmode_fields(CGDirectDisplayID display_id, CGDisplayModeRef display_mode, DEVMODEW *devmode)
 {
     uint32_t io_flags;
@@ -144,9 +188,7 @@ static void display_mode_to_devmode_fields(CGDirectDisplayID display_id, CGDispl
         devmode->dmDisplayFlags |= WINE_DM_UNSUPPORTED;
     devmode->dmFields |= DM_DISPLAYFLAGS;
 
-    devmode->dmDisplayFrequency = CGDisplayModeGetRefreshRate(display_mode);
-    if (!devmode->dmDisplayFrequency)
-        devmode->dmDisplayFrequency = 60;
+    devmode->dmDisplayFrequency = windows_refresh(display_mode_refresh(display_id, display_mode));
     devmode->dmFields |= DM_DISPLAYFREQUENCY;
 }
 
@@ -186,7 +228,7 @@ static BOOL write_display_settings(HKEY parent_hkey, CGDirectDisplayID displayID
     val = CGDisplayModeGetHeight(display_mode);
     if (!set_setting_value(display_hkey, "Height", val))
         goto fail;
-    val = CGDisplayModeGetRefreshRate(display_mode) * 100;
+    val = lround(CGDisplayModeGetRefreshRate(display_mode) * 100);
     if (!set_setting_value(display_hkey, "RefreshRateTimes100", val))
         goto fail;
     val = CGDisplayModeGetIOFlags(display_mode);
@@ -422,13 +464,15 @@ static int get_default_bpp(void)
 }
 
 
-static CFDictionaryRef create_mode_dict(CGDisplayModeRef display_mode, BOOL is_original)
+static CFDictionaryRef create_mode_dict(CGDirectDisplayID display_id, CGDisplayModeRef display_mode, BOOL is_original)
 {
     CFDictionaryRef ret;
     SInt32 io_flags = CGDisplayModeGetIOFlags(display_mode);
     SInt64 width = CGDisplayModeGetWidth(display_mode);
     SInt64 height = CGDisplayModeGetHeight(display_mode);
-    double refresh_rate = CGDisplayModeGetRefreshRate(display_mode);
+    /* MetalSharp: modes Windows would see as the same, by the rate it reports (60 and 59.999 Hz, or 0 and the
+       display's own rate), are one */
+    SInt64 refresh_rate = windows_refresh(display_mode_refresh(display_id, display_mode));
     CFStringRef pixel_encoding = CGDisplayModeCopyPixelEncoding(display_mode);
     CFNumberRef cf_io_flags, cf_width, cf_height, cf_refresh;
 
@@ -442,7 +486,7 @@ static CFDictionaryRef create_mode_dict(CGDisplayModeRef display_mode, BOOL is_o
     cf_io_flags = CFNumberCreate(NULL, kCFNumberSInt32Type, &io_flags);
     cf_width = CFNumberCreate(NULL, kCFNumberSInt64Type, &width);
     cf_height = CFNumberCreate(NULL, kCFNumberSInt64Type, &height);
-    cf_refresh = CFNumberCreate(NULL, kCFNumberDoubleType, &refresh_rate);
+    cf_refresh = CFNumberCreate(NULL, kCFNumberSInt64Type, &refresh_rate);
 
     {
         static const CFStringRef keys[] = {
@@ -646,7 +690,7 @@ static CFArrayRef copy_display_modes(CGDirectDisplayID display, BOOL include_uns
     {
         CGDisplayModeRef new_mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
         BOOL new_is_original = display_mode_matches_descriptor(new_mode, desc);
-        CFDictionaryRef key = create_mode_dict(new_mode, new_is_original);
+        CFDictionaryRef key = create_mode_dict(display, new_mode, new_is_original);
         CGDisplayModeRef old_mode = (CGDisplayModeRef)CFDictionaryGetValue(modes_by_size, key);
 
         if (mode_is_preferred(new_mode, old_mode, desc, include_unsupported))
@@ -703,10 +747,12 @@ static BOOL is_detached_mode(const DEVMODEW *mode)
            mode->dmPelsHeight == 0;
 }
 
-static CGDisplayModeRef find_best_display_mode(DEVMODEW *devmode, CFArrayRef display_modes, int bpp, struct display_mode_descriptor *desc)
+static CGDisplayModeRef find_best_display_mode(CGDirectDisplayID display_id, DEVMODEW *devmode, CFArrayRef display_modes,
+                                               int bpp, struct display_mode_descriptor *desc)
 {
     CFIndex count, i, best;
     CGDisplayModeRef best_display_mode;
+    double best_distance = 0;
 
     best_display_mode = NULL;
 
@@ -719,9 +765,7 @@ static CGDisplayModeRef find_best_display_mode(DEVMODEW *devmode, CFArrayRef dis
         int mode_bpp = display_mode_bits_per_pixel(display_mode);
         size_t width = CGDisplayModeGetWidth(display_mode);
         size_t height = CGDisplayModeGetHeight(display_mode);
-        double refresh_rate = CGDisplayModeGetRefreshRate(display_mode);
-        if (!refresh_rate)
-            refresh_rate = 60;
+        double refresh_rate = display_mode_refresh(display_id, display_mode), distance;
 
         if (is_original && retina_enabled)
         {
@@ -736,17 +780,22 @@ static CGDisplayModeRef find_best_display_mode(DEVMODEW *devmode, CFArrayRef dis
             continue;
         if (devmode->dmPelsHeight != height)
             continue;
-        if (devmode->dmDisplayFrequency != (DWORD)refresh_rate)
+        /* the rate Windows reports for the mode, or N for an N*1000/1001 Hz mode */
+        if (devmode->dmDisplayFrequency != windows_refresh(refresh_rate) &&
+            devmode->dmDisplayFrequency != tv_refresh(refresh_rate))
             continue;
         if (!(devmode->dmDisplayFlags & DM_INTERLACED) != !(io_flags & kDisplayModeInterlacedFlag))
             continue;
         if (!(devmode->dmDisplayFixedOutput == DMDFO_STRETCH) != !(io_flags & kDisplayModeStretchedFlag))
             continue;
 
-        if (best_display_mode)
+        /* of 60 and 59.94 Hz, 60 is the one for 60 */
+        distance = fabs(refresh_rate - devmode->dmDisplayFrequency);
+        if (best_display_mode && distance >= best_distance)
             continue;
 
         best_display_mode = display_mode;
+        best_distance = distance;
         best = i;
     }
 
@@ -804,7 +853,7 @@ LONG macdrv_ChangeDisplaySettings(LPDEVMODEW displays, LPCWSTR primary_name, HWN
         TRACE(" %sinterlaced", mode->dmDisplayFlags & DM_INTERLACED ? "" : "non-");
         TRACE("\n");
 
-        if (!(best_display_mode = find_best_display_mode(mode, display_modes, bpp, desc)))
+        if (!(best_display_mode = find_best_display_mode(CGMainDisplayID(), mode, display_modes, bpp, desc)))
         {
             ERR("No matching mode found %ux%ux%d @%u!\n", mode->dmPelsWidth, mode->dmPelsHeight,
                 bpp, mode->dmDisplayFrequency);
@@ -827,7 +876,7 @@ LONG macdrv_ChangeDisplaySettings(LPDEVMODEW displays, LPCWSTR primary_name, HWN
 
 static DEVMODEW *display_get_modes(CGDirectDisplayID display_id, int *modes_count)
 {
-    int default_bpp = get_default_bpp(), synth_count = 0, count, i;
+    int default_bpp = get_default_bpp(), synth_count = 0, count, i, n;
     BOOL modes_has_8bpp = FALSE, modes_has_16bpp = FALSE;
     struct display_mode_descriptor *desc;
     DEVMODEW *devmodes;
@@ -848,7 +897,7 @@ static DEVMODEW *display_get_modes(CGDirectDisplayID display_id, int *modes_coun
             modes_has_16bpp = TRUE;
     }
 
-    if (!(devmodes = calloc(count * 3, sizeof(DEVMODEW))))
+    if (!(devmodes = calloc(count * 6, sizeof(DEVMODEW))))
     {
         CFRelease(modes);
         return NULL;
@@ -871,6 +920,31 @@ static DEVMODEW *display_get_modes(CGDirectDisplayID display_id, int *modes_coun
         }
     }
     free_display_mode_descriptor(desc);
+
+    /* MetalSharp: an N*1000/1001 Hz mode, listed at N-1 Hz, is listed at N Hz too unless the display has an N Hz mode
+       of its own, as Windows lists them */
+    for (i = 0, n = count; i < n; i++)
+    {
+        CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        DWORD tv = tv_refresh(display_mode_refresh(display_id, mode));
+        int j;
+
+        if (!tv) continue;
+        for (j = 0; j < count; j++)
+        {
+            if (devmodes[j].dmPelsWidth == devmodes[i].dmPelsWidth &&
+                devmodes[j].dmPelsHeight == devmodes[i].dmPelsHeight &&
+                devmodes[j].dmBitsPerPel == devmodes[i].dmBitsPerPel &&
+                devmodes[j].dmDisplayFlags == devmodes[i].dmDisplayFlags &&
+                devmodes[j].dmDisplayFixedOutput == devmodes[i].dmDisplayFixedOutput &&
+                devmodes[j].dmDisplayFrequency == tv)
+                break;
+        }
+        if (j < count) continue;
+        devmodes[count] = devmodes[i];
+        devmodes[count].dmDisplayFrequency = tv;
+        count++;
+    }
 
     for (i = 0; !modes_has_16bpp && i < count; i++)
     {

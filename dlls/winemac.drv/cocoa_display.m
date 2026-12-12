@@ -727,7 +727,7 @@ static CFDataRef generate_edid(CGDirectDisplayID display_id, uint32_t vendor_num
         size_t height;
         double refresh;
     } best_params[3];
-    double mwidth, mheight, refresh;
+    double mwidth, mheight, refresh, max_refresh;
     CGDisplayModeRef mode = NULL;
     size_t width = 0, height = 0;
     uint8_t edid[128], sum, *p;
@@ -736,6 +736,8 @@ static CFDataRef generate_edid(CGDirectDisplayID display_id, uint32_t vendor_num
     CGSize screen_size;
     CFArrayRef modes;
 
+    /* MetalSharp: a display that gives its modes no rate runs at up to its highest one */
+    if (!(max_refresh = macdrv_get_display_max_refresh(display_id))) max_refresh = 60;
     screen_size = CGDisplayScreenSize(display_id);
     mwidth = screen_size.width;
     mheight = screen_size.height;
@@ -786,6 +788,7 @@ static CFDataRef generate_edid(CGDirectDisplayID display_id, uint32_t vendor_num
             width = CGDisplayModeGetPixelWidth(candidate_mode);
             height = CGDisplayModeGetPixelHeight(candidate_mode);
             refresh = CGDisplayModeGetRefreshRate(candidate_mode);
+            if (!refresh) refresh = max_refresh;
             if (!timings)
             {
                 best_params[0].width = width;
@@ -828,6 +831,7 @@ static CFDataRef generate_edid(CGDirectDisplayID display_id, uint32_t vendor_num
         width = CGDisplayModeGetPixelWidth(mode);
         height = CGDisplayModeGetPixelHeight(mode);
         refresh = CGDisplayModeGetRefreshRate(mode);
+        if (!refresh) refresh = max_refresh;
         fill_detailed_timing_desc(p, width, height, refresh, (size_t)mwidth, (size_t)mheight);
         timings++;
         CGDisplayModeRelease(mode);
@@ -960,6 +964,25 @@ done:
     if (ret)
         free(monitors);
     return ret;
+}
+}
+
+/***********************************************************************
+ *              macdrv_get_display_max_refresh
+ *
+ * MetalSharp: the highest refresh rate of a display, in Hz, from its NSScreen (macOS 12), or 0. For modes
+ * CoreGraphics gives no rate for: built-in panels, ProMotion and adaptive-sync modes.
+ */
+double macdrv_get_display_max_refresh(CGDirectDisplayID display_id)
+{
+@autoreleasepool
+{
+    for (NSScreen* screen in [NSScreen screens])
+    {
+        if ([[screen deviceDescription][@"NSScreenNumber"] unsignedIntValue] == display_id)
+            return screen.maximumFramesPerSecond;
+    }
+    return 0;
 }
 }
 
