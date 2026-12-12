@@ -15,6 +15,7 @@
 #ifndef __WINE_NTDLL_UNIX_MSYNC_H
 #define __WINE_NTDLL_UNIX_MSYNC_H
 
+#include <pthread.h>
 #include "ntstatus.h"
 #include "windef.h"
 
@@ -27,7 +28,27 @@ struct msync_fast_state
     unsigned int generation;
 };
 
+/* One NtWaitFor*Object(s) call. Once an msync wait parks on its objects, closing a handle it waits on
+ * first duplicates the handle into keep[], so the wait goes on with the object, as on Windows. */
+struct msync_wait_ref
+{
+    struct msync_wait_ref *next;     /* parked waits, under the msync cache lock */
+    struct msync_wait_ref *outer;    /* enclosing wait of this thread */
+    const HANDLE *handles;           /* the caller's handles */
+    DWORD count;
+    BOOL parked;
+    LONG kept;                       /* number of handles duplicated into keep[] */
+    pthread_t owner;
+    HANDLE parked_handles[MAXIMUM_WAIT_OBJECTS];
+    HANDLE keep[MAXIMUM_WAIT_OBJECTS];
+};
+
 extern int do_msync(void);
+extern void msync_wait_begin( struct msync_wait_ref *ref, DWORD count, const HANDLE *handles );
+extern const HANDLE *msync_wait_handles( struct msync_wait_ref *ref, HANDLE *buffer );
+extern LONG msync_wait_kept( struct msync_wait_ref *ref );
+extern void msync_wait_end( struct msync_wait_ref *ref );
+extern void msync_thread_exit(void);
 extern void msync_mark_local_event( HANDLE handle );
 extern void msync_mark_local_mutex( HANDLE handle );
 extern void msync_mark_local_semaphore( HANDLE handle );
