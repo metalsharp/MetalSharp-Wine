@@ -488,6 +488,7 @@ extern void macdrv_unregister_hot_key(WineEventQueue *queue, unsigned int vkey, 
 extern void macdrv_start_gcmouse_input(void);
 extern bool macdrv_gcmouse_input_active(void);
 extern void macdrv_gcmouse_update_target(bool later);
+extern bool macdrv_gcmouse_moved_since(unsigned long time_ms);
 
 
 /* window */

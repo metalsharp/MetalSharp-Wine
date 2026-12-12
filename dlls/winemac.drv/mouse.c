@@ -118,14 +118,25 @@ static const CFStringRef cocoa_cursor_names[] =
 };
 
 
+/* How long after a GCMouse report a cursor move is taken to be that mouse's (ms). GCMouse reports at the mouse's
+ * report rate, 125 Hz or more, while it moves. */
+#define GCMOUSE_MOTION_WINDOW 100
+
 /***********************************************************************
  *              send_mouse_input
  *
  * Update the various window states on a mouse event.
+ *
+ * GCMouse sends WM_INPUT motion for its own movement (MOUSE_MOVED_RAW). The cursor events for that movement are
+ * sent with SEND_HWMSG_RAWINPUT and no raw frames, so the server doesn't derive raw motion from them too. That is
+ * decided per move: pointers GameController doesn't report (tablets, Universal Control, Screen Sharing, Mouse
+ * Keys, possibly trackpads) keep their raw motion, which is all the motion a raw input game sees from them.
+ * Buttons and wheels carry no motion of their own; they are always sent that way while a GCMouse is connected.
  */
 static void send_mouse_input(HWND hwnd, WineWindow *cocoa_window, UINT flags, int x, int y,
                              DWORD mouse_data, BOOL drag, unsigned long time)
 {
+    UINT hw_flags = 0;
     INPUT input;
 
     input.type              = INPUT_MOUSE;
@@ -136,8 +147,17 @@ static void send_mouse_input(HWND hwnd, WineWindow *cocoa_window, UINT flags, in
     input.mi.time           = time;
     input.mi.dwExtraInfo    = 0;
 
-    /* GCMouse provides WM_INPUT movement; keep NSEvents for legacy cursor updates without duplicating it. */
-    NtUserSendHardwareInput(hwnd, macdrv_gcmouse_input_active() ? SEND_HWMSG_RAWINPUT : 0, &input, 0);
+    if (macdrv_gcmouse_input_active())
+    {
+        if (flags & (MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_LEFTUP | MOUSEEVENTF_RIGHTDOWN | MOUSEEVENTF_RIGHTUP |
+                     MOUSEEVENTF_MIDDLEDOWN | MOUSEEVENTF_MIDDLEUP | MOUSEEVENTF_XDOWN | MOUSEEVENTF_XUP |
+                     MOUSEEVENTF_WHEEL | MOUSEEVENTF_HWHEEL))
+            hw_flags = SEND_HWMSG_RAWINPUT;
+        else if (macdrv_gcmouse_moved_since(time - GCMOUSE_MOTION_WINDOW))
+            hw_flags = SEND_HWMSG_RAWINPUT;
+    }
+
+    NtUserSendHardwareInput(hwnd, hw_flags, &input, 0);
 }
 
 

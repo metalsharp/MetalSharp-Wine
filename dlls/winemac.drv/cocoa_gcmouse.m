@@ -47,6 +47,10 @@ static WineWindow *target_window;
 static NSTimeInterval target_time;
 static bool target_update_pending;
 
+/* When GCMouse last reported motion, in event ticks (see macdrv_gcmouse_moved_since). */
+static unsigned long last_motion_time;
+static bool seen_motion;
+
 
 @interface WineApplicationController (GCMouseAccess)
 
@@ -106,7 +110,11 @@ static void post_mouse_movement(float delta_x, float delta_y)
 
     if (!macdrv_gcmouse_input_active() || !NSApp || (!delta_x && !delta_y)) return;
 
+    controller = [WineApplicationController sharedController];
     now = [[NSProcessInfo processInfo] systemUptime];
+    __atomic_store_n(&last_motion_time, (unsigned long)[controller ticksForEventTime:now], __ATOMIC_RELEASE);
+    __atomic_store_n(&seen_motion, true, __ATOMIC_RELEASE);
+
     remainder_x += delta_x;
     remainder_y -= delta_y;
     x = (int)remainder_x;
@@ -134,12 +142,11 @@ static void post_mouse_movement(float delta_x, float delta_y)
 
     if (!event) return;
 
-    controller = [WineApplicationController sharedController];
     remainder_x -= x;
     remainder_y -= y;
     event->mouse_moved.x = x;
     event->mouse_moved.y = y;
-    event->mouse_moved.time_ms = [controller ticksForEventTime:now];
+    event->mouse_moved.time_ms = __atomic_load_n(&last_motion_time, __ATOMIC_RELAXED);
     [queue postEvent:event];
     [queue release];
     macdrv_release_event(event);
@@ -292,4 +299,20 @@ void macdrv_gcmouse_update_target(bool later)
         dispatch_async(dispatch_get_main_queue(), ^{ update_target(); });
     else
         update_target();
+}
+
+
+/***********************************************************************
+ *              macdrv_gcmouse_moved_since
+ *
+ * Whether a GCMouse reported motion at or after the given event time. The time is in the ticks event times are
+ * in, which are Win32 tick counts; they are compared as such, so a wrap of the 32-bit count doesn't matter.
+ */
+bool macdrv_gcmouse_moved_since(unsigned long time_ms)
+{
+    unsigned long last;
+
+    if (!macdrv_gcmouse_input_active() || !__atomic_load_n(&seen_motion, __ATOMIC_ACQUIRE)) return false;
+    last = __atomic_load_n(&last_motion_time, __ATOMIC_ACQUIRE);
+    return (int)((unsigned int)last - (unsigned int)time_ms) >= 0;
 }
