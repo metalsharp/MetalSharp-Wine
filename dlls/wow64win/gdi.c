@@ -942,6 +942,13 @@ NTSTATUS WINAPI wow64_NtGdiDdDDIEscape( UINT *args )
     return NtGdiDdDDIEscape( &desc );
 }
 
+NTSTATUS WINAPI wow64_NtGdiDdDDIGetScanLine( UINT *args )
+{
+    D3DKMT_GETSCANLINE *desc = get_ptr( &args );
+
+    return NtGdiDdDDIGetScanLine( desc );
+}
+
 NTSTATUS WINAPI wow64_NtGdiDdDDIOpenAdapterFromDeviceName( UINT *args )
 {
     struct _D3DKMT_OPENADAPTERFROMDEVICENAME
@@ -1597,6 +1604,13 @@ NTSTATUS WINAPI wow64_NtGdiDdDDIWaitForSynchronizationObjectFromCpu( UINT *args 
     desc.Flags = desc32->Flags;
 
     return NtGdiDdDDIWaitForSynchronizationObjectFromCpu( &desc );
+}
+
+NTSTATUS WINAPI wow64_NtGdiDdDDIWaitForVerticalBlankEvent( UINT *args )
+{
+    const D3DKMT_WAITFORVERTICALBLANKEVENT *desc = get_ptr( &args );
+
+    return NtGdiDdDDIWaitForVerticalBlankEvent( desc );
 }
 
 NTSTATUS WINAPI wow64_NtGdiDeleteClientObj( UINT *args )

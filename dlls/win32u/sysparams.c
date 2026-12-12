@@ -115,6 +115,7 @@ struct source
     LONG refcount;
     struct list entry;
     char path[MAX_PATH];
+    char name[64];  /* the driver's name for it */
     unsigned int id;
     struct gpu *gpu;
     HKEY key;
@@ -774,6 +775,14 @@ static BOOL read_source_from_registry( unsigned int index, struct source *source
     /* Dpi */
     if (query_reg_ascii_value( hkey, "Dpi", value, sizeof(buffer) ) && value->Type == REG_DWORD)
         source->dpi = *(DWORD *)value->Data;
+
+    /* SourceName */
+    if (query_reg_ascii_value( hkey, "SourceName", value, sizeof(buffer) ) && value->Type == REG_SZ)
+    {
+        for (i = 0; i < value->DataLength / sizeof(WCHAR) && i < sizeof(source->name) - 1; i++)
+            source->name[i] = value_str[i];
+        source->name[i] = 0;
+    }
 
     /* Depth */
     if (query_reg_ascii_value( hkey, "Depth", value, sizeof(buffer) ) && value->Type == REG_DWORD)
@@ -2091,6 +2100,7 @@ static BOOL write_source_to_registry( struct source *source )
     set_reg_value( source->key, state_flagsW, REG_DWORD, &source->state_flags,
                    sizeof(source->state_flags) );
     set_reg_value( source->key, dpiW, REG_DWORD, &source->dpi, sizeof(source->dpi) );
+    set_reg_ascii_value( source->key, "SourceName", source->name );
 
     snprintf( buffer, sizeof(buffer), "System\\CurrentControlSet\\Control\\Video\\%s\\%04x", gpu->guid, source_index );
     hkey = reg_create_ascii_key( config_key, buffer, REG_OPTION_VOLATILE | REG_OPTION_CREATE_LINK, NULL );
@@ -2130,6 +2140,7 @@ static void add_source( const char *name, UINT state_flags, UINT dpi, void *para
         ctx->has_primary = TRUE;
     }
     source->dpi = dpi;
+    lstrcpynA( source->name, name, sizeof(source->name) );
 
     /* Wine specific config key where source settings will be held, symlinked with the logically indexed config key */
     snprintf( source->path, sizeof(source->path), "%s\\%s\\Video\\%s\\Sources\\%s", config_keyA,
@@ -3067,10 +3078,11 @@ static BOOL add_virtual_source( struct device_manager_ctx *ctx )
         ctx->has_primary = TRUE;
     }
     source->gpu = gpu_acquire( gpu );
+    strcpy( source->name, "Virtual" );
 
     /* Wine specific config key where source settings will be held, symlinked with the logically indexed config key */
     snprintf( source->path, sizeof(source->path), "%s\\%s\\Video\\%s\\Sources\\%s", config_keyA,
-              control_keyA + strlen( "\\Registry\\Machine" ), gpu->guid, "Virtual" );
+              control_keyA + strlen( "\\Registry\\Machine" ), gpu->guid, source->name );
 
     if (!write_source_to_registry( source ))
     {
@@ -4214,6 +4226,41 @@ static void monitor_get_interface_name( struct monitor *monitor, WCHAR *interfac
     for (tmp = buffer + 4; *tmp; tmp++) if (*tmp == '\\') *tmp = '#';
 
     asciiz_to_unicode( interface_name, buffer );
+}
+
+/* time since the last vertical blank of a D3DKMT video present source and its refresh period, in 100 ns
+ * units, after waiting for the next one if wait is set */
+NTSTATUS get_source_vertical_blank( D3DDDI_VIDEO_PRESENT_SOURCE_ID id, BOOL wait, UINT64 *elapsed,
+                                    UINT64 *period, UINT *height )
+{
+    char name[64];
+    LARGE_INTEGER now, timeout;
+    struct source *source;
+    UINT frequency;
+
+    if (!id || !lock_display_devices( FALSE )) return STATUS_INVALID_PARAMETER;
+    if ((source = find_source_by_index( id - 1 )))
+    {
+        strcpy( name, source->name );
+        *height = source->current.dmPelsHeight;
+        frequency = source->current.dmDisplayFrequency;
+    }
+    unlock_display_devices();
+    if (!source) return STATUS_INVALID_PARAMETER;
+
+    if (user_driver->pGetVerticalBlank( name, wait, elapsed, period ) && *period) return STATUS_SUCCESS;
+
+    /* the driver doesn't know: assume the refresh rate the mode reports, at an arbitrary phase */
+    *period = 10000000 / (frequency > 1 ? frequency : 60);
+    NtQueryPerformanceCounter( &now, NULL );
+    *elapsed = now.QuadPart % *period;
+    if (wait)
+    {
+        timeout.QuadPart = -(LONGLONG)(*period - *elapsed);
+        NtDelayExecution( FALSE, &timeout );
+        *elapsed = 0;
+    }
+    return STATUS_SUCCESS;
 }
 
 /* see D3DKMTOpenAdapterFromGdiDisplayName */

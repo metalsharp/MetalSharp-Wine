@@ -174,6 +174,8 @@ extern HBITMAP get_display_bitmap(void);
 extern INT get_display_depth( UNICODE_STRING *name );
 extern RECT get_display_rect( const WCHAR *display );
 extern UINT get_win_monitor_dpi( HWND hwnd );
+extern NTSTATUS get_source_vertical_blank( D3DDDI_VIDEO_PRESENT_SOURCE_ID id, BOOL wait, UINT64 *elapsed,
+                                           UINT64 *period, UINT *height );
 extern struct ratio get_win_monitor_scale( HWND hwnd );
 extern RECT get_primary_monitor_rect( UINT dpi );
 extern DWORD get_process_layout(void);

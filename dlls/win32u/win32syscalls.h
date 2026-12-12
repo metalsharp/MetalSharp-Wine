@@ -280,7 +280,7 @@
     SYSCALL_ENTRY( 0x1114, NtGdiDdDDIGetProcessSchedulingPriorityClass, 0 ) \
     SYSCALL_ENTRY( 0x1115, NtGdiDdDDIGetResourcePresentPrivateDriverData, 0 ) \
     SYSCALL_ENTRY( 0x1116, NtGdiDdDDIGetRuntimeData, 0 ) \
-    SYSCALL_ENTRY( 0x1117, NtGdiDdDDIGetScanLine, 0 ) \
+    SYSCALL_ENTRY( 0x1117, NtGdiDdDDIGetScanLine, 4 ) \
     SYSCALL_ENTRY( 0x1118, NtGdiDdDDIGetSetSwapChainMetadata, 0 ) \
     SYSCALL_ENTRY( 0x1119, NtGdiDdDDIGetSharedPrimaryHandle, 0 ) \
     SYSCALL_ENTRY( 0x111a, NtGdiDdDDIGetSharedResourceAdapterLuid, 0 ) \
@@ -392,7 +392,7 @@
     SYSCALL_ENTRY( 0x1184, NtGdiDdDDIWaitForSynchronizationObject, 0 ) \
     SYSCALL_ENTRY( 0x1185, NtGdiDdDDIWaitForSynchronizationObjectFromCpu, 4 ) \
     SYSCALL_ENTRY( 0x1186, NtGdiDdDDIWaitForSynchronizationObjectFromGpu, 0 ) \
-    SYSCALL_ENTRY( 0x1187, NtGdiDdDDIWaitForVerticalBlankEvent, 0 ) \
+    SYSCALL_ENTRY( 0x1187, NtGdiDdDDIWaitForVerticalBlankEvent, 4 ) \
     SYSCALL_ENTRY( 0x1188, NtGdiDdDDIWaitForVerticalBlankEvent2, 0 ) \
     SYSCALL_ENTRY( 0x1189, NtGdiDdDestroyFullscreenSprite, 0 ) \
     SYSCALL_ENTRY( 0x118a, NtGdiDdNotifyFullscreenSpriteUpdate, 0 ) \
@@ -1822,7 +1822,7 @@
     SYSCALL_ENTRY( 0x1114, NtGdiDdDDIGetProcessSchedulingPriorityClass, 0 ) \
     SYSCALL_ENTRY( 0x1115, NtGdiDdDDIGetResourcePresentPrivateDriverData, 0 ) \
     SYSCALL_ENTRY( 0x1116, NtGdiDdDDIGetRuntimeData, 0 ) \
-    SYSCALL_ENTRY( 0x1117, NtGdiDdDDIGetScanLine, 0 ) \
+    SYSCALL_ENTRY( 0x1117, NtGdiDdDDIGetScanLine, 8 ) \
     SYSCALL_ENTRY( 0x1118, NtGdiDdDDIGetSetSwapChainMetadata, 0 ) \
     SYSCALL_ENTRY( 0x1119, NtGdiDdDDIGetSharedPrimaryHandle, 0 ) \
     SYSCALL_ENTRY( 0x111a, NtGdiDdDDIGetSharedResourceAdapterLuid, 0 ) \
@@ -1934,7 +1934,7 @@
     SYSCALL_ENTRY( 0x1184, NtGdiDdDDIWaitForSynchronizationObject, 0 ) \
     SYSCALL_ENTRY( 0x1185, NtGdiDdDDIWaitForSynchronizationObjectFromCpu, 8 ) \
     SYSCALL_ENTRY( 0x1186, NtGdiDdDDIWaitForSynchronizationObjectFromGpu, 0 ) \
-    SYSCALL_ENTRY( 0x1187, NtGdiDdDDIWaitForVerticalBlankEvent, 0 ) \
+    SYSCALL_ENTRY( 0x1187, NtGdiDdDDIWaitForVerticalBlankEvent, 8 ) \
     SYSCALL_ENTRY( 0x1188, NtGdiDdDDIWaitForVerticalBlankEvent2, 0 ) \
     SYSCALL_ENTRY( 0x1189, NtGdiDdDestroyFullscreenSprite, 0 ) \
     SYSCALL_ENTRY( 0x118a, NtGdiDdNotifyFullscreenSpriteUpdate, 0 ) \
@@ -3314,7 +3314,6 @@
     SYSCALL_STUB( NtGdiDdDDIGetProcessSchedulingPriorityClass ) \
     SYSCALL_STUB( NtGdiDdDDIGetResourcePresentPrivateDriverData ) \
     SYSCALL_STUB( NtGdiDdDDIGetRuntimeData ) \
-    SYSCALL_STUB( NtGdiDdDDIGetScanLine ) \
     SYSCALL_STUB( NtGdiDdDDIGetSetSwapChainMetadata ) \
     SYSCALL_STUB( NtGdiDdDDIGetSharedPrimaryHandle ) \
     SYSCALL_STUB( NtGdiDdDDIGetSharedResourceAdapterLuid ) \
@@ -3400,7 +3399,6 @@
     SYSCALL_STUB( NtGdiDdDDIWaitForIdle ) \
     SYSCALL_STUB( NtGdiDdDDIWaitForSynchronizationObject ) \
     SYSCALL_STUB( NtGdiDdDDIWaitForSynchronizationObjectFromGpu ) \
-    SYSCALL_STUB( NtGdiDdDDIWaitForVerticalBlankEvent ) \
     SYSCALL_STUB( NtGdiDdDDIWaitForVerticalBlankEvent2 ) \
     SYSCALL_STUB( NtGdiDdDestroyFullscreenSprite ) \
     SYSCALL_STUB( NtGdiDdNotifyFullscreenSpriteUpdate ) \
