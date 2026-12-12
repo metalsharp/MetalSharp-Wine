@@ -1905,6 +1905,19 @@ static void fkeys_apply(void)
         [self updateCursor:FALSE];
     }
 
+    static BOOL command_click_toggles_confinement(NSEvent* event)
+    {
+        NSUInteger flags = [event modifierFlags];
+
+        if (![event wine_commandKeyDown])
+            return FALSE;
+        /* Some event sources set no left/right flags; the keyboard code takes those as the left key. */
+        if (!(flags & (NX_DEVICELCMDKEYMASK | NX_DEVICERCMDKEYMASK)))
+            flags |= NX_DEVICELCMDKEYMASK;
+        return ((flags & NX_DEVICELCMDKEYMASK) && !left_command_is_ctrl) ||
+               ((flags & NX_DEVICERCMDKEYMASK) && !right_command_is_ctrl);
+    }
+
     - (void) handleMouseButton:(NSEvent*)theEvent
     {
         WineWindow* window = (WineWindow*)[theEvent window];
@@ -1999,9 +2012,10 @@ static void fkeys_apply(void)
                     }
                 }
                 /* MetalSharp: Cmd+left click toggles the cursor confinement of the window; its button up
-                   isn't sent either */
+                   isn't sent either.  Not when that Command key is Ctrl (LeftCommandIsCtrl,
+                   RightCommandIsCtrl): then it's a Ctrl+click. */
                 if (process && type == NSEventTypeLeftMouseDown && !mouseCaptureWindow &&
-                    [theEvent wine_commandKeyDown])
+                    command_click_toggles_confinement(theEvent))
                     toggleConfine = TRUE;
                 else if (process)
                     unmatchedMouseDowns |= buttonMask;
