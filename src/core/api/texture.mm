@@ -923,7 +923,8 @@ std::vector<uint8_t> readRegion(Context& ctx, id<MTLTexture> texture, uint32_t l
     const size_t rowBytes = static_cast<size_t>(w) * texelBytes, imageBytes = rowBytes * static_cast<size_t>(h);
     id<MTLBuffer> staging = [Device::get().mtl() newBufferWithLength:std::max<size_t>(1, imageBytes * d)
                                                              options:MTLResourceStorageModeShared];
-    id<MTLBlitCommandEncoder> blit = ctx.stream().blit();
+    ctx.stream().resolvePendingClearFor(texture);
+    id<MTLBlitCommandEncoder> blit = ctx.stream().blit(true);
     if (texture.textureType == MTLTextureType3D) {
         [blit copyFromTexture:texture sourceSlice:0 sourceLevel:level sourceOrigin:MTLOriginMake(x, y, z)
                    sourceSize:MTLSizeMake(w, h, d) toBuffer:staging destinationOffset:0 destinationBytesPerRow:rowBytes
@@ -987,7 +988,9 @@ void copyRegion(Context& ctx, Texture& tex, int face, int level, int dx, int dy,
     const bool raw = dstInfo.baseFormat != GL_ALPHA && dstInfo.baseFormat != GL_LUMINANCE_ALPHA &&
                      (!dstInfo.storedAlphaIsOne || src.info->storedAlphaIsOne);
     if (raw && src.texture.pixelFormat == tex.mtl.pixelFormat && tex.target != GL_TEXTURE_1D_ARRAY) {
-        id<MTLBlitCommandEncoder> blit = ctx.stream().blit();
+        ctx.stream().resolvePendingClearFor(src.texture);
+        ctx.stream().resolvePendingClearFor(tex.mtl);
+        id<MTLBlitCommandEncoder> blit = ctx.stream().blit(true);
         [blit copyFromTexture:src.texture sourceSlice:srcSlice sourceLevel:src.level sourceOrigin:MTLOriginMake(x0, y0, srcZ)
                    sourceSize:MTLSizeMake(cw, ch, 1) toTexture:tex.mtl destinationSlice:destSlice
              destinationLevel:static_cast<NSUInteger>(level) destinationOrigin:MTLOriginMake(mx, my, destZ)];
@@ -2453,7 +2456,8 @@ void generateMipmaps(Context& ctx, Texture* tex, GLenum target, MipmapMode mode,
                                                            levels:NSMakeRange(static_cast<NSUInteger>(base),
                                                                               static_cast<NSUInteger>(last - base + 1))
                                                            slices:NSMakeRange(0, std::max<NSUInteger>(1, slices))];
-    [ctx.stream().blit() generateMipmapsForTexture:view ? view : tex->mtl];
+    ctx.stream().resolvePendingClearFor(tex->mtl);
+    [ctx.stream().blit(true) generateMipmapsForTexture:view ? view : tex->mtl];
     imageChanged(ctx, *tex);
 }
 

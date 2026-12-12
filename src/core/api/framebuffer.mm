@@ -968,7 +968,8 @@ void ReadPixels(Context& ctx, GLint x, GLint y, GLsizei width, GLsizei height, G
         if (start % 4 == 0 && start % texelBytes == 0 && layout.rowStride % texelBytes == 0 && layout.rowStride % 4 == 0 &&
             start <= static_cast<size_t>(pbo->size) && layout.bytesNeeded - layout.skipBytes <= static_cast<size_t>(pbo->size) - start) {
             const bool is3D = source.textureType == MTLTextureType3D;
-            [ctx.stream().blit() copyFromTexture:source sourceSlice:is3D ? 0 : slice sourceLevel:level
+            ctx.stream().resolvePendingClearFor(source);
+            [ctx.stream().blit(true) copyFromTexture:source sourceSlice:is3D ? 0 : slice sourceLevel:level
                                     sourceOrigin:MTLOriginMake(x, y, is3D ? slice : 0)
                                       sourceSize:MTLSizeMake(width, height, 1) toBuffer:pbo->mtl destinationOffset:start
                           destinationBytesPerRow:layout.rowStride destinationBytesPerImage:layout.rowStride * height];
@@ -998,7 +999,8 @@ void ReadPixels(Context& ctx, GLint x, GLint y, GLsizei width, GLsizei height, G
         const uintptr_t start = reinterpret_cast<uintptr_t>(pixels) + layout.skipBytes;
         if (pipeline && start % 4 == 0 && layout.rowStride % 4 == 0 && start <= static_cast<size_t>(pbo->size) &&
             layout.bytesNeeded - layout.skipBytes <= static_cast<size_t>(pbo->size) - start) {
-            id<MTLComputeCommandEncoder> encoder = ctx.stream().compute(!ctx.stream().pendingClearUses(source));
+            ctx.stream().resolvePendingClearFor(source);
+            id<MTLComputeCommandEncoder> encoder = ctx.stream().compute(true);
             const uint32_t params[4] = {static_cast<uint32_t>(x), static_cast<uint32_t>(y), static_cast<uint32_t>(width),
                                         static_cast<uint32_t>(height)};
             const uint32_t rowWords = static_cast<uint32_t>(layout.rowStride / 4);
@@ -1070,7 +1072,8 @@ void ReadPixels(Context& ctx, GLint x, GLint y, GLsizei width, GLsizei height, G
         const size_t rowBytes = static_cast<size_t>(w) * bytes;
         id<MTLBuffer> staging = [Device::get().mtl() newBufferWithLength:rowBytes * static_cast<size_t>(h)
                                                                  options:MTLResourceStorageModeShared];
-        id<MTLBlitCommandEncoder> blit = ctx.stream().blit();
+        ctx.stream().resolvePendingClearFor(source);
+        id<MTLBlitCommandEncoder> blit = ctx.stream().blit(true);
         // A 3D texture's layer is a depth plane, addressed through the origin.
         const bool is3D = source.textureType == MTLTextureType3D;
         [blit copyFromTexture:source sourceSlice:is3D ? 0 : slice sourceLevel:level
