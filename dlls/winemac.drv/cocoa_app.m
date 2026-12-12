@@ -2118,104 +2118,136 @@ static void fkeys_apply(void)
                 event->mouse_scroll.y = floor(pt.y);
                 event->mouse_scroll.time_ms = [self ticksForEventTime:[theEvent timestamp]];
 
-                if (CGEventGetIntegerValueField(cgevent, kCGScrollWheelEventIsContinuous))
+                if (!CGEventGetIntegerValueField(cgevent, kCGScrollWheelEventIsContinuous) &&
+                    !mac_style_scroll_wheel)
                 {
-                    continuous = TRUE;
+                    /* MetalSharp: a clicky wheel turns as it does on Windows: one
+                       WHEEL_DELTA per notch (each event is one), in the direction the
+                       wheel turned.  macOS's scroll acceleration made a fast spin
+                       several notches per event, and not a multiple of WHEEL_DELTA;
+                       with Shift held, macOS makes the wheel horizontal, where Windows
+                       apps see Shift+wheel and scroll sideways themselves; and natural
+                       scrolling (the default) reverses it, so zooming and weapon
+                       cycling went the wrong way.  "MacStyleScrollWheel" keeps macOS's
+                       handling. */
+                    double dx = [theEvent deltaX], dy = [theEvent deltaY];
 
-                    /* Continuous scroll wheel events come from high-precision scrolling
-                       hardware like Apple's Magic Mouse, Mighty Mouse, and trackpads.
-                       For these, we can get more precise data from the CGEvent API. */
-                    /* Axis 1 is vertical, axis 2 is horizontal. */
-                    x = CGEventGetDoubleValueField(cgevent, kCGScrollWheelEventPointDeltaAxis2);
-                    y = CGEventGetDoubleValueField(cgevent, kCGScrollWheelEventPointDeltaAxis1);
+                    if (([theEvent modifierFlags] & NSEventModifierFlagShift) && !dy && dx)
+                    {
+                        dy = dx;
+                        dx = 0;
+                    }
+                    if ([theEvent isDirectionInvertedFromDevice])
+                    {
+                        dx = -dx;
+                        dy = -dy;
+                    }
+
+                    /* Mac: positive is left or up.  Win32: positive is right or up. */
+                    event->mouse_scroll.x_scroll = dx > 0 ? -WHEEL_DELTA : dx < 0 ? WHEEL_DELTA : 0;
+                    event->mouse_scroll.y_scroll = dy > 0 ? WHEEL_DELTA : dy < 0 ? -WHEEL_DELTA : 0;
                 }
                 else
                 {
-                    double pixelsPerLine = 10;
-                    CGEventSourceRef source;
-
-                    /* The non-continuous values are in units of "lines", not pixels. */
-                    if ((source = CGEventCreateSourceFromEvent(cgevent)))
+                    if (CGEventGetIntegerValueField(cgevent, kCGScrollWheelEventIsContinuous))
                     {
-                        pixelsPerLine = CGEventSourceGetPixelsPerLine(source);
-                        CFRelease(source);
+                        continuous = TRUE;
+
+                        /* Continuous scroll wheel events come from high-precision scrolling
+                           hardware like Apple's Magic Mouse, Mighty Mouse, and trackpads.
+                           For these, we can get more precise data from the CGEvent API. */
+                        /* Axis 1 is vertical, axis 2 is horizontal. */
+                        x = CGEventGetDoubleValueField(cgevent, kCGScrollWheelEventPointDeltaAxis2);
+                        y = CGEventGetDoubleValueField(cgevent, kCGScrollWheelEventPointDeltaAxis1);
                     }
-
-                    x = pixelsPerLine * [theEvent deltaX];
-                    y = pixelsPerLine * [theEvent deltaY];
-                }
-
-                /* Mac: negative is right or down, positive is left or up.
-                   Win32: negative is left or down, positive is right or up.
-                   So, negate the X scroll value to translate. */
-                x = -x;
-
-                /* The x,y values so far are in pixels.  Win32 expects to receive some
-                   fraction of WHEEL_DELTA == 120.  By my estimation, that's roughly
-                   6 times the pixel value. */
-                x *= 6;
-                y *= 6;
-
-                if (use_precise_scrolling)
-                {
-                    event->mouse_scroll.x_scroll = x;
-                    event->mouse_scroll.y_scroll = y;
-
-                    if (!continuous)
-                    {
-                        /* For non-continuous "clicky" wheels, if there was any motion, make
-                           sure there was at least WHEEL_DELTA motion.  This is so, at slow
-                           speeds where the system's acceleration curve is actually reducing the
-                           scroll distance, the user is sure to get some action out of each click.
-                           For example, this is important for rotating though weapons in a
-                           first-person shooter. */
-                        if (0 < event->mouse_scroll.x_scroll && event->mouse_scroll.x_scroll < 120)
-                            event->mouse_scroll.x_scroll = 120;
-                        else if (-120 < event->mouse_scroll.x_scroll && event->mouse_scroll.x_scroll < 0)
-                            event->mouse_scroll.x_scroll = -120;
-
-                        if (0 < event->mouse_scroll.y_scroll && event->mouse_scroll.y_scroll < 120)
-                            event->mouse_scroll.y_scroll = 120;
-                        else if (-120 < event->mouse_scroll.y_scroll && event->mouse_scroll.y_scroll < 0)
-                            event->mouse_scroll.y_scroll = -120;
-                    }
-                }
-                else
-                {
-                    /* If it's been a while since the last scroll event or if the scrolling has
-                       reversed direction, reset the accumulated scroll value. */
-                    if ([theEvent timestamp] - lastScrollTime > 1)
-                        accumScrollX = accumScrollY = 0;
                     else
                     {
-                        /* The accumulated scroll value is in the opposite direction/sign of the last
-                           scroll.  That's because it's the "debt" resulting from over-scrolling in
-                           that direction.  We accumulate by adding in the scroll amount and then, if
-                           it has the same sign as the scroll value, we subtract any whole or partial
-                           WHEEL_DELTAs, leaving it 0 or the opposite sign.  So, the user switched
-                           scroll direction if the accumulated debt and the new scroll value have the
-                           same sign. */
-                        if ((accumScrollX < 0 && x < 0) || (accumScrollX > 0 && x > 0))
-                            accumScrollX = 0;
-                        if ((accumScrollY < 0 && y < 0) || (accumScrollY > 0 && y > 0))
-                            accumScrollY = 0;
+                        double pixelsPerLine = 10;
+                        CGEventSourceRef source;
+
+                        /* The non-continuous values are in units of "lines", not pixels. */
+                        if ((source = CGEventCreateSourceFromEvent(cgevent)))
+                        {
+                            pixelsPerLine = CGEventSourceGetPixelsPerLine(source);
+                            CFRelease(source);
+                        }
+
+                        x = pixelsPerLine * [theEvent deltaX];
+                        y = pixelsPerLine * [theEvent deltaY];
                     }
-                    lastScrollTime = [theEvent timestamp];
 
-                    accumScrollX += x;
-                    accumScrollY += y;
+                    /* Mac: negative is right or down, positive is left or up.
+                       Win32: negative is left or down, positive is right or up.
+                       So, negate the X scroll value to translate. */
+                    x = -x;
 
-                    if (accumScrollX > 0 && x > 0)
-                        event->mouse_scroll.x_scroll = 120 * ceil(accumScrollX / 120);
-                    if (accumScrollX < 0 && x < 0)
-                        event->mouse_scroll.x_scroll = 120 * -ceil(-accumScrollX / 120);
-                    if (accumScrollY > 0 && y > 0)
-                        event->mouse_scroll.y_scroll = 120 * ceil(accumScrollY / 120);
-                    if (accumScrollY < 0 && y < 0)
-                        event->mouse_scroll.y_scroll = 120 * -ceil(-accumScrollY / 120);
+                    /* The x,y values so far are in pixels.  Win32 expects to receive some
+                       fraction of WHEEL_DELTA == 120.  By my estimation, that's roughly
+                       6 times the pixel value. */
+                    x *= 6;
+                    y *= 6;
 
-                    accumScrollX -= event->mouse_scroll.x_scroll;
-                    accumScrollY -= event->mouse_scroll.y_scroll;
+                    if (use_precise_scrolling)
+                    {
+                        event->mouse_scroll.x_scroll = x;
+                        event->mouse_scroll.y_scroll = y;
+
+                        if (!continuous)
+                        {
+                            /* For non-continuous "clicky" wheels, if there was any motion, make
+                               sure there was at least WHEEL_DELTA motion.  This is so, at slow
+                               speeds where the system's acceleration curve is actually reducing the
+                               scroll distance, the user is sure to get some action out of each click.
+                               For example, this is important for rotating though weapons in a
+                               first-person shooter. */
+                            if (0 < event->mouse_scroll.x_scroll && event->mouse_scroll.x_scroll < 120)
+                                event->mouse_scroll.x_scroll = 120;
+                            else if (-120 < event->mouse_scroll.x_scroll && event->mouse_scroll.x_scroll < 0)
+                                event->mouse_scroll.x_scroll = -120;
+
+                            if (0 < event->mouse_scroll.y_scroll && event->mouse_scroll.y_scroll < 120)
+                                event->mouse_scroll.y_scroll = 120;
+                            else if (-120 < event->mouse_scroll.y_scroll && event->mouse_scroll.y_scroll < 0)
+                                event->mouse_scroll.y_scroll = -120;
+                        }
+                    }
+                    else
+                    {
+                        /* If it's been a while since the last scroll event or if the scrolling has
+                           reversed direction, reset the accumulated scroll value. */
+                        if ([theEvent timestamp] - lastScrollTime > 1)
+                            accumScrollX = accumScrollY = 0;
+                        else
+                        {
+                            /* The accumulated scroll value is in the opposite direction/sign of the last
+                               scroll.  That's because it's the "debt" resulting from over-scrolling in
+                               that direction.  We accumulate by adding in the scroll amount and then, if
+                               it has the same sign as the scroll value, we subtract any whole or partial
+                               WHEEL_DELTAs, leaving it 0 or the opposite sign.  So, the user switched
+                               scroll direction if the accumulated debt and the new scroll value have the
+                               same sign. */
+                            if ((accumScrollX < 0 && x < 0) || (accumScrollX > 0 && x > 0))
+                                accumScrollX = 0;
+                            if ((accumScrollY < 0 && y < 0) || (accumScrollY > 0 && y > 0))
+                                accumScrollY = 0;
+                        }
+                        lastScrollTime = [theEvent timestamp];
+
+                        accumScrollX += x;
+                        accumScrollY += y;
+
+                        if (accumScrollX > 0 && x > 0)
+                            event->mouse_scroll.x_scroll = 120 * ceil(accumScrollX / 120);
+                        if (accumScrollX < 0 && x < 0)
+                            event->mouse_scroll.x_scroll = 120 * -ceil(-accumScrollX / 120);
+                        if (accumScrollY > 0 && y > 0)
+                            event->mouse_scroll.y_scroll = 120 * ceil(accumScrollY / 120);
+                        if (accumScrollY < 0 && y < 0)
+                            event->mouse_scroll.y_scroll = 120 * -ceil(-accumScrollY / 120);
+
+                        accumScrollX -= event->mouse_scroll.x_scroll;
+                        accumScrollY -= event->mouse_scroll.y_scroll;
+                    }
                 }
 
                 if (event->mouse_scroll.x_scroll || event->mouse_scroll.y_scroll)
