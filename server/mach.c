@@ -94,12 +94,17 @@ extern kern_return_t bootstrap_register2( mach_port_t bp, name_t service_name, m
 /* initialize the process control mechanism */
 void init_tracing_mechanism(void)
 {
+    mach_port_limits_t limits = { .mpl_qlimit = MACH_PORT_QLIMIT_MAX };
     mach_port_t bp;
 
     if (task_get_bootstrap_port( mach_task_self(), &bp ) != KERN_SUCCESS)
         fatal_error( "Can't find bootstrap port\n" );
     if (mach_port_allocate( mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &server_mach_port ) != KERN_SUCCESS)
         fatal_error( "Can't allocate port\n" );
+    /* Starting processes send two messages each before the request that receives them. With the default limit of 5
+     * queued messages, processes that start together can fill the queue with their first ones and all block. */
+    mach_port_set_attributes( mach_task_self(), server_mach_port, MACH_PORT_LIMITS_INFO,
+                              (mach_port_info_t)&limits, MACH_PORT_LIMITS_INFO_COUNT );
     if  (mach_port_insert_right( mach_task_self(),
                                  server_mach_port,
                                  server_mach_port,
@@ -203,7 +208,9 @@ static int receive_mach_port( struct process *process )
     if (msg.header.msgh_size != offsetof(typeof(msg), trailer)) return 0;
     if (!MACH_PORT_VALID(port = msg.header.msgh_remote_port)) return 0;
 
-    if (!(thread = get_thread_from_id( msg.tid )) || thread->process != process || thread->state == TERMINATED)
+    /* All processes send to the same port, so this may be another one's than the process that is waited for: it is
+     * kept for its thread, which will wait for it too. */
+    if (!(thread = get_thread_from_id( msg.tid )) || thread->state == TERMINATED)
     {
         if (debug_level) fprintf( stderr, "%04x: *port* %d <- %d bad thread id\n", msg.tid, msg.handle, port );
         mach_port_deallocate( mach_task_self(), port );
@@ -236,6 +243,7 @@ mach_port_t thread_get_inflight_mach_port( struct thread *thread, mach_port_t cl
         {
             mach_port_t ret = port->server;
             clear_inflight_port( port );
+            clear_error();
             return ret;
         }
     } while (!receive_mach_port( thread->process ));  /* in case it is still in the socket buffer */
