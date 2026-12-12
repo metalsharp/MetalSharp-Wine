@@ -64,7 +64,7 @@ extern sigset_t server_block_set;
 #define MSYNC_CACHE_BLOCK_SIZE  (65536 / sizeof(struct msync_cache_entry))
 #define MSYNC_CACHE_ENTRIES     128
 #define MSYNC_TICKS_PER_SEC     10000000LL
-#define MSYNC_SPIN_LIMIT        32
+#define MSYNC_SPIN_LIMIT        128
 #define MSYNC_BLOCKING_FALLBACK_NS 10000000ULL
 
 #define MSYNC_KIND_UNKNOWN      0
@@ -1754,12 +1754,21 @@ static int compare_timespec( const struct timespec *left, const struct timespec 
     return 0;
 }
 
-static BOOL msync_adaptive_spin( unsigned int *attempts )
+/* Before sleeping on a word, watch it for about a microsecond: a wait satisfied that soon
+ * then costs neither a sleep nor a wake-up. Returns TRUE once the word changes. */
+static BOOL msync_adaptive_spin( int *addr, int value, unsigned int *attempts )
 {
-    if (*attempts >= MSYNC_SPIN_LIMIT) return FALSE;
-
-    (*attempts)++;
-    return TRUE;
+    while (*attempts < MSYNC_SPIN_LIMIT)
+    {
+        (*attempts)++;
+#if defined(__aarch64__)
+        __asm__ __volatile__( "isb" ::: "memory" );
+#elif defined(__i386__) || defined(__x86_64__)
+        __asm__ __volatile__( "pause" ::: "memory" );
+#endif
+        if (msync_atomic_load( addr ) != value) return TRUE;
+    }
+    return FALSE;
 }
 
 static NTSTATUS msync_try_wait_event_in_scope( HANDLE handle, unsigned char kind,
@@ -1956,7 +1965,6 @@ NTSTATUS msync_wait_mutex( HANDLE handle, BOOLEAN alertable, const LARGE_INTEGER
         unsigned long long ns;
         int owner;
 
-        if (msync_adaptive_spin( &attempts )) continue;
         if (__atomic_load_n( &state->generation, __ATOMIC_SEQ_CST ) != generation ||
             msync_state_type( state ) != INPROC_SYNC_MUTEX ||
             msync_has_server_waiters( state ))
@@ -1971,6 +1979,7 @@ NTSTATUS msync_wait_mutex( HANDLE handle, BOOLEAN alertable, const LARGE_INTEGER
             break;
         }
         if (ret != STATUS_TIMEOUT) return ret;
+        if (msync_adaptive_spin( &state->low, owner, &attempts )) continue;
         if (timeout)
         {
             get_now_abs( &now );
@@ -2087,7 +2096,6 @@ NTSTATUS msync_wait_semaphore( HANDLE handle, BOOLEAN alertable, const LARGE_INT
         struct timespec *wait_timeout_ptr = NULL;
         unsigned long long ns;
 
-        if (msync_adaptive_spin( &attempts )) continue;
         if (__atomic_load_n( &state->generation, __ATOMIC_SEQ_CST ) != generation ||
             msync_state_type( state ) != INPROC_SYNC_SEMAPHORE ||
             msync_has_server_waiters( state ))
@@ -2097,6 +2105,7 @@ NTSTATUS msync_wait_semaphore( HANDLE handle, BOOLEAN alertable, const LARGE_INT
         }
         if ((ret = msync_prepare_semaphore_wait( state, generation )) == STATUS_WAIT_0) break;
         if (ret != STATUS_TIMEOUT) return ret;
+        if (msync_adaptive_spin( &state->low, 0, &attempts )) continue;
         if (timeout)
         {
             get_now_abs( &now );
