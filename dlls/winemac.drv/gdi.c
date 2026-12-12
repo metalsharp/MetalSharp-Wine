@@ -32,6 +32,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
 typedef struct
 {
     struct gdi_physdev  dev;
+    CGDirectDisplayID   display_id;  /* MetalSharp: the display a DC was created for, else 0 */
 } MACDRV_PDEVICE;
 
 static inline MACDRV_PDEVICE *get_macdrv_dev(PHYSDEV dev)
@@ -159,9 +160,23 @@ static BOOL macdrv_CreateDC(PHYSDEV *pdev, LPCWSTR device, LPCWSTR output, const
     MACDRV_PDEVICE *physDev = create_mac_physdev();
 
     if (!physDev) return FALSE;
+    if (device) physDev->display_id = display_id_from_device_name(device);
+    TRACE("device %s display %u\n", debugstr_w(device), physDev->display_id);
 
     push_dc_driver(pdev, &physDev->dev, &macdrv_funcs.dc_funcs);
     return TRUE;
+}
+
+
+/**********************************************************************
+ *              macdrv_get_dc_display
+ *
+ * MetalSharp: the display a DC was created for (CreateDC with \\.\DISPLAYn), else the main display.
+ */
+CGDirectDisplayID macdrv_get_dc_display(PHYSDEV dev)
+{
+    CGDirectDisplayID display_id = get_macdrv_dev(dev)->display_id;
+    return display_id ? display_id : CGMainDisplayID();
 }
 
 

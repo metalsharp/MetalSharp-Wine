@@ -969,7 +969,7 @@ static void display_get_mode(CGDirectDisplayID display_id, DEVMODEW *devmode)
  * MetalSharp: the display a win32u device name (\\.\DISPLAYn) is. win32u numbers the sources in the order
  * macdrv_UpdateDisplayDevices adds them, the primary one first: the same is done here.
  */
-static CGDirectDisplayID display_id_from_device_name(const WCHAR *name)
+CGDirectDisplayID display_id_from_device_name(const WCHAR *name)
 {
     struct macdrv_gpu *gpus;
     struct macdrv_adapter *adapters;
@@ -1213,20 +1213,21 @@ UINT macdrv_GetDeviceGammaRamp(PHYSDEV dev, LPVOID ramp)
     uint32_t mac_entries;
     int win_entries = ARRAY_SIZE(r->red);
     CGGammaValue *red, *green, *blue;
+    CGDirectDisplayID display_id;
     CGError err;
     int win_entry;
 
     TRACE("dev %p ramp %p\n", dev, ramp);
 
-    /* TODO: support displays other than the main one */
-    mac_entries = CGDisplayGammaTableCapacity(CGMainDisplayID());
+    display_id = macdrv_get_dc_display(dev);
+    mac_entries = CGDisplayGammaTableCapacity(display_id);
     red = malloc(mac_entries * sizeof(red[0]) * 3);
     if (!red)
         goto done;
     green = red + mac_entries;
     blue = green + mac_entries;
 
-    err = CGGetDisplayTransferByTable(CGMainDisplayID(), mac_entries, red, green,
+    err = CGGetDisplayTransferByTable(display_id, mac_entries, red, green,
                                       blue, &mac_entries);
     if (err != kCGErrorSuccess)
     {
@@ -1311,8 +1312,7 @@ UINT macdrv_SetDeviceGammaRamp(PHYSDEV dev, LPVOID ramp)
         blue[i]     = r->blue[i] / 65535.0;
     }
 
-    /* TODO: support displays other than the main one */
-    err = CGSetDisplayTransferByTable(CGMainDisplayID(), win_entries, red, green, blue);
+    err = CGSetDisplayTransferByTable(macdrv_get_dc_display(dev), win_entries, red, green, blue);
     if (err != kCGErrorSuccess)
         WARN("failed to set display gamma table: %d\n", err);
 
