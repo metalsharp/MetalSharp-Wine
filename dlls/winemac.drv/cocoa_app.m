@@ -2680,7 +2680,7 @@ static void fkeys_apply(void)
     {
         retina_on = mode;
 
-        [clipCursorHandler setRetinaMode:mode];
+        /* The clip rect is in points, which Retina mode doesn't change. */
 
         for (WineWindow* window in [NSApp windows])
         {
