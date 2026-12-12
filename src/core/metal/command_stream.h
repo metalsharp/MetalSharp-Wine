@@ -100,6 +100,18 @@ public:
     // Forces pending load-action clears on `texture` (or any view sharing its
     // root storage) to execute, leaving clears on unrelated textures pending.
     void resolvePendingClearFor(id<MTLTexture> texture);
+    // Inline fast path when the caller already holds a root MTLTexture (e.g.
+    // Texture::root().mtl): avoids an out-of-line call, Objective-C
+    // parentTexture lookup, and ARC traffic on the common non-matching case.
+    void resolvePendingClearForRoot(__unsafe_unretained id<MTLTexture> root) {
+        if (pendingClears_.empty() || !root) return;
+        for (const PendingAttachmentClear& e : pendingClears_) {
+            if (e.root == root) {
+                resolvePendingClearFor(root);
+                return;
+            }
+        }
+    }
     // Cancels pending load-action clears for a single attachment slice that is
     // about to be completely overwritten (full-slice blit copy).
     void cancelPendingClearSlice(const RenderTargetDesc::Target& slice);
