@@ -29,6 +29,7 @@ BOOL macdrv_cocoa_fullscreen_managed(NSWindow *window);
 NSRect macdrv_cocoa_fullscreen_confinement(NSWindow *window, NSRect requested);
 NSUInteger macdrv_cocoa_fullscreen_style(NSWindow *window, NSUInteger style);
 void macdrv_cocoa_fullscreen_reconcile(NSWindow *window);
+BOOL macdrv_desktop_frame_shown(void);  /* cocoa_app.m */
 void macdrv_cocoa_fullscreen_will_hide(NSWindow *window);
 void macdrv_cocoa_fullscreen_close(NSWindow *window);
 void macdrv_cocoa_fullscreen_transition(NSWindow *window, BOOL entering, BOOL complete, BOOL failed);
