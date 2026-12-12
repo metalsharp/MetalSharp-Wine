@@ -728,3 +728,117 @@ TEST(gpu_window_surface_direct_blit_and_mailbox) {
     wmgl_make_current(fixture.context, fixture.surface, fixture.surface);
     wmgl_surface_destroy(win);
 }
+
+// Per-attachment pending clears: clearing multiple FBOs up front merges each
+// clear into its own draw pass's load action without extra empty clear passes,
+// while sampling an undrawn cleared texture still resolves its clear on demand.
+GPU_TEST(gpu_pending_clears_across_multiple_fbos) {
+    static const char* vs = R"(#version 330 core
+in vec2 position;
+out vec2 uv;
+void main() {
+    uv = position * 0.5 + 0.5;
+    gl_Position = vec4(position, 0.0, 1.0);
+})";
+    static const char* fsConst = R"(#version 330 core
+uniform vec4 color;
+out vec4 o;
+void main() { o = color; })";
+    static const char* fsSample = R"(#version 330 core
+in vec2 uv;
+uniform sampler2D tex;
+out vec4 o;
+void main() { o = texture(tex, uv); })";
+
+    GLuint pConst = gpu::program(vs, fsConst);
+    GLuint pSample = gpu::program(vs, fsSample);
+    GLuint vao = gpu::quad();
+    GLuint texA = colorTexture(GL_RGBA8, 16, 16, GL_RGBA, GL_UNSIGNED_BYTE);
+    GLuint texB = colorTexture(GL_RGBA8, 16, 16, GL_RGBA, GL_UNSIGNED_BYTE);
+    GLuint texC = colorTexture(GL_RGBA8, 16, 16, GL_RGBA, GL_UNSIGNED_BYTE);
+    GLuint fbA = framebuffer(texA);
+    GLuint fbB = framebuffer(texB);
+    GLuint fbC = framebuffer(texC);
+    glViewport(0, 0, 16, 16);
+    glBindVertexArray(vao);
+    glFinish();
+
+    // 1. Clear A (red) and B (green), then draw a scissored blue corner into A
+    //    and a scissored white corner into B: both clears become load actions
+    //    (2 passes total, no empty clear passes).
+    {
+        gpu::Counters counters;
+        glBindFramebuffer(GL_FRAMEBUFFER, fbA);
+        glClearColor(1, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbB);
+        glClearColor(0, 1, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(0, 0, 8, 8);
+        glUseProgram(pConst);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbA);
+        glUniform4f(glGetUniformLocation(pConst, "color"), 0, 0, 1, 1);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+        glBindFramebuffer(GL_FRAMEBUFFER, fbB);
+        glUniform4f(glGetUniformLocation(pConst, "color"), 1, 1, 1, 1);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glDisable(GL_SCISSOR_TEST);
+        CHECK_EQ(counters["passes"], 2ull);
+    }
+
+    const uint8_t red[4] = {255, 0, 0, 255};
+    const uint8_t green[4] = {0, 255, 0, 255};
+    const uint8_t blue[4] = {0, 0, 255, 255};
+    const uint8_t white[4] = {255, 255, 255, 255};
+    glBindFramebuffer(GL_FRAMEBUFFER, fbA);
+    CHECK(gpu::near(gpu::readRGBA8(12, 12, 1, 1).data(), red));
+    CHECK(gpu::near(gpu::readRGBA8(4, 4, 1, 1).data(), blue));
+    glBindFramebuffer(GL_FRAMEBUFFER, fbB);
+    CHECK(gpu::near(gpu::readRGBA8(12, 12, 1, 1).data(), green));
+    CHECK(gpu::near(gpu::readRGBA8(4, 4, 1, 1).data(), white));
+
+    // 2. Clear C (magenta) without drawing to C, then sample C while drawing to B:
+    //    C's pending clear must resolve before B samples it.
+    glBindFramebuffer(GL_FRAMEBUFFER, fbC);
+    glClearColor(1, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbB);
+    glUseProgram(pSample);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, texC);
+    glUniform1i(glGetUniformLocation(pSample, "tex"), 0);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    const uint8_t magenta[4] = {255, 0, 255, 255};
+    CHECK(gpu::near(gpu::readRGBA8(8, 8, 1, 1).data(), magenta));
+
+    // 3. Full-slice blit overwrite cancels a pending clear on the destination
+    //    without opening an empty clear pass.
+    glFinish();
+    {
+        gpu::Counters counters;
+        glBindFramebuffer(GL_FRAMEBUFFER, fbC);
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbA);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbC);
+        glBlitFramebuffer(0, 0, 16, 16, 0, 0, 16, 16, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        CHECK_EQ(counters["passes"], 0ull);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, fbC);
+    CHECK(gpu::near(gpu::readRGBA8(12, 12, 1, 1).data(), red));
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fbC);
+    glDeleteFramebuffers(1, &fbB);
+    glDeleteFramebuffers(1, &fbA);
+    glDeleteTextures(1, &texC);
+    glDeleteTextures(1, &texB);
+    glDeleteTextures(1, &texA);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(pSample);
+    glDeleteProgram(pConst);
+    CHECK_GL();
+}

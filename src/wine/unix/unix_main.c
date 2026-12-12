@@ -83,6 +83,9 @@ static BOOL load_core(void)
     *(void **)&wmgl.version = dlsym( handle, "wmgl_version" );
     *(void **)&wmgl.surface_set_output = dlsym( handle, "wmgl_surface_set_output" );
     *(void **)&wmgl.surface_set_refresh = dlsym( handle, "wmgl_surface_set_refresh" );
+    *(void **)&wmgl.export_texture_iosurface = dlsym( handle, "wmgl_export_texture_iosurface" );
+    *(void **)&wmgl.mark_frame = dlsym( handle, "wmgl_mark_frame" );
+    *(void **)&wmgl.wait_frame_mark = dlsym( handle, "wmgl_wait_frame_mark" );
     if (!dlsym( handle, "wmgl_log_write" ))
         WMGL_ERR( "this WineMetalGL core is older than the module (it has no log): messages go to stderr\n" );
     if (wmgl.initialize( WMGL_DRIVER_ABI_VERSION ))

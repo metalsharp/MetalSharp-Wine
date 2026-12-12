@@ -155,10 +155,13 @@ private:
             // Still reading (a large archive takes seconds; it started when
             // the context was made, usually long before the first draw): a
             // short wait, then a compile, which Metal's own shader cache
-            // often makes quick, rather than holding the draw.
-            std::unique_lock<std::mutex> lock(loadMutex_);
-            loadDone_.wait_for(lock, std::chrono::milliseconds(50),
-                               [&] { return loadedReady_.load(std::memory_order_acquire); });
+            // often makes quick, rather than holding the draw. One wait in
+            // all: a game's first frames make many pipelines.
+            if (!waited_.exchange(true, std::memory_order_relaxed)) {
+                std::unique_lock<std::mutex> lock(loadMutex_);
+                loadDone_.wait_for(lock, std::chrono::milliseconds(50),
+                                   [&] { return loadedReady_.load(std::memory_order_acquire); });
+            }
         }
         return loadedReady_.load(std::memory_order_acquire) ? loaded_ : nil;
     }
@@ -303,7 +306,14 @@ private:
 
     void finish() {
         if (!enabled_) return;
-        stopping_ = true;
+        {
+            std::lock_guard<std::mutex> lock(loadMutex_);
+            stopping_ = true;
+        }
+        // The process does not wait for an archive still being read: nothing
+        // was added to it yet.
+        loadDone_.notify_all();
+        if (!loadedReady_.load(std::memory_order_acquire)) return;
         // The last chance for this session's pipelines: a few tries (see save()).
         dispatch_sync(queue_, ^{
             for (int attempt = 0; attempt < 3 && unsaved_ && !save(attempt == 2); ++attempt) usleep(200000);
@@ -319,8 +329,9 @@ private:
                 if (!writing_) {
                     {
                         std::unique_lock<std::mutex> lock(loadMutex_);
-                        loadDone_.wait(lock, [&] { return loadedReady_.load(std::memory_order_acquire); });
+                        loadDone_.wait(lock, [&] { return stopping_ || loadedReady_.load(std::memory_order_acquire); });
                     }
+                    if (stopping_) return;
                     writing_ = loaded_ ? open(true) : nil;
                     if (!writing_) writing_ = open(false);
                     if (!writing_) return;
@@ -422,6 +433,7 @@ private:
     bool enabled_ = false;
     id<MTLBinaryArchive> loaded_ = nil;   // read only, any thread, once loadedReady_
     std::atomic<bool> loadedReady_{true};  // false while a read is under way
+    std::atomic<bool> waited_{false};      // a draw has waited for that read
     std::mutex loadMutex_;
     std::condition_variable loadDone_;
     id<MTLBinaryArchive> writing_ = nil;  // queue_ only

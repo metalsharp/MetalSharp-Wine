@@ -1261,6 +1261,52 @@ void main() { gl_Position = projectionMatrix * textureMatrix * u_ModelViewMatrix
     CHECK(!compileTolerant(Stage::Vertex, other, repaired).ok);
 }
 
+TEST(shader_tolerates_output_initializers) {
+    using namespace wmgl::shader;
+    // The Witcher 2's macOS port (its Direct3D layer declares outputs so).
+    const std::string source = R"(#version 150
+in vec4 p;
+uniform vec4 scale;
+vec4 twice(vec4 x) { vec4 y = x; return y + x; }
+out vec4 eON_Varyings[3] = vec4[3](vec4(0.0), /* a comment, */ vec4(1.0),
+    vec4(0.5));
+smooth out float fog = 0.0, depth = twice(scale).x, plain;
+#ifdef NOT_DEFINED
+out vec4 absent = vec4(0.0);
+#else
+out vec4 present = vec4(2.0);
+#endif
+vec4 global = vec4(3.0);
+void main() { gl_Position = p * global; plain = 1.0; }
+)";
+    CHECK(!compile(Stage::Vertex, source).ok);
+    std::string repaired;
+    const CompileResult result = compileTolerant(Stage::Vertex, source, repaired);
+    if (!result.ok) std::fprintf(stderr, "%s\n", result.log.c_str());
+    CHECK(result.ok);
+    CHECK(result.log.find("initializer on a shader output") != std::string::npos);
+    const size_t body = repaired.find("void main() {");
+    CHECK(body != std::string::npos);
+    const std::string main = repaired.substr(body);
+    CHECK(main.find("eON_Varyings = vec4[3](vec4(0.0),") != std::string::npos);
+    CHECK(main.find(" fog = 0.0; depth = twice(scale).x;") != std::string::npos);
+    CHECK(main.find("present = vec4(2.0);") != std::string::npos);
+    CHECK(main.find("absent") == std::string::npos);
+    CHECK(repaired.find("vec4 global = vec4(3.0);") != std::string::npos);
+    CHECK_EQ(std::count(repaired.begin(), repaired.end(), '\n'), std::count(source.begin(), source.end(), '\n'));
+    // GLSL 1.20's varyings.
+    const std::string varying = "#version 120\nvarying vec4 v = vec4(1.0);\nvoid main() { gl_Position = gl_Vertex; }\n";
+    CHECK(compileTolerant(Stage::Vertex, varying, repaired).ok);
+    CHECK(repaired.find("main() { v = vec4(1.0);") != std::string::npos);
+    // #line moves the lines errors name.
+    const std::string moved = "#version 150\n#line 100\nin vec4 p;\nout float f = 1.0;\nvoid main() { gl_Position = p; }\n";
+    CHECK(compileTolerant(Stage::Vertex, moved, repaired).ok);
+    // An input has no value to be given, and a wrong value is an error still.
+    CHECK(!compileTolerant(Stage::Vertex, "#version 150\nin vec4 p = vec4(0.0);\nvoid main() { gl_Position = p; }\n", repaired).ok);
+    CHECK(!compileTolerant(Stage::Vertex, "#version 150\nout vec4 v = vec2(0.0);\nvoid main() { gl_Position = v; }\n", repaired).ok);
+    CHECK(repaired.empty());
+}
+
 TEST(shader_tolerates_variable_texel_offsets) {
     using namespace wmgl::shader;
     // Arc's final pass: the offset is a function's parameter.

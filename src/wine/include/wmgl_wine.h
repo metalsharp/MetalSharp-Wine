@@ -245,4 +245,25 @@ struct wmgl_extensions_string_params
     UINT needed;     /* out: the length + 1 */
 };
 
+struct wmgl_export_iosurface_params
+{
+    UINT texture;
+    UINT internalformat;
+    INT width;
+    INT height;
+    UINT iosurface_id;  /* out: global IOSurfaceID, or 0 */
+};
+
+struct wmgl_mark_frame_params
+{
+    UINT64 mark;        /* out: frame mark, or 0 if idle */
+};
+
+struct wmgl_wait_frame_mark_params
+{
+    UINT64 mark;
+    UINT timeout_ms;
+    INT completed;      /* out: 1 if completed, 0 on timeout */
+};
+
 #endif

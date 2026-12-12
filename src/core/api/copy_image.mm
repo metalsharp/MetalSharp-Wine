@@ -158,7 +158,9 @@ void CopyImageSubData(Context& ctx, GLuint srcName, GLenum srcTarget, GLint srcL
             dst.mtl = dst.tex->mtl;
         }
     }
-    id<MTLBlitCommandEncoder> blit = ctx.stream().blit();
+    ctx.stream().resolvePendingClearFor(source);
+    ctx.stream().resolvePendingClearFor(dst.mtl);
+    id<MTLBlitCommandEncoder> blit = ctx.stream().blit(true);
     const NSUInteger bytesPerRow = static_cast<NSUInteger>(blocksW) * sbytes;
     const NSUInteger bytesPerImage = bytesPerRow * blocksH;
     id<MTLBuffer> staging = nil;

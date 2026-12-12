@@ -105,7 +105,8 @@ id<MTLTexture> sourceView(Context& ctx, const RenderTargetDesc::Target& t, uint3
         desc.storageMode = MTLStorageModePrivate;
         desc.usage = MTLTextureUsageShaderRead;
         id<MTLTexture> copy = [Device::get().mtl() newTextureWithDescriptor:desc];
-        [ctx.stream().blit() copyFromTexture:texture sourceSlice:0 sourceLevel:t.level
+        ctx.stream().resolvePendingClearFor(texture);
+        [ctx.stream().blit(true) copyFromTexture:texture sourceSlice:0 sourceLevel:t.level
                                 sourceOrigin:MTLOriginMake(0, 0, t.slice) sourceSize:MTLSizeMake(width, height, 1)
                                    toTexture:copy destinationSlice:0 destinationLevel:0
                            destinationOrigin:MTLOriginMake(0, 0, 0)];
@@ -146,7 +147,12 @@ bool tryCopy(Context& ctx, const RenderTargetDesc::Target& src, uint32_t srcW, u
     clip = intersect(clip, {-dx, -dy, static_cast<int>(srcW) - dx, static_cast<int>(srcH) - dy});
     if (clip.empty()) return true;
     const bool src3D = src.texture.textureType == MTLTextureType3D, dst3D = dst.texture.textureType == MTLTextureType3D;
-    [ctx.stream().blit() copyFromTexture:src.texture sourceSlice:src3D ? 0 : src.slice sourceLevel:src.level
+    ctx.stream().resolvePendingClearFor(src.texture);
+    const bool fullOverwrite = clip.x0 == 0 && clip.y0 == 0 && clip.x1 == static_cast<int>(dstW) &&
+                               clip.y1 == static_cast<int>(dstH);
+    if (fullOverwrite) ctx.stream().cancelPendingClearSlice(dst);
+    else ctx.stream().resolvePendingClearFor(dst.texture);
+    [ctx.stream().blit(true) copyFromTexture:src.texture sourceSlice:src3D ? 0 : src.slice sourceLevel:src.level
                             sourceOrigin:MTLOriginMake(clip.x0 + dx, clip.y0 + dy, src3D ? src.slice : 0)
                               sourceSize:MTLSizeMake(clip.x1 - clip.x0, clip.y1 - clip.y0, 1)
                                toTexture:dst.texture destinationSlice:dst3D ? 0 : dst.slice destinationLevel:dst.level
@@ -156,6 +162,7 @@ bool tryCopy(Context& ctx, const RenderTargetDesc::Target& src, uint32_t srcW, u
 
 void drawBlit(Context& ctx, const RenderTargetDesc& target, id<MTLRenderPipelineState> pipeline, id<MTLTexture> source,
               const BlitParams& params, const Rect& scissor, bool depth, bool linear) {
+    ctx.stream().resolvePendingClearFor(source);
     id<MTLRenderCommandEncoder> encoder = ctx.stream().render(target);
     queriesSuspendVisibility(ctx, encoder);  // blits do not count towards occlusion queries
     [encoder setRenderPipelineState:pipeline];
@@ -245,6 +252,7 @@ void drawStencilBits(Context& ctx, const RenderTargetDesc::Target& dst, MTLPixel
                                                        combined ? depthFormat : MTLPixelFormatInvalid,
                                                        dst.texture.pixelFormat, samples);
     if (!pipeline) return;
+    ctx.stream().resolvePendingClearFor(texture);
     id<MTLRenderCommandEncoder> encoder = ctx.stream().render(target);
     queriesSuspendVisibility(ctx, encoder);  // blits do not count towards occlusion queries
     [encoder setRenderPipelineState:pipeline];
@@ -628,7 +636,9 @@ bool copyRegionGpu(Context& ctx, const RenderTargetDesc::Target& src, const Form
     // An RGB destination's stored alpha is one; a raw copy from a format with alpha would change it.
     const bool keepAlpha = dstInfo.storedAlphaIsOne && !srcInfo.storedAlphaIsOne;
     if (from.pixelFormat == to.pixelFormat && !keepAlpha && !depth) {
-        [ctx.stream().blit() copyFromTexture:from sourceSlice:src3D ? 0 : src.slice sourceLevel:src.level
+        ctx.stream().resolvePendingClearFor(from);
+        ctx.stream().resolvePendingClearFor(to);
+        [ctx.stream().blit(true) copyFromTexture:from sourceSlice:src3D ? 0 : src.slice sourceLevel:src.level
                                 sourceOrigin:MTLOriginMake(sx, sy, src3D ? src.slice : 0) sourceSize:MTLSizeMake(w, h, 1)
                                    toTexture:to destinationSlice:dst3D ? 0 : dst.slice destinationLevel:dst.level
                            destinationOrigin:MTLOriginMake(dx, dy, dst3D ? dst.slice : 0)];

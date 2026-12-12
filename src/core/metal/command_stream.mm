@@ -5,9 +5,12 @@
 #import <QuartzCore/CAMetalLayer.h>
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <set>
 #include <time.h>
 #include <unordered_map>
 
@@ -18,6 +21,78 @@ namespace wmgl {
 
 namespace {
 constexpr NSUInteger kVisibilitySlots = 4096;
+
+struct CanonicalSlice {
+    id<MTLTexture> root = nil;
+    uint32_t level = 0;
+    uint32_t slice = 0;
+    bool operator==(const CanonicalSlice& o) const {
+        return root == o.root && level == o.level && slice == o.slice;
+    }
+};
+
+id<MTLTexture> rootTexture(id<MTLTexture> t) {
+    while (t && t.parentTexture) t = t.parentTexture;
+    return t;
+}
+
+CanonicalSlice canonicalSlice(const RenderTargetDesc::Target& target) {
+    id<MTLTexture> t = target.texture;
+    uint32_t level = target.level, slice = target.slice;
+    while (t && t.parentTexture) {
+        level += static_cast<uint32_t>(t.parentRelativeLevel);
+        slice += static_cast<uint32_t>(t.parentRelativeSlice);
+        t = t.parentTexture;
+    }
+    return {t, level, slice};
+}
+
+bool sliceRangesOverlap(uint32_t sliceA, uint32_t layersA, uint32_t sliceB, uint32_t layersB) {
+    if (!layersA && !layersB) return sliceA == sliceB;
+    const uint32_t endA = sliceA + std::max(1u, layersA);
+    const uint32_t endB = sliceB + std::max(1u, layersB);
+    return sliceA < endB && sliceB < endA;
+}
+
+// The marks of markAndFlush whose work still runs. A mark is waited for on
+// threads without a context, so they belong to no context or queue.
+class FrameMarkTracker {
+public:
+    static FrameMarkTracker& get() {
+        static FrameMarkTracker* tracker = new FrameMarkTracker();  // never destroyed: handlers may run at exit
+        return *tracker;
+    }
+
+    uint64_t reserve() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const uint64_t mark = next_++;
+        inflight_.insert(mark);
+        return mark;
+    }
+
+    void complete(uint64_t mark) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        inflight_.erase(mark);
+        cv_.notify_all();
+    }
+
+    bool wait(uint64_t mark, uint32_t timeoutMs) {
+        if (!mark) return true;
+        std::unique_lock<std::mutex> lock(mutex_);
+        auto done = [&] { return !inflight_.count(mark); };
+        if (timeoutMs == UINT32_MAX) {
+            cv_.wait(lock, done);
+            return true;
+        }
+        return cv_.wait_for(lock, std::chrono::milliseconds(timeoutMs), done);
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    uint64_t next_ = 1;
+    std::set<uint64_t> inflight_;
+};
 }  // namespace
 
 bool RenderTargetDesc::operator==(const RenderTargetDesc& o) const {
@@ -105,13 +180,52 @@ void CommandStream::waitForShaderWrites(id<MTLCommandEncoder> encoder, bool rend
 void CommandStream::startRender(const RenderTargetDesc& target) {
     // A glFlush deferred while the previous pass went on commits now.
     if (flushDeferred_) flush(true);
+    // Resolve any pending clears on attachments of `target` that cannot be
+    // merged directly into this pass's load actions (layered vs single-slice
+    // mismatch or sRGB/linear view format mismatch).
+    if (!pendingClears_.empty()) {
+        std::vector<PendingAttachmentClear> conflicts;
+        auto checkConflict = [&](const RenderTargetDesc::Target& t, bool isDS) {
+            if (!t.texture) return;
+            const CanonicalSlice cs = canonicalSlice(t);
+            const MTLPixelFormat fmt = t.texture.pixelFormat;
+            for (size_t i = 0; i < pendingClears_.size();) {
+                const PendingAttachmentClear& e = pendingClears_[i];
+                if (e.root == cs.root && e.absLevel == cs.level &&
+                    sliceRangesOverlap(e.absSlice, e.layers, cs.slice, target.layers)) {
+                    const bool exact = e.absSlice == cs.slice && e.layers == target.layers && e.isDepthStencil == isDS &&
+                                       e.target.texture.pixelFormat == fmt;
+                    if (!exact) {
+                        conflicts.push_back(std::move(pendingClears_[i]));
+                        pendingClears_.erase(pendingClears_.begin() + static_cast<std::ptrdiff_t>(i));
+                        continue;
+                    }
+                }
+                ++i;
+            }
+        };
+        for (const auto& c : target.color) checkConflict(c, false);
+        checkConflict(target.depth, true);
+        checkConflict(target.stencil, true);
+        for (const PendingAttachmentClear& e : conflicts) executeEmptyClear(e);
+    }
     stats::Timer timer(&stats::Frame::passStartNanos);
     {
         stats::Timer end(&stats::Frame::passEndNanos);
         endEncoder(PassEnd::Target);
     }
     MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
-    const bool clearsApply = pending_.any() && pendingTarget_ == target;
+    bool clearsApply = false;
+    auto findPending = [&](const RenderTargetDesc::Target& t, bool isDS) -> PendingAttachmentClear* {
+        if (!t.texture || pendingClears_.empty()) return nullptr;
+        const CanonicalSlice cs = canonicalSlice(t);
+        const MTLPixelFormat fmt = t.texture.pixelFormat;
+        for (PendingAttachmentClear& e : pendingClears_)
+            if (e.isDepthStencil == isDS && e.root == cs.root && e.absLevel == cs.level && e.absSlice == cs.slice &&
+                e.layers == target.layers && e.target.texture.pixelFormat == fmt)
+                return &e;
+        return nullptr;
+    };
     // Attachments invalidated since the last work recorded are not loaded.
     const Discard noLoad = loadDiscard_.any() && discardTarget_ == target ? loadDiscard_ : Discard();
     const bool freshDS = target.freshDepthStencil && *target.freshDepthStencil;
@@ -126,9 +240,11 @@ void CommandStream::startRender(const RenderTargetDesc& target) {
         a.level = t.level;
         if (t.texture.textureType == MTLTextureType3D) a.depthPlane = t.slice;
         else a.slice = t.slice;
-        if (clearsApply && (pending_.colorMask & (1u << i))) {
+        if (PendingAttachmentClear* e = findPending(t, false); e && e->color) {
             a.loadAction = MTLLoadActionClear;
-            a.clearColor = pending_.color[i];
+            a.clearColor = e->clearColor;
+            e->color = false;
+            clearsApply = true;
         } else {
             a.loadAction = noLoad.color & (1u << i) ? MTLLoadActionDontCare : MTLLoadActionLoad;
         }
@@ -140,10 +256,14 @@ void CommandStream::startRender(const RenderTargetDesc& target) {
         d.texture = target.depth.texture;
         d.level = target.depth.level;
         d.slice = target.depth.slice;
-        d.loadAction = clearsApply && pending_.depth ? MTLLoadActionClear
-                       : (noLoad.depth || freshDS)   ? MTLLoadActionDontCare
-                                                     : MTLLoadActionLoad;
-        d.clearDepth = pending_.depthValue;
+        if (PendingAttachmentClear* e = findPending(target.depth, true); e && e->depth) {
+            d.loadAction = MTLLoadActionClear;
+            d.clearDepth = e->depthValue;
+            e->depth = false;
+            clearsApply = true;
+        } else {
+            d.loadAction = (noLoad.depth || freshDS) ? MTLLoadActionDontCare : MTLLoadActionLoad;
+        }
         d.storeAction = MTLStoreActionUnknown;
     }
     if (target.stencil.texture) {
@@ -151,12 +271,17 @@ void CommandStream::startRender(const RenderTargetDesc& target) {
         s.texture = target.stencil.texture;
         s.level = target.stencil.level;
         s.slice = target.stencil.slice;
-        s.loadAction = clearsApply && pending_.stencil ? MTLLoadActionClear
-                       : (noLoad.stencil || freshDS)   ? MTLLoadActionDontCare
-                                                       : MTLLoadActionLoad;
-        s.clearStencil = pending_.stencilValue;
+        if (PendingAttachmentClear* e = findPending(target.stencil, true); e && e->stencil) {
+            s.loadAction = MTLLoadActionClear;
+            s.clearStencil = e->stencilValue;
+            e->stencil = false;
+            clearsApply = true;
+        } else {
+            s.loadAction = (noLoad.stencil || freshDS) ? MTLLoadActionDontCare : MTLLoadActionLoad;
+        }
         s.storeAction = MTLStoreActionUnknown;
     }
+    if (clearsApply) pruneEmptyClears();
     if (!target.hasAnyAttachment()) {
         // Framebuffer with no attachments (ARB_framebuffer_no_attachments).
         pass.renderTargetWidth = target.width;
@@ -180,36 +305,9 @@ void CommandStream::startRender(const RenderTargetDesc& target) {
         pass.visibilityResultBuffer = visibility_;
         passVisibility_ = true;
     }
-    const bool profiling = passProfile();
-    uint32_t sampleBase;
-    if (takeSamples(profiling ? 4 : 2, sampleBase)) {
-        pass.sampleBufferAttachments[0].sampleBuffer = samples_;
-        if (profiling) {
-            int colors = 0;
-            for (const auto& t : target.color) colors += t.texture != nil;
-            profileOpen("pass " + std::to_string(target.width) + "x" + std::to_string(target.height) + " " +
-                            std::to_string(colors) + "c" + (target.depth.texture ? "+d" : ""),
-                        sampleBase, 4);
-            // Sample vertex and fragment stages separately: on a tile-based GPU,
-            // a pass's vertex stage runs ahead beside earlier passes' fragments,
-            // so endOfFragment - startOfVertex includes queue wait. Two pairs
-            // stay compatible with api/query.mm's stride-2 timedNanos scan.
-            pass.sampleBufferAttachments[0].startOfVertexSampleIndex = sampleBase;
-            pass.sampleBufferAttachments[0].endOfVertexSampleIndex = sampleBase + 1;
-            pass.sampleBufferAttachments[0].startOfFragmentSampleIndex = sampleBase + 2;
-            pass.sampleBufferAttachments[0].endOfFragmentSampleIndex = sampleBase + 3;
-        } else {
-            // From the vertex stage's start to the fragment stage's end. A
-            // tile-based GPU runs a pass's vertex stage ahead, beside the
-            // fragments of the pass before: queries start no earlier than that
-            // pass's end (api/query.mm timedNanos).
-            pass.sampleBufferAttachments[0].startOfVertexSampleIndex = sampleBase;
-            pass.sampleBufferAttachments[0].endOfVertexSampleIndex = MTLCounterDontSample;
-            pass.sampleBufferAttachments[0].startOfFragmentSampleIndex = MTLCounterDontSample;
-            pass.sampleBufferAttachments[0].endOfFragmentSampleIndex = sampleBase + 1;
-        }
-    }
-    if (clearsApply) pending_ = PendingClear();
+    int colors = 0;
+    for (const auto& t : target.color) colors += t.texture != nil;
+    attachRenderSamples(pass, target.width, target.height, colors, target.depth.texture != nil);
     id<MTLCommandBuffer> buffer;
     {
         stats::Timer t(&stats::Frame::passBufferNanos);
@@ -248,9 +346,6 @@ id<MTLRenderCommandEncoder> CommandStream::renderDraw(const RenderTargetDesc& ta
     if (__builtin_expect(surfaceBlit_ != nullptr, 0)) flushSurfaceBlit();
     if (__builtin_expect(deferred_ != nullptr, 0)) runDeferred();
     ++renderCalls_;
-    // A clear recorded for another target while this pass stayed open runs
-    // first: later draws (here, or sampling that target) must see it.
-    if (pending_.any() && pendingTarget_ != target) resolvePendingClear();
     if (render_ && target_ == target) {
         storeDiscard_ = Discard();  // the pass writes the attachments again
         return render_;
@@ -268,36 +363,262 @@ void CommandStream::invalidate(const RenderTargetDesc& target, uint8_t colorMask
     d.color |= colorMask;
     d.depth = d.depth || depth;
     d.stencil = d.stencil || stencil;
+    if (!pendingClears_.empty()) {
+        auto drop = [&](const RenderTargetDesc::Target& t, bool isDS, bool dropDepth, bool dropStencil) {
+            if (!t.texture) return;
+            const CanonicalSlice cs = canonicalSlice(t);
+            for (PendingAttachmentClear& e : pendingClears_) {
+                if (e.isDepthStencil != isDS || e.root != cs.root || e.absLevel != cs.level || e.absSlice != cs.slice ||
+                    e.layers != target.layers)
+                    continue;
+                if (!isDS) e.color = false;
+                if (dropDepth) e.depth = false;
+                if (dropStencil) e.stencil = false;
+            }
+        };
+        for (size_t i = 0; i < target.color.size(); ++i)
+            if (colorMask & (1u << i)) drop(target.color[i], false, false, false);
+        if (depth) drop(target.depth, true, true, false);
+        if (stencil) drop(target.stencil, true, false, true);
+        pruneEmptyClears();
+    }
+}
+
+void CommandStream::pruneEmptyClears() {
+    pendingClears_.erase(
+        std::remove_if(pendingClears_.begin(), pendingClears_.end(),
+                       [](const PendingAttachmentClear& e) { return !e.color && !e.depth && !e.stencil; }),
+        pendingClears_.end());
+}
+
+void CommandStream::attachRenderSamples(MTLRenderPassDescriptor* pass, uint32_t width, uint32_t height, int colors,
+                                        bool hasDepth) {
+    const bool profiling = passProfile();
+    uint32_t sampleBase;
+    if (!takeSamples(profiling ? 4 : 2, sampleBase)) return;
+    pass.sampleBufferAttachments[0].sampleBuffer = samples_;
+    if (profiling) {
+        profileOpen("pass " + std::to_string(width) + "x" + std::to_string(height) + " " + std::to_string(colors) + "c" +
+                        (hasDepth ? "+d" : ""),
+                    sampleBase, 4);
+        // Sample vertex and fragment stages separately: on a tile-based GPU,
+        // a pass's vertex stage runs ahead beside earlier passes' fragments,
+        // so endOfFragment - startOfVertex includes queue wait. Two pairs
+        // stay compatible with api/query.mm's stride-2 timedNanos scan.
+        pass.sampleBufferAttachments[0].startOfVertexSampleIndex = sampleBase;
+        pass.sampleBufferAttachments[0].endOfVertexSampleIndex = sampleBase + 1;
+        pass.sampleBufferAttachments[0].startOfFragmentSampleIndex = sampleBase + 2;
+        pass.sampleBufferAttachments[0].endOfFragmentSampleIndex = sampleBase + 3;
+    } else {
+        // From the vertex stage's start to the fragment stage's end. A
+        // tile-based GPU runs a pass's vertex stage ahead, beside the
+        // fragments of the pass before: queries start no earlier than that
+        // pass's end (api/query.mm timedNanos).
+        pass.sampleBufferAttachments[0].startOfVertexSampleIndex = sampleBase;
+        pass.sampleBufferAttachments[0].endOfVertexSampleIndex = MTLCounterDontSample;
+        pass.sampleBufferAttachments[0].startOfFragmentSampleIndex = MTLCounterDontSample;
+        pass.sampleBufferAttachments[0].endOfFragmentSampleIndex = sampleBase + 1;
+    }
+}
+
+void CommandStream::executeEmptyClear(const PendingAttachmentClear& entry) {
+    endEncoder(PassEnd::Target);
+    MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    int colors = 0;
+    bool hasDepth = false;
+    if (!entry.isDepthStencil && entry.color) {
+        MTLRenderPassColorAttachmentDescriptor* a = pass.colorAttachments[0];
+        a.texture = entry.target.texture;
+        a.level = entry.target.level;
+        if (entry.target.texture.textureType == MTLTextureType3D) a.depthPlane = entry.target.slice;
+        else a.slice = entry.target.slice;
+        a.loadAction = MTLLoadActionClear;
+        a.clearColor = entry.clearColor;
+        a.storeAction = MTLStoreActionStore;
+        colors = 1;
+    } else if (entry.isDepthStencil) {
+        const bool combined = entry.target.texture.pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
+        if (entry.depth || combined) {
+            MTLRenderPassDepthAttachmentDescriptor* d = pass.depthAttachment;
+            d.texture = entry.target.texture;
+            d.level = entry.target.level;
+            d.slice = entry.target.slice;
+            d.loadAction = entry.depth ? MTLLoadActionClear : MTLLoadActionLoad;
+            d.clearDepth = entry.depthValue;
+            d.storeAction = MTLStoreActionStore;
+            hasDepth = true;
+        }
+        if (entry.stencil || combined) {
+            MTLRenderPassStencilAttachmentDescriptor* s = pass.stencilAttachment;
+            s.texture = entry.target.texture;
+            s.level = entry.target.level;
+            s.slice = entry.target.slice;
+            s.loadAction = entry.stencil ? MTLLoadActionClear : MTLLoadActionLoad;
+            s.clearStencil = entry.stencilValue;
+            s.storeAction = MTLStoreActionStore;
+        }
+    } else {
+        return;
+    }
+    if (entry.layers) pass.renderTargetArrayLength = entry.layers;
+    attachRenderSamples(pass, entry.width, entry.height, colors, hasDepth);
+    id<MTLRenderCommandEncoder> enc = [commandBuffer() renderCommandEncoderWithDescriptor:pass];
+    if (stats::g_enabled)
+        enc.label = [NSString stringWithFormat:@"WMGL pass %llu %ux%u c%d%s clear",
+                                               static_cast<unsigned long long>(stats::frame().passes),
+                                               entry.width, entry.height, colors, hasDepth ? " d" : ""];
+    waitForShaderWrites(enc, true);
+    [enc endEncoding];
+    stats::passStarted(entry.width, entry.height);
 }
 
 bool CommandStream::clearWithLoadAction(const RenderTargetDesc& target, const PendingClear& clear) {
     if (__builtin_expect(surfaceBlit_ != nullptr, 0)) flushSurfaceBlit();
     if (render_ && target_ == target && drawsInPass_) return false;
-    if (pending_.any() && pendingTarget_ != target) resolvePendingClear();
-    if (render_ && target_ == target) endEncoder(PassEnd::Clear);  // pass has no draws: restart it with clears
-    pendingTarget_ = target;
-    for (size_t i = 0; i < 8; ++i) {
-        if (clear.colorMask & (1u << i)) {
-            pending_.colorMask |= 1u << i;
-            pending_.color[i] = clear.color[i];
+    if (render_ && target_ == target) {
+        endEncoder(PassEnd::Clear);  // pass has no draws: restart it with clears
+    } else if (render_) {
+        // End the open pass only if it shares an attachment being cleared now.
+        auto overlapsOpen = [&](const RenderTargetDesc::Target& t) {
+            if (!t.texture) return false;
+            const CanonicalSlice cs = canonicalSlice(t);
+            auto matches = [&](const RenderTargetDesc::Target& o) {
+                if (!o.texture) return false;
+                const CanonicalSlice ocs = canonicalSlice(o);
+                return ocs.root == cs.root && ocs.level == cs.level &&
+                       sliceRangesOverlap(ocs.slice, target_.layers, cs.slice, target.layers);
+            };
+            for (const auto& c : target_.color)
+                if (matches(c)) return true;
+            return matches(target_.depth) || matches(target_.stencil);
+        };
+        bool conflict = false;
+        for (size_t i = 0; i < 8 && !conflict; ++i)
+            if ((clear.colorMask & (1u << i)) && overlapsOpen(target.color[i])) conflict = true;
+        if (!conflict && clear.depth && overlapsOpen(target.depth)) conflict = true;
+        if (!conflict && clear.stencil && overlapsOpen(target.stencil)) conflict = true;
+        if (conflict) {
+            // Any attachment about to be completely cleared needs no store
+            // from the pass ending here (saves full-screen DRAM writes on TBDR).
+            if (target_.layers == target.layers) {
+                if (clear.depth && target_.depth.texture && target_.depth == target.depth) storeDiscard_.depth = true;
+                if (clear.stencil && target_.stencil.texture && target_.stencil == target.stencil) storeDiscard_.stencil = true;
+            }
+            endEncoder(PassEnd::Clear);
         }
     }
-    if (clear.depth) {
-        pending_.depth = true;
-        pending_.depthValue = clear.depthValue;
-    }
-    if (clear.stencil) {
-        pending_.stencil = true;
-        pending_.stencilValue = clear.stencilValue;
+    auto record = [&](const RenderTargetDesc::Target& t, bool isDS, bool doColor, MTLClearColor cc, bool doDepth, double dv,
+                      bool doStencil, uint32_t sv) {
+        if (!t.texture) return;
+        const CanonicalSlice cs = canonicalSlice(t);
+        std::vector<PendingAttachmentClear> conflicts;
+        PendingAttachmentClear* exact = nullptr;
+        for (size_t i = 0; i < pendingClears_.size();) {
+            PendingAttachmentClear& e = pendingClears_[i];
+            if (e.root == cs.root && e.absLevel == cs.level &&
+                sliceRangesOverlap(e.absSlice, e.layers, cs.slice, target.layers)) {
+                const bool sameShape = e.absSlice == cs.slice && e.layers == target.layers && e.isDepthStencil == isDS;
+                if (sameShape && (!isDS || e.target.texture.pixelFormat == t.texture.pixelFormat)) {
+                    exact = &e;
+                    ++i;
+                    continue;
+                }
+                conflicts.push_back(std::move(e));
+                pendingClears_.erase(pendingClears_.begin() + static_cast<std::ptrdiff_t>(i));
+                exact = nullptr;
+                continue;
+            }
+            ++i;
+        }
+        for (const PendingAttachmentClear& c : conflicts) executeEmptyClear(c);
+        // Re-locate exact pointer if conflicts caused vector mutation.
+        if (!exact && !conflicts.empty()) {
+            for (PendingAttachmentClear& e : pendingClears_) {
+                if (e.isDepthStencil == isDS && e.root == cs.root && e.absLevel == cs.level && e.absSlice == cs.slice &&
+                    e.layers == target.layers && (!isDS || e.target.texture.pixelFormat == t.texture.pixelFormat)) {
+                    exact = &e;
+                    break;
+                }
+            }
+        }
+        if (!exact) {
+            pendingClears_.emplace_back();
+            exact = &pendingClears_.back();
+            exact->root = cs.root;
+            exact->absLevel = cs.level;
+            exact->absSlice = cs.slice;
+            exact->isDepthStencil = isDS;
+        }
+        exact->target = t;
+        exact->width = target.width;
+        exact->height = target.height;
+        exact->samples = target.samples;
+        exact->layers = target.layers;
+        if (doColor) {
+            exact->color = true;
+            exact->clearColor = cc;
+        }
+        if (doDepth) {
+            exact->depth = true;
+            exact->depthValue = dv;
+        }
+        if (doStencil) {
+            exact->stencil = true;
+            exact->stencilValue = sv;
+        }
+    };
+    for (size_t i = 0; i < 8; ++i)
+        if (clear.colorMask & (1u << i))
+            record(target.color[i], false, true, clear.color[i], false, 1.0, false, 0);
+    if (clear.depth && clear.stencil && target.depth.texture && target.depth == target.stencil) {
+        record(target.depth, true, false, {}, true, clear.depthValue, true, clear.stencilValue);
+    } else {
+        if (clear.depth) record(target.depth, true, false, {}, true, clear.depthValue, false, 0);
+        if (clear.stencil) record(target.stencil, true, false, {}, false, 1.0, true, clear.stencilValue);
     }
     return true;
 }
 
 void CommandStream::resolvePendingClear() {
-    if (!pending_.any()) return;
-    RenderTargetDesc target = pendingTarget_;
-    startRender(target);
-    endEncoder();
+    if (pendingClears_.empty()) return;
+    std::vector<PendingAttachmentClear> toResolve;
+    toResolve.swap(pendingClears_);
+    for (const PendingAttachmentClear& e : toResolve) executeEmptyClear(e);
+}
+
+void CommandStream::resolvePendingClearFor(id<MTLTexture> texture) {
+    if (pendingClears_.empty() || !texture) return;
+    id<MTLTexture> root = rootTexture(texture);
+    std::vector<PendingAttachmentClear> toResolve;
+    for (size_t i = 0; i < pendingClears_.size();) {
+        if (pendingClears_[i].root == root) {
+            toResolve.push_back(std::move(pendingClears_[i]));
+            pendingClears_.erase(pendingClears_.begin() + static_cast<std::ptrdiff_t>(i));
+        } else {
+            ++i;
+        }
+    }
+    for (const PendingAttachmentClear& e : toResolve) executeEmptyClear(e);
+}
+
+void CommandStream::cancelPendingClearSlice(const RenderTargetDesc::Target& slice) {
+    if (pendingClears_.empty() || !slice.texture) return;
+    const CanonicalSlice cs = canonicalSlice(slice);
+    std::vector<PendingAttachmentClear> layeredToResolve;
+    for (size_t i = 0; i < pendingClears_.size();) {
+        const PendingAttachmentClear& e = pendingClears_[i];
+        if (e.root == cs.root && e.absLevel == cs.level && sliceRangesOverlap(e.absSlice, e.layers, cs.slice, 0)) {
+            if (e.layers == 0) {
+                pendingClears_.erase(pendingClears_.begin() + static_cast<std::ptrdiff_t>(i));
+                continue;
+            }
+            layeredToResolve.push_back(std::move(pendingClears_[i]));
+            pendingClears_.erase(pendingClears_.begin() + static_cast<std::ptrdiff_t>(i));
+            continue;
+        }
+        ++i;
+    }
+    for (const PendingAttachmentClear& e : layeredToResolve) executeEmptyClear(e);
 }
 
 bool CommandStream::resolveOpenPass(id<MTLTexture> color) {
@@ -313,29 +634,27 @@ void CommandStream::discardOpenDepthStencil(id<MTLTexture> depthStencil) {
     if (target_.stencil.texture == depthStencil) storeDiscard_.stencil = true;
 }
 
-void CommandStream::prepareSurfaceBlit(id<MTLTexture> surfaceColor) {
-    auto sameColor = [&](id<MTLTexture> t) {
-        return t && surfaceColor && (t == surfaceColor || t.parentTexture == surfaceColor || surfaceColor.parentTexture == t);
-    };
-    if (pending_.any()) {
-        if (sameColor(pendingTarget_.color[0].texture)) {
-            pending_.colorMask &= ~1u;
-        } else {
-            resolvePendingClear();
-        }
+void CommandStream::prepareSurfaceBlit(id<MTLTexture> surfaceColor, id<MTLTexture> source) {
+    id<MTLTexture> surfaceRoot = rootTexture(surfaceColor);
+    if (!pendingClears_.empty() && surfaceRoot) {
+        pendingClears_.erase(
+            std::remove_if(pendingClears_.begin(), pendingClears_.end(),
+                           [&](const PendingAttachmentClear& e) { return !e.isDepthStencil && e.root == surfaceRoot; }),
+            pendingClears_.end());
     }
-    if (render_ && sameColor(target_.color[0].texture)) {
+    if (source) resolvePendingClearFor(source);
+    if (render_ && surfaceRoot && rootTexture(target_.color[0].texture) == surfaceRoot) {
         storeDiscard_.color |= 1u;
         endEncoder(PassEnd::Blit);
     }
 }
 
 bool CommandStream::pendingClearUses(id<MTLTexture> texture) const {
-    if (!pending_.any() || !texture) return false;
-    auto uses = [&](id<MTLTexture> t) { return t && (t == texture || t.parentTexture == texture || texture.parentTexture == t); };
-    for (const RenderTargetDesc::Target& c : pendingTarget_.color)
-        if (uses(c.texture)) return true;
-    return uses(pendingTarget_.depth.texture) || uses(pendingTarget_.stencil.texture);
+    if (pendingClears_.empty() || !texture) return false;
+    id<MTLTexture> root = rootTexture(texture);
+    for (const PendingAttachmentClear& e : pendingClears_)
+        if (e.root == root) return true;
+    return false;
 }
 
 namespace {
@@ -508,7 +827,7 @@ id<MTLBlitCommandEncoder> CommandStream::uploadBlit(bool keepPendingClear) {
     if (__builtin_expect(surfaceBlit_ != nullptr, 0)) flushSurfaceBlit();
     loadDiscard_ = Discard();  // the copies may write the invalidated attachments
     // A clear recorded after this encoder opened must run before new commands.
-    if (blit_ && (keepPendingClear || !pending_.any())) return blit_;
+    if (blit_ && (keepPendingClear || pendingClears_.empty())) return blit_;
     if (!keepPendingClear) resolvePendingClear();
     endEncoder(PassEnd::Blit);
     uint32_t base;
@@ -559,7 +878,7 @@ id<MTLComputeCommandEncoder> CommandStream::compute(bool keepPendingClear) {
     if (__builtin_expect(deferred_ != nullptr, 0)) runDeferred();
     hoistBlocked_ = true;  // a dispatch that may read or write any texture
     loadDiscard_ = Discard();  // the dispatches may write the invalidated attachments
-    if (compute_ && (keepPendingClear || !pending_.any())) return compute_;
+    if (compute_ && (keepPendingClear || pendingClears_.empty())) return compute_;
     if (!keepPendingClear) resolvePendingClear();
     endEncoder(PassEnd::Compute);
     uint32_t base;
@@ -694,14 +1013,21 @@ void CommandStream::waitForPrelude() {
     lastPrelude_ = nil;
 }
 
-uint64_t CommandStream::flush(bool keepPendingClear) {
+uint64_t CommandStream::flush(bool keepPendingClear, uint64_t* mark) {
     flushDeferred_ = false;
     if (!keepPendingClear && __builtin_expect(surfaceBlit_ != nullptr, 0)) flushSurfaceBlit();
     if (__builtin_expect(deferred_ != nullptr, 0)) runDeferred();
     if (!keepPendingClear) resolvePendingClear();
     endEncoder(PassEnd::Commit);
     commitPrelude();
+    // Nothing recorded here, but work of the share group still runs: an empty
+    // command buffer completes after it (one queue, in order).
+    if (mark && !buffer_ && !queue_.idle()) commandBuffer();
     if (!buffer_) return lastCommitted_;
+    if (mark) {
+        const uint64_t reserved = *mark = FrameMarkTracker::get().reserve();
+        [buffer_ addCompletedHandler:^(id<MTLCommandBuffer>) { FrameMarkTracker::get().complete(reserved); }];
+    }
     stats::count(&stats::Frame::commits);
     lastCommitNanos_ = stats::nowNanos();
     drawsSinceCommit_ = 0;
@@ -734,6 +1060,16 @@ void CommandStream::waitFor(uint64_t serial) {
     stats::count(&stats::Frame::waits);
     stats::Timer timer(&stats::Frame::waitNanos);
     queue_.wait(serial);
+}
+
+uint64_t CommandStream::markAndFlush() {
+    uint64_t mark = 0;
+    flush(false, &mark);
+    return mark;
+}
+
+bool CommandStream::waitFrameMark(uint64_t mark, uint32_t timeoutMs) {
+    return FrameMarkTracker::get().wait(mark, timeoutMs);
 }
 
 void CommandStream::memoryBarrier(bool attachments, bool commands) {
