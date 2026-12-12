@@ -458,7 +458,7 @@ static INT_PTR CALLBACK desktop_dialog_proc( HWND hwnd, UINT msg, WPARAM wparam,
         refresh_device_list( hwnd );
         create_desktop_view( hwnd );
         SendMessageW( GetDlgItem( hwnd, IDC_EMULATE_MODESET ), BM_SETCHECK,
-                      get_option( L"EmulateModeset", FALSE ), 0 );
+                      get_option( L"EmulateModeset", TRUE ), 0 );
         return TRUE;
 
     case WM_COMMAND:
