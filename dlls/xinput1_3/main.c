@@ -59,6 +59,7 @@ struct xinput_controller
     WCHAR device_path[MAX_PATH];
     HANDLE read_event;
     BOOL enabled;
+    DWORD vibration_time;
 
     struct
     {
@@ -239,18 +240,20 @@ static BOOL controller_check_caps(struct xinput_controller *controller, HANDLE d
     }
     free(value_caps);
 
+    /* the resolutions have every valid bit set: winebus reports 16-bit values,
+     * which xinput scales to the full 8-bit trigger and 16-bit stick ranges */
     if (!controller->hid.lt_caps.UsagePage) WARN("Missing axis LeftTrigger\n");
-    else caps->Gamepad.bLeftTrigger = (1u << (sizeof(caps->Gamepad.bLeftTrigger) + 1)) - 1;
+    else caps->Gamepad.bLeftTrigger = 0xff;
     if (!controller->hid.rt_caps.UsagePage) WARN("Missing axis RightTrigger\n");
-    else caps->Gamepad.bRightTrigger = (1u << (sizeof(caps->Gamepad.bRightTrigger) + 1)) - 1;
+    else caps->Gamepad.bRightTrigger = 0xff;
     if (!controller->hid.lx_caps.UsagePage) WARN("Missing axis ThumbLX\n");
-    else caps->Gamepad.sThumbLX = (1u << (sizeof(caps->Gamepad.sThumbLX) + 1)) - 1;
+    else caps->Gamepad.sThumbLX = (SHORT)0xffff;
     if (!controller->hid.ly_caps.UsagePage) WARN("Missing axis ThumbLY\n");
-    else caps->Gamepad.sThumbLY = (1u << (sizeof(caps->Gamepad.sThumbLY) + 1)) - 1;
+    else caps->Gamepad.sThumbLY = (SHORT)0xffff;
     if (!controller->hid.rx_caps.UsagePage) WARN("Missing axis ThumbRX\n");
-    else caps->Gamepad.sThumbRX = (1u << (sizeof(caps->Gamepad.sThumbRX) + 1)) - 1;
+    else caps->Gamepad.sThumbRX = (SHORT)0xffff;
     if (!controller->hid.ry_caps.UsagePage) WARN("Missing axis ThumbRY\n");
-    else caps->Gamepad.sThumbRY = (1u << (sizeof(caps->Gamepad.sThumbRY) + 1)) - 1;
+    else caps->Gamepad.sThumbRY = (SHORT)0xffff;
 
     caps->Type = XINPUT_DEVTYPE_GAMEPAD;
     caps->SubType = XINPUT_DEVSUBTYPE_GAMEPAD;
@@ -284,25 +287,26 @@ static BOOL controller_check_caps(struct xinput_controller *controller, HANDLE d
     return TRUE;
 }
 
-static DWORD HID_set_state(struct xinput_controller *controller, XINPUT_VIBRATION *state)
+/* winebus.sys stops a haptics intensity report after its waveform cutoff
+ * time, 1s by default, while XInput vibration lasts until it is changed:
+ * re-send the report well before that while the motors are running. */
+#define VIBRATION_REFRESH_MS 500
+
+static BOOL vibration_is_active(const XINPUT_VIBRATION *state)
+{
+    return state->wLeftMotorSpeed || state->wRightMotorSpeed;
+}
+
+/* write a vibration state to the device, xinput_cs must be held */
+static void controller_send_vibration(struct xinput_controller *controller, const XINPUT_VIBRATION *state)
 {
     ULONG report_len = controller->hid.caps.OutputReportByteLength;
     PHIDP_PREPARSED_DATA preparsed = controller->hid.preparsed;
     char *report_buf = controller->hid.output_report_buf;
-    BOOL ret, update_rumble, update_buzz;
     USHORT collection;
     NTSTATUS status;
     BYTE report_id;
-
-    if (!(controller->caps.Flags & XINPUT_CAPS_FFB_SUPPORTED)) return ERROR_SUCCESS;
-
-    update_rumble = (controller->vibration.wLeftMotorSpeed != state->wLeftMotorSpeed);
-    controller->vibration.wLeftMotorSpeed = state->wLeftMotorSpeed;
-    update_buzz = (controller->vibration.wRightMotorSpeed != state->wRightMotorSpeed);
-    controller->vibration.wRightMotorSpeed = state->wRightMotorSpeed;
-
-    if (!controller->enabled) return ERROR_SUCCESS;
-    if (!update_rumble && !update_buzz) return ERROR_SUCCESS;
+    BOOL ret;
 
     report_id = controller->hid.haptics_report;
     status = HidP_InitializeReportForID(HidP_Output, report_id, preparsed, report_buf, report_len);
@@ -320,6 +324,42 @@ static DWORD HID_set_state(struct xinput_controller *controller, XINPUT_VIBRATIO
 
     ret = HidD_SetOutputReport(controller->device, report_buf, report_len);
     if (!ret) WARN("HidD_SetOutputReport failed with error %lu\n", GetLastError());
+    controller->vibration_time = GetTickCount();
+}
+
+/* re-send a running vibration if it is due, and return the time in ms until the
+ * next one is, or INFINITE, xinput_cs must be held */
+static DWORD controller_refresh_vibration(struct xinput_controller *controller)
+{
+    DWORD elapsed;
+
+    if (!controller->enabled || !(controller->caps.Flags & XINPUT_CAPS_FFB_SUPPORTED)) return INFINITE;
+    if (!vibration_is_active(&controller->vibration)) return INFINITE;
+
+    elapsed = GetTickCount() - controller->vibration_time;
+    if (elapsed < VIBRATION_REFRESH_MS) return VIBRATION_REFRESH_MS - elapsed;
+
+    controller_send_vibration(controller, &controller->vibration);
+    return VIBRATION_REFRESH_MS;
+}
+
+static DWORD HID_set_state(struct xinput_controller *controller, XINPUT_VIBRATION *state)
+{
+    BOOL update;
+
+    if (!(controller->caps.Flags & XINPUT_CAPS_FFB_SUPPORTED)) return ERROR_SUCCESS;
+
+    update = controller->vibration.wLeftMotorSpeed != state->wLeftMotorSpeed ||
+             controller->vibration.wRightMotorSpeed != state->wRightMotorSpeed;
+    controller->vibration.wLeftMotorSpeed = state->wLeftMotorSpeed;
+    controller->vibration.wRightMotorSpeed = state->wRightMotorSpeed;
+
+    if (!controller->enabled) return ERROR_SUCCESS;
+    if (update)
+    {
+        controller_send_vibration(controller, &controller->vibration);
+        if (vibration_is_active(&controller->vibration)) SetEvent(update_event);
+    }
 
     return ERROR_SUCCESS;
 }
@@ -331,11 +371,12 @@ static BOOL controller_enable(struct xinput_controller *controller)
 {
     ULONG report_len = controller->hid.caps.InputReportByteLength;
     char *report_buf = controller->hid.input_report_buf;
-    XINPUT_VIBRATION state = controller->vibration;
     BOOL ret;
 
     if (controller->enabled) return TRUE;
-    if (controller->caps.Flags & XINPUT_CAPS_FFB_SUPPORTED) HID_set_state(controller, &state);
+    /* XInputEnable(TRUE) sends the last vibration state again */
+    if ((controller->caps.Flags & XINPUT_CAPS_FFB_SUPPORTED) && vibration_is_active(&controller->vibration))
+        controller_send_vibration(controller, &controller->vibration);
 
     memset(&controller->hid.read_ovl, 0, sizeof(controller->hid.read_ovl));
     controller->hid.read_ovl.hEvent = controller->read_event;
@@ -350,10 +391,12 @@ static BOOL controller_enable(struct xinput_controller *controller)
 /* disable an opened controller, xinput_cs must be held */
 static void controller_disable(struct xinput_controller *controller)
 {
-    XINPUT_VIBRATION state = {0};
+    static const XINPUT_VIBRATION state = {0};
 
     if (!controller->enabled) return;
-    if (controller->caps.Flags & XINPUT_CAPS_FFB_SUPPORTED) HID_set_state(controller, &state);
+    /* stop the motors, but keep the state for XInputEnable(TRUE) */
+    if ((controller->caps.Flags & XINPUT_CAPS_FFB_SUPPORTED) && vibration_is_active(&controller->vibration))
+        controller_send_vibration(controller, &state);
     controller->enabled = FALSE;
 
     if (CancelIoEx(controller->device, &controller->hid.read_ovl))
@@ -732,7 +775,7 @@ static DWORD WINAPI hid_update_thread_proc(void *param)
 {
     struct xinput_controller *devices[XUSER_MAX_COUNT + 1];
     HANDLE events[XUSER_MAX_COUNT + 1];
-    DWORD i, count = 1, ret = WAIT_TIMEOUT;
+    DWORD i, count = 1, ret = WAIT_TIMEOUT, timeout = 2000;
     DEV_BROADCAST_DEVICEINTERFACE_W filter =
     {
         .dbcc_size = sizeof(DEV_BROADCAST_DEVICEINTERFACE_W),
@@ -767,19 +810,20 @@ static DWORD WINAPI hid_update_thread_proc(void *param)
 
         EnterCriticalSection(&xinput_cs);
         if (ret < count - 1 && devices[ret]->device) read_controller_state(devices[ret]);
-        for (count = 0, i = 0; i < XUSER_MAX_COUNT; ++i)
+        for (count = 0, i = 0, timeout = 2000; i < XUSER_MAX_COUNT; ++i)
         {
             if (controllers[i].device && controllers[i].enabled)
             {
                 devices[count] = controllers + i;
                 events[count] = controllers[i].read_event;
                 count++;
+                timeout = min(timeout, controller_refresh_vibration(controllers + i));
             }
         }
         events[count++] = update_event;
         LeaveCriticalSection(&xinput_cs);
     }
-    while ((ret = MsgWaitForMultipleObjectsEx(count, events, 2000, QS_ALLINPUT, MWMO_ALERTABLE)) <= count ||
+    while ((ret = MsgWaitForMultipleObjectsEx(count, events, timeout, QS_ALLINPUT, MWMO_ALERTABLE)) <= count ||
             ret == WAIT_TIMEOUT);
 
     ERR("wait failed in the update thread, ret %lu, error %lu\n", ret, GetLastError());
@@ -1174,12 +1218,35 @@ DWORD WINAPI DECLSPEC_HOTPATCH XInputGetBatteryInformation(DWORD index, BYTE typ
     static int once;
     DWORD ret;
 
-    if (!once++) FIXME("index %lu, type %u, battery %p.\n", index, type, battery);
+    if (!once++) FIXME("index %lu, type %u, battery %p semi-stub!\n", index, type, battery);
 
     if (index >= XUSER_MAX_COUNT) return ERROR_BAD_ARGUMENTS;
 
+    start_update_thread();
+
     EnterCriticalSection(&xinput_cs);
-    ret = controllers[index].device ? ERROR_NOT_SUPPORTED : ERROR_DEVICE_NOT_CONNECTED;
+    if (!controllers[index].device) update_controller_list();
+    if (!controllers[index].device)
+    {
+        battery->BatteryType = BATTERY_TYPE_DISCONNECTED;
+        battery->BatteryLevel = BATTERY_LEVEL_EMPTY;
+        ret = ERROR_DEVICE_NOT_CONNECTED;
+    }
+    else if (type == BATTERY_DEVTYPE_GAMEPAD)
+    {
+        /* the HID devices don't report a battery state: answer as Windows does
+         * for a wired pad, so that games don't show a low battery warning */
+        battery->BatteryType = BATTERY_TYPE_WIRED;
+        battery->BatteryLevel = BATTERY_LEVEL_FULL;
+        ret = ERROR_SUCCESS;
+    }
+    else
+    {
+        /* no headset is ever attached */
+        battery->BatteryType = BATTERY_TYPE_DISCONNECTED;
+        battery->BatteryLevel = BATTERY_LEVEL_EMPTY;
+        ret = ERROR_SUCCESS;
+    }
     LeaveCriticalSection(&xinput_cs);
 
     return ret;

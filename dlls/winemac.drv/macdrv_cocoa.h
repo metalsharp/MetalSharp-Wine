@@ -125,8 +125,12 @@ extern bool allow_immovable_windows;
 extern bool use_confinement_cursor_clipping;
 extern bool cursor_clipping_locks_windows;
 extern bool use_precise_scrolling;
+extern bool mac_style_scroll_wheel;  /* MetalSharp: "MacStyleScrollWheel" Mac Driver option */
+extern bool scroll_momentum;  /* MetalSharp: "ScrollMomentum" Mac Driver option */
 extern bool native_fullscreen;  /* MetalSharp: "NativeFullscreen" Mac Driver option */
 extern bool use_gcmouse;
+extern bool disable_controller_gestures;  /* MetalSharp: "DisableControllerGestures" Mac Driver option */
+extern bool use_notch_area;  /* MetalSharp: "UseNotchArea" Mac Driver option */
 extern int gl_surface_mode;
 extern CFDictionaryRef localized_strings;
 extern bool retina_enabled;  /* Whether Retina mode is enabled via registry setting. */
@@ -241,6 +245,7 @@ static inline CGPoint cgpoint_win_from_mac_screen(CGPoint point)
 
 /* MetalSharp: shows the virtual desktop's frame window, `size` in Win32 pixels (once per process) */
 extern void macdrv_show_desktop_frame(CGSize size);
+extern void macdrv_resize_desktop_frame(CGSize size);
 
 extern bool macdrv_start_cocoa_app(unsigned long long tickcount);
 extern void macdrv_beep(void);
@@ -255,7 +260,7 @@ extern void macdrv_set_cocoa_retina_mode(bool new_mode);
 extern void macdrv_set_cursor(CFStringRef name, CFArrayRef frames);
 extern int macdrv_get_cursor_position(CGPoint *pos);
 extern int macdrv_set_cursor_position(CGPoint pos);
-extern int macdrv_clip_cursor(CGRect rect);
+extern int macdrv_clip_cursor(CGRect rect, WineWindow *owner);
 
 
 /* display */
@@ -301,6 +306,12 @@ extern int macdrv_get_adapters(uint64_t gpu_id, struct macdrv_adapter** adapters
 extern void macdrv_free_adapters(struct macdrv_adapter* adapters);
 extern int macdrv_get_monitors(CGDirectDisplayID adapter_id, struct macdrv_monitor** monitors, int* count);
 extern CFDataRef macdrv_copy_display_edid(CGDirectDisplayID display_id);
+extern double macdrv_get_display_max_refresh(CGDirectDisplayID display_id);
+extern double macdrv_display_notch_strip(CGDirectDisplayID display_id);
+extern CGDisplayModeRef macdrv_find_notch_twin(CFArrayRef modes, CGDisplayModeRef mode, double min_strip,
+                                               double max_strip);
+extern void macdrv_notch_displays_changed(void);
+extern int macdrv_get_vertical_blank(CGDirectDisplayID display_id, int wait, uint64_t* elapsed_ns, uint64_t* period_ns);
 
 
 /* event */
@@ -389,6 +400,10 @@ typedef struct macdrv_event {
         struct {
             int             x;
             int             y;
+            int             raw_x;  /* MOUSE_MOVED_ABSOLUTE/RELATIVE: the motion in points, for raw input */
+            int             raw_y;
+            CGPoint         origin; /* MOUSE_MOVED_ABSOLUTE/RELATIVE: where the cursor was last sent, if has_origin */
+            bool            has_origin;
             bool            drag;
             unsigned long   time_ms;
         }                                           mouse_moved;
@@ -493,6 +508,8 @@ extern void macdrv_unregister_hot_key(WineEventQueue *queue, unsigned int vkey, 
  * Elvin Hayatov, Wine MR !11799 (bfa3c0fdc2da); Cocoa declarations ported to 11.19. */
 extern void macdrv_start_gcmouse_input(void);
 extern bool macdrv_gcmouse_input_active(void);
+extern void macdrv_gcmouse_update_target(bool later);
+extern bool macdrv_gcmouse_moved_since(unsigned long time_ms);
 
 
 /* window */

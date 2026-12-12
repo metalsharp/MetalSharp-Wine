@@ -108,16 +108,6 @@ static void clip_cursor_location(CGRect cursorClipRect, CGPoint *location)
 }
 
 
-static void scale_rect_for_retina_mode(BOOL mode, CGRect *cursorClipRect)
-{
-    double scale = mode ? 0.5 : 2.0;
-    cursorClipRect->origin.x *= scale;
-    cursorClipRect->origin.y *= scale;
-    cursorClipRect->size.width *= scale;
-    cursorClipRect->size.height *= scale;
-}
-
-
 @implementation WineEventTapClipCursorHandler
 
 @synthesize clippingCursor, cursorClipRect;
@@ -385,11 +375,6 @@ static void scale_rect_for_retina_mode(BOOL mode, CGRect *cursorClipRect)
         clip_cursor_location(cursorClipRect, location);
     }
 
-    - (void) setRetinaMode:(BOOL)mode
-    {
-        scale_rect_for_retina_mode(mode, &cursorClipRect);
-    }
-
 @end
 
 
@@ -469,7 +454,8 @@ static void scale_rect_for_retina_mode(BOOL mode, CGRect *cursorClipRect)
         NSRect rect = [[self class] rectForScreenRect:cursorClipRect inWindow:window];
         if (NSIsEmptyRect(rect)) return FALSE;
 
-        [window setMouseConfinementRect:macdrv_cocoa_fullscreen_confinement(window, rect)];
+        confinementRect = macdrv_cocoa_fullscreen_confinement(window, rect);
+        [window setMouseConfinementRect:confinementRect];
         return TRUE;
     }
 
@@ -505,10 +491,28 @@ static void scale_rect_for_retina_mode(BOOL mode, CGRect *cursorClipRect)
 
     - (BOOL) startClippingCursor:(CGRect)rect
     {
+        return [self startClippingCursor:rect owner:nil];
+    }
+
+    - (BOOL) startClippingCursor:(CGRect)rect owner:(WineWindow*)owner
+    {
         if (clippingCursor && ![self stopClippingCursor])
             return FALSE;
 
-        WineWindow *ownerWindow = [[WineApplicationController sharedController] frontWineWindow];
+        /* The window the clip belongs to (the foreground one), else the key
+           window: a confinement rect works only for the key window and its
+           children.  The front Wine window may be a topmost overlay, tooltip
+           or splash.  The owner given may be a window that has just been
+           destroyed; only use it if it's still one of ours. */
+        WineWindow *ownerWindow = nil;
+        NSWindow *keyWindow = [NSApp keyWindow];
+        if (owner && [[NSApp windows] indexOfObjectIdenticalTo:owner] != NSNotFound &&
+            [owner isVisible] && [owner screen])
+            ownerWindow = owner;
+        else if ([keyWindow isKindOfClass:[WineWindow class]] && [keyWindow screen])
+            ownerWindow = (WineWindow*)keyWindow;
+        else
+            ownerWindow = [[WineApplicationController sharedController] frontWineWindow];
         if (!ownerWindow)
         {
             /* There's nothing we can do here in this case, since confinement
@@ -528,6 +532,7 @@ static void scale_rect_for_retina_mode(BOOL mode, CGRect *cursorClipRect)
 
         clipRectInWindowCoords = macdrv_cocoa_fullscreen_confinement(ownerWindow, clipRectInWindowCoords);
         [ownerWindow setMouseConfinementRect:clipRectInWindowCoords];
+        confinementRect = clipRectInWindowCoords;
 
         clippingWindowNumber = ownerWindow.windowNumber;
         [clippingWindow removeAllObjects];
@@ -546,18 +551,29 @@ static void scale_rect_for_retina_mode(BOOL mode, CGRect *cursorClipRect)
 
         clippingCursor = FALSE;
         [clippingWindow removeAllObjects];
+        confinementRect = NSZeroRect;
 
         return TRUE;
+    }
+
+    - (CGRect) effectiveCursorClipRect
+    {
+        NSWindow *ownerWindow = clippingWindow ? [clippingWindow anyObject] :
+                                               [NSApp windowWithWindowNumber:clippingWindowNumber];
+        NSRect rect;
+
+        if (!clippingCursor || !ownerWindow || NSIsEmptyRect(confinementRect))
+            return cursorClipRect;
+
+        rect = [ownerWindow convertRectToScreen:confinementRect];
+        [[WineApplicationController sharedController] flipRect:&rect];
+        rect = NSIntersectionRect(rect, NSRectFromCGRect(cursorClipRect));
+        return NSIsEmptyRect(rect) ? cursorClipRect : NSRectToCGRect(rect);
     }
 
     - (void) clipCursorLocation:(CGPoint*)location
     {
         clip_cursor_location(cursorClipRect, location);
-    }
-
-    - (void) setRetinaMode:(BOOL)mode
-    {
-        scale_rect_for_retina_mode(mode, &cursorClipRect);
     }
 
 @end

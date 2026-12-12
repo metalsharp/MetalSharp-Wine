@@ -118,14 +118,23 @@ static const CFStringRef cocoa_cursor_names[] =
 };
 
 
+/* How long after a GCMouse report a cursor move is taken to be that mouse's (ms). GCMouse reports at the mouse's
+ * report rate, 125 Hz or more, while it moves. */
+#define GCMOUSE_MOTION_WINDOW 100
+
 /***********************************************************************
  *              send_mouse_input
  *
  * Update the various window states on a mouse event.
+ *
+ * Moves come with their raw motion (raw), which the server then uses instead of deriving it from the cursor.
+ * Buttons and wheels come without (raw is NULL); while a GCMouse is connected they are sent with
+ * SEND_HWMSG_RAWINPUT and no raw frames, since they carry no motion of their own.
  */
 static void send_mouse_input(HWND hwnd, WineWindow *cocoa_window, UINT flags, int x, int y,
-                             DWORD mouse_data, BOOL drag, unsigned long time)
+                             DWORD mouse_data, BOOL drag, unsigned long time, const struct raw_mouse *raw)
 {
+    UINT hw_flags = 0;
     INPUT input;
 
     input.type              = INPUT_MOUSE;
@@ -136,8 +145,9 @@ static void send_mouse_input(HWND hwnd, WineWindow *cocoa_window, UINT flags, in
     input.mi.time           = time;
     input.mi.dwExtraInfo    = 0;
 
-    /* GCMouse provides WM_INPUT movement; keep NSEvents for legacy cursor updates without duplicating it. */
-    NtUserSendHardwareInput(hwnd, macdrv_gcmouse_input_active() ? SEND_HWMSG_RAWINPUT : 0, &input, 0);
+    if (raw || macdrv_gcmouse_input_active()) hw_flags = SEND_HWMSG_RAWINPUT;
+
+    NtUserSendHardwareInput(hwnd, hw_flags, &input, (LPARAM)raw);
 }
 
 
@@ -238,9 +248,10 @@ CFArrayRef create_monochrome_cursor(HDC hdc, const ICONINFOEXW *icon, int width,
     char buffer[FIELD_OFFSET(BITMAPINFO, bmiColors[256])];
     BITMAPINFO *info = (BITMAPINFO *)buffer;
     unsigned int width_bytes = (width + 31) / 32 * 4;
-    unsigned long *and_bits = NULL, *xor_bits;
-    unsigned long *data_bits;
-    int count, i;
+    uint32_t *and_bits = NULL, *xor_bits;
+    uint32_t *data_bits;
+    unsigned char *mask_bytes;
+    int count, i, x, y;
     CGColorSpaceRef colorspace;
     CFMutableDataRef data;
     CGDataProviderRef provider;
@@ -273,7 +284,7 @@ CFArrayRef create_monochrome_cursor(HDC hdc, const ICONINFOEXW *icon, int width,
         WARN("failed to allocate and_bits\n");
         return NULL;
     }
-    xor_bits = (unsigned long*)((char*)and_bits + info->bmiHeader.biSizeImage / 2);
+    xor_bits = (uint32_t*)((char*)and_bits + info->bmiHeader.biSizeImage / 2);
 
     if (!NtGdiGetDIBitsInternal(hdc, icon->hbmMask, 0, height * 2, and_bits, info, DIB_RGB_COLORS, 0, 0))
     {
@@ -285,9 +296,10 @@ CFArrayRef create_monochrome_cursor(HDC hdc, const ICONINFOEXW *icon, int width,
     /* On Windows, the pixels of a monochrome cursor can have four effects:
        draw black, draw white, leave unchanged (transparent), or invert.  The Mac
        only supports the first three.  It can't do pixels which invert the
-       background.  Since the background is usually white, I am arbitrarily
-       mapping "invert" to "draw black".  This entails bitwise math between the
-       cursor's AND mask and XOR mask:
+       background.  "Invert" is drawn white, and the transparent pixels around
+       it black, so a classic XOR crosshair or I-beam shows on dark and light
+       backgrounds alike (drawn black, it vanished on dark scenes).  This
+       entails bitwise math between the cursor's AND mask and XOR mask:
 
             AND | XOR | Windows cursor pixel
             --------------------------------
@@ -300,17 +312,17 @@ CFArrayRef create_monochrome_cursor(HDC hdc, const ICONINFOEXW *icon, int width,
             ---------------------
              0  |  0  | black (0)
              0  |  1  | white (1)
-             1  |  0  | don't care
-             1  |  1  | black (0)
+             1  |  0  | black (0), where painted
+             1  |  1  | white (1)
 
             AND | XOR | Mac mask
             ---------------------------
              0  |  0  | paint (0)
              0  |  1  | paint (0)
-             1  |  0  | don't paint (1)
+             1  |  0  | don't paint (1), unless next to an invert pixel
              1  |  1  | paint (0)
 
-       So, Mac image = AND ^ XOR and Mac mask = AND & ~XOR.
+       So, Mac image = XOR and Mac mask = AND & ~XOR, less the outline.
       */
     /* Create data for Mac image. */
     data = CFDataCreateMutable(NULL, info->bmiHeader.biSizeImage / 2);
@@ -321,13 +333,9 @@ CFArrayRef create_monochrome_cursor(HDC hdc, const ICONINFOEXW *icon, int width,
         return NULL;
     }
 
-    /* image data = AND mask */
-    CFDataAppendBytes(data, (UInt8*)and_bits, info->bmiHeader.biSizeImage / 2);
-    /* image data ^= XOR mask */
-    data_bits = (unsigned long*)CFDataGetMutableBytePtr(data);
+    /* image data = XOR mask */
+    CFDataAppendBytes(data, (UInt8*)xor_bits, info->bmiHeader.biSizeImage / 2);
     count = (info->bmiHeader.biSizeImage / 2) / sizeof(*data_bits);
-    for (i = 0; i < count; i++)
-        data_bits[i] ^= xor_bits[i];
 
     colorspace = CGColorSpaceCreateWithName(kCGColorSpaceGenericGrayGamma2_2);
     if (!colorspace)
@@ -373,9 +381,27 @@ CFArrayRef create_monochrome_cursor(HDC hdc, const ICONINFOEXW *icon, int width,
     /* mask data = AND mask */
     CFDataAppendBytes(data, (UInt8*)and_bits, info->bmiHeader.biSizeImage / 2);
     /* mask data &= ~XOR mask */
-    data_bits = (unsigned long*)CFDataGetMutableBytePtr(data);
+    data_bits = (uint32_t*)CFDataGetMutableBytePtr(data);
     for (i = 0; i < count; i++)
         data_bits[i] &= ~xor_bits[i];
+    /* paint the pixels around invert pixels (black in the image) */
+    mask_bytes = (unsigned char*)data_bits;
+    for (y = 0; y < height; y++)
+    {
+        const unsigned char *and_row = (const unsigned char*)and_bits + y * width_bytes;
+        const unsigned char *xor_row = (const unsigned char*)xor_bits + y * width_bytes;
+
+        for (x = 0; x < width; x++)
+        {
+            unsigned char bit = 0x80 >> (x % 8);
+            int nx, ny;
+
+            if (!(and_row[x / 8] & xor_row[x / 8] & bit)) continue;
+            for (ny = max(y - 1, 0); ny <= min(y + 1, height - 1); ny++)
+                for (nx = max(x - 1, 0); nx <= min(x + 1, width - 1); nx++)
+                    mask_bytes[ny * width_bytes + nx / 8] &= ~(0x80 >> (nx % 8));
+        }
+    }
     free(and_bits);
 
     provider = CGDataProviderCreateWithCFData(data);
@@ -640,6 +666,7 @@ void macdrv_DestroyCursorIcon(HCURSOR cursor)
  */
 BOOL macdrv_ClipCursor(const RECT *clip, BOOL reset)
 {
+    WineWindow *owner = NULL;
     CGRect rect;
 
     TRACE("%s %u\n", wine_dbgstr_rect(clip), reset);
@@ -652,10 +679,15 @@ BOOL macdrv_ClipCursor(const RECT *clip, BOOL reset)
     else
         rect = CGRectInfinite;
 
+    /* The clip is the foreground window's. A confinement rect belongs to a window, which must be the key window
+       (or its child) for it to work; the front Wine window may be a topmost overlay or splash instead. */
+    if (!CGRectIsInfinite(rect))
+        owner = macdrv_get_cocoa_window(NtUserGetAncestor(NtUserGetForegroundWindow(), GA_ROOT), TRUE);
+
     /* FIXME: This needs to be done not just in this process but in all of the
        ones for this WINEPREFIX.  Broadcast a message to do that. */
 
-    return macdrv_clip_cursor(rect);
+    return macdrv_clip_cursor(rect, owner);
 }
 
 
@@ -937,7 +969,7 @@ void macdrv_mouse_button(HWND hwnd, const macdrv_event *event)
 
     send_mouse_input(hwnd, event->window, flags | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE,
                      event->mouse_button.x, event->mouse_button.y,
-                     data, FALSE, event->mouse_button.time_ms);
+                     data, FALSE, event->mouse_button.time_ms, NULL);
 }
 
 
@@ -948,11 +980,11 @@ void macdrv_mouse_button(HWND hwnd, const macdrv_event *event)
  */
 void macdrv_mouse_moved(HWND hwnd, const macdrv_event *event)
 {
+    struct raw_mouse raw = { .count = 1 };
     UINT flags = MOUSEEVENTF_MOVE;
 
     if (event->type == MOUSE_MOVED_RAW)
     {
-        struct raw_mouse raw = { .count = 1 };
         INPUT input = { .type = INPUT_MOUSE };
 
         raw.data[0].x = event->mouse_moved.x;
@@ -968,16 +1000,25 @@ void macdrv_mouse_moved(HWND hwnd, const macdrv_event *event)
         return;
     }
 
-    TRACE("win %p/%p %s (%d,%d) drag %d time %lu (%lu ticks ago)\n", hwnd, event->window,
+    TRACE("win %p/%p %s (%d,%d) raw (%d,%d) drag %d time %lu (%lu ticks ago)\n", hwnd, event->window,
           (event->type == MOUSE_MOVED_RELATIVE) ? "relative" : "absolute",
-          event->mouse_moved.x, event->mouse_moved.y, event->mouse_moved.drag,
-          event->mouse_moved.time_ms, (NtGetTickCount() - event->mouse_moved.time_ms));
+          event->mouse_moved.x, event->mouse_moved.y, event->mouse_moved.raw_x, event->mouse_moved.raw_y,
+          event->mouse_moved.drag, event->mouse_moved.time_ms, (NtGetTickCount() - event->mouse_moved.time_ms));
 
     if (event->type == MOUSE_MOVED_ABSOLUTE)
         flags |= MOUSEEVENTF_ABSOLUTE;
 
+    /* Raw motion for a move is the cursor's motion in points (so Retina mode doesn't double it), which also goes on
+       at a clip edge, where the cursor stops. When a GCMouse made the move, it sends the raw motion itself
+       (MOUSE_MOVED_RAW), so the move has none: pointers GameController doesn't report (tablets, Universal
+       Control, Screen Sharing, Mouse Keys, possibly trackpads) keep theirs. A GCMouse report shortly before the
+       move marks it as the GCMouse's. */
+    raw.data[0].x = event->mouse_moved.raw_x;
+    raw.data[0].y = event->mouse_moved.raw_y;
+    if (macdrv_gcmouse_moved_since(event->mouse_moved.time_ms - GCMOUSE_MOTION_WINDOW)) raw.count = 0;
+
     send_mouse_input(hwnd, event->window, flags, event->mouse_moved.x, event->mouse_moved.y,
-                     0, event->mouse_moved.drag, event->mouse_moved.time_ms);
+                     0, event->mouse_moved.drag, event->mouse_moved.time_ms, &raw);
 }
 
 
@@ -996,11 +1037,11 @@ void macdrv_mouse_scroll(HWND hwnd, const macdrv_event *event)
     if (event->mouse_scroll.y_scroll)
         send_mouse_input(hwnd, event->window, MOUSEEVENTF_WHEEL | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE,
                          event->mouse_scroll.x, event->mouse_scroll.y,
-                         event->mouse_scroll.y_scroll, FALSE, event->mouse_scroll.time_ms);
+                         event->mouse_scroll.y_scroll, FALSE, event->mouse_scroll.time_ms, NULL);
     if (event->mouse_scroll.x_scroll)
         send_mouse_input(hwnd, event->window, MOUSEEVENTF_HWHEEL | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE,
                          event->mouse_scroll.x, event->mouse_scroll.y,
-                         event->mouse_scroll.x_scroll, FALSE, event->mouse_scroll.time_ms);
+                         event->mouse_scroll.x_scroll, FALSE, event->mouse_scroll.time_ms, NULL);
 }
 
 

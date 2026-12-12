@@ -1847,13 +1847,39 @@ HRESULT CDECL wined3d_adapter_get_decode_profile(struct wined3d_adapter *adapter
     return S_OK;
 }
 
+HRESULT CDECL wined3d_output_wait_vblank(const struct wined3d_output *output)
+{
+    D3DKMT_WAITFORVERTICALBLANKEVENT wait_desc;
+
+    TRACE("output %p.\n", output);
+
+    wait_desc.hAdapter = output->adapter->kmt_adapter;
+    wait_desc.hDevice = output->kmt_device;
+    wait_desc.VidPnSourceId = output->vidpn_source_id;
+    if (D3DKMTWaitForVerticalBlankEvent(&wait_desc))
+        return WINED3DERR_INVALIDCALL;
+    return WINED3D_OK;
+}
+
 HRESULT CDECL wined3d_output_get_raster_status(const struct wined3d_output *output,
         struct wined3d_raster_status *raster_status)
 {
     LONGLONG freq_per_frame, freq_per_line;
     LARGE_INTEGER counter, freq_per_sec;
+    D3DKMT_GETSCANLINE scan_line_desc;
     struct wined3d_display_mode mode;
     static UINT once;
+
+    TRACE("output %p, raster_status %p.\n", output, raster_status);
+
+    scan_line_desc.hAdapter = output->adapter->kmt_adapter;
+    scan_line_desc.VidPnSourceId = output->vidpn_source_id;
+    if (!D3DKMTGetScanLine(&scan_line_desc))
+    {
+        raster_status->in_vblank = scan_line_desc.InVerticalBlank;
+        raster_status->scan_line = scan_line_desc.InVerticalBlank ? 0 : scan_line_desc.ScanLine;
+        return WINED3D_OK;
+    }
 
     if (!once++)
         FIXME("output %p, raster_status %p semi-stub!\n", output, raster_status);

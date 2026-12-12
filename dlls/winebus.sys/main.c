@@ -573,7 +573,7 @@ static BOOL is_hidraw_enabled(WORD vid, WORD pid, const USAGE_AND_PAGE *usages, 
         if (pid == 0xbef0) prefer_hidraw = TRUE; /* Winwing Orion Combat Rudder Pedals */
         break;
     case 0x057e:
-        if (pid == 0x057e) prefer_hidraw = TRUE; /* Joy-Con L */
+        if (pid == 0x2006) prefer_hidraw = TRUE; /* Joy-Con L */
         if (pid == 0x2007) prefer_hidraw = TRUE; /* Joy-Con R */
         if (pid == 0x2009) prefer_hidraw = TRUE; /* Pro Controller */
         break;
@@ -1094,7 +1094,8 @@ static void sdl_bus_load_mappings(struct bus_options *options)
     UNICODE_STRING path = RTL_CONSTANT_STRING(L"map");
     KEY_VALUE_FULL_INFORMATION *info;
     OBJECT_ATTRIBUTES attr = {0};
-    char **mappings = NULL;
+    char **mappings = NULL, **tmp;
+    WCHAR *data;
     NTSTATUS status;
     HANDLE key;
 
@@ -1131,20 +1132,21 @@ static void sdl_bus_load_mappings(struct bus_options *options)
         if (status) break;
         if (info->Type != REG_SZ) continue;
 
-        RtlUnicodeToMultiByteSize(&len, (WCHAR *)((char *)info + info->DataOffset), info_size - info->DataOffset);
+        data = (WCHAR *)((char *)info + info->DataOffset);
+        RtlUnicodeToMultiByteSize(&len, data, info->DataLength);
         if (!len) continue;
 
-        if (!(mappings[count++] = RtlAllocateHeap(GetProcessHeap(), 0, len + 1))) break;
-        if (count > capacity)
+        if (count == capacity)
         {
             capacity = capacity * 3 / 2;
-            if (!(mappings = RtlReAllocateHeap(GetProcessHeap(), 0, mappings, capacity * sizeof(*mappings))))
-                break;
+            if (!(tmp = RtlReAllocateHeap(GetProcessHeap(), 0, mappings, capacity * sizeof(*mappings)))) break;
+            mappings = tmp;
         }
 
-        RtlUnicodeToMultiByteN(mappings[count], len, NULL, (WCHAR *)((char *)info + info->DataOffset),
-                               info_size - info->DataOffset);
-        if (mappings[len - 1]) mappings[len] = 0;
+        if (!(mappings[count] = RtlAllocateHeap(GetProcessHeap(), 0, len + 1))) break;
+        RtlUnicodeToMultiByteN(mappings[count], len, &len, data, info->DataLength);
+        mappings[count][len] = 0;
+        count++;
     }
 
     if (mappings) while (count) RtlFreeHeap(GetProcessHeap(), 0, mappings[--count]);
@@ -1333,8 +1335,19 @@ static NTSTATUS fdo_pnp_dispatch(DEVICE_OBJECT *device, IRP *irp)
         mouse_device_create();
         keyboard_device_create();
 
+        /* is_hidraw_enabled() leaves gamepads to the SDL or evdev input buses,
+         * so record which of them actually run: when SDL is disabled or fails
+         * to load, and there is no udev bus (macOS), hidraw must take them. */
         if (!sdl_driver_init()) options.disable_input = TRUE;
-        udev_driver_init();
+        else if (!options.disable_sdl)
+        {
+            WARN("SDL bus failed to start, gamepads will use the other buses\n");
+            sdl_bus_free_mappings(&options);
+            options.mappings_count = 0;
+            options.mappings = NULL;
+            options.disable_sdl = TRUE;
+        }
+        if (udev_driver_init()) options.disable_input = TRUE;
         iohid_driver_init();
 
         irp->IoStatus.Status = STATUS_SUCCESS;

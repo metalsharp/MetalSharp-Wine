@@ -77,6 +77,7 @@
 #include "wine/server.h"
 #include "wine/debug.h"
 #include "unix_private.h"
+#include "msync.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(thread);
 WINE_DECLARE_DEBUG_CHANNEL(seh);
@@ -1611,6 +1612,7 @@ void abort_thread( int status )
 {
     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
     if (InterlockedDecrement( &nb_threads ) <= 0) abort_process( status );
+    msync_thread_exit();
     pthread_exit_wrapper( status );
 }
 
@@ -1635,6 +1637,7 @@ static DECLSPEC_NORETURN void exit_thread( int status )
     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
 
     if (InterlockedDecrement( &nb_threads ) <= 0) exit_process( status );
+    msync_thread_exit();
 
     if ((data = InterlockedExchangePointer( &prev_data, get_thread_data() )))
     {

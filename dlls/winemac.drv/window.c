@@ -481,22 +481,35 @@ static void sync_window_min_max_info(HWND hwnd)
  *
  * MetalSharp: in a Wine virtual desktop (explorer /desktop=name,WxH, MetalSharp's Windowed mode) the desktop's
  * size differs from the Mac's displays; its windows then go in a frame that can be moved (macdrv_show_desktop_frame).
+ * When the program changes the desktop's size (a mode change in the virtual desktop), the frame takes the new size.
  */
 static void show_virtual_desktop_frame(void)
 {
-    static BOOL checked;
+    static LONG shown_width, shown_height;
+    static BOOL shown;
     RECT desktop;
     CGRect displays;
+    LONG width, height;
 
-    if (checked) return;
-    checked = TRUE;
     desktop = NtUserGetVirtualScreenRect( MDT_RAW_DPI );
-    displays = macdrv_get_desktop_rect();
-    if (desktop.right - desktop.left == CGRectGetWidth(displays) &&
-        desktop.bottom - desktop.top == CGRectGetHeight(displays))
-        return;
-    TRACE("virtual desktop %s, displays %s\n", wine_dbgstr_rect(&desktop), wine_dbgstr_cgrect(displays));
-    macdrv_show_desktop_frame(CGSizeMake(desktop.right - desktop.left, desktop.bottom - desktop.top));
+    width = desktop.right - desktop.left;
+    height = desktop.bottom - desktop.top;
+    if (shown)
+    {
+        if (width == shown_width && height == shown_height) return;
+        TRACE("virtual desktop now %s\n", wine_dbgstr_rect(&desktop));
+        macdrv_resize_desktop_frame(CGSizeMake(width, height));
+    }
+    else
+    {
+        displays = macdrv_get_desktop_rect();
+        if (width == CGRectGetWidth(displays) && height == CGRectGetHeight(displays)) return;
+        TRACE("virtual desktop %s, displays %s\n", wine_dbgstr_rect(&desktop), wine_dbgstr_cgrect(displays));
+        macdrv_show_desktop_frame(CGSizeMake(width, height));
+        shown = TRUE;
+    }
+    shown_width = width;
+    shown_height = height;
 }
 
 
@@ -1948,6 +1961,13 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
         if ((swp_flags & SWP_HIDEWINDOW) && !(new_style & WS_VISIBLE))
             hide_window(data);
     }
+
+    /* MetalSharp: a window that changes size may follow a change of the virtual desktop's size, which the desktop's
+       frame takes before the window goes to its new place in it */
+    if ((new_style & WS_VISIBLE) &&
+        (new_rects->window.right - new_rects->window.left != old_rects.window.right - old_rects.window.left ||
+         new_rects->window.bottom - new_rects->window.top != old_rects.window.bottom - old_rects.window.top))
+        show_virtual_desktop_frame();
 
     /* check if we are currently processing an event relevant to this window */
     if (!thread_data || !thread_data->current_event ||

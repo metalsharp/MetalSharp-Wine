@@ -113,7 +113,150 @@ static BOOL display_mode_is_supported(CGDisplayModeRef display_mode)
 }
 
 
-static void display_mode_to_devmode_fields(CGDirectDisplayID display_id, CGDisplayModeRef display_mode, DEVMODEW *devmode)
+/***********************************************************************
+ *              display_mode_refresh
+ *
+ * MetalSharp: a mode's refresh rate in Hz. CoreGraphics gives 0 for a display that does not scan out at a fixed rate
+ * (some built-in panels, adaptive modes); that is the display's highest rate, as macOS gives it, not 60.
+ */
+static double display_mode_refresh(CGDirectDisplayID display_id, CGDisplayModeRef display_mode)
+{
+    double rate = CGDisplayModeGetRefreshRate(display_mode);
+
+    if (rate > 0) return rate;
+    rate = macdrv_get_display_max_refresh(display_id);
+    return rate > 0 ? rate : 60;
+}
+
+
+/***********************************************************************
+ *              tv_refresh
+ *
+ * For a TV-compatible rate, N*1000/1001 Hz (23.976, 29.97, 47.952, 59.94, 119.88, 143.86 Hz), returns N, else 0.
+ */
+static DWORD tv_refresh(double rate)
+{
+    long n = lround(rate * 1.001);
+
+    if (n > 1 && fabs(rate * 1.001 - n) < 0.01 && fabs(rate - n) > 0.02) return n;
+    return 0;
+}
+
+
+/***********************************************************************
+ *              windows_refresh
+ *
+ * The whole number of Hz Windows reports for a rate: the nearest one (143.98 Hz is 144), except for a TV-compatible
+ * rate, which Windows reports as N-1 (59.94 Hz is 59, 119.88 is 119) and lists as N too (Microsoft KB2006076: 59 and
+ * 60 Hz both set 59.94 Hz).
+ */
+static DWORD windows_refresh(double rate)
+{
+    DWORD n = tv_refresh(rate);
+    return n ? n - 1 : lround(rate);
+}
+
+
+/***********************************************************************
+ *              struct display_notch
+ *
+ * MetalSharp: the heights Windows is shown for the modes of a display with a camera housing, without the strip at
+ * their top (cocoa_display.m). CoreGraphics lists most whole-panel modes with a twin below the strip; one without a
+ * twin loses a strip in proportion to the current mode's. The twins themselves aren't listed: a mode Windows sets is
+ * the panel's whole mode, so the panel keeps its family of modes and the strip stays where macOS keeps it.
+ */
+struct display_notch
+{
+    double strip;                   /* in the current mode, in points; 0 without a housing */
+    size_t height;                  /* the current mode's height */
+    CFMutableDictionaryRef heights; /* a whole-panel mode -> the height of its twin */
+    CFMutableSetRef twins;
+};
+
+static void display_notch_init(struct display_notch *notch, CGDirectDisplayID display_id)
+{
+    CFDictionaryRef options;
+    CGDisplayModeRef mode;
+    CFArrayRef modes;
+    CFIndex i, count;
+
+    memset(notch, 0, sizeof(*notch));
+    if (!(notch->strip = macdrv_display_notch_strip(display_id))) return;
+    if ((mode = CGDisplayCopyDisplayMode(display_id)))
+    {
+        notch->height = CGDisplayModeGetHeight(mode);
+        CGDisplayModeRelease(mode);
+    }
+    if (!notch->height)
+    {
+        notch->strip = 0;
+        return;
+    }
+
+    options = CFDictionaryCreate(NULL, (const void**)&kCGDisplayShowDuplicateLowResolutionModes,
+                                 (const void**)&kCFBooleanTrue, 1, &kCFTypeDictionaryKeyCallBacks,
+                                 &kCFTypeDictionaryValueCallBacks);
+    modes = CGDisplayCopyAllDisplayModes(display_id, options);
+    if (options) CFRelease(options);
+    if (!modes) return;
+
+    notch->heights = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    notch->twins = CFSetCreateMutable(NULL, 0, &kCFTypeSetCallBacks);
+    count = CFArrayGetCount(modes);
+    for (i = 0; i < count; i++)
+    {
+        CGDisplayModeRef full = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        double strip = notch->strip * CGDisplayModeGetHeight(full) / notch->height;
+        CGDisplayModeRef twin = macdrv_find_notch_twin(modes, full, strip * 0.75 - 1, strip * 1.25 + 1);
+        SInt64 height;
+        CFNumberRef value;
+
+        if (!twin) continue;
+        height = CGDisplayModeGetHeight(twin);
+        value = CFNumberCreate(NULL, kCFNumberSInt64Type, &height);
+        CFDictionarySetValue(notch->heights, full, value);
+        CFRelease(value);
+        CFSetAddValue(notch->twins, twin);
+    }
+    /* a twin is listed as nothing else's whole-panel mode */
+    for (i = 0; i < count; i++)
+    {
+        CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        if (CFSetContainsValue(notch->twins, mode)) CFDictionaryRemoveValue(notch->heights, mode);
+    }
+    CFRelease(modes);
+    TRACE("display %#x: a %g point strip above %ld twins\n", display_id, notch->strip,
+          (long)CFSetGetCount(notch->twins));
+}
+
+static void display_notch_free(struct display_notch *notch)
+{
+    if (notch->heights) CFRelease(notch->heights);
+    if (notch->twins) CFRelease(notch->twins);
+}
+
+/* the height Windows is shown for a mode */
+static size_t display_notch_height(const struct display_notch *notch, CGDisplayModeRef mode)
+{
+    size_t height = CGDisplayModeGetHeight(mode);
+    CFNumberRef value;
+    SInt64 twin_height;
+
+    if (!notch || !notch->strip) return height;
+    if (notch->heights && (value = CFDictionaryGetValue(notch->heights, mode)) &&
+        CFNumberGetValue(value, kCFNumberSInt64Type, &twin_height))
+        return twin_height;
+    return height - lround(notch->strip * height / notch->height);
+}
+
+static BOOL display_notch_is_twin(const struct display_notch *notch, CGDisplayModeRef mode)
+{
+    return notch && notch->twins && CFSetContainsValue(notch->twins, mode);
+}
+
+
+static void display_mode_to_devmode_fields(CGDirectDisplayID display_id, CGDisplayModeRef display_mode,
+                                           const struct display_notch *notch, DEVMODEW *devmode)
 {
     uint32_t io_flags;
     double rotation;
@@ -134,7 +277,7 @@ static void display_mode_to_devmode_fields(CGDirectDisplayID display_id, CGDispl
         devmode->dmFields |= DM_BITSPERPEL;
 
     devmode->dmPelsWidth = CGDisplayModeGetWidth(display_mode);
-    devmode->dmPelsHeight = CGDisplayModeGetHeight(display_mode);
+    devmode->dmPelsHeight = display_notch_height(notch, display_mode);
     devmode->dmFields |= DM_PELSWIDTH | DM_PELSHEIGHT;
 
     devmode->dmDisplayFlags = 0;
@@ -144,9 +287,7 @@ static void display_mode_to_devmode_fields(CGDirectDisplayID display_id, CGDispl
         devmode->dmDisplayFlags |= WINE_DM_UNSUPPORTED;
     devmode->dmFields |= DM_DISPLAYFLAGS;
 
-    devmode->dmDisplayFrequency = CGDisplayModeGetRefreshRate(display_mode);
-    if (!devmode->dmDisplayFrequency)
-        devmode->dmDisplayFrequency = 60;
+    devmode->dmDisplayFrequency = windows_refresh(display_mode_refresh(display_id, display_mode));
     devmode->dmFields |= DM_DISPLAYFREQUENCY;
 }
 
@@ -186,7 +327,7 @@ static BOOL write_display_settings(HKEY parent_hkey, CGDirectDisplayID displayID
     val = CGDisplayModeGetHeight(display_mode);
     if (!set_setting_value(display_hkey, "Height", val))
         goto fail;
-    val = CGDisplayModeGetRefreshRate(display_mode) * 100;
+    val = lround(CGDisplayModeGetRefreshRate(display_mode) * 100);
     if (!set_setting_value(display_hkey, "RefreshRateTimes100", val))
         goto fail;
     val = CGDisplayModeGetIOFlags(display_mode);
@@ -422,17 +563,40 @@ static int get_default_bpp(void)
 }
 
 
-static CFDictionaryRef create_mode_dict(CGDisplayModeRef display_mode, BOOL is_original)
+/***********************************************************************
+ *              retina_applies
+ *
+ * MetalSharp: RetinaMode shows Windows the pixels of a main display whose original mode has two of them per point.
+ * One with one pixel per point (a 1080p or 1440p external display) has no more pixels to show: doubling it showed
+ * 3840x2160 on a 1920x1080 screen, so a game rendered four times the pixels for macOS to scale down.
+ */
+static BOOL retina_applies(void)
+{
+    struct display_mode_descriptor *desc;
+    BOOL ret;
+
+    if (!retina_enabled) return FALSE;
+    desc = create_original_display_mode_descriptor(kCGDirectMainDisplay);
+    ret = desc && desc->pixel_width == 2 * desc->width && desc->pixel_height == 2 * desc->height;
+    free_display_mode_descriptor(desc);
+    return ret;
+}
+
+
+static CFDictionaryRef create_mode_dict(CGDirectDisplayID display_id, CGDisplayModeRef display_mode, BOOL doubled,
+                                       const struct display_notch *notch)
 {
     CFDictionaryRef ret;
     SInt32 io_flags = CGDisplayModeGetIOFlags(display_mode);
     SInt64 width = CGDisplayModeGetWidth(display_mode);
-    SInt64 height = CGDisplayModeGetHeight(display_mode);
-    double refresh_rate = CGDisplayModeGetRefreshRate(display_mode);
+    SInt64 height = display_notch_height(notch, display_mode);
+    /* MetalSharp: modes Windows would see as the same, by the rate it reports (60 and 59.999 Hz, or 0 and the
+       display's own rate), are one */
+    SInt64 refresh_rate = windows_refresh(display_mode_refresh(display_id, display_mode));
     CFStringRef pixel_encoding = CGDisplayModeCopyPixelEncoding(display_mode);
     CFNumberRef cf_io_flags, cf_width, cf_height, cf_refresh;
 
-    if (retina_enabled && is_original)
+    if (doubled)
     {
         width *= 2;
         height *= 2;
@@ -442,7 +606,7 @@ static CFDictionaryRef create_mode_dict(CGDisplayModeRef display_mode, BOOL is_o
     cf_io_flags = CFNumberCreate(NULL, kCFNumberSInt32Type, &io_flags);
     cf_width = CFNumberCreate(NULL, kCFNumberSInt64Type, &width);
     cf_height = CFNumberCreate(NULL, kCFNumberSInt64Type, &height);
-    cf_refresh = CFNumberCreate(NULL, kCFNumberDoubleType, &refresh_rate);
+    cf_refresh = CFNumberCreate(NULL, kCFNumberSInt64Type, &refresh_rate);
 
     {
         static const CFStringRef keys[] = {
@@ -627,6 +791,8 @@ static CFArrayRef copy_display_modes(CGDirectDisplayID display, BOOL include_uns
     CFMutableDictionaryRef modes_by_size;
     CFIndex i, count;
     CGDisplayModeRef* mode_array;
+    struct display_notch notch;
+    BOOL retina;
 
     options = CFDictionaryCreate(NULL, (const void**)&kCGDisplayShowDuplicateLowResolutionModes,
                                  (const void**)&kCFBooleanTrue, 1, &kCFTypeDictionaryKeyCallBacks,
@@ -639,6 +805,8 @@ static CFArrayRef copy_display_modes(CGDirectDisplayID display, BOOL include_uns
         return NULL;
 
     desc = create_original_display_mode_descriptor(display);
+    retina = retina_applies();
+    display_notch_init(&notch, display);
 
     modes_by_size = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     count = CFArrayGetCount(modes);
@@ -646,8 +814,12 @@ static CFArrayRef copy_display_modes(CGDirectDisplayID display, BOOL include_uns
     {
         CGDisplayModeRef new_mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
         BOOL new_is_original = display_mode_matches_descriptor(new_mode, desc);
-        CFDictionaryRef key = create_mode_dict(new_mode, new_is_original);
-        CGDisplayModeRef old_mode = (CGDisplayModeRef)CFDictionaryGetValue(modes_by_size, key);
+        CFDictionaryRef key;
+        CGDisplayModeRef old_mode;
+
+        if (display_notch_is_twin(&notch, new_mode)) continue;
+        key = create_mode_dict(display, new_mode, retina && new_is_original, &notch);
+        old_mode = (CGDisplayModeRef)CFDictionaryGetValue(modes_by_size, key);
 
         if (mode_is_preferred(new_mode, old_mode, desc, include_unsupported))
             CFDictionarySetValue(modes_by_size, key, new_mode);
@@ -656,6 +828,7 @@ static CFArrayRef copy_display_modes(CGDirectDisplayID display, BOOL include_uns
     }
 
     free_display_mode_descriptor(desc);
+    display_notch_free(&notch);
     CFRelease(modes);
 
     count = CFDictionaryGetCount(modes_by_size);
@@ -684,7 +857,7 @@ void check_retina_status(void)
     {
         struct display_mode_descriptor* desc = create_original_display_mode_descriptor(kCGDirectMainDisplay);
         CGDisplayModeRef mode = CGDisplayCopyDisplayMode(kCGDirectMainDisplay);
-        BOOL new_value = display_mode_matches_descriptor(mode, desc);
+        BOOL new_value = retina_applies() && display_mode_matches_descriptor(mode, desc);
 
         CGDisplayModeRelease(mode);
         free_display_mode_descriptor(desc);
@@ -703,10 +876,14 @@ static BOOL is_detached_mode(const DEVMODEW *mode)
            mode->dmPelsHeight == 0;
 }
 
-static CGDisplayModeRef find_best_display_mode(DEVMODEW *devmode, CFArrayRef display_modes, int bpp, struct display_mode_descriptor *desc)
+static CGDisplayModeRef find_best_display_mode(CGDirectDisplayID display_id, DEVMODEW *devmode, CFArrayRef display_modes,
+                                               int bpp, struct display_mode_descriptor *desc,
+                                               const struct display_notch *notch)
 {
+    BOOL retina = retina_applies();
     CFIndex count, i, best;
     CGDisplayModeRef best_display_mode;
+    double best_distance = 0;
 
     best_display_mode = NULL;
 
@@ -718,12 +895,10 @@ static CGDisplayModeRef find_best_display_mode(DEVMODEW *devmode, CFArrayRef dis
         uint32_t io_flags = CGDisplayModeGetIOFlags(display_mode);
         int mode_bpp = display_mode_bits_per_pixel(display_mode);
         size_t width = CGDisplayModeGetWidth(display_mode);
-        size_t height = CGDisplayModeGetHeight(display_mode);
-        double refresh_rate = CGDisplayModeGetRefreshRate(display_mode);
-        if (!refresh_rate)
-            refresh_rate = 60;
+        size_t height = display_notch_height(notch, display_mode);
+        double refresh_rate = display_mode_refresh(display_id, display_mode), distance;
 
-        if (is_original && retina_enabled)
+        if (is_original && retina)
         {
             width *= 2;
             height *= 2;
@@ -736,17 +911,22 @@ static CGDisplayModeRef find_best_display_mode(DEVMODEW *devmode, CFArrayRef dis
             continue;
         if (devmode->dmPelsHeight != height)
             continue;
-        if (devmode->dmDisplayFrequency != (DWORD)refresh_rate)
+        /* the rate Windows reports for the mode, or N for an N*1000/1001 Hz mode */
+        if (devmode->dmDisplayFrequency != windows_refresh(refresh_rate) &&
+            devmode->dmDisplayFrequency != tv_refresh(refresh_rate))
             continue;
         if (!(devmode->dmDisplayFlags & DM_INTERLACED) != !(io_flags & kDisplayModeInterlacedFlag))
             continue;
         if (!(devmode->dmDisplayFixedOutput == DMDFO_STRETCH) != !(io_flags & kDisplayModeStretchedFlag))
             continue;
 
-        if (best_display_mode)
+        /* of 60 and 59.94 Hz, 60 is the one for 60 */
+        distance = fabs(refresh_rate - devmode->dmDisplayFrequency);
+        if (best_display_mode && distance >= best_distance)
             continue;
 
         best_display_mode = display_mode;
+        best_distance = distance;
         best = i;
     }
 
@@ -754,6 +934,74 @@ static CGDisplayModeRef find_best_display_mode(DEVMODEW *devmode, CFArrayRef dis
         TRACE("Requested display settings match mode %ld\n", best);
 
     return best_display_mode;
+}
+
+/***********************************************************************
+ *              display_get_mode
+ *
+ * A display's current mode as win32u is told it, without its position.
+ */
+static void display_get_mode(CGDirectDisplayID display_id, DEVMODEW *devmode)
+{
+    CGDisplayModeRef display_mode = CGDisplayCopyDisplayMode(display_id);
+    struct display_notch notch;
+
+    if (!display_mode) return;
+    display_notch_init(&notch, display_id);
+    display_mode_to_devmode_fields(display_id, display_mode, &notch, devmode);
+    display_notch_free(&notch);
+    if (retina_applies())
+    {
+        struct display_mode_descriptor *desc = create_original_display_mode_descriptor(display_id);
+        if (display_mode_matches_descriptor(display_mode, desc))
+        {
+            devmode->dmPelsWidth *= 2;
+            devmode->dmPelsHeight *= 2;
+        }
+        free_display_mode_descriptor(desc);
+    }
+    CFRelease(display_mode);
+}
+
+/***********************************************************************
+ *              display_id_from_device_name
+ *
+ * MetalSharp: the display a win32u device name (\\.\DISPLAYn) is. win32u numbers the sources in the order
+ * macdrv_UpdateDisplayDevices adds them, the primary one first: the same is done here.
+ */
+CGDirectDisplayID display_id_from_device_name(const WCHAR *name)
+{
+    struct macdrv_gpu *gpus;
+    struct macdrv_adapter *adapters;
+    int gpu_count, adapter_count, g, a;
+    UINT count = 0;
+    BOOL has_primary = FALSE;
+    CGDirectDisplayID ret = kCGNullDirectDisplay;
+
+    if (macdrv_get_gpus(&gpus, &gpu_count)) return kCGNullDirectDisplay;
+    for (g = 0; g < gpu_count && !ret; g++)
+    {
+        if (macdrv_get_adapters(gpus[g].id, &adapters, &adapter_count)) break;
+        for (a = 0; a < adapter_count && !ret; a++)
+        {
+            UINT id = count + (has_primary ? 0 : 1);
+            char buffer[CCHDEVICENAME];
+            WCHAR nameW[CCHDEVICENAME];
+
+            if (adapters[a].state_flags & DISPLAY_DEVICE_PRIMARY_DEVICE)
+            {
+                id = 0;
+                has_primary = TRUE;
+            }
+            count++;
+            snprintf(buffer, sizeof(buffer), "\\\\.\\DISPLAY%u", id + 1);
+            asciiz_to_unicode(nameW, buffer);
+            if (!wcsicmp(nameW, name)) ret = adapters[a].id;
+        }
+        macdrv_free_adapters(adapters);
+    }
+    macdrv_free_gpus(gpus);
+    return ret;
 }
 
 /***********************************************************************
@@ -773,52 +1021,74 @@ LONG macdrv_ChangeDisplaySettings(LPDEVMODEW displays, LPCWSTR primary_name, HWN
 
     init_original_display_mode();
 
-    /* TODO: support displays other than the main one */
-    display_modes = copy_display_modes(CGMainDisplayID(), FALSE);
-    if (!display_modes)
-        return DISP_CHANGE_FAILED;
-
     bpp = get_default_bpp();
-
-    desc = create_original_display_mode_descriptor(CGMainDisplayID());
 
     for (mode = displays; mode->dmSize && !ret; mode = NEXT_DEVMODEW(mode))
     {
-        if (wcsicmp(primary_name, mode->dmDeviceName))
+        DEVMODEW current = { .dmSize = sizeof(current) };
+        CGDirectDisplayID display_id;
+        struct display_notch notch;
+
+        /* MetalSharp: each display's mode is set, not only the main one's. A mode for another display used to be
+           skipped while the call succeeded, so a game told it had set "Display 2" to 1280x720 drew a 1280x720 box
+           in the corner of a display still at its own size. */
+        if (!wcsicmp(primary_name, mode->dmDeviceName)) display_id = CGMainDisplayID();
+        else if (!(display_id = display_id_from_device_name(mode->dmDeviceName)))
         {
-            FIXME("Changing non-primary adapter settings is currently unsupported.\n");
-            continue;
+            WARN("no display for %s\n", debugstr_w(mode->dmDeviceName));
+            ret = DISP_CHANGE_BADPARAM;
+            break;
         }
         if (is_detached_mode(mode))
         {
             FIXME("Detaching adapters is currently unsupported.\n");
-            continue;
+            ret = DISP_CHANGE_FAILED;
+            break;
         }
 
         if (mode->dmBitsPerPel != bpp)
             TRACE("using default %d bpp instead of caller's request %d bpp\n", bpp, mode->dmBitsPerPel);
 
-        TRACE("looking for %dx%dx%dbpp @%d Hz", mode->dmPelsWidth, mode->dmPelsHeight,
+        TRACE("display %#x: looking for %dx%dx%dbpp @%d Hz", display_id, mode->dmPelsWidth, mode->dmPelsHeight,
               bpp, mode->dmDisplayFrequency);
         TRACE(" %sstretched", mode->dmDisplayFixedOutput == DMDFO_STRETCH ? "" : "un");
         TRACE(" %sinterlaced", mode->dmDisplayFlags & DM_INTERLACED ? "" : "non-");
         TRACE("\n");
 
-        if (!(best_display_mode = find_best_display_mode(mode, display_modes, bpp, desc)))
+        if (!(display_modes = copy_display_modes(display_id, FALSE)))
         {
-            ERR("No matching mode found %ux%ux%d @%u!\n", mode->dmPelsWidth, mode->dmPelsHeight,
-                bpp, mode->dmDisplayFrequency);
-            ret = DISP_CHANGE_BADMODE;
+            ret = DISP_CHANGE_FAILED;
+            break;
         }
-        else if (!macdrv_set_display_mode(CGMainDisplayID(), best_display_mode))
+        desc = create_original_display_mode_descriptor(display_id);
+        display_notch_init(&notch, display_id);
+
+        if (!(best_display_mode = find_best_display_mode(display_id, mode, display_modes, bpp, desc, &notch)))
+        {
+            /* win32u passes every display's mode: one left as it is may be in a mode that isn't listed for
+               setting (an unsafe one) */
+            display_get_mode(display_id, &current);
+            if (mode->dmPelsWidth == current.dmPelsWidth && mode->dmPelsHeight == current.dmPelsHeight &&
+                mode->dmDisplayFrequency == current.dmDisplayFrequency)
+                TRACE("display %#x stays in its current mode\n", display_id);
+            else
+            {
+                ERR("No matching mode found %ux%ux%d @%u!\n", mode->dmPelsWidth, mode->dmPelsHeight,
+                    bpp, mode->dmDisplayFrequency);
+                ret = DISP_CHANGE_BADMODE;
+            }
+        }
+        else if (!macdrv_set_display_mode(display_id, best_display_mode))
         {
             WARN("Failed to set display mode\n");
             ret = DISP_CHANGE_FAILED;
         }
+
+        display_notch_free(&notch);
+        free_display_mode_descriptor(desc);
+        CFRelease(display_modes);
     }
 
-    free_display_mode_descriptor(desc);
-    CFRelease(display_modes);
     macdrv_reset_device_metrics();
 
     return ret;
@@ -827,9 +1097,10 @@ LONG macdrv_ChangeDisplaySettings(LPDEVMODEW displays, LPCWSTR primary_name, HWN
 
 static DEVMODEW *display_get_modes(CGDirectDisplayID display_id, int *modes_count)
 {
-    int default_bpp = get_default_bpp(), synth_count = 0, count, i;
-    BOOL modes_has_8bpp = FALSE, modes_has_16bpp = FALSE;
+    int default_bpp = get_default_bpp(), synth_count = 0, count, i, n;
+    BOOL modes_has_8bpp = FALSE, modes_has_16bpp = FALSE, retina;
     struct display_mode_descriptor *desc;
+    struct display_notch notch;
     DEVMODEW *devmodes;
     CFArrayRef modes;
 
@@ -848,13 +1119,15 @@ static DEVMODEW *display_get_modes(CGDirectDisplayID display_id, int *modes_coun
             modes_has_16bpp = TRUE;
     }
 
-    if (!(devmodes = calloc(count * 3, sizeof(DEVMODEW))))
+    if (!(devmodes = calloc(count * 6, sizeof(DEVMODEW))))
     {
         CFRelease(modes);
         return NULL;
     }
 
     desc = create_original_display_mode_descriptor(display_id);
+    retina = retina_applies();
+    display_notch_init(&notch, display_id);
     for (i = 0; i < count; i++)
     {
         CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
@@ -862,15 +1135,41 @@ static DEVMODEW *display_get_modes(CGDirectDisplayID display_id, int *modes_coun
         memset(devmodes + i, 0, sizeof(*devmodes));
         devmodes[i].dmSize = sizeof(*devmodes);
 
-        display_mode_to_devmode_fields(display_id, mode, devmodes + i);
+        display_mode_to_devmode_fields(display_id, mode, &notch, devmodes + i);
 
-        if (retina_enabled && display_mode_matches_descriptor(mode, desc))
+        if (retina && display_mode_matches_descriptor(mode, desc))
         {
             devmodes[i].dmPelsWidth *= 2;
             devmodes[i].dmPelsHeight *= 2;
         }
     }
     free_display_mode_descriptor(desc);
+    display_notch_free(&notch);
+
+    /* MetalSharp: an N*1000/1001 Hz mode, listed at N-1 Hz, is listed at N Hz too unless the display has an N Hz mode
+       of its own, as Windows lists them */
+    for (i = 0, n = count; i < n; i++)
+    {
+        CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        DWORD tv = tv_refresh(display_mode_refresh(display_id, mode));
+        int j;
+
+        if (!tv) continue;
+        for (j = 0; j < count; j++)
+        {
+            if (devmodes[j].dmPelsWidth == devmodes[i].dmPelsWidth &&
+                devmodes[j].dmPelsHeight == devmodes[i].dmPelsHeight &&
+                devmodes[j].dmBitsPerPel == devmodes[i].dmBitsPerPel &&
+                devmodes[j].dmDisplayFlags == devmodes[i].dmDisplayFlags &&
+                devmodes[j].dmDisplayFixedOutput == devmodes[i].dmDisplayFixedOutput &&
+                devmodes[j].dmDisplayFrequency == tv)
+                break;
+        }
+        if (j < count) continue;
+        devmodes[count] = devmodes[i];
+        devmodes[count].dmDisplayFrequency = tv;
+        count++;
+    }
 
     for (i = 0; !modes_has_16bpp && i < count; i++)
     {
@@ -897,29 +1196,11 @@ static DEVMODEW *display_get_modes(CGDirectDisplayID display_id, int *modes_coun
 
 static void display_get_current_mode(struct macdrv_monitor *monitor, DEVMODEW *devmode)
 {
-    CGDisplayModeRef display_mode;
-    CGDirectDisplayID display_id;
-
-    display_id = monitor->id;
-    display_mode = CGDisplayCopyDisplayMode(display_id);
-
     devmode->dmPosition.x = CGRectGetMinX(monitor->rc_monitor);
     devmode->dmPosition.y = CGRectGetMinY(monitor->rc_monitor);
     devmode->dmFields |= DM_POSITION;
 
-    display_mode_to_devmode_fields(display_id, display_mode, devmode);
-    if (retina_enabled)
-    {
-        struct display_mode_descriptor *desc = create_original_display_mode_descriptor(display_id);
-        if (display_mode_matches_descriptor(display_mode, desc))
-        {
-            devmode->dmPelsWidth *= 2;
-            devmode->dmPelsHeight *= 2;
-        }
-        free_display_mode_descriptor(desc);
-    }
-
-    CFRelease(display_mode);
+    display_get_mode(monitor->id, devmode);
 }
 
 /***********************************************************************
@@ -932,20 +1213,21 @@ UINT macdrv_GetDeviceGammaRamp(PHYSDEV dev, LPVOID ramp)
     uint32_t mac_entries;
     int win_entries = ARRAY_SIZE(r->red);
     CGGammaValue *red, *green, *blue;
+    CGDirectDisplayID display_id;
     CGError err;
     int win_entry;
 
     TRACE("dev %p ramp %p\n", dev, ramp);
 
-    /* TODO: support displays other than the main one */
-    mac_entries = CGDisplayGammaTableCapacity(CGMainDisplayID());
+    display_id = macdrv_get_dc_display(dev);
+    mac_entries = CGDisplayGammaTableCapacity(display_id);
     red = malloc(mac_entries * sizeof(red[0]) * 3);
     if (!red)
         goto done;
     green = red + mac_entries;
     blue = green + mac_entries;
 
-    err = CGGetDisplayTransferByTable(CGMainDisplayID(), mac_entries, red, green,
+    err = CGGetDisplayTransferByTable(display_id, mac_entries, red, green,
                                       blue, &mac_entries);
     if (err != kCGErrorSuccess)
     {
@@ -1030,8 +1312,7 @@ UINT macdrv_SetDeviceGammaRamp(PHYSDEV dev, LPVOID ramp)
         blue[i]     = r->blue[i] / 65535.0;
     }
 
-    /* TODO: support displays other than the main one */
-    err = CGSetDisplayTransferByTable(CGMainDisplayID(), win_entries, red, green, blue);
+    err = CGSetDisplayTransferByTable(macdrv_get_dc_display(dev), win_entries, red, green, blue);
     if (err != kCGErrorSuccess)
         WARN("failed to set display gamma table: %d\n", err);
 
@@ -1049,6 +1330,12 @@ void macdrv_displays_changed(const macdrv_event *event)
 {
     HWND hwnd = NtUserGetDesktopWindow();
 
+    /* MetalSharp: the displays changed (macOS or another process changed a mode, a display was plugged in or the lid
+       closed): this process's desktop rectangle, screen size and Retina state are worked out again, as after a mode
+       change it made itself. Upstream did this on WM_WINE_DESKTOP_RESIZED in every process until 7db10092d99. */
+    macdrv_reset_device_metrics();
+    check_retina_status();
+
     /* A system display change will get delivered to all GUI-attached threads,
        so the desktop-window-owning thread will get it and all others should
        ignore it.  A synthesized display change event due to activation
@@ -1057,6 +1344,26 @@ void macdrv_displays_changed(const macdrv_event *event)
     if (event->displays_changed.activating ||
         NtUserGetWindowThread(hwnd, NULL) == GetCurrentThreadId())
         NtUserCallNoParam(NtUserCallNoParam_DisplayModeChanged);
+}
+
+/***********************************************************************
+ *              GetVerticalBlank  (MACDRV.@)
+ *
+ * The sources are named after their CGDirectDisplayID.
+ */
+BOOL macdrv_GetVerticalBlank(const char *source, BOOL wait, UINT64 *elapsed, UINT64 *period)
+{
+    CGDirectDisplayID display_id;
+    uint64_t elapsed_ns, period_ns;
+    char *end;
+
+    display_id = strtoul(source, &end, 16);
+    if (*end || !macdrv_get_vertical_blank(display_id, wait, &elapsed_ns, &period_ns)) return FALSE;
+    *elapsed = elapsed_ns / 100;
+    *period = period_ns / 100;
+    TRACE("%s wait %d: %llu ns into a period of %llu ns\n", debugstr_a(source), wait,
+          (unsigned long long)elapsed_ns, (unsigned long long)period_ns);
+    return TRUE;
 }
 
 UINT macdrv_UpdateDisplayDevices(const struct gdi_device_manager *device_manager, void *param)

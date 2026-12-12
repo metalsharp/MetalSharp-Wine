@@ -50,8 +50,12 @@ bool allow_immovable_windows = true;
 bool use_confinement_cursor_clipping = true;
 bool cursor_clipping_locks_windows = true;
 bool use_precise_scrolling = true;
+bool mac_style_scroll_wheel = false;
+bool scroll_momentum = false;
 bool native_fullscreen = true;
 bool use_gcmouse = true;
+bool disable_controller_gestures = true;
+bool use_notch_area = false;
 int gl_surface_mode = GL_SURFACE_IN_FRONT_OPAQUE;
 bool retina_enabled = false;
 bool enable_app_nap = false;
@@ -351,6 +355,12 @@ static void setup_options(void)
     if (!get_config_key(hkey, appkey, "UsePreciseScrolling", buffer, sizeof(buffer)))
         use_precise_scrolling = IS_OPTION_TRUE(buffer[0]);
 
+    if (!get_config_key(hkey, appkey, "MacStyleScrollWheel", buffer, sizeof(buffer)))
+        mac_style_scroll_wheel = IS_OPTION_TRUE(buffer[0]);
+
+    if (!get_config_key(hkey, appkey, "ScrollMomentum", buffer, sizeof(buffer)))
+        scroll_momentum = IS_OPTION_TRUE(buffer[0]);
+
     /* MetalSharp hack: ELDEN RING can't change its resolution or screen mode
      * in native macOS fullscreen, which keeps resizing its window back to the
      * screen, so it reverts every change. Steam starts it as
@@ -380,6 +390,9 @@ static void setup_options(void)
     if (!get_config_key(hkey, appkey, "UseGCMouse", buffer, sizeof(buffer)))
         use_gcmouse = IS_OPTION_TRUE(buffer[0]);
 
+    if (!get_config_key(hkey, appkey, "DisableControllerGestures", buffer, sizeof(buffer)))
+        disable_controller_gestures = IS_OPTION_TRUE(buffer[0]);
+
     if (!get_config_key(hkey, appkey, "OpenGLSurfaceMode", buffer, sizeof(buffer)))
     {
         static const WCHAR transparentW[] = {'t','r','a','n','s','p','a','r','e','n','t',0};
@@ -401,6 +414,11 @@ static void setup_options(void)
         retina_enabled = IS_OPTION_TRUE(buffer[0]);
 
     retina_on = retina_enabled;
+
+    /* MetalSharp: Y shows Windows the whole of a display with a camera housing, the strip beside the housing
+       included, rather than the area below it. Like RetinaMode, the same for every process in the prefix. */
+    if (!get_config_key(hkey, NULL, "UseNotchArea", buffer, sizeof(buffer)))
+        use_notch_area = IS_OPTION_TRUE(buffer[0]);
 
     if (appkey) NtClose(appkey);
     if (hkey) NtClose(hkey);

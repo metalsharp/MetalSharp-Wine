@@ -4066,7 +4066,8 @@ DECL_HANDLER(get_cursor_history)
 
 DECL_HANDLER(get_rawinput_buffer)
 {
-    const size_t align = is_machine_64bit( current->process->machine ) ? 7 : 3;
+    /* WoW64 processes get the 64-bit RAWINPUT layout, which Windows aligns to 8 bytes there too */
+    const size_t align = is_machine_64bit( current->process->machine ) || is_wow64_process( current->process ) ? 7 : 3;
     data_size_t buffer_size = get_reply_max_size() & ~align;
     struct msg_queue *queue = current->queue;
     struct message *msg, *next_msg;
