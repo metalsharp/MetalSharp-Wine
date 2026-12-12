@@ -1,5 +1,6 @@
 #include "core/metal/device.h"
 
+#include "core/gpu_family.h"
 #include "core/limits.h"
 
 #include <cstdlib>
@@ -48,15 +49,24 @@ Device::Device() {
 #else
     caps_.depth24Stencil8 = false;  // iOS has no Depth24Unorm_Stencil8
 #endif
-    caps_.metal3 = [device_ supportsFamily:MTLGPUFamilyMetal3];
+    // The features that depend on the GPU family and the OS (core/gpu_family.h;
+    // MTLGPUFamilyApple<n> by value, 1000 + n: older SDKs lack Apple9 and Apple10).
+    GpuProfile gpu;
+    for (int n = 10; n >= 1 && !gpu.appleFamily; --n)
+        if ([device_ supportsFamily:static_cast<MTLGPUFamily>(1000 + n)]) gpu.appleFamily = n;
+    gpu.metal3 = [device_ supportsFamily:MTLGPUFamilyMetal3];
+    // macOS 26 reports itself as 16 to binaries built with older SDKs.
+    gpu.macos26 = [NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){16, 0, 0}];
+    if (const int limit = gpuFamilyLimit(std::getenv("WINEMETALGL_GPU_FAMILY"))) {
+        gpu = limitToFamily(gpu, limit);
+        WMGL_WARN(Gpu, "WINEMETALGL_GPU_FAMILY=%d: the device taken as an Apple%d GPU", limit, gpu.appleFamily);
+    }
+    caps_.appleFamily = gpu.appleFamily;
+    const FamilyCaps family = familyCaps(gpu);
+    caps_.metal3 = family.metal3;
     limits::metal3().store(caps_.metal3);
     caps_.meshShaders = caps_.metal3;
-    // Metal feature set tables: Apple9 GPUs take 2^20 - 1 threadgroups to a
-    // mesh grid, Apple10 2^22 - 1, earlier ones 1024 (MTLGPUFamilyApple9 and
-    // Apple10 by value: older SDKs lack the names).
-    caps_.meshGridThreadgroups = [device_ supportsFamily:static_cast<MTLGPUFamily>(1010)]  ? (1u << 22) - 1
-                                 : [device_ supportsFamily:static_cast<MTLGPUFamily>(1009)] ? (1u << 20) - 1
-                                                                                           : 1024u;
+    caps_.meshGridThreadgroups = family.meshGridThreadgroups;
 #if TARGET_OS_OSX
     caps_.uint32Multisample = true;
 #endif
@@ -73,30 +83,27 @@ Device::Device() {
         // resource ids: a fragment or compute shader's samplers past the
         // 16th (WINEMETALGL_ARGUMENT_SAMPLERS=0: as on a device without).
         const char* v = std::getenv("WINEMETALGL_ARGUMENT_SAMPLERS");
-        limits::argumentSamplers().store([device_ supportsFamily:MTLGPUFamilyMetal3] && !(v && v[0] == '0'));
+        limits::argumentSamplers().store(caps_.metal3 && !(v && v[0] == '0'));
     }
-    limits::nativeAtomic64MinMax().store([device_ supportsFamily:MTLGPUFamilyApple8]);
+    limits::nativeAtomic64MinMax().store(family.nativeAtomic64MinMax);
     caps_.samplerBorderColor = true;
     {
-        // Metal feature set tables: sampler LOD bias (setLodBias:), sampler
-        // reduction mode (setReductionMode:) and depth bounds testing
-        // (setDepthTestMinBound:maxBound:) need macOS 26 and an Apple10 GPU.
-        // Earlier Apple GPUs on macOS 26+ expose the selectors, but ignore
-        // LOD bias and reduction mode and trap (SIGTRAP) on depth bounds.
-        // macOS 26 reports itself as 16 to binaries built with older SDKs.
-        const bool macos26Apple10 = [NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){16, 0, 0}] &&
-                                    [device_ supportsFamily:static_cast<MTLGPUFamily>(1010)];
+        // Sampler LOD bias (setLodBias:), sampler reduction mode
+        // (setReductionMode:) and depth bounds tests
+        // (setDepthTestMinBound:maxBound:): macOS 26 and an Apple10 GPU
+        // (FamilyCaps). Earlier GPUs on macOS 26 have the selectors, but
+        // ignore the bias and the mode, and trap on depth bounds.
         MTLSamplerDescriptor* sampler = [MTLSamplerDescriptor new];
         const char* env = std::getenv("WINEMETALGL_SAMPLER_LOD_BIAS");
-        caps_.samplerLodBias = macos26Apple10 &&
+        caps_.samplerLodBias = family.samplerLodBias &&
                                [sampler respondsToSelector:NSSelectorFromString(@"setLodBias:")] &&
                                !(env && std::strcmp(env, "0") == 0);
 #if TARGET_OS_SIMULATOR
         caps_.samplerLodBias = false;  // the simulator's samplers ignore the bias
 #endif
-        caps_.samplerReduction = macos26Apple10 &&
+        caps_.samplerReduction = family.samplerReduction &&
                                  [sampler respondsToSelector:NSSelectorFromString(@"setReductionMode:")];
-        caps_.depthBounds = macos26Apple10;
+        caps_.depthBounds = family.depthBounds;
         const char* offsets = std::getenv("WINEMETALGL_VERTEX_OFFSETS16");
         caps_.drawOffsets16 = std::strstr(name_, "Paravirtual") != nullptr || (offsets && std::strcmp(offsets, "1") == 0);
     }
@@ -114,8 +121,8 @@ Device::Device() {
         caps_.sampleCountSupported[samples] = [device_ supportsTextureSampleCount:samples];
         if (caps_.sampleCountSupported[samples]) caps_.maxSamples = samples;
     }
-    WMGL_INFO(Gpu, "device %s: bc=%d mesh=%d samplers=%d fbfetch=%d lodBias=%d offsets16=%d maxSamples=%u", name_, caps_.bcTextures,
-              caps_.meshShaders, limits::maxFragmentTextureUnits(), caps_.framebufferFetch, caps_.samplerLodBias, caps_.drawOffsets16, caps_.maxSamples);
+    WMGL_INFO(Gpu, "device %s: apple=%d metal3=%d bc=%d mesh=%d samplers=%d fbfetch=%d lodBias=%d depthBounds=%d offsets16=%d maxSamples=%u", name_,
+              caps_.appleFamily, caps_.metal3, caps_.bcTextures, caps_.meshShaders, limits::maxFragmentTextureUnits(), caps_.framebufferFetch, caps_.samplerLodBias, caps_.depthBounds, caps_.drawOffsets16, caps_.maxSamples);
 }
 
 id<MTLLibrary> Device::utilityLibrary() {

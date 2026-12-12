@@ -219,6 +219,10 @@ WMGL_EXPORT void wmgl_surface_set_output(wmgl_surface* handle, int width, int he
     if (Surface* surface = asSurface(handle)) surface->setOutputSize(width, height);
 }
 
+WMGL_EXPORT void wmgl_surface_set_refresh(wmgl_surface* handle, double period) {
+    if (Surface* surface = asSurface(handle)) surface->setRefreshPeriod(period);
+}
+
 WMGL_EXPORT void wmgl_surface_flush(wmgl_surface* handle, unsigned int flags, int width, int height, int interval) {
     CallPool pool;  // see CallPool (context.h)
     Surface* surface = asSurface(handle);

@@ -83,6 +83,11 @@ int wmgl_surface_present_bytes(wmgl_surface *surface, void *bytes, size_t length
 /* The size a window surface is shown at, in device pixels (0, 0: its own):
  * the back buffer is scaled up to it (MetalFX spatial) when it is larger. */
 void wmgl_surface_set_output(wmgl_surface *surface, int width, int height);
+/* The refresh period, in seconds, of the screen a window surface is shown on
+ * (0: unknown), which paces swap intervals above 1 and frame rate limits;
+ * the host calls it again when the window moves to another screen or the
+ * screen's refresh rate changes. Optional: cores before 4.8.0 do not export it. */
+void wmgl_surface_set_refresh(wmgl_surface *surface, double period);
 
 /* attribs: WGL_CONTEXT_* name/value pairs terminated by 0, may be NULL. */
 wmgl_context *wmgl_context_create(int format, wmgl_context *share, const int *attribs, int *error);

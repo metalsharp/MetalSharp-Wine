@@ -6,7 +6,9 @@
 // GL_FRONT/GL_BACK therefore never depend on the drawable.
 //
 // With a swap interval of 1 or more, SwapBuffers waits for a drawable, which
-// paces the application at the display rate. With interval 0 it must not
+// paces the application at the display rate (divided by the interval: each
+// frame is presented after the previous one has been shown for the interval's
+// refreshes, see Surface::swap). With interval 0 it must not
 // wait for the window server: frames go through a mailbox. The swap rotates
 // the back buffer into a free slot (or copies a deferred blit source) and
 // returns; a presenter thread shows the newest finished slot and drops older ones.
@@ -15,6 +17,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
@@ -55,6 +58,10 @@ public:
     // scales the frame up to it (see the Wine module's upscalegl.c).
     void setOutputSize(int width, int height);
     void setSwapInterval(int interval);
+    // The refresh period of the screen the window is on, in seconds (0:
+    // unknown), from the host (wmgl_surface_set_refresh): the screen's own,
+    // not Wine's whole-hertz display mode, which reads 59 for 59.94 Hz.
+    void setRefreshPeriod(double seconds);
 
     id<MTLTexture> color() const { return color_; }          // what draws render into (MSAA if samples > 1)
     id<MTLTexture> resolvedColor() const { return resolve_ ? resolve_ : color_; }
@@ -105,6 +112,10 @@ private:
     void stopMailbox();
     // WINEMETALGL_MAX_FRAME_RATE: waits until the next frame's time (see surface.mm).
     void limitFrameRate();
+    // With vsync: the refreshes a frame stays on screen, from the swap
+    // interval and the frame rate limit; `timed`: whether limitFrameRate
+    // must still keep the limit (see surface.mm).
+    int presentRefreshes(bool& timed) const;
     uint64_t nextFrameTime_ = 0;  // mach_absolute_time units; 0 before the first frame
     void ensurePresentPipeline();
     // Encodes the full-screen copy of `source` into `drawable`.
@@ -116,6 +127,7 @@ private:
     int width_ = 0, height_ = 0;
     uint32_t samples_ = 1;
     int interval_ = 1;
+    std::atomic<double> refreshPeriod_{0.0};  // seconds; 0: unknown (setRefreshPeriod)
     id<MTLTexture> color_ = nil, resolve_ = nil, depthStencil_ = nil, depthResolve_ = nil, linearColor_ = nil;
     mutable bool freshDepthStencil_ = true;
     id<MTLTexture> pendingBlit_ = nil;

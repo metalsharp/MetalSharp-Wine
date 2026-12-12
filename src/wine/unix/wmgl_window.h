@@ -36,6 +36,11 @@ struct wmgl_placement
  * which wmgl_window_place moves. */
 void *wmgl_window_create( const struct wmgl_placement *placement, void *device, void **layer );
 void wmgl_window_place( void *host, const struct wmgl_placement *placement );
+/* The refresh period, in seconds, of the screen the window is on (0: not
+ * known yet). The main thread reads it again at most once a second, so a
+ * window dragged to another screen, or a screen given another refresh rate,
+ * is followed. */
+double wmgl_window_refresh_period( void *host );
 /* Takes the layer off the window, and frees the host. */
 void wmgl_window_destroy( void *host );
 /* The Metal device the core renders with. */
