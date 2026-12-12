@@ -89,8 +89,8 @@ OpenGL back.
 ### MetalVR
 
 [MetalVR](https://github.com/metalsharp/MetalVR) shows OpenGL games in a
-headset through `WGL_WMGL_metalvr_interop`, an extension of WineMetalGL's own.
-The first two of its functions need a current context:
+headset through `WGL_WMGL_metalvr_interop`, an extension of WineMetalGL's own
+by cyan. The first two of its functions need a current context:
 
 - `UINT wglExportTextureIOSurfaceWMGL(UINT texture, UINT internalformat, INT width, INT height)`
   gives a 2D texture immutable storage of one level in an IOSurface, in
