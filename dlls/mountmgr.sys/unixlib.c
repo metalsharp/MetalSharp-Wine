@@ -661,6 +661,12 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     write_credential,
     delete_credential,
     enumerate_credentials,
+    discord_connect,
+    discord_send,
+    discord_recv,
+    discord_show,
+    discord_shutdown,
+    discord_close,
 };
 
 C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
