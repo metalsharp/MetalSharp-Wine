@@ -1,0 +1,45 @@
+From 5ebeb2cc4e36f892a61589bed9d95dbd98297b6b Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Sat, 12 Dec 2026 09:25:00 -0700
+Subject: [PATCH 352/352] server: Keep Mach ports that arrive for another process than
+ the waiting one.
+
+A starting process sends the server its task port and its message port, and
+init_process_done waits for them. All processes send to one Mach port, but a
+message from another process than the one waited for was dropped, as
+receive_fd() does with the socket each process has for itself. With two
+processes starting at once, the second one's init_process_done then waited
+for a message that had been thrown away, and the server with it: every
+process of the prefix stopped, for instance in wineboot while a prefix is
+made.
+
+Keep the port for the thread that sent it. Clear the error a message from an
+ended thread leaves when the wait succeeds after all, as
+thread_get_inflight_fd() does.
+---
+ server/mach.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/server/mach.c b/server/mach.c
+index 4003b035fb5..6543888b147 100644
+--- a/server/mach.c
++++ b/server/mach.c
+@@ -203,7 +203,9 @@ static int receive_mach_port( struct process *process )
+     if (msg.header.msgh_size != offsetof(typeof(msg), trailer)) return 0;
+     if (!MACH_PORT_VALID(port = msg.header.msgh_remote_port)) return 0;
+ 
+-    if (!(thread = get_thread_from_id( msg.tid )) || thread->process != process || thread->state == TERMINATED)
++    /* All processes send to the same port, so this may be another one's than the process that is waited for: it is
++     * kept for its thread, which will wait for it too. */
++    if (!(thread = get_thread_from_id( msg.tid )) || thread->state == TERMINATED)
+     {
+         if (debug_level) fprintf( stderr, "%04x: *port* %d <- %d bad thread id\n", msg.tid, msg.handle, port );
+         mach_port_deallocate( mach_task_self(), port );
+@@ -236,6 +238,7 @@ mach_port_t thread_get_inflight_mach_port( struct thread *thread, mach_port_t cl
+         {
+             mach_port_t ret = port->server;
+             clear_inflight_port( port );
++            clear_error();
+             return ret;
+         }
+     } while (!receive_mach_port( thread->process ));  /* in case it is still in the socket buffer */
