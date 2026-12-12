@@ -43,6 +43,13 @@ Both builds:
 - **Mullion `4ad2d723`** (from `2a8989a3`, aaf2tbz/mullion#33): the frame pacing above for Direct3D 11 and 12, and `WaitForVBlank` through D3DKMT.
 - **WineMetalGL `abc5657d`** (from `95cfaf79`, metalsharp/WineMetalGL#146, #237): the frame pacing above for OpenGL, including `WINEMETALGL_MAX_FRAME_RATE`.
 - **MetalVulkan `3ae9e30d`** (from `01093e18`, metalsharp/MetalVulkan#75): MoltenVK's presents complete when their frame is on screen and follow the window's screen; VKD3D-Proton's frame rate limits apply on MoltenVK; DXVK's display-mode frame rate limit follows the swap chain's refresh rate.
+- **A prefix no longer freezes when programs start at the same moment** (#240 for arm64, patches 0352 and 0353; #241 for x86_64, patches 0176 and 0177). Making a new prefix could hang for good. The server threw away a starting process's message if it came while the server waited for another process's, and then waited for it forever; and the port for these messages held only five, so programs starting together could all block on it. Starting 12 programs at once froze nearly every time, and now 4,800 starts in a row pass.
+- **OpenGL VR games.** MetalVR shows games that draw with OpenGL, through OpenXR (`XR_KHR_opengl_enable`) or SteamVR's OpenVR (OpenComposite), on WineMetalGL; `OPENGL_BACKEND=wine` and Zink have no VR. By cyan, who played SUPERHOT VR (`-force-glcore`) with it on a Quest 3. VR games built with Microsoft's compiler no longer crash in OpenComposite when they ask for the eye positions or the hidden area, with any graphics API (MetalVR `c7f17cb2`, from `9c76b0b3`, metalsharp/MetalVR#19, #20, #21; metalsharp/WineMetalGL#151).
+- **WineMetalGL `952d7d89`** (from `abc5657d` above, #239):
+  - A shader whose source is replaced after it was compiled links as it was compiled, as OpenGL asks (metalsharp/WineMetalGL#144).
+  - Initializers on shader outputs are accepted, as other drivers do (metalsharp/WineMetalGL#145); `WINEMETALGL_STRICT_GLSL=1` refuses them.
+  - Clears of several framebuffers and buffer copies between draws no longer cost render passes of their own, by pparanoiidd, who measured up to 20% more frames in Minecraft (metalsharp/WineMetalGL#147, #148).
+  - A program waits for the pipeline cache at most once, for 50 ms, and no longer waits for it at exit.
 
 ## 14.0
 

@@ -1,6 +1,6 @@
 #!/bin/zsh
-# MetalVR (src/metalvr: metalsharp/MetalVR): VR for Windows games on the Mullion lane. Built with its own scripts
-# and installed as
+# MetalVR (src/metalvr: metalsharp/MetalVR): VR for Windows games on Mullion (Direct3D 11 and 12) and WineMetalGL
+# (OpenGL). Built with its own scripts and installed as
 #   install/bin/metalvrd                            the server: composes the game's frames, encodes them with
 #                                                   VideoToolbox, and streams them to a headset through ALVR's
 #                                                   server_core, which is linked into it (arm64)
@@ -12,8 +12,9 @@
 #   install/lib/metalvr/steamvr/metalvr/            the SteamVR driver (driver_metalvr.dll and its manifest), which
 #                                                   MetalVR's `metalvr steamvr` registers with the prefix's SteamVR:
 #                                                   without it SteamVR finds no headset
-# The runtime is x86_64 Windows code, which FEX runs: VR games are x86_64. It hands Direct3D 11 swapchain images to
-# metalvrd as Mullion shared textures, so a game has to be on the Mullion lane.
+# The runtime is x86_64 Windows code, which FEX runs: VR games are x86_64. Direct3D swapchain images
+# reach metalvrd as Mullion shared textures, so a Direct3D game has to be on the Mullion lane; OpenGL ones as
+# IOSurfaces from WineMetalGL (WGL_WMGL_metalvr_interop).
 #
 # Needs a Rust toolchain (cargo) for ALVR, beside what the rest of the build needs.
 #   build-metalvr.sh
