@@ -65,7 +65,12 @@ extern sigset_t server_block_set;
 #define MSYNC_CACHE_ENTRIES     128
 #define MSYNC_TICKS_PER_SEC     10000000LL
 #define MSYNC_SPIN_LIMIT        128
-#define MSYNC_BLOCKING_FALLBACK_NS 10000000ULL
+/* Untimed semaphore and mutex waits hand over to the server after sleeping this long in process;
+ * every signal of their object then goes through the server too. Keep it well above a frame, so a
+ * thread waiting 10-50 ms a frame stays in process. A WaitAny in process registers with the server
+ * and is woken through it anyway, so it hands over sooner. */
+#define MSYNC_BLOCKING_FALLBACK_NS 250000000ULL
+#define MSYNC_MULTI_FALLBACK_NS     10000000ULL
 
 #define MSYNC_KIND_UNKNOWN      0
 #define MSYNC_KIND_EVENT        1
@@ -2920,7 +2925,7 @@ NTSTATUS msync_wait_multiple( DWORD count, const HANDLE *handles, WAIT_TYPE type
         }
         else
         {
-            ns_to_timespec( MSYNC_BLOCKING_FALLBACK_NS, &wait_timeout );
+            ns_to_timespec( MSYNC_MULTI_FALLBACK_NS, &wait_timeout );
             wait_timeout_ptr = &wait_timeout;
         }
         ret = msync_wait_address( &msync_wait_slot->low, 1, wait_timeout_ptr );
