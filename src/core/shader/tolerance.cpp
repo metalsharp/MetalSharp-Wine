@@ -1,5 +1,6 @@
 #include "core/shader/tolerance.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
@@ -284,6 +285,83 @@ std::string withVariableTexelOffsets(const std::string& source, int errorLine) {
     return changed ? out : source;
 }
 
+std::string withOutputsSetInMain(const std::string& source, int errorLine) {
+    const std::string code = codeOnly(source);
+    const std::vector<Function> all = functions(code);
+    // The line with the error, where #line does not move it.
+    size_t at = std::string::npos, atEnd = 0;
+    if (source.find("#line") == std::string::npos) at = lineStart(code, errorLine);
+    if (at != std::string::npos) atEnd = std::min(code.find('\n', at), code.size());
+    // Where #if groups begin (+1) and end (-1): what is inside one may not be
+    // compiled, so its outputs are set only once the compiler names them.
+    std::vector<std::pair<size_t, int>> groups;
+    static const std::regex conditional("(?:^|\\n)[ \\t]*#[ \\t]*(if|endif)");
+    for (std::sregex_iterator m(source.begin(), source.end(), conditional), none; m != none; ++m)
+        groups.emplace_back(static_cast<size_t>(m->position(1)), (*m)[1] == "if" ? 1 : -1);
+    const auto grouped = [&](size_t position) {
+        int depth = 0;
+        for (const auto& [where, change] : groups)
+            if (where < position) depth += change;
+        return depth > 0;
+    };
+
+    std::string out = source, assignments;
+    const auto nests = [](char c) { return c == '(' || c == '[' || c == '{' ? 1 : c == ')' || c == ']' || c == '}' ? -1 : 0; };
+    // The initializers of the declaration code[begin, end), such as
+    // "out vec4 a[2] = vec4[2](x, y), b = z", go to `assignments`.
+    const auto convert = [&](size_t begin, size_t end) {
+        bool output = false;
+        std::string name;  // the last word outside brackets: before '=', the variable's
+        int depth = 0;
+        for (size_t i = begin; i < end;) {
+            if (depth == 0 && word(code[i])) {
+                size_t j = i;
+                while (j < end && word(code[j])) ++j;
+                name = code.substr(i, j - i);
+                output |= name == "out" || name == "varying";
+                i = j;
+                continue;
+            }
+            if (depth == 0 && code[i] == '=') {
+                if (!output) return;
+                size_t stop = i + 1;
+                for (int inner = 0; stop < end && !(code[stop] == ',' && inner == 0); ++stop) inner += nests(code[stop]);
+                std::string value = code.substr(i + 1, stop - i - 1);
+                std::replace(value.begin(), value.end(), '\n', ' ');
+                assignments += " " + name + " =" + value + ";";
+                for (; i < stop; ++i)
+                    if (out[i] != '\n') out[i] = ' ';
+                continue;
+            }
+            depth += nests(code[i++]);
+        }
+    };
+    size_t begin = 0;
+    int depth = 0;
+    auto function = all.begin();
+    for (size_t i = 0; i < code.size(); ++i) {
+        if (function != all.end() && i == function->begin) {
+            i = function->end - 1;
+            begin = function->end;
+            ++function;
+            continue;
+        }
+        depth += nests(code[i]);
+        if (code[i] != ';' || depth != 0) continue;
+        const size_t first = std::min(code.find_first_not_of(" \t\r\n", begin), i);
+        if (!grouped(first) || (at != std::string::npos && first < atEnd && i >= at)) convert(first, i);
+        begin = i + 1;
+    }
+    if (assignments.empty()) return source;
+    bool placed = false;
+    for (auto f = all.rbegin(); f != all.rend(); ++f) {
+        if (f->name != "main") continue;
+        out.insert(f->bodyBegin + 1, assignments);
+        placed = true;
+    }
+    return placed ? out : source;
+}
+
 CompileResult compileTolerant(Stage stage, const std::string& source, std::string& repaired) {
     repaired.clear();
     const CompileResult first = compile(stage, source);
@@ -306,8 +384,8 @@ CompileResult compileTolerant(Stage stage, const std::string& source, std::strin
         repaired = raised;
         return result;
     }
-    static const std::regex error("ERROR: 0:(\\d+): '([\\w ]+)' : (undeclared identifier|redefinition|no matching overloaded function "
-                                  "found|argument must be compile-time constant)");
+    static const std::regex error("ERROR: 0:(\\d+): '([\\w ]+)' : +(undeclared identifier|redefinition|no matching overloaded function "
+                                  "found|argument must be compile-time constant|cannot initialize this type of qualifier)");
     std::string current = source, notes;
     CompileResult result = first;
     // One fault at a time: each try reports its first error.
@@ -322,6 +400,12 @@ CompileResult compileTolerant(Stage stage, const std::string& source, std::strin
             if (next != current)
                 notes += "WARNING: 0:" + std::to_string(line) + ": '" + name +
                          "' : declared again as a uniform; the declaration in the uniform block is used\n";
+        }
+        if (kind == "cannot initialize this type of qualifier" && name == "out") {
+            next = withOutputsSetInMain(current, line);
+            if (next != current)
+                notes += "WARNING: 0:" + std::to_string(line) +
+                         ": 'out' : initializer on a shader output; the output is set at the start of main()\n";
         }
         if (kind == "argument must be compile-time constant" && name == "texel offset") {
             next = withVariableTexelOffsets(current, line);

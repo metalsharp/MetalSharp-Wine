@@ -1447,6 +1447,8 @@ GPU_TEST_VERSION(gpu_gl46_spirv_counter_decrement, 46) {
     GLint compiled = 0;
     glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
     CHECK(compiled);
+    // A source given after the specialization does not replace the shader.
+    glShaderSource(shader, 0, nullptr, nullptr);
     GLuint p = glCreateProgram();
     glAttachShader(p, shader);
     glLinkProgram(p);
