@@ -1868,12 +1868,23 @@ void DrawState::prepareSamplerStorage(LinkedProgram& program) {
     // units (re)allocate writable storage the same way.
     preparedProgram_ = nullptr;
     preparedSamplers_.resize(program.link.samplers.size());
-    for (size_t i = 0; i < program.link.samplers.size(); ++i)
+    CommandStream& stream = ctx_.stream();
+    for (size_t i = 0; i < program.link.samplers.size(); ++i) {
         samplerBinding(program, i, preparedSamplers_[i].view, preparedSamplers_[i].sampler, &preparedSamplers_[i].texture);
+        if (stream.hasPendingClears() && preparedSamplers_[i].texture && preparedSamplers_[i].texture->mtl)
+            stream.resolvePendingClearFor(preparedSamplers_[i].texture->mtl);
+    }
     preparedProgram_ = &program;
-    for (size_t i = 0; i < program.link.images.size(); ++i) imageBinding(program, i);
+    for (size_t i = 0; i < program.link.images.size(); ++i) {
+        id<MTLTexture> view = imageBinding(program, i);
+        if (stream.hasPendingClears() && view) stream.resolvePendingClearFor(view);
+    }
     prepareImageShadows(program);
     prepareBindless(program);
+    if (stream.hasPendingClears() && bindlessHeap_) {
+        for (id<MTLTexture> t : bindlessRead_) stream.resolvePendingClearFor(t);
+        for (id<MTLTexture> t : bindlessWritten_) stream.resolvePendingClearFor(t);
+    }
 }
 
 namespace {
@@ -3827,9 +3838,10 @@ void DrawState::dispatch(GLuint x, GLuint y, GLuint z, Buffer* indirect, GLintpt
     const uint16_t borders = borderVariant(lp, cs);
     id<MTLComputePipelineState> pipeline = borders ? lp.kernelWithBorders(lp.stage(Stage::Compute), cs, borders) : lp.computePipeline();
     if (!pipeline) return;
-    // A kernel without textures or images touches no attachment of a pending
-    // clear (Foundation's culling, between its G-buffer clear and draws).
-    id<MTLComputeCommandEncoder> encoder = ctx_.stream().compute(lp.link.samplers.empty() && lp.link.images.empty());
+    // prepareSamplerStorage already resolved any pending clears on the
+    // textures/images this compute shader actually touches; unrelated targets
+    // keep their pending clears as load actions.
+    id<MTLComputeCommandEncoder> encoder = ctx_.stream().compute(true);
     if (CommandStream::passProfile()) ctx_.stream().profileNote(profileName());
     [encoder setComputePipelineState:pipeline];
     bindKernelResources(encoder, lp, lp.stage(Stage::Compute).usesDefaultUniforms, static_cast<int>(Stage::Compute),

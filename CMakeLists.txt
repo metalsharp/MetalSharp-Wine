@@ -67,6 +67,8 @@ if(WMGL_IOS)
     find_library(METALFX_FRAMEWORK MetalFX)
 else()
     find_library(METALFX_FRAMEWORK MetalFX REQUIRED)
+    # Textures other processes show (allocateIOSurfaceTexture), macOS only.
+    find_library(IOSURFACE_FRAMEWORK IOSurface REQUIRED)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -166,7 +168,7 @@ set_source_files_properties(
     TARGET_DIRECTORY winemetalgl_core PROPERTIES LANGUAGE OBJCXX)
 target_link_libraries(winemetalgl_core PRIVATE
     wmgl_portable
-    "${FOUNDATION_FRAMEWORK}" "${METAL_FRAMEWORK}" "${QUARTZCORE_FRAMEWORK}" "${COREGRAPHICS_FRAMEWORK}")
+    "${FOUNDATION_FRAMEWORK}" "${METAL_FRAMEWORK}" "${QUARTZCORE_FRAMEWORK}" "${COREGRAPHICS_FRAMEWORK}" ${IOSURFACE_FRAMEWORK})
 if(METALFX_FRAMEWORK)
     target_link_libraries(winemetalgl_core PRIVATE "${METALFX_FRAMEWORK}")
 endif()
@@ -211,4 +213,4 @@ add_executable(wmgl_gpu_tests ${WMGL_GPU_TEST_SOURCES})
 add_dependencies(wmgl_gpu_tests wmgl_generated)
 target_include_directories(wmgl_gpu_tests PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/include" "${WMGL_GEN_DIR}")
-target_link_libraries(wmgl_gpu_tests PRIVATE winemetalgl_core)
+target_link_libraries(wmgl_gpu_tests PRIVATE winemetalgl_core "${FOUNDATION_FRAMEWORK}" ${IOSURFACE_FRAMEWORK})

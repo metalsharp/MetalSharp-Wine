@@ -810,23 +810,39 @@ void CopyBufferSubData(Context& ctx, GLenum readTarget, GLenum writeTarget, GLin
         return ctx.setError(GL_INVALID_VALUE);
     // Any non-persistent mapping of either buffer (GL 4.6 section 6.7).
     if (src->mappedNonPersistent() || dst->mappedNonPersistent()) return ctx.setError(GL_INVALID_OPERATION);
-    if (!size) return;
-    [ctx.stream().blit(true) copyFromBuffer:src->mtl sourceOffset:static_cast<NSUInteger>(readOffset) toBuffer:dst->mtl
-                        destinationOffset:static_cast<NSUInteger>(writeOffset) size:static_cast<NSUInteger>(size)];
+    if (!size || !src->mtl || !dst->mtl) return;
     // The copied bytes are on the CPU when the source has no pending GPU
-    // writes (or a shadow of them): the destination's shadow takes them too,
-    // so CPU reads of its indices and vertices need not wait for the copy.
-    // A small buffer the GPU has not used yet starts one, its contents being
-    // current: Minecraft fills each new vertex and index buffer this way,
-    // from a mapped staging buffer, and draws from it at once.
+    // writes (or a shadow of them). When the destination is also idle on the
+    // GPU, copy directly on the CPU so an open render pass is not split by a
+    // blit encoder (Minecraft/Sodium updates vertex/index/uniform buffers via
+    // glCopyNamedBufferSubData mid-frame).
     const bool srcShadow = src->shadowCurrent();
     const bool srcCurrent = srcShadow || !src->lastWriteSerial || ctx.share().queue.isComplete(src->lastWriteSerial);
+    if (srcCurrent && !gpuBusy(ctx, *dst) && size <= (1 << 20)) {
+        const uint8_t* from = (srcShadow ? src->shadow.data() : src->contents()) + readOffset;
+        std::memmove(dst->contents() + writeOffset, from, static_cast<size_t>(size));
+        if (dst->shadowValid) dst->shadowWrite(writeOffset, size, from);
+        ++dst->version;
+        return;
+    }
+    CommandStream& stream = ctx.stream();
+    const uint64_t serial = stream.serial();
+    // If a render pass is open and neither buffer has been touched in this
+    // command buffer, hoist the copy to the prelude upload buffer so the
+    // render pass stays intact.
+    id<MTLBlitCommandEncoder> blit =
+        stream.currentRender() && src->lastWriteSerial != serial && dst->lastUseSerial != serial ? stream.preludeUpload() : nil;
+    if (!blit) blit = stream.blit(true);
+    [blit copyFromBuffer:src->mtl sourceOffset:static_cast<NSUInteger>(readOffset) toBuffer:dst->mtl
+       destinationOffset:static_cast<NSUInteger>(writeOffset) size:static_cast<NSUInteger>(size)];
+    // A small buffer the GPU has not used yet starts a shadow copy so CPU
+    // reads of its indices and vertices need not wait for the GPU copy.
     if (srcCurrent && !dst->shadowValid && !dst->lastUseSerial && dst->size <= (4 << 20)) dst->startShadow();
     if (dst->shadowValid) {
         if (srcCurrent) dst->shadowWrite(writeOffset, size, (srcShadow ? src->shadow.data() : src->contents()) + readOffset);
         else dst->shadowValid = false;
     }
-    src->lastUseSerial = dst->lastUseSerial = dst->lastWriteSerial = ctx.stream().serial();
+    src->lastUseSerial = dst->lastUseSerial = dst->lastWriteSerial = serial;
     ++dst->version;
 }
 

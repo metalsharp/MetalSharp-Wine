@@ -95,18 +95,26 @@ public:
     // load action (a pass on this target already has draws) — the caller then
     // clears with a draw.
     bool clearWithLoadAction(const RenderTargetDesc& target, const PendingClear& clear);
-    // Forces pending load-action clears to execute (empty pass).
+    // Forces all pending load-action clears to execute (empty passes).
     void resolvePendingClear();
+    // Forces pending load-action clears on `texture` (or any view sharing its
+    // root storage) to execute, leaving clears on unrelated textures pending.
+    void resolvePendingClearFor(id<MTLTexture> texture);
+    // Cancels pending load-action clears for a single attachment slice that is
+    // about to be completely overwritten (full-slice blit copy).
+    void cancelPendingClearSlice(const RenderTargetDesc::Target& slice);
+    // Whether any load-action clears are currently pending.
+    bool hasPendingClears() const { return !pendingClears_.empty(); }
     // Ends a pass open on `color` (colour 0) that carries a resolve texture,
     // resolving into it; false if no such pass is open (the caller resolves).
     bool resolveOpenPass(id<MTLTexture> color);
     // Marks `depthStencil` on the currently open render pass (if it matches) to
     // end with MTLStoreActionDontCare at SwapBuffers.
     void discardOpenDepthStencil(id<MTLTexture> depthStencil);
-    // Prepares `stream` for a full-surface deferred blit into `surfaceColor`
-    // (cancelling redundant colour clears/stores on `surfaceColor` and flushing
-    // any pending clear on the source FBO).
-    void prepareSurfaceBlit(id<MTLTexture> surfaceColor);
+    // Prepares `stream` for a full-surface deferred blit from `source` into
+    // `surfaceColor` (cancelling redundant colour clears/stores on
+    // `surfaceColor` and resolving any pending clear on `source`).
+    void prepareSurfaceBlit(id<MTLTexture> surfaceColor, id<MTLTexture> source = nil);
     void setSurfaceBlit(std::function<void()> work) {
         flushSurfaceBlit();
         surfaceBlit_ = std::move(work);
@@ -226,7 +234,8 @@ public:
     // keepPendingClear: a pending clear stays pending (for the next command
     // buffer's pass on its target) instead of running as a pass of its own:
     // for commits WineMetalGL makes itself, which nothing outside sees.
-    uint64_t flush(bool keepPendingClear = false);
+    // mark: see markAndFlush.
+    uint64_t flush(bool keepPendingClear = false, uint64_t* mark = nullptr);
     // glFlush when nothing outside this context can see the commands yet
     // (one context in the share group, no front-buffer rendering): the
     // commit waits for the next render pass to start, a commit of its own,
@@ -243,6 +252,11 @@ public:
     void finish();
     // Waits for a serial, flushing first if it belongs to this stream.
     void waitFor(uint64_t serial);
+    // flush(), returning a mark that waitFrameMark waits for on any thread,
+    // with or without a context: complete once everything the share group
+    // committed so far is. 0 if it all is already.
+    uint64_t markAndFlush();
+    static bool waitFrameMark(uint64_t mark, uint32_t timeoutMs);
 
     // Called when the recorded work presents a drawable. `minimumDuration`
     // (seconds; 0: none): how long the previous drawable stays on screen at
@@ -263,7 +277,7 @@ public:
     uint64_t lastCommitted() const { return lastCommitted_; }
     // Serial a fence created now covers: the command buffer being recorded, or,
     // when nothing is recorded or pending, the last committed one (0 if none).
-    uint64_t fenceSerial() { return buffer_ || pending_.any() ? serial() : lastCommitted_; }
+    uint64_t fenceSerial() { return buffer_ || !pendingClears_.empty() ? serial() : lastCommitted_; }
 
     Queue& queue() { return queue_; }
     bool hasDraws() const { return drawsInPass_; }
@@ -334,9 +348,27 @@ private:
     id<MTLRenderCommandEncoder> preludeRender_ = nil;
     id<MTLComputeCommandEncoder> preludeCompute_ = nil;
     id<MTLCommandBuffer> lastPrelude_ = nil;  // the last prelude committed (waitForPrelude)
+    struct PendingAttachmentClear {
+        id<MTLTexture> root = nil;
+        uint32_t absLevel = 0;
+        uint32_t absSlice = 0;
+        RenderTargetDesc::Target target;
+        uint32_t width = 0, height = 0;
+        uint32_t samples = 1;
+        uint32_t layers = 0;
+        bool isDepthStencil = false;
+        bool color = false;
+        MTLClearColor clearColor{};
+        bool depth = false;
+        double depthValue = 1.0;
+        bool stencil = false;
+        uint32_t stencilValue = 0;
+    };
+    void executeEmptyClear(const PendingAttachmentClear& entry);
+    void attachRenderSamples(MTLRenderPassDescriptor* pass, uint32_t width, uint32_t height, int colors, bool hasDepth);
+    void pruneEmptyClears();
     RenderTargetDesc target_;
-    RenderTargetDesc pendingTarget_;
-    PendingClear pending_;
+    std::vector<PendingAttachmentClear> pendingClears_;
     bool drawsInPass_ = false;
     uint32_t drawsSinceCommit_ = 0;
     bool indirectWaited_ = false;

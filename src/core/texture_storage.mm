@@ -1,5 +1,10 @@
 #include "core/texture_storage.h"
 
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
+#import <IOSurface/IOSurface.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -203,12 +208,14 @@ void writePendingImages(Context& ctx, Texture& tex) {
             if (image.pending.size() == rowBytes * static_cast<size_t>(h)) {
                 id<MTLBuffer> staging = [Device::get().mtl() newBufferWithBytes:image.pending.data() length:image.pending.size()
                                                                          options:MTLResourceStorageModeShared];
-                if (staging) tex.root().touchSerial = ctx.stream().serial();
-                if (staging)
-                    [ctx.stream().uploadBlit(!ctx.stream().pendingClearUses(tex.mtl)) copyFromBuffer:staging sourceOffset:0 sourceBytesPerRow:rowBytes
+                if (staging) {
+                    tex.root().touchSerial = ctx.stream().serial();
+                    ctx.stream().resolvePendingClearFor(tex.mtl);
+                    [ctx.stream().uploadBlit(true) copyFromBuffer:staging sourceOffset:0 sourceBytesPerRow:rowBytes
                                     sourceBytesPerImage:image.pending.size() sourceSize:MTLSizeMake(w, h, 1)
                                               toTexture:tex.mtl destinationSlice:static_cast<NSUInteger>(face)
                                        destinationLevel:static_cast<NSUInteger>(level) destinationOrigin:MTLOriginMake(0, 0, 0)];
+                }
             }
             image.pending.clear();
         }
@@ -223,6 +230,11 @@ Storage keptStorage(const Texture& tex, Storage storage) {
 
 bool ensureTextureStorage(Context& ctx, Texture& tex) {
     if (tex.viewOf) return ensureViewStorage(ctx, tex);
+    if (tex.iosurfaceId) {  // its storage is the IOSurface, made with every usage it can have
+        tex.storageDirty = false;
+        writePendingImages(ctx, tex);
+        return true;
+    }
     if (tex.mtl && !tex.storageDirty) return true;
     GLsizei w0 = 0, h0 = 0, d0 = 0, samples = 0;
     const FormatInfo* format = nullptr;
@@ -297,7 +309,8 @@ bool ensureTextureStorage(Context& ctx, Texture& tex) {
     // Keep existing contents of levels that still match.
     if (tex.mtl && tex.storage == format->storage && tex.mtl.pixelFormat == texture.pixelFormat &&
         tex.mtl.textureType == texture.textureType && tex.mtl.sampleCount == texture.sampleCount) {
-        id<MTLBlitCommandEncoder> blit = ctx.stream().uploadBlit();
+        ctx.stream().resolvePendingClearFor(tex.mtl);
+        id<MTLBlitCommandEncoder> blit = ctx.stream().uploadBlit(true);
         tex.root().touchSerial = ctx.stream().serial();  // copied in order: later uploads follow
         // Slices are faces for cube maps and cube map arrays.
         auto sliceCount = [](id<MTLTexture> t) {
@@ -332,6 +345,115 @@ bool ensureTextureStorage(Context& ctx, Texture& tex) {
     if (!tex.label.empty()) texture.label = [NSString stringWithUTF8String:tex.label.c_str()];
     writePendingImages(ctx, tex);
     return true;
+}
+
+uint32_t allocateIOSurfaceTexture(Context& ctx, GLuint name, GLenum internalformat, GLsizei width, GLsizei height) {
+#if TARGET_OS_OSX
+    const GLsizei maxSize = static_cast<GLsizei>(std::min<uint32_t>(limits::kMaxTextureSize, Device::get().caps().maxTextureSize2D));
+    if (!name || width <= 0 || height <= 0 || width > maxSize || height > maxSize) return 0;
+
+    MTLPixelFormat pixelFormat = MTLPixelFormatInvalid;
+    OSType surfaceFormat = 0;
+    uint32_t texelBytes = 0;
+    switch (internalformat) {
+    case GL_SRGB8_ALPHA8:
+        pixelFormat = MTLPixelFormatRGBA8Unorm_sRGB;
+        surfaceFormat = 'RGBA';
+        texelBytes = 4;
+        break;
+    case GL_RGBA8:
+        pixelFormat = MTLPixelFormatRGBA8Unorm;
+        surfaceFormat = 'RGBA';
+        texelBytes = 4;
+        break;
+    case GL_RGBA16F:
+        pixelFormat = MTLPixelFormatRGBA16Float;
+        surfaceFormat = 'RGhA';
+        texelBytes = 8;
+        break;
+    default:
+        return 0;
+    }
+    const FormatInfo* format = formatInfo(internalformat);
+    if (!format) return 0;
+
+    ShareLock lock(ctx);
+    RefPtr<Texture> ref = ctx.share().textures.getRef(name);
+    if (ref && ref->target != 0 && ref->target != GL_TEXTURE_2D) return 0;
+    // As for glTexStorage2D, storage is given once; the same request again
+    // answers with the surface it has.
+    if (ref && ref->immutable)
+        return ref->iosurfaceId && ref->mtlWidth == width && ref->mtlHeight == height && ref->mtl.pixelFormat == pixelFormat
+                   ? ref->iosurfaceId
+                   : 0;
+    if (ref && ref->handleRefs) return 0;
+
+    NSDictionary* properties = @{
+        (id)kIOSurfaceWidth : @(width),
+        (id)kIOSurfaceHeight : @(height),
+        (id)kIOSurfaceBytesPerElement : @(texelBytes),
+        (id)kIOSurfacePixelFormat : @(surfaceFormat),
+// The program that shows the texture finds the surface by its ID alone.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        (id)kIOSurfaceIsGlobal : @YES,
+#pragma clang diagnostic pop
+    };
+    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
+    if (!surface) return 0;
+
+    MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pixelFormat
+                                                                                    width:static_cast<NSUInteger>(width)
+                                                                                   height:static_cast<NSUInteger>(height)
+                                                                                mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
+    // Image units take no sRGB format (GL 4.6 table 8.26).
+    if (internalformat != GL_SRGB8_ALPHA8) desc.usage |= MTLTextureUsageShaderWrite;
+    id<MTLTexture> texture = [Device::get().mtl() newTextureWithDescriptor:desc iosurface:surface plane:0];
+    const uint32_t surfaceId = IOSurfaceGetID(surface);
+    CFRelease(surface);
+    if (!texture || !surfaceId) return 0;
+
+    if (!ref) {
+        if (!ctx.share().textures.isGenerated(name)) ctx.share().textures.reserve(name);
+        ref = makeRef<Texture>(name, GL_TEXTURE_2D);
+        ctx.share().textures.set(name, ref);
+    }
+    ref->target = GL_TEXTURE_2D;
+    ref->views.clear();
+    for (int level = 0; level < Texture::kMaxLevels; ++level) ref->image(0, level) = TextureImage();
+    TextureImage& image = ref->image(0, 0);
+    image.internalFormat = image.requestedFormat = internalformat;
+    image.format = format;
+    image.width = width;
+    image.height = height;
+    image.depth = 1;
+
+    ref->immutable = true;
+    ref->immutableLevels = 1;
+    ref->viewNumLevels = ref->viewNumLayers = 1;
+    ref->iosurfaceId = surfaceId;
+    ref->mtl = texture;
+    ref->mtlAtomics = false;
+    ref->storage = format->storage;
+    ref->mtlLevels = 1;
+    ref->mtlWidth = width;
+    ref->mtlHeight = height;
+    ref->mtlDepth = 1;
+    ref->mtlSamples = 0;
+    ref->storageDirty = false;
+    ref->zeroStorage = false;
+    ++ref->version;
+    ctx.markDirty(kDirtyTextures | kDirtyFramebuffer);
+    if (!ref->label.empty()) texture.label = [NSString stringWithUTF8String:ref->label.c_str()];
+
+    initStorage(ctx, texture, MTLClearColorMake(0, 0, 0, 0));
+    return surfaceId;
+#else
+    (void)ctx, (void)name, (void)internalformat, (void)width, (void)height;
+    return 0;  // no IOSurface another process finds by its ID
+#endif
 }
 
 void storageLevelSize(const Texture& tex, int level, GLsizei& w, GLsizei& h, GLsizei& d) {
@@ -916,7 +1038,8 @@ void uploadTexels(Context& ctx, Texture& tex, int face, int level, int x, int y,
             std::memcpy(static_cast<uint8_t*>(depthStaging.data) + i * 4, in + i * 8, 4);
             static_cast<uint8_t*>(stencilStaging.data)[i] = in[i * 8 + 4];
         }
-        id<MTLBlitCommandEncoder> blit = ctx.stream().uploadBlit(!ctx.stream().pendingClearUses(tex.mtl));
+        ctx.stream().resolvePendingClearFor(tex.mtl);
+        id<MTLBlitCommandEncoder> blit = ctx.stream().uploadBlit(true);
         tex.root().touchSerial = ctx.stream().serial();
         for (int layer = 0; layer < depth; ++layer) {
             const NSUInteger slice = static_cast<NSUInteger>(tex.target == GL_TEXTURE_CUBE_MAP ? face : array ? z + layer : 0);
@@ -962,7 +1085,8 @@ void uploadFromBuffer(Context& ctx, Texture& tex, int face, int level, int x, in
     const bool clearPending = stream.pendingClearUses(tex.mtl);
     id<MTLBlitCommandEncoder> blit = !inOrder && root.touchSerial != serial && !clearPending ? stream.preludeUpload() : nil;
     if (!blit) {
-        blit = stream.uploadBlit(!clearPending);
+        if (clearPending) stream.resolvePendingClearFor(tex.mtl);
+        blit = stream.uploadBlit(true);
         root.touchSerial = serial;
     }
     if (tex.mtl.textureType == MTLTextureType3D) {

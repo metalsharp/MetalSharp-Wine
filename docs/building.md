@@ -86,6 +86,25 @@ Security). Removing the override (or running
 a program with `WINEDLLOVERRIDES=opengl32=b`) gives that prefix Wine's own
 OpenGL back.
 
+### MetalVR
+
+[MetalVR](https://github.com/metalsharp/MetalVR) shows OpenGL games in a
+headset through `WGL_WMGL_metalvr_interop`, an extension of WineMetalGL's own.
+The first two of its functions need a current context:
+
+- `UINT wglExportTextureIOSurfaceWMGL(UINT texture, UINT internalformat, INT width, INT height)`
+  gives a 2D texture immutable storage of one level in an IOSurface, in
+  `GL_RGBA8`, `GL_SRGB8_ALPHA8` or `GL_RGBA16F`, and returns the surface's ID,
+  by which another process finds it, or 0. Row 0 is the bottom of the image.
+- `UINT64 wglMarkFrameWMGL(void)` flushes the context and returns a mark for
+  the work its share group has flushed so far, or 0 if none is running.
+- `BOOL wglWaitFrameMarkWMGL(UINT64 mark, UINT timeout_ms)` waits, on any
+  thread, until that work is done, and returns whether it is.
+
+Any process of any user can read an IOSurface shared this way while it
+exists: it is for frames on their way to a headset, not for data to keep
+private.
+
 ### CrossOver
 
 CrossOver.app is signed and macOS does not let it be changed (`cp: ...:
@@ -302,7 +321,7 @@ no `opengl32=native` override, and the program got Wine's own OpenGL.
 | `WINEMETALGL_PREDICT_PIPELINES=0` | Do not build pipelines ahead of their first draw. By default, the render state of each new pipeline is built in the background for the other programs with the same vertex inputs and fragment outputs, so an effect's first draw does not wait for the Metal compiler |
 | `WINEMETALGL_THREAD_QOS=0` | Leave thread priorities alone. By default, a thread that makes a context current, and the thread that presents frames at swap interval 0, ask macOS for the user-interactive quality-of-service class, as a native game's render thread does, so they keep performance cores while a game's worker threads load every core |
 | `WINEMETALGL_INVARIANCE=0` | Compile vertex positions for invariance only in shaders that declare `invariant`. By default every vertex shader computes positions the same way, so passes that test depth for equality against another pass's depth (pre-passes, decals) match exactly under relaxed math |
-| `WINEMETALGL_STRICT_GLSL=1` | Refuse desktop GLSL with faults that desktop drivers let through and shader packs ship with. By default a shader that fails to compile only because of an error inside a function nothing calls, a uniform declared again after an unnamed uniform block declared it with the same type, or a `textureOffset` family lookup of a 2D sampler whose offset is not a constant expression, is compiled without the fault, and a shader without `#version` that converts an int to a float implicitly is compiled as GLSL 1.20, which allows it (`src/core/shader/tolerance.h`), with a warning in its info log and in WineMetalGL's log. OpenGL ES contexts are always strict |
+| `WINEMETALGL_STRICT_GLSL=1` | Refuse desktop GLSL with faults that desktop drivers let through and shader packs ship with. By default a shader that fails to compile only because of an error inside a function nothing calls, a uniform declared again after an unnamed uniform block declared it with the same type, an initializer on a shader output (the output is set at the start of `main()` instead), or a `textureOffset` family lookup of a 2D sampler whose offset is not a constant expression, is compiled without the fault, and a shader without `#version` that converts an int to a float implicitly is compiled as GLSL 1.20, which allows it (`src/core/shader/tolerance.h`), with a warning in its info log and in WineMetalGL's log. OpenGL ES contexts are always strict |
 | `WINEMETALGL_SAFE_MATH=1` | Compile shaders with Metal's safe math. By default they compile with relaxed math without reassociation: arithmetic runs in the order the shader writes it, as GL drivers compile GLSL, with fused multiply-adds (infinities and NaN are kept). Safe math keeps the order too, at a large cost to arithmetic-heavy shaders (Minecraft's BSL shaders run about 45% slower). iOS 17 has no relaxed math: shaders compile with safe math there |
 | `WINEMETALGL_SAFE_MATH=0` | Compile shaders with relaxed math and reassociation: faster still, but it can overflow products a shader keeps finite (SpaceEngine's gas giants, issue #35). On iOS 17 this is Metal's fast math, which also assumes no infinities or NaN |
 | `WINEMETALGL_METALFX=0`, `=<factor>` | Turn off, or set the factor of, MetalFX spatial upscaling of window back buffers. Unset, WineMetalGL follows DXMT's setting: off when `DXMT_METALFX_SPATIAL_SWAPCHAIN=0`, else `d3d11.metalSpatialUpscaleFactor` from `DXMT_CONFIG`, `DXMT_CONFIG_FILE` or the Wine installation's `etc/dxmt.conf` (2 when only `DXMT_METALFX_SPATIAL_SWAPCHAIN=1` is set). Factors above 1 (at most 4) present a back buffer through the MetalFX spatial scaler into a drawable that much larger, on GPUs MetalFX supports |
