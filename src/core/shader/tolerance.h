@@ -26,6 +26,9 @@ namespace wmgl::shader {
 // - A shader without #version that converts an int to a float implicitly
 //   ("a * 10"): it is compiled as GLSL 1.20, which added those conversions
 //   (GLSL 1.20 section 4.1.10). A shader that declares #version 110 is not.
+// - "out vec4 v = vec4(0.0);": an initializer on a shader output. The output
+//   is given the value at the start of main(), as on the drivers that take
+//   it. The Witcher 2's macOS port declares every output so.
 CompileResult compileTolerant(Stage stage, const std::string& source, std::string& repaired);
 
 // WINEMETALGL_STRICT_GLSL=1 turns all of it off. OpenGL ES contexts never
@@ -35,5 +38,7 @@ CompileResult compileTolerant(Stage stage, const std::string& source, std::strin
 std::string withoutUnreachableFunctions(const std::string& source, int errorLine);
 std::string withVariableTexelOffsets(const std::string& source, int errorLine);
 std::string withoutBlockMemberRedeclaration(const std::string& source, int errorLine, const std::string& name);
+// The outputs outside #if groups together, and the one at errorLine in one.
+std::string withOutputsSetInMain(const std::string& source, int errorLine);
 
 }  // namespace wmgl::shader

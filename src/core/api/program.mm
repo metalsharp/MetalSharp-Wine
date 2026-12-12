@@ -428,10 +428,10 @@ void ShaderSource(Context& ctx, GLuint shader, GLsizei count, const GLchar* cons
         else source.append(strings[i]);
     }
     s->source = std::move(source);
-    // A source replaces a SPIR-V module (SPIR_V_BINARY becomes FALSE).
+    // A source replaces a SPIR-V module (SPIR_V_BINARY becomes FALSE). What
+    // was compiled or specialized before stays what programs link.
     s->spirv = s->specialized = false;
     s->spirvWords.clear();
-    s->spirvGlsl.clear();
 }
 
 namespace {
@@ -447,7 +447,6 @@ void compileShader(Context& ctx, GLuint shader, const std::vector<std::string>& 
     // (a game's render thread while a loader thread compiles) keep running.
     const RefPtr<Shader> keep(s);
     const shader::Stage stage = s->stage;
-    bool included = false;
     std::string source = s->source;
     if (!ctx.isEs() && ctx.hasExtension("GL_ARB_shading_language_include")) {
         ShareLock lock(ctx);
@@ -456,7 +455,7 @@ void compileShader(Context& ctx, GLuint shader, const std::vector<std::string>& 
             auto it = strings.find(path);
             if (it == strings.end()) return std::nullopt;
             return it->second;
-        }, &included);
+        });
     }
     shader::CompileResult result;
     std::string desktop;
@@ -472,10 +471,11 @@ void compileShader(Context& ctx, GLuint shader, const std::vector<std::string>& 
         }
     }
     const bool tolerated = !desktop.empty();
-    // What programs link: the source with what was tolerated left out, or
-    // its includes expanded.
-    s->desktopSource = tolerated ? std::move(desktop) : included ? source : std::string();
-    s->compiled = true;
+    s->compiled = {};
+    if (result.ok) {
+        s->compiled.glsl = tolerated ? std::move(desktop) : source;
+        if (ctx.isEs()) s->compiled.es = source;
+    }
     s->compileStatus = result.ok;
     s->infoLog = result.log;
     if (result.ok && !ctx.isEs() && tolerated)
@@ -626,8 +626,10 @@ void SpecializeShader(Context& ctx, GLuint shader, const GLchar* pEntryPoint, GL
         shader::specializeSpirv(s->spirvWords, s->stage, pEntryPoint ? pEntryPoint : "", constants);
     if (result.status == shader::SpirvSpecialization::kBadEntryPoint || result.status == shader::SpirvSpecialization::kBadConstant)
         return ctx.setError(GL_INVALID_VALUE);
-    s->specialized = s->compiled = true;
-    s->spirvNamed = result.named;
+    s->specialized = true;
+    s->compiled = {};
+    s->compiled.spirv = true;
+    s->compiled.spirvNamed = result.named;
     if (result.status != shader::SpirvSpecialization::kOk) {
         s->compileStatus = false;
         s->infoLog = result.log;
@@ -635,13 +637,13 @@ void SpecializeShader(Context& ctx, GLuint shader, const GLchar* pEntryPoint, GL
         const shader::CompileResult compiled = shader::compile(s->stage, result.glsl);
         s->compileStatus = compiled.ok;
         s->infoLog = compiled.log;
-        s->spirvGlsl = result.glsl;
-        s->spirvUniforms = result.uniformLocations;
+        s->compiled.glsl = result.glsl;
+        s->compiled.spirvUniforms = result.uniformLocations;
     }
     if (!s->compileStatus) WMGL_WARN(Shader, "SPIR-V shader %u failed to specialize:\n%s", shader, s->infoLog.c_str());
     // WINEMETALGL_DUMP_SHADERS=1 prints the GLSL a module became.
     if (const char* v = std::getenv("WINEMETALGL_DUMP_SHADERS"); v && v[0] == '1')
-        std::fprintf(stderr, "winemetalgl: SPIR-V shader %u as GLSL:\n%s\n", shader, s->spirvGlsl.c_str());
+        std::fprintf(stderr, "winemetalgl: SPIR-V shader %u as GLSL:\n%s\n", shader, s->compiled.glsl.c_str());
 }
 
 void GetShaderInfoLog(Context& ctx, GLuint shader, GLsizei bufSize, GLsizei* length, GLchar* infoLog) {
@@ -684,9 +686,9 @@ void ShaderBinary(Context& ctx, GLsizei count, const GLuint* shaders, GLenum bin
     if (!shader::spirvHeaderValid(words)) return ctx.setError(GL_INVALID_VALUE);
     for (Shader* s : targets) {
         s->spirv = true;
-        s->specialized = s->compiled = s->compileStatus = false;
+        s->specialized = s->compileStatus = false;
         s->spirvWords = words;
-        s->spirvGlsl.clear();
+        s->compiled = {};
         s->infoLog.clear();
     }
 }
@@ -862,15 +864,20 @@ void LinkProgram(Context& ctx, GLuint program) {
             ok = false;
         }
         // SPIR-V shaders link as the GLSL they were specialized into, and
-        // only with SPIR-V shaders.
-        if (s->spirv != p->attached.front()->spirv) {
+        // only with SPIR-V shaders. An unspecialized module counts as one.
+        const Shader::Compiled& compiled = s->compiled;
+        const auto isSpirv = [](const Shader& shader) {
+            return shader.compileStatus ? shader.compiled.spirv : shader.spirv;
+        };
+        const bool spirv = isSpirv(*s);
+        if (spirv != isSpirv(*p->attached.front())) {
             log += "error: SPIR-V and GLSL shaders cannot be linked together\n";
             ok = false;
         }
-        input.spirv |= s->spirv;
-        input.spirvUnnamed |= s->spirv && !s->spirvNamed;
-        std::string source = s->spirv ? s->spirvGlsl : !s->desktopSource.empty() ? s->desktopSource : s->source;
-        if (s->spirv && s->stage != shader::Stage::Compute) {
+        input.spirv |= spirv;
+        input.spirvUnnamed |= spirv && !compiled.spirvNamed;
+        std::string source = compiled.glsl;
+        if (spirv && s->stage != shader::Stage::Compute) {
             // Inputs match the outputs of the closest earlier stage.
             int previous = -1;
             for (const RefPtr<Shader>& other : p->attached)
@@ -878,9 +885,9 @@ void LinkProgram(Context& ctx, GLuint program) {
                     previous = std::max(previous, static_cast<int>(other->stage));
             if (previous >= 0) source = shader::spirvLinkInputs(source, static_cast<shader::Stage>(previous));
         }
-        if (s->spirv) {
-            source = shader::spirvUnifyUniforms(source, s->spirvUniforms, spirvUniformNames);
-            for (const auto& [location, name] : s->spirvUniforms) spirvUniformNames.emplace(location, name);
+        if (spirv) {
+            source = shader::spirvUnifyUniforms(source, compiled.spirvUniforms, spirvUniformNames);
+            for (const auto& [location, name] : compiled.spirvUniforms) spirvUniformNames.emplace(location, name);
         }
         input.shaders.push_back({s->stage, std::move(source)});
     }
@@ -902,7 +909,7 @@ void LinkProgram(Context& ctx, GLuint program) {
             control |= s->stage == shader::Stage::TessControl;
             evaluation |= s->stage == shader::Stage::TessEval;
             geometry |= s->stage == shader::Stage::Geometry;
-            es.push_back({s->stage, s->source});
+            es.push_back({s->stage, s->compiled.es});
         }
         if (!input.separable && !compute && !(vertex && fragment)) {
             log += "error: an OpenGL ES program needs a vertex and a fragment shader\n";
