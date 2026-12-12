@@ -12,6 +12,8 @@ SOURCES = \
 	cred.c \
 	dbus.c \
 	device.c \
+	discord.c \
+	discord_unix.c \
 	diskarb.c \
 	mountmgr.c \
 	unixlib.c
