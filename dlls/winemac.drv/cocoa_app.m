@@ -155,22 +155,21 @@ CGPoint macdrv_desktop_offset;
         desktopSize = size;
     }
 
-    /* where the desktop is on the Mac: the frame's content, or the middle of the screen the frame covers */
+    /* where the desktop is on the Mac: the frame's content, or the middle of the screen the frame covers, below the
+       strip beside a camera housing (win32u fits the desktop into that area); one taller than it keeps its top
+       below the strip */
     - (NSRect) desktopRect
     {
         NSScreen* screen;
         NSRect area, rect;
-        CGFloat top = 0;
 
         if (!coversScreen) return [self contentRectForFrameRect:[self frame]];
         screen = [self screen] ? [self screen] : [NSScreen mainScreen];
-        area = [screen frame];
-        if (@available(macOS 12.0, *)) top = [screen safeAreaInsets].top;
+        area = macdrv_screen_safe_frame(screen);
         rect.size = desktopSize;
         rect.origin.x = NSMinX(area) + MAX(0, floor((NSWidth(area) - desktopSize.width) / 2));
-        rect.origin.y = NSMinY(area) + MAX(0, floor((NSHeight(area) - desktopSize.height) / 2));
-        if (top > 0 && NSMaxY(rect) > NSMaxY(area) - top)
-            rect.origin.y = MAX(NSMinY(area), NSMaxY(area) - top - desktopSize.height);
+        rect.origin.y = NSMinY(area) + floor((NSHeight(area) - desktopSize.height) / 2);
+        if (NSHeight(area) < desktopSize.height) rect.origin.y = NSMaxY(area) - desktopSize.height;
         return rect;
     }
 
@@ -241,6 +240,99 @@ BOOL macdrv_desktop_frame_shown(void)
     return desktop_frame != nil;
 }
 
+/*
+ * MetalSharp: without a desktop frame, Win32's (0,0) is the top-left of the primary screen below the strip beside its
+ * camera housing (cocoa_display.m). When that changes with the displays, the process's top-level windows move with
+ * it, so their Win32 positions stay as they were. Main thread.
+ */
+static void update_notch_offset(void)
+{
+    CGFloat dy;
+
+    if (desktop_frame) return;
+    dy = macdrv_primary_notch_strip() - macdrv_desktop_offset.y;
+    if (!dy && !macdrv_desktop_offset.x) return;
+    macdrv_desktop_offset = CGPointMake(0, macdrv_desktop_offset.y + dy);
+    for (NSWindow* window in [NSApp windows])
+    {
+        if (![window isKindOfClass:[WineWindow class]] || [window parentWindow]) continue;
+        if ([window styleMask] & NSWindowStyleMaskFullScreen) continue;
+        [window setFrameOrigin:NSMakePoint(NSMinX([window frame]), NSMinY([window frame]) - dy)];
+    }
+}
+
+
+/*
+ * MetalSharp: on a screen with a camera housing, Wine's own fullscreen puts a fullscreen window in the area below the
+ * strip, above the menu bar. While the program is active, a black strip covers the rest of the screen above the
+ * window, as macOS's fullscreen shows it, so the menu bar does not show beside the housing.
+ */
+@interface WineNotchBackdrop : NSWindow
+@end
+
+@implementation WineNotchBackdrop
+    - (BOOL) canBecomeKeyWindow { return NO; }
+    - (BOOL) canBecomeMainWindow { return NO; }
+@end
+
+static NSMutableDictionary<NSNumber*, WineNotchBackdrop*>* notch_backdrops;
+
+static void update_notch_backdrops(BOOL active)
+{
+    NSMutableSet<NSNumber*>* shown = [NSMutableSet set];
+
+    for (NSScreen* screen in [NSScreen screens])
+    {
+        NSNumber* number = [screen deviceDescription][@"NSScreenNumber"];
+        CGFloat strip = macdrv_screen_notch_strip(screen);
+        WineWindow* covering = nil;
+        WineNotchBackdrop* backdrop;
+        NSRect frame;
+
+        if (strip <= 0 || !active) continue;
+        for (NSWindow* window in [NSApp orderedWindows])
+        {
+            if ([window isKindOfClass:[WineWindow class]] && ((WineWindow*)window).fullscreen &&
+                [window isVisible] && [window isOnActiveSpace] && ![window isMiniaturized] &&
+                [window screen] == screen && [window level] > NSMainMenuWindowLevel)
+            {
+                covering = (WineWindow*)window;
+                break;
+            }
+        }
+        if (!covering) continue;
+
+        frame = [screen frame];
+        frame.origin.y = NSMaxY(frame) - strip;
+        frame.size.height = strip;
+        if (!notch_backdrops) notch_backdrops = [[NSMutableDictionary alloc] init];
+        if (!(backdrop = notch_backdrops[number]))
+        {
+            backdrop = [[[WineNotchBackdrop alloc] initWithContentRect:frame
+                                                             styleMask:NSWindowStyleMaskBorderless
+                                                               backing:NSBackingStoreBuffered
+                                                                 defer:NO] autorelease];
+            [backdrop setReleasedWhenClosed:NO];
+            [backdrop setBackgroundColor:[NSColor blackColor]];
+            [backdrop setOpaque:YES];
+            [backdrop setHasShadow:NO];
+            [backdrop setCollectionBehavior:NSWindowCollectionBehaviorTransient |
+                                            NSWindowCollectionBehaviorIgnoresCycle |
+                                            NSWindowCollectionBehaviorFullScreenAuxiliary];
+            notch_backdrops[number] = backdrop;
+        }
+        if (!NSEqualRects([backdrop frame], frame)) [backdrop setFrame:frame display:NO];
+        if ([backdrop level] != [covering level]) [backdrop setLevel:[covering level]];
+        [backdrop orderWindow:NSWindowBelow relativeTo:[covering windowNumber]];
+        [shown addObject:number];
+    }
+
+    for (NSNumber* number in [notch_backdrops allKeys])
+    {
+        if (![shown containsObject:number]) [notch_backdrops[number] orderOut:nil];
+    }
+}
+
 /***********************************************************************
  *              macdrv_show_desktop_frame
  *
@@ -257,6 +349,7 @@ void macdrv_show_desktop_frame(CGSize size)
         NSSize content = NSSizeFromCGSize(cgsize_mac_from_win(size));
         NSRect visible = [[NSScreen mainScreen] visibleFrame], rect;
         WineDesktopFrame* frame;
+        CGPoint old_offset;
 
         if (desktop_frame) return;
         if (setting && !strcmp(setting, "fullscreen"))
@@ -292,16 +385,17 @@ void macdrv_show_desktop_frame(CGSize size)
         [frame setBackgroundColor:[NSColor blackColor]];
         [frame setDelegate:frame];
         [frame setCollectionBehavior:NSWindowCollectionBehaviorManaged | NSWindowCollectionBehaviorParticipatesInCycle];
+        old_offset = macdrv_desktop_offset;
         [frame updateDesktopOffset];
         [frame orderFront:nil];
         desktop_frame = frame;
-        /* windows made before it, at the desktop's old place (the screen's top-left), move into it; the Mac's y
-           grows upward where the driver's grows downward */
+        /* windows made before it, at the desktop's old place (the screen's top-left, below a camera housing's
+           strip), move into it; the Mac's y grows upward where the driver's grows downward */
         for (NSWindow* window in [NSApp windows])
         {
             if (![window isKindOfClass:[WineWindow class]] || [window parentWindow]) continue;
-            [window setFrameOrigin:NSMakePoint(NSMinX([window frame]) + macdrv_desktop_offset.x,
-                                               NSMinY([window frame]) - macdrv_desktop_offset.y)];
+            [window setFrameOrigin:NSMakePoint(NSMinX([window frame]) + macdrv_desktop_offset.x - old_offset.x,
+                                               NSMinY([window frame]) - macdrv_desktop_offset.y + old_offset.y)];
             /* one already in native fullscreen comes back into the desktop */
             macdrv_cocoa_fullscreen_reconcile(window);
         }
@@ -948,6 +1042,8 @@ static void fkeys_apply(void)
                     [window setLevel:newLevel];
             }
         }
+
+        update_notch_backdrops(active);
     }
 
     - (void) adjustWindowLevels
@@ -957,6 +1053,8 @@ static void fkeys_apply(void)
 
     - (void) updateFullscreenWindows
     {
+        update_notch_backdrops([NSApp isActive]);
+
         if (capture_displays_for_fullscreen && [NSApp isActive])
         {
             BOOL anyFullscreen = FALSE;
@@ -2463,6 +2561,22 @@ static void fkeys_apply(void)
                      name:NSWorkspaceActiveSpaceDidChangeNotification
                    object:nil];
 
+        /* MetalSharp: AppKit may update its screens after CoreGraphics reports the change; the camera housing's
+           strip comes from them */
+        [nc addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(NSNotification *note){
+            CGFloat old_strip = macdrv_desktop_offset.y;
+
+            macdrv_notch_displays_changed();
+            update_notch_offset();
+            if (macdrv_desktop_offset.y != old_strip)
+                [self sendDisplaysChanged:FALSE];
+            [self adjustWindowLevels];
+        }];
+        update_notch_offset();
+
         [nc addObserver:self
                selector:@selector(releaseMouseCapture)
                    name:NSMenuDidBeginTrackingNotification
@@ -2713,6 +2827,8 @@ static void fkeys_apply(void)
         TRACE("display %u flags %x\n", display, flags);
 
         primaryScreenHeightValid = FALSE;
+        macdrv_notch_displays_changed();
+        update_notch_offset();
         [self sendDisplaysChanged:FALSE];
         [self adjustWindowLevels];
 
@@ -2738,6 +2854,9 @@ static void fkeys_apply(void)
            ignore it; the actual changes will come in separate callbacks. */
         if (flags == kCGDisplayBeginConfigurationFlag)
             return;
+
+        /* MetalSharp: the camera housing's strip is worked out again for the new configuration */
+        macdrv_notch_displays_changed();
 
         /* We're called back on an internal CG thread, so kick this over to the
            main thread. */

@@ -157,7 +157,106 @@ static DWORD windows_refresh(double rate)
 }
 
 
-static void display_mode_to_devmode_fields(CGDirectDisplayID display_id, CGDisplayModeRef display_mode, DEVMODEW *devmode)
+/***********************************************************************
+ *              struct display_notch
+ *
+ * MetalSharp: the heights Windows is shown for the modes of a display with a camera housing, without the strip at
+ * their top (cocoa_display.m). CoreGraphics lists most whole-panel modes with a twin below the strip; one without a
+ * twin loses a strip in proportion to the current mode's. The twins themselves aren't listed: a mode Windows sets is
+ * the panel's whole mode, so the panel keeps its family of modes and the strip stays where macOS keeps it.
+ */
+struct display_notch
+{
+    double strip;                   /* in the current mode, in points; 0 without a housing */
+    size_t height;                  /* the current mode's height */
+    CFMutableDictionaryRef heights; /* a whole-panel mode -> the height of its twin */
+    CFMutableSetRef twins;
+};
+
+static void display_notch_init(struct display_notch *notch, CGDirectDisplayID display_id)
+{
+    CFDictionaryRef options;
+    CGDisplayModeRef mode;
+    CFArrayRef modes;
+    CFIndex i, count;
+
+    memset(notch, 0, sizeof(*notch));
+    if (!(notch->strip = macdrv_display_notch_strip(display_id))) return;
+    if ((mode = CGDisplayCopyDisplayMode(display_id)))
+    {
+        notch->height = CGDisplayModeGetHeight(mode);
+        CGDisplayModeRelease(mode);
+    }
+    if (!notch->height)
+    {
+        notch->strip = 0;
+        return;
+    }
+
+    options = CFDictionaryCreate(NULL, (const void**)&kCGDisplayShowDuplicateLowResolutionModes,
+                                 (const void**)&kCFBooleanTrue, 1, &kCFTypeDictionaryKeyCallBacks,
+                                 &kCFTypeDictionaryValueCallBacks);
+    modes = CGDisplayCopyAllDisplayModes(display_id, options);
+    if (options) CFRelease(options);
+    if (!modes) return;
+
+    notch->heights = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    notch->twins = CFSetCreateMutable(NULL, 0, &kCFTypeSetCallBacks);
+    count = CFArrayGetCount(modes);
+    for (i = 0; i < count; i++)
+    {
+        CGDisplayModeRef full = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        double strip = notch->strip * CGDisplayModeGetHeight(full) / notch->height;
+        CGDisplayModeRef twin = macdrv_find_notch_twin(modes, full, strip * 0.75 - 1, strip * 1.25 + 1);
+        SInt64 height;
+        CFNumberRef value;
+
+        if (!twin) continue;
+        height = CGDisplayModeGetHeight(twin);
+        value = CFNumberCreate(NULL, kCFNumberSInt64Type, &height);
+        CFDictionarySetValue(notch->heights, full, value);
+        CFRelease(value);
+        CFSetAddValue(notch->twins, twin);
+    }
+    /* a twin is listed as nothing else's whole-panel mode */
+    for (i = 0; i < count; i++)
+    {
+        CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        if (CFSetContainsValue(notch->twins, mode)) CFDictionaryRemoveValue(notch->heights, mode);
+    }
+    CFRelease(modes);
+    TRACE("display %#x: a %g point strip above %ld twins\n", display_id, notch->strip,
+          (long)CFSetGetCount(notch->twins));
+}
+
+static void display_notch_free(struct display_notch *notch)
+{
+    if (notch->heights) CFRelease(notch->heights);
+    if (notch->twins) CFRelease(notch->twins);
+}
+
+/* the height Windows is shown for a mode */
+static size_t display_notch_height(const struct display_notch *notch, CGDisplayModeRef mode)
+{
+    size_t height = CGDisplayModeGetHeight(mode);
+    CFNumberRef value;
+    SInt64 twin_height;
+
+    if (!notch || !notch->strip) return height;
+    if (notch->heights && (value = CFDictionaryGetValue(notch->heights, mode)) &&
+        CFNumberGetValue(value, kCFNumberSInt64Type, &twin_height))
+        return twin_height;
+    return height - lround(notch->strip * height / notch->height);
+}
+
+static BOOL display_notch_is_twin(const struct display_notch *notch, CGDisplayModeRef mode)
+{
+    return notch && notch->twins && CFSetContainsValue(notch->twins, mode);
+}
+
+
+static void display_mode_to_devmode_fields(CGDirectDisplayID display_id, CGDisplayModeRef display_mode,
+                                           const struct display_notch *notch, DEVMODEW *devmode)
 {
     uint32_t io_flags;
     double rotation;
@@ -178,7 +277,7 @@ static void display_mode_to_devmode_fields(CGDirectDisplayID display_id, CGDispl
         devmode->dmFields |= DM_BITSPERPEL;
 
     devmode->dmPelsWidth = CGDisplayModeGetWidth(display_mode);
-    devmode->dmPelsHeight = CGDisplayModeGetHeight(display_mode);
+    devmode->dmPelsHeight = display_notch_height(notch, display_mode);
     devmode->dmFields |= DM_PELSWIDTH | DM_PELSHEIGHT;
 
     devmode->dmDisplayFlags = 0;
@@ -484,12 +583,13 @@ static BOOL retina_applies(void)
 }
 
 
-static CFDictionaryRef create_mode_dict(CGDirectDisplayID display_id, CGDisplayModeRef display_mode, BOOL doubled)
+static CFDictionaryRef create_mode_dict(CGDirectDisplayID display_id, CGDisplayModeRef display_mode, BOOL doubled,
+                                       const struct display_notch *notch)
 {
     CFDictionaryRef ret;
     SInt32 io_flags = CGDisplayModeGetIOFlags(display_mode);
     SInt64 width = CGDisplayModeGetWidth(display_mode);
-    SInt64 height = CGDisplayModeGetHeight(display_mode);
+    SInt64 height = display_notch_height(notch, display_mode);
     /* MetalSharp: modes Windows would see as the same, by the rate it reports (60 and 59.999 Hz, or 0 and the
        display's own rate), are one */
     SInt64 refresh_rate = windows_refresh(display_mode_refresh(display_id, display_mode));
@@ -691,6 +791,7 @@ static CFArrayRef copy_display_modes(CGDirectDisplayID display, BOOL include_uns
     CFMutableDictionaryRef modes_by_size;
     CFIndex i, count;
     CGDisplayModeRef* mode_array;
+    struct display_notch notch;
     BOOL retina;
 
     options = CFDictionaryCreate(NULL, (const void**)&kCGDisplayShowDuplicateLowResolutionModes,
@@ -705,6 +806,7 @@ static CFArrayRef copy_display_modes(CGDirectDisplayID display, BOOL include_uns
 
     desc = create_original_display_mode_descriptor(display);
     retina = retina_applies();
+    display_notch_init(&notch, display);
 
     modes_by_size = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     count = CFArrayGetCount(modes);
@@ -712,8 +814,12 @@ static CFArrayRef copy_display_modes(CGDirectDisplayID display, BOOL include_uns
     {
         CGDisplayModeRef new_mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
         BOOL new_is_original = display_mode_matches_descriptor(new_mode, desc);
-        CFDictionaryRef key = create_mode_dict(display, new_mode, retina && new_is_original);
-        CGDisplayModeRef old_mode = (CGDisplayModeRef)CFDictionaryGetValue(modes_by_size, key);
+        CFDictionaryRef key;
+        CGDisplayModeRef old_mode;
+
+        if (display_notch_is_twin(&notch, new_mode)) continue;
+        key = create_mode_dict(display, new_mode, retina && new_is_original, &notch);
+        old_mode = (CGDisplayModeRef)CFDictionaryGetValue(modes_by_size, key);
 
         if (mode_is_preferred(new_mode, old_mode, desc, include_unsupported))
             CFDictionarySetValue(modes_by_size, key, new_mode);
@@ -722,6 +828,7 @@ static CFArrayRef copy_display_modes(CGDirectDisplayID display, BOOL include_uns
     }
 
     free_display_mode_descriptor(desc);
+    display_notch_free(&notch);
     CFRelease(modes);
 
     count = CFDictionaryGetCount(modes_by_size);
@@ -770,7 +877,8 @@ static BOOL is_detached_mode(const DEVMODEW *mode)
 }
 
 static CGDisplayModeRef find_best_display_mode(CGDirectDisplayID display_id, DEVMODEW *devmode, CFArrayRef display_modes,
-                                               int bpp, struct display_mode_descriptor *desc)
+                                               int bpp, struct display_mode_descriptor *desc,
+                                               const struct display_notch *notch)
 {
     BOOL retina = retina_applies();
     CFIndex count, i, best;
@@ -787,7 +895,7 @@ static CGDisplayModeRef find_best_display_mode(CGDirectDisplayID display_id, DEV
         uint32_t io_flags = CGDisplayModeGetIOFlags(display_mode);
         int mode_bpp = display_mode_bits_per_pixel(display_mode);
         size_t width = CGDisplayModeGetWidth(display_mode);
-        size_t height = CGDisplayModeGetHeight(display_mode);
+        size_t height = display_notch_height(notch, display_mode);
         double refresh_rate = display_mode_refresh(display_id, display_mode), distance;
 
         if (is_original && retina)
@@ -836,9 +944,12 @@ static CGDisplayModeRef find_best_display_mode(CGDirectDisplayID display_id, DEV
 static void display_get_mode(CGDirectDisplayID display_id, DEVMODEW *devmode)
 {
     CGDisplayModeRef display_mode = CGDisplayCopyDisplayMode(display_id);
+    struct display_notch notch;
 
     if (!display_mode) return;
-    display_mode_to_devmode_fields(display_id, display_mode, devmode);
+    display_notch_init(&notch, display_id);
+    display_mode_to_devmode_fields(display_id, display_mode, &notch, devmode);
+    display_notch_free(&notch);
     if (retina_applies())
     {
         struct display_mode_descriptor *desc = create_original_display_mode_descriptor(display_id);
@@ -916,6 +1027,7 @@ LONG macdrv_ChangeDisplaySettings(LPDEVMODEW displays, LPCWSTR primary_name, HWN
     {
         DEVMODEW current = { .dmSize = sizeof(current) };
         CGDirectDisplayID display_id;
+        struct display_notch notch;
 
         /* MetalSharp: each display's mode is set, not only the main one's. A mode for another display used to be
            skipped while the call succeeded, so a game told it had set "Display 2" to 1280x720 drew a 1280x720 box
@@ -949,8 +1061,9 @@ LONG macdrv_ChangeDisplaySettings(LPDEVMODEW displays, LPCWSTR primary_name, HWN
             break;
         }
         desc = create_original_display_mode_descriptor(display_id);
+        display_notch_init(&notch, display_id);
 
-        if (!(best_display_mode = find_best_display_mode(display_id, mode, display_modes, bpp, desc)))
+        if (!(best_display_mode = find_best_display_mode(display_id, mode, display_modes, bpp, desc, &notch)))
         {
             /* win32u passes every display's mode: one left as it is may be in a mode that isn't listed for
                setting (an unsafe one) */
@@ -971,6 +1084,7 @@ LONG macdrv_ChangeDisplaySettings(LPDEVMODEW displays, LPCWSTR primary_name, HWN
             ret = DISP_CHANGE_FAILED;
         }
 
+        display_notch_free(&notch);
         free_display_mode_descriptor(desc);
         CFRelease(display_modes);
     }
@@ -986,6 +1100,7 @@ static DEVMODEW *display_get_modes(CGDirectDisplayID display_id, int *modes_coun
     int default_bpp = get_default_bpp(), synth_count = 0, count, i, n;
     BOOL modes_has_8bpp = FALSE, modes_has_16bpp = FALSE, retina;
     struct display_mode_descriptor *desc;
+    struct display_notch notch;
     DEVMODEW *devmodes;
     CFArrayRef modes;
 
@@ -1012,6 +1127,7 @@ static DEVMODEW *display_get_modes(CGDirectDisplayID display_id, int *modes_coun
 
     desc = create_original_display_mode_descriptor(display_id);
     retina = retina_applies();
+    display_notch_init(&notch, display_id);
     for (i = 0; i < count; i++)
     {
         CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
@@ -1019,7 +1135,7 @@ static DEVMODEW *display_get_modes(CGDirectDisplayID display_id, int *modes_coun
         memset(devmodes + i, 0, sizeof(*devmodes));
         devmodes[i].dmSize = sizeof(*devmodes);
 
-        display_mode_to_devmode_fields(display_id, mode, devmodes + i);
+        display_mode_to_devmode_fields(display_id, mode, &notch, devmodes + i);
 
         if (retina && display_mode_matches_descriptor(mode, desc))
         {
@@ -1028,6 +1144,7 @@ static DEVMODEW *display_get_modes(CGDirectDisplayID display_id, int *modes_coun
         }
     }
     free_display_mode_descriptor(desc);
+    display_notch_free(&notch);
 
     /* MetalSharp: an N*1000/1001 Hz mode, listed at N-1 Hz, is listed at N Hz too unless the display has an N Hz mode
        of its own, as Windows lists them */
