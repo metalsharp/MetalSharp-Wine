@@ -1,8 +1,7 @@
-From 8203da46e7ac07c6c3b20bbd8fa50f2f3fced030 Mon Sep 17 00:00:00 2001
+From 1a06e18d3fb2d2345c2dac8c3be0a8777876543b Mon Sep 17 00:00:00 2001
 From: Avery Felts <averyfelts@aol.com>
 Date: Fri, 11 Dec 2026 16:41:26 -0700
-Subject: [PATCH 56/56] wgl: wait for vblanks between swaps for intervals above
- 1
+Subject: [PATCH] wgl: wait for vblanks between swaps
 
 FIFO shows a frame for at least one refresh, so with the previous change
 an interval of 2 or more ran at the full refresh rate. Vulkan only has
@@ -23,13 +22,18 @@ D3DKMTWaitForVerticalBlankEvent. Without them, swaps are kept interval
 refreshes apart on the CPU clock against absolute deadlines, and FIFO
 puts each on a vblank; that can land a frame a refresh early or late
 when the clock drifts across a vblank.
+
+Interval 1 waits too: FIFO alone doesn't hold every driver to one frame a
+refresh. Zink on MoltenVK under Wine ran at thousands of frames a second
+at interval 1, as MoltenVK hands back swapchain images once the GPU is
+done with them.
 ---
- src/gallium/frontends/wgl/stw_framebuffer.c | 198 +++++++++++++++++++-
+ src/gallium/frontends/wgl/stw_framebuffer.c | 202 +++++++++++++++++++-
  src/gallium/frontends/wgl/stw_framebuffer.h |   9 +
- 2 files changed, 206 insertions(+), 1 deletion(-)
+ 2 files changed, 210 insertions(+), 1 deletion(-)
 
 diff --git a/src/gallium/frontends/wgl/stw_framebuffer.c b/src/gallium/frontends/wgl/stw_framebuffer.c
-index 8a6ca72..0de1a51 100644
+index 8a6ca72..4826018 100644
 --- a/src/gallium/frontends/wgl/stw_framebuffer.c
 +++ b/src/gallium/frontends/wgl/stw_framebuffer.c
 @@ -35,6 +35,7 @@
@@ -253,13 +257,17 @@ index 8a6ca72..0de1a51 100644
  BOOL
  stw_framebuffer_swap_locked(HDC hdc, struct stw_framebuffer *fb)
  {
-@@ -766,7 +959,10 @@ stw_framebuffer_swap_locked(HDC hdc, struct stw_framebuffer *fb)
+@@ -766,7 +959,14 @@ stw_framebuffer_swap_locked(HDC hdc, struct stw_framebuffer *fb)
           stw_get_framebuffer_resource(fb->drawable, ST_ATTACHMENT_BACK_LEFT);
        driver_vsync = stw_dev->stw_winsys->set_swap_interval(ctx->st->pipe, back, interval);
     }
 -   if (interval != 0 && !fb->winsys_framebuffer && !driver_vsync) {
 +   if (driver_vsync) {
-+      if (interval > 1)
++      /* also at interval 1: FIFO alone doesn't hold every driver to one
++       * frame a refresh (MoltenVK under Wine hands back images as soon as
++       * the GPU is done with them)
++       */
++      if (interval > 0)
 +         wait_driver_swap_interval(fb, interval);
 +   } else if (interval != 0 && !fb->winsys_framebuffer) {
        wait_swap_interval(fb, interval);
