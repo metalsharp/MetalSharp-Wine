@@ -299,10 +299,21 @@ int dinput_mouse_hook( IDirectInputDevice8W *iface, WPARAM wparam, LPARAM lparam
     return ret;
 }
 
+/* The hook's motion is the cursor's, which stops at the clip edge */
+static BOOL cursor_at_clip_edge(void)
+{
+    POINT pos;
+    RECT clip;
+
+    if (!GetCursorPos( &pos ) || !GetClipCursor( &clip )) return FALSE;
+    return pos.x <= clip.left || pos.x >= clip.right - 1 || pos.y <= clip.top || pos.y >= clip.bottom - 1;
+}
+
 static void warp_check( struct mouse *impl, BOOL force )
 {
     DWORD now = GetCurrentTime();
-    const DWORD interval = impl->clipped ? 500 : 10;
+    BOOL at_edge = impl->clipped && impl->need_warp && cursor_at_clip_edge();
+    const DWORD interval = impl->clipped && !at_edge ? 500 : 10;
 
     if (force || (impl->need_warp && (now - impl->last_warped > interval)))
     {
@@ -323,7 +334,7 @@ static void warp_check( struct mouse *impl, BOOL force )
             TRACE("Clipping mouse to %s\n", wine_dbgstr_rect( &rect ));
             impl->clipped = ClipCursor( &rect );
         }
-        if (!impl->clipped)
+        if (!impl->clipped || at_edge)
         {
             mapped_center.x = (rect.left + rect.right) / 2;
             mapped_center.y = (rect.top + rect.bottom) / 2;

@@ -218,6 +218,8 @@ static const OSType WineHotKeySignature = 'Wine';
             lastEvent->event->window == event->event->window &&
             lastEvent->event->mouse_moved.drag == event->event->mouse_moved.drag)
         {
+            lastEvent->event->mouse_moved.raw_x += event->event->mouse_moved.raw_x;
+            lastEvent->event->mouse_moved.raw_y += event->event->mouse_moved.raw_y;
             if (event->event->type == MOUSE_MOVED_RELATIVE)
             {
                 lastEvent->event->mouse_moved.x += event->event->mouse_moved.x;
@@ -382,6 +384,35 @@ static const OSType WineHotKeySignature = 'Wine';
         }
 
         [eventsLock unlock];
+    }
+
+    /* Where the cursor was sent before the first mouse move still queued:
+       where the server's cursor is, unless something has moved it since.
+       Returns 0 if no move is queued, -1 if the first doesn't know. */
+    - (int) originOfFirstMouseMove:(CGPoint*)origin
+    {
+        MacDrvEvent* event;
+        int ret = 0;
+
+        [eventsLock lock];
+
+        for (event in events)
+        {
+            if (event->event->type == MOUSE_MOVED_ABSOLUTE || event->event->type == MOUSE_MOVED_RELATIVE)
+            {
+                if (event->event->mouse_moved.has_origin)
+                {
+                    *origin = event->event->mouse_moved.origin;
+                    ret = 1;
+                }
+                else
+                    ret = -1;
+                break;
+            }
+        }
+
+        [eventsLock unlock];
+        return ret;
     }
 
     - (BOOL) postHotKeyEvent:(UInt32)hotKeyNumber time:(double)time

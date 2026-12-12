@@ -320,6 +320,11 @@ NTSTATUS SYSCALL_API NtGdiDdDDIEscape( const D3DKMT_ESCAPE *desc )
     SYSCALL_FUNC( NtGdiDdDDIEscape );
 }
 
+NTSTATUS SYSCALL_API NtGdiDdDDIGetScanLine( D3DKMT_GETSCANLINE *desc )
+{
+    SYSCALL_FUNC( NtGdiDdDDIGetScanLine );
+}
+
 NTSTATUS SYSCALL_API NtGdiDdDDIOpenAdapterFromDeviceName( D3DKMT_OPENADAPTERFROMDEVICENAME *desc )
 {
     SYSCALL_FUNC( NtGdiDdDDIOpenAdapterFromDeviceName );
@@ -448,6 +453,11 @@ NTSTATUS SYSCALL_API NtGdiDdDDISignalSynchronizationObjectFromCpu( const D3DKMT_
 NTSTATUS SYSCALL_API NtGdiDdDDIWaitForSynchronizationObjectFromCpu( const D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU *params )
 {
     SYSCALL_FUNC( NtGdiDdDDIWaitForSynchronizationObjectFromCpu );
+}
+
+NTSTATUS SYSCALL_API NtGdiDdDDIWaitForVerticalBlankEvent( const D3DKMT_WAITFORVERTICALBLANKEVENT *desc )
+{
+    SYSCALL_FUNC( NtGdiDdDDIWaitForVerticalBlankEvent );
 }
 
 BOOL SYSCALL_API NtGdiDeleteClientObj( HGDIOBJ handle )

@@ -623,17 +623,111 @@ struct main_display
     unsigned int builtin_width, builtin_height;  /* the built-in screen, when it is online */
 };
 
+/* the first character of a Mac Driver option (HKCU\Software\Wine\Mac Driver), or 0 */
+static WCHAR get_mac_driver_option( const char *name )
+{
+    char buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 64];
+    KEY_VALUE_PARTIAL_INFORMATION *info = (KEY_VALUE_PARTIAL_INFORMATION *)buffer;
+    WCHAR nameW[64];
+    UNICODE_STRING str;
+    HANDLE key;
+    DWORD len;
+    WCHAR ret = 0;
+
+    if (open_hkcu_key( "Software\\Wine\\Mac Driver", &key )) return 0;
+    if ((len = ntdll_umbstowcs( name, strlen( name ) + 1, nameW, ARRAY_SIZE(nameW) )))
+    {
+        init_unicode_string( &str, nameW );
+        if (!NtQueryValueKey( key, &str, KeyValuePartialInformation, info, sizeof(buffer), &len ) &&
+            info->Type == REG_SZ && info->DataLength >= sizeof(WCHAR))
+            ret = ((const WCHAR *)info->Data)[0];
+    }
+    NtClose( key );
+    return ret;
+}
+
+static BOOL option_true( WCHAR c )
+{
+    return c == 'y' || c == 'Y' || c == 't' || c == 'T' || c == '1';
+}
+
+/* MetalSharp: the height, in points, of the strip at the top of a built-in display beside its camera housing, which
+ * winemac.drv leaves out of the display it shows Windows (cocoa_display.m): the difference between the current mode
+ * and its twin below the strip, the same width in points and pixels and 2-6% shorter. 0 without one, or with the
+ * UseNotchArea option; WINEMAC_SIMULATE_NOTCH=<points> sets it for the main display, as in winemac.drv. */
+static unsigned int get_notch_strip( uint32_t display_id, BOOL builtin, size_t width, size_t height,
+                                     size_t pixel_width, size_t pixel_height )
+{
+    static void *cg, *cf;
+    static void *(*pCGDisplayCopyAllDisplayModes)(uint32_t, const void *);
+    static size_t (*pCGDisplayModeGetWidth)(const void *), (*pCGDisplayModeGetHeight)(const void *);
+    static size_t (*pCGDisplayModeGetPixelWidth)(const void *), (*pCGDisplayModeGetPixelHeight)(const void *);
+    static long (*pCFArrayGetCount)(const void *);
+    static const void *(*pCFArrayGetValueAtIndex)(const void *, long);
+    static void *(*pCFDictionaryCreate)(const void *, const void **, const void **, long, const void *, const void *);
+    static void (*pCFRelease)(const void *);
+    static const void **pkCGDisplayShowDuplicateLowResolutionModes, **pkCFBooleanTrue;
+    static const void *pkCFTypeDictionaryKeyCallBacks, *pkCFTypeDictionaryValueCallBacks;
+    const char *env = getenv( "WINEMAC_SIMULATE_NOTCH" );
+    unsigned int strip = 0;
+    const void *options;
+    void *modes;
+    long i, count;
+
+    if (option_true( get_mac_driver_option( "UseNotchArea" ) )) return 0;
+    if (env && atof( env ) > 0) return (unsigned int)(atof( env ) + 0.5);
+    if (!builtin) return 0;
+
+    if (!cg)
+    {
+        if (!(cg = dlopen( "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_NOW )) ||
+            !(cf = dlopen( "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_NOW )))
+            return 0;
+#define LOAD(h, f) if (!(p##f = dlsym( h, #f ))) return 0
+        LOAD(cg, CGDisplayCopyAllDisplayModes); LOAD(cg, CGDisplayModeGetWidth); LOAD(cg, CGDisplayModeGetHeight);
+        LOAD(cg, CGDisplayModeGetPixelWidth); LOAD(cg, CGDisplayModeGetPixelHeight);
+        LOAD(cg, kCGDisplayShowDuplicateLowResolutionModes);
+        LOAD(cf, CFArrayGetCount); LOAD(cf, CFArrayGetValueAtIndex); LOAD(cf, CFDictionaryCreate);
+        LOAD(cf, CFRelease); LOAD(cf, kCFBooleanTrue); LOAD(cf, kCFTypeDictionaryKeyCallBacks);
+        LOAD(cf, kCFTypeDictionaryValueCallBacks);
+#undef LOAD
+    }
+
+    options = pCFDictionaryCreate( NULL, pkCGDisplayShowDuplicateLowResolutionModes, pkCFBooleanTrue, 1,
+                                   pkCFTypeDictionaryKeyCallBacks, pkCFTypeDictionaryValueCallBacks );
+    modes = pCGDisplayCopyAllDisplayModes( display_id, options );
+    if (options) pCFRelease( options );
+    if (!modes) return 0;
+    count = pCFArrayGetCount( modes );
+    for (i = 0; i < count; i++)
+    {
+        const void *mode = pCFArrayGetValueAtIndex( modes, i );
+        size_t twin_height = pCGDisplayModeGetHeight( mode );
+
+        if (pCGDisplayModeGetWidth( mode ) != width || pCGDisplayModeGetPixelWidth( mode ) != pixel_width ||
+            twin_height >= height || pCGDisplayModeGetPixelHeight( mode ) >= pixel_height)
+            continue;
+        if ((height - twin_height) * 50 < height || (height - twin_height) * 50 > height * 3) continue;
+        if (!strip || height - twin_height < strip) strip = height - twin_height;
+    }
+    pCFRelease( modes );
+    return strip;
+}
+
 static BOOL get_main_display( struct main_display *display )
 {
     static void *cg;
     static uint32_t (*pCGMainDisplayID)(void);
     static void *(*pCGDisplayCopyDisplayMode)(uint32_t);
     static size_t (*pCGDisplayModeGetWidth)(void *), (*pCGDisplayModeGetHeight)(void *);
+    static size_t (*pCGDisplayModeGetPixelWidth)(void *), (*pCGDisplayModeGetPixelHeight)(void *);
     static void (*pCGDisplayModeRelease)(void *);
     static uint32_t (*pCGDisplayVendorNumber)(uint32_t), (*pCGDisplayModelNumber)(uint32_t);
     static uint32_t (*pCGDisplaySerialNumber)(uint32_t), (*pCGDisplayIsBuiltin)(uint32_t);
     static int (*pCGGetOnlineDisplayList)(uint32_t, uint32_t *, uint32_t *);
     uint32_t ids[16], count = 0, main_id, i;
+    size_t pixel_width, pixel_height;
+    unsigned int strip;
     void *mode;
 
     if (!cg)
@@ -643,7 +737,7 @@ static BOOL get_main_display( struct main_display *display )
         LOAD(CGMainDisplayID); LOAD(CGDisplayCopyDisplayMode); LOAD(CGDisplayModeGetWidth);
         LOAD(CGDisplayModeGetHeight); LOAD(CGDisplayModeRelease); LOAD(CGDisplayVendorNumber);
         LOAD(CGDisplayModelNumber); LOAD(CGDisplaySerialNumber); LOAD(CGDisplayIsBuiltin);
-        LOAD(CGGetOnlineDisplayList);
+        LOAD(CGGetOnlineDisplayList); LOAD(CGDisplayModeGetPixelWidth); LOAD(CGDisplayModeGetPixelHeight);
 #undef LOAD
     }
     memset( display, 0, sizeof(*display) );
@@ -651,10 +745,23 @@ static BOOL get_main_display( struct main_display *display )
     if (!(mode = pCGDisplayCopyDisplayMode( main_id ))) return FALSE;
     display->width = pCGDisplayModeGetWidth( mode );
     display->height = pCGDisplayModeGetHeight( mode );
+    pixel_width = pCGDisplayModeGetPixelWidth( mode );
+    pixel_height = pCGDisplayModeGetPixelHeight( mode );
     pCGDisplayModeRelease( mode );
     snprintf( display->id, sizeof(display->id), "%x-%x-%x", pCGDisplayVendorNumber( main_id ),
               pCGDisplayModelNumber( main_id ), pCGDisplaySerialNumber( main_id ) );
     display->builtin = !!pCGDisplayIsBuiltin( main_id );
+
+    /* MetalSharp: the size winemac.drv shows Windows: below a camera housing's strip, and in pixels with RetinaMode
+     * on a display of two pixels per point */
+    strip = get_notch_strip( main_id, display->builtin, display->width, display->height, pixel_width, pixel_height );
+    if (strip < display->height) display->height -= strip;
+    if (option_true( get_mac_driver_option( "RetinaMode" ) ) && pixel_width == 2 * display->width &&
+        pixel_height == 2 * (display->height + strip))
+    {
+        display->width *= 2;
+        display->height *= 2;
+    }
     if (!pCGGetOnlineDisplayList( ARRAY_SIZE(ids), ids, &count ))
     {
         for (i = 0; i < count; i++)

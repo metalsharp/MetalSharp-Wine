@@ -155,22 +155,21 @@ CGPoint macdrv_desktop_offset;
         desktopSize = size;
     }
 
-    /* where the desktop is on the Mac: the frame's content, or the middle of the screen the frame covers */
+    /* where the desktop is on the Mac: the frame's content, or the middle of the screen the frame covers, below the
+       strip beside a camera housing (win32u fits the desktop into that area); one taller than it keeps its top
+       below the strip */
     - (NSRect) desktopRect
     {
         NSScreen* screen;
         NSRect area, rect;
-        CGFloat top = 0;
 
         if (!coversScreen) return [self contentRectForFrameRect:[self frame]];
         screen = [self screen] ? [self screen] : [NSScreen mainScreen];
-        area = [screen frame];
-        if (@available(macOS 12.0, *)) top = [screen safeAreaInsets].top;
+        area = macdrv_screen_safe_frame(screen);
         rect.size = desktopSize;
         rect.origin.x = NSMinX(area) + MAX(0, floor((NSWidth(area) - desktopSize.width) / 2));
-        rect.origin.y = NSMinY(area) + MAX(0, floor((NSHeight(area) - desktopSize.height) / 2));
-        if (top > 0 && NSMaxY(rect) > NSMaxY(area) - top)
-            rect.origin.y = MAX(NSMinY(area), NSMaxY(area) - top - desktopSize.height);
+        rect.origin.y = NSMinY(area) + floor((NSHeight(area) - desktopSize.height) / 2);
+        if (NSHeight(area) < desktopSize.height) rect.origin.y = NSMaxY(area) - desktopSize.height;
         return rect;
     }
 
@@ -180,6 +179,44 @@ CGPoint macdrv_desktop_offset;
         lastFrame = coversScreen ? content : [self frame];
         [[WineApplicationController sharedController] flipRect:&content];
         macdrv_desktop_offset = CGPointMake(NSMinX(content), NSMinY(content));
+    }
+
+    /* the desktop's top-left moved from `old` (in the driver's coordinates): its windows go with it, so their Win32
+       positions stay as they were */
+    - (void) moveDesktopWindowsFromOffset:(CGPoint)old
+    {
+        CGFloat dx = macdrv_desktop_offset.x - old.x, dy = macdrv_desktop_offset.y - old.y;
+
+        if (!dx && !dy) return;
+        for (NSWindow* window in [NSApp windows])
+        {
+            if (![window isKindOfClass:[WineWindow class]] || [window parentWindow] || ![window isVisible]) continue;
+            if ([window styleMask] & NSWindowStyleMaskFullScreen) continue;
+            [window setFrameOrigin:NSMakePoint(NSMinX([window frame]) + dx, NSMinY([window frame]) - dy)];
+        }
+    }
+
+    /* the program changed the virtual desktop's size: the frame's content, or the box in the middle of the screen,
+       takes the new size; a frame keeps its top-left where it was */
+    - (void) setDesktopSize:(NSSize)size
+    {
+        CGPoint old = macdrv_desktop_offset;
+
+        if (coversScreen)
+        {
+            if (NSEqualSizes(size, desktopSize)) return;
+            desktopSize = size;
+        }
+        else
+        {
+            NSRect content = [self contentRectForFrameRect:[self frame]];
+            if (NSEqualSizes(size, content.size)) return;
+            content.origin.y = NSMaxY(content) - size.height;
+            content.size = size;
+            [self setFrame:[self frameRectForContentRect:content] display:YES];
+        }
+        [self updateDesktopOffset];
+        [self moveDesktopWindowsFromOffset:old];
     }
 
     /* the screen's size or arrangement changed: the frame covers it again, and the desktop's windows go with the
@@ -218,22 +255,115 @@ CGPoint macdrv_desktop_offset;
     - (void) windowDidMove:(NSNotification *)notification
     {
         NSRect frame = coversScreen ? [self desktopRect] : [self frame];
-        CGFloat dx = NSMinX(frame) - NSMinX(lastFrame), dy = NSMinY(frame) - NSMinY(lastFrame);
-        NSWindow* window;
+        CGPoint old = macdrv_desktop_offset;
 
-        if (!dx && !dy) return;
+        if (NSEqualRects(frame, lastFrame)) return;
         [self updateDesktopOffset];
-        for (window in [NSApp windows])
-        {
-            if (![window isKindOfClass:[WineWindow class]] || [window parentWindow] || ![window isVisible]) continue;
-            if ([window styleMask] & NSWindowStyleMaskFullScreen) continue;
-            [window setFrameOrigin:NSMakePoint(NSMinX([window frame]) + dx, NSMinY([window frame]) + dy)];
-        }
+        [self moveDesktopWindowsFromOffset:old];
     }
 
 @end
 
 static WineDesktopFrame* desktop_frame;
+
+/* whether this process shows a virtual desktop's frame (main thread) */
+BOOL macdrv_desktop_frame_shown(void)
+{
+    return desktop_frame != nil;
+}
+
+/*
+ * MetalSharp: without a desktop frame, Win32's (0,0) is the top-left of the primary screen below the strip beside its
+ * camera housing (cocoa_display.m). When that changes with the displays, the process's top-level windows move with
+ * it, so their Win32 positions stay as they were. Main thread.
+ */
+static void update_notch_offset(void)
+{
+    CGFloat dy;
+
+    if (desktop_frame) return;
+    dy = macdrv_primary_notch_strip() - macdrv_desktop_offset.y;
+    if (!dy && !macdrv_desktop_offset.x) return;
+    macdrv_desktop_offset = CGPointMake(0, macdrv_desktop_offset.y + dy);
+    for (NSWindow* window in [NSApp windows])
+    {
+        if (![window isKindOfClass:[WineWindow class]] || [window parentWindow]) continue;
+        if ([window styleMask] & NSWindowStyleMaskFullScreen) continue;
+        [window setFrameOrigin:NSMakePoint(NSMinX([window frame]), NSMinY([window frame]) - dy)];
+    }
+}
+
+
+/*
+ * MetalSharp: on a screen with a camera housing, Wine's own fullscreen puts a fullscreen window in the area below the
+ * strip, above the menu bar. While the program is active, a black strip covers the rest of the screen above the
+ * window, as macOS's fullscreen shows it, so the menu bar does not show beside the housing.
+ */
+@interface WineNotchBackdrop : NSWindow
+@end
+
+@implementation WineNotchBackdrop
+    - (BOOL) canBecomeKeyWindow { return NO; }
+    - (BOOL) canBecomeMainWindow { return NO; }
+@end
+
+static NSMutableDictionary<NSNumber*, WineNotchBackdrop*>* notch_backdrops;
+
+static void update_notch_backdrops(BOOL active)
+{
+    NSMutableSet<NSNumber*>* shown = [NSMutableSet set];
+
+    for (NSScreen* screen in [NSScreen screens])
+    {
+        NSNumber* number = [screen deviceDescription][@"NSScreenNumber"];
+        CGFloat strip = macdrv_screen_notch_strip(screen);
+        WineWindow* covering = nil;
+        WineNotchBackdrop* backdrop;
+        NSRect frame;
+
+        if (strip <= 0 || !active) continue;
+        for (NSWindow* window in [NSApp orderedWindows])
+        {
+            if ([window isKindOfClass:[WineWindow class]] && ((WineWindow*)window).fullscreen &&
+                [window isVisible] && [window isOnActiveSpace] && ![window isMiniaturized] &&
+                [window screen] == screen && [window level] > NSMainMenuWindowLevel)
+            {
+                covering = (WineWindow*)window;
+                break;
+            }
+        }
+        if (!covering) continue;
+
+        frame = [screen frame];
+        frame.origin.y = NSMaxY(frame) - strip;
+        frame.size.height = strip;
+        if (!notch_backdrops) notch_backdrops = [[NSMutableDictionary alloc] init];
+        if (!(backdrop = notch_backdrops[number]))
+        {
+            backdrop = [[[WineNotchBackdrop alloc] initWithContentRect:frame
+                                                             styleMask:NSWindowStyleMaskBorderless
+                                                               backing:NSBackingStoreBuffered
+                                                                 defer:NO] autorelease];
+            [backdrop setReleasedWhenClosed:NO];
+            [backdrop setBackgroundColor:[NSColor blackColor]];
+            [backdrop setOpaque:YES];
+            [backdrop setHasShadow:NO];
+            [backdrop setCollectionBehavior:NSWindowCollectionBehaviorTransient |
+                                            NSWindowCollectionBehaviorIgnoresCycle |
+                                            NSWindowCollectionBehaviorFullScreenAuxiliary];
+            notch_backdrops[number] = backdrop;
+        }
+        if (!NSEqualRects([backdrop frame], frame)) [backdrop setFrame:frame display:NO];
+        if ([backdrop level] != [covering level]) [backdrop setLevel:[covering level]];
+        [backdrop orderWindow:NSWindowBelow relativeTo:[covering windowNumber]];
+        [shown addObject:number];
+    }
+
+    for (NSNumber* number in [notch_backdrops allKeys])
+    {
+        if (![shown containsObject:number]) [notch_backdrops[number] orderOut:nil];
+    }
+}
 
 /***********************************************************************
  *              macdrv_show_desktop_frame
@@ -251,6 +381,7 @@ void macdrv_show_desktop_frame(CGSize size)
         NSSize content = NSSizeFromCGSize(cgsize_mac_from_win(size));
         NSRect visible = [[NSScreen mainScreen] visibleFrame], rect;
         WineDesktopFrame* frame;
+        CGPoint old_offset;
 
         if (desktop_frame) return;
         if (setting && !strcmp(setting, "fullscreen"))
@@ -286,17 +417,32 @@ void macdrv_show_desktop_frame(CGSize size)
         [frame setBackgroundColor:[NSColor blackColor]];
         [frame setDelegate:frame];
         [frame setCollectionBehavior:NSWindowCollectionBehaviorManaged | NSWindowCollectionBehaviorParticipatesInCycle];
+        old_offset = macdrv_desktop_offset;
         [frame updateDesktopOffset];
         [frame orderFront:nil];
         desktop_frame = frame;
-        /* windows made before it, at the desktop's old place (the screen's top-left), move into it; the Mac's y
-           grows upward where the driver's grows downward */
+        /* windows made before it, at the desktop's old place (the screen's top-left, below a camera housing's
+           strip), move into it; the Mac's y grows upward where the driver's grows downward */
         for (NSWindow* window in [NSApp windows])
         {
             if (![window isKindOfClass:[WineWindow class]] || [window parentWindow]) continue;
-            [window setFrameOrigin:NSMakePoint(NSMinX([window frame]) + macdrv_desktop_offset.x,
-                                               NSMinY([window frame]) - macdrv_desktop_offset.y)];
+            [window setFrameOrigin:NSMakePoint(NSMinX([window frame]) + macdrv_desktop_offset.x - old_offset.x,
+                                               NSMinY([window frame]) - macdrv_desktop_offset.y + old_offset.y)];
+            /* one already in native fullscreen comes back into the desktop */
+            macdrv_cocoa_fullscreen_reconcile(window);
         }
+    });
+}
+
+/***********************************************************************
+ *              macdrv_resize_desktop_frame
+ *
+ * The virtual desktop shown in a frame is now `size` Win32 pixels.
+ */
+void macdrv_resize_desktop_frame(CGSize size)
+{
+    OnMainThread(^{
+        if (desktop_frame) [desktop_frame setDesktopSize:NSSizeFromCGSize(cgsize_mac_from_win(size))];
     });
 }
 
@@ -940,6 +1086,8 @@ static void fkeys_apply(void)
                     [window setLevel:newLevel];
             }
         }
+
+        update_notch_backdrops(active);
     }
 
     - (void) adjustWindowLevels
@@ -949,6 +1097,8 @@ static void fkeys_apply(void)
 
     - (void) updateFullscreenWindows
     {
+        update_notch_backdrops([NSApp isActive]);
+
         if (capture_displays_for_fullscreen && [NSApp isActive])
         {
             BOOL anyFullscreen = FALSE;
@@ -1395,6 +1545,62 @@ static void fkeys_apply(void)
 
     - (BOOL) setCursorPosition:(CGPoint)pos
     {
+        return [self setCursorPosition:pos forApp:FALSE];
+    }
+
+    /* Motion the app hasn't seen when it warps the cursor: from where the
+       server's cursor is (where the first move still queued for Wine starts,
+       else where the last one went) to where the cursor is now.  Those moves
+       and the ones AppKit still holds are discarded with the warp.  On
+       Windows, GetCursorPos is live, so a game warping to the center every
+       frame loses only what moves between its GetCursorPos and SetCursorPos;
+       here it would lose up to a frame's worth.  Only while the cursor is
+       hidden or clipped (mouselook) and we're active, with a known position
+       to measure from and moves coming in: if none came for a while, the
+       cursor may have moved where we don't see it (Mission Control). */
+    - (BOOL) undeliveredMouseMotion:(CGPoint*)motion
+    {
+        WineEventQueue* queue;
+        CGPoint origin = postedMouseLocation, live;
+        CGEventRef cgevent;
+        int found = 0;
+
+        if (!postedMouseLocationValid || !lastTargetWindow || ![NSApp isActive] ||
+            !(clientWantsCursorHidden || self.clippingCursor) ||
+            [[NSProcessInfo processInfo] systemUptime] - postedMouseMoveTime > 0.25)
+            return FALSE;
+
+        [eventQueuesLock lock];
+        for (queue in eventQueues)
+        {
+            CGPoint queued;
+            int ret = [queue originOfFirstMouseMove:&queued];
+            if (ret < 0 || (ret > 0 && found))
+                found = -1;
+            else if (ret > 0)
+            {
+                found = 1;
+                origin = queued;
+            }
+        }
+        [eventQueuesLock unlock];
+        if (found < 0)
+            return FALSE;
+
+        /* The location now, in the coordinates mouse events carry. */
+        if (!(cgevent = CGEventCreate(NULL)))
+            return FALSE;
+        live = CGEventGetLocation(cgevent);
+        CFRelease(cgevent);
+        motion->x = live.x - origin.x;
+        motion->y = live.y - origin.y;
+        return fabs(motion->x) >= 0.5 || fabs(motion->y) >= 0.5;
+    }
+
+    - (BOOL) setCursorPosition:(CGPoint)pos forApp:(BOOL)forApp
+    {
+        CGPoint requested, target, motion = CGPointZero;
+        BOOL compensate = FALSE;
         BOOL ret;
 
         if ([windowsBeingDragged count])
@@ -1405,6 +1611,35 @@ static void fkeys_apply(void)
         {
             if (self.clippingCursor)
                 [clipCursorHandler clipCursorLocation:&pos];
+
+            /* Warp to where the motion the app hasn't seen takes the cursor
+               from the requested position; a move sent after the warp takes
+               the Win32 cursor there too. */
+            requested = target = pos;
+            if (forApp && [self undeliveredMouseMotion:&motion])
+            {
+                target.x += motion.x;
+                target.y += motion.y;
+                if (self.clippingCursor)
+                    [clipCursorHandler clipCursorLocation:&target];
+                compensate = !CGPointEqualToPoint(target, pos);
+            }
+            if (compensate)
+            {
+                const CGRect* rects;
+                NSUInteger count, i;
+
+                [self primaryScreenHeight];
+                rects = [screenFrameCGRects bytes];
+                count = [screenFrameCGRects length] / sizeof(rects[0]);
+                compensate = FALSE;
+                for (i = 0; i < count && !compensate; i++)
+                    compensate = CGRectContainsPoint(rects[i], target);
+            }
+            if (compensate)
+                pos = target;
+            else
+                motion = CGPointZero;
 
             // Annoyingly, CGWarpMouseCursorPosition() effectively disassociates
             // the mouse from the cursor position for 0.25 seconds.  This means
@@ -1431,6 +1666,12 @@ static void fkeys_apply(void)
             }
         }
 
+        /* Motion after a warp is measured from where it put the cursor.  The
+           event tap handler moves it somewhere of its own. */
+        postedMouseLocation = pos;
+        postedMouseLocationValid = ret && !(self.clippingCursor &&
+                                            [clipCursorHandler respondsToSelector:@selector(setCursorPosition:)]);
+
         if (ret)
         {
             WineEventQueue* queue;
@@ -1445,6 +1686,32 @@ static void fkeys_apply(void)
                 [queue resetMouseEventPositions:pos];
             }
             [eventQueuesLock unlock];
+
+            /* The server's cursor is at the requested position; take it on to
+               the warp target, with the motion as raw input, as if it had come
+               after the warp. */
+            if (compensate)
+            {
+                macdrv_event* event;
+                CGPoint winPos = cgpoint_win_from_mac_screen(pos);
+
+                rawMoveDeltaX += motion.x;
+                rawMoveDeltaY += motion.y;
+
+                event = macdrv_create_event(MOUSE_MOVED_ABSOLUTE, lastTargetWindow);
+                event->mouse_moved.x = floor(winPos.x);
+                event->mouse_moved.y = floor(winPos.y);
+                event->mouse_moved.raw_x = rawMoveDeltaX;
+                event->mouse_moved.raw_y = rawMoveDeltaY;
+                rawMoveDeltaX -= event->mouse_moved.raw_x;
+                rawMoveDeltaY -= event->mouse_moved.raw_y;
+                event->mouse_moved.origin = requested;
+                event->mouse_moved.has_origin = TRUE;
+                event->mouse_moved.drag = [NSEvent pressedMouseButtons] != 0;
+                event->mouse_moved.time_ms = [self ticksForEventTime:[[NSProcessInfo processInfo] systemUptime]];
+                [lastTargetWindow.queue postEvent:event];
+                macdrv_release_event(event);
+            }
         }
 
         return ret;
@@ -1460,8 +1727,10 @@ static void fkeys_apply(void)
         }
     }
 
-    - (BOOL) startClippingCursor:(CGRect)rect
+    - (BOOL) startClippingCursor:(CGRect)rect owner:(WineWindow*)owner
     {
+        CGPoint location;
+
         if (!clipCursorHandler) {
             if (use_confinement_cursor_clipping && [WineConfinementClipCursorHandler isAvailable])
                 clipCursorHandler = [[WineConfinementClipCursorHandler alloc] init];
@@ -1476,10 +1745,23 @@ static void fkeys_apply(void)
             return TRUE;
         }
 
-        if (![clipCursorHandler startClippingCursor:rect])
+        if ([clipCursorHandler respondsToSelector:@selector(startClippingCursor:owner:)])
+        {
+            if (![clipCursorHandler startClippingCursor:rect owner:owner])
+                return FALSE;
+        }
+        else if (![clipCursorHandler startClippingCursor:rect])
             return FALSE;
 
-        [self setCursorPosition:NSPointToCGPoint([self flippedMouseLocation:[NSEvent mouseLocation]])];
+        /* Move the cursor into the new rect.  A warp discards the moves not
+           yet delivered and those AppKit has queued, so don't warp a cursor
+           that is already inside: games that clip again every frame or on
+           every window move would lose that motion each time.  The event tap
+           handler needs the warp to set up its synthesized location. */
+        location = NSPointToCGPoint([self flippedMouseLocation:[NSEvent mouseLocation]]);
+        if ([clipCursorHandler isKindOfClass:[WineEventTapClipCursorHandler class]] ||
+            !CGRectContainsPoint([self effectiveCursorClipRect], location))
+            [self setCursorPosition:location];
 
         [self updateWindowsForCursorClipping];
 
@@ -1494,7 +1776,14 @@ static void fkeys_apply(void)
         if (![clipCursorHandler stopClippingCursor])
             return FALSE;
 
-        lastSetCursorPositionTime = [[NSProcessInfo processInfo] systemUptime];
+        /* The event tap handler reassociates the mouse and the cursor, so the
+           moves AppKit has queued can carry its synthesized locations; skip
+           them.  Releasing a confinement rect moves nothing, but the Win32
+           cursor may have been left past a pinned cursor; the next move puts
+           it back where the cursor is. */
+        if ([clipCursorHandler isKindOfClass:[WineEventTapClipCursorHandler class]])
+            lastSetCursorPositionTime = [[NSProcessInfo processInfo] systemUptime];
+        forceNextMouseMoveAbsolute = TRUE;
 
         [self updateWindowsForCursorClipping];
 
@@ -1504,6 +1793,13 @@ static void fkeys_apply(void)
     - (BOOL) clippingCursor
     {
         return clipCursorHandler.clippingCursor;
+    }
+
+    - (CGRect) effectiveCursorClipRect
+    {
+        if ([clipCursorHandler respondsToSelector:@selector(effectiveCursorClipRect)])
+            return [clipCursorHandler effectiveCursorClipRect];
+        return clipCursorHandler.cursorClipRect;
     }
 
     - (BOOL) isKeyPressed:(uint16_t)keyCode
@@ -1535,6 +1831,8 @@ static void fkeys_apply(void)
 
     - (void) windowWillOrderOut:(WineWindow*)window
     {
+        macdrv_gcmouse_update_target(true);
+
         if ([windowsBeingDragged containsObject:window])
         {
             [self window:window isBeingDragged:NO];
@@ -1612,6 +1910,8 @@ static void fkeys_apply(void)
         if ([targetWindow isKindOfClass:[WineWindow class]])
         {
             CGPoint point = CGEventGetLocation([anEvent CGEvent]);
+            CGPoint origin = postedMouseLocation;
+            BOOL hasOrigin = postedMouseLocationValid;
             macdrv_event* event;
             BOOL absolute;
 
@@ -1655,9 +1955,11 @@ static void fkeys_apply(void)
                 else if (deltaY < -0.001)
                     computedPoint.y--;
 
-                // Assume cursor is pinned for now
+                // Assume cursor is pinned for now.  Test against the part of the
+                // clipping rect the cursor can reach: a confinement rect can be
+                // smaller, and a cursor held at its edge is pinned too.
                 absolute = FALSE;
-                if (!self.clippingCursor || CGRectContainsPoint(clipCursorHandler.cursorClipRect, computedPoint))
+                if (!self.clippingCursor || CGRectContainsPoint([self effectiveCursorClipRect], computedPoint))
                 {
                     const CGRect* rects;
                     NSUInteger count, i;
@@ -1683,6 +1985,18 @@ static void fkeys_apply(void)
             {
                 if (self.clippingCursor)
                     [clipCursorHandler clipCursorLocation:&point];
+
+                /* Raw motion is the cursor's, in points: what the Win32 cursor
+                   moves by, but not doubled in Retina mode.  Without a position
+                   it was last sent to, there's none. */
+                if (postedMouseLocationValid)
+                {
+                    rawMoveDeltaX += point.x - postedMouseLocation.x;
+                    rawMoveDeltaY += point.y - postedMouseLocation.y;
+                }
+                postedMouseLocation = point;
+                postedMouseLocationValid = TRUE;
+
                 point = cgpoint_win_from_mac_screen(point);
 
                 event = macdrv_create_event(MOUSE_MOVED_ABSOLUTE, targetWindow);
@@ -1695,6 +2009,13 @@ static void fkeys_apply(void)
             else
             {
                 double scale = retina_on ? 2 : 1;
+
+                /* A pinned cursor stays put; its raw motion is the event's,
+                   which the server doesn't stop at the clip edge. */
+                rawMoveDeltaX += [anEvent deltaX];
+                rawMoveDeltaY += [anEvent deltaY];
+                postedMouseLocation = point;
+                postedMouseLocationValid = TRUE;
 
                 /* Add event delta to accumulated delta error */
                 /* deltaY is already flipped */
@@ -1712,6 +2033,15 @@ static void fkeys_apply(void)
 
             if (event->type == MOUSE_MOVED_ABSOLUTE || event->mouse_moved.x || event->mouse_moved.y)
             {
+                /* Keep the remainder after integer truncation. */
+                event->mouse_moved.raw_x = rawMoveDeltaX;
+                event->mouse_moved.raw_y = rawMoveDeltaY;
+                rawMoveDeltaX -= event->mouse_moved.raw_x;
+                rawMoveDeltaY -= event->mouse_moved.raw_y;
+
+                event->mouse_moved.origin = origin;
+                event->mouse_moved.has_origin = hasOrigin;
+                postedMouseMoveTime = [anEvent timestamp];
                 event->mouse_moved.time_ms = [self ticksForEventTime:[anEvent timestamp]];
                 event->mouse_moved.drag = drag;
 
@@ -1723,9 +2053,25 @@ static void fkeys_apply(void)
             lastTargetWindow = targetWindow;
         }
         else
+        {
             lastTargetWindow = nil;
+            postedMouseLocationValid = FALSE;
+        }
 
         [self updateCursor:FALSE];
+    }
+
+    static BOOL command_click_toggles_confinement(NSEvent* event)
+    {
+        NSUInteger flags = [event modifierFlags];
+
+        if (![event wine_commandKeyDown])
+            return FALSE;
+        /* Some event sources set no left/right flags; the keyboard code takes those as the left key. */
+        if (!(flags & (NX_DEVICELCMDKEYMASK | NX_DEVICERCMDKEYMASK)))
+            flags |= NX_DEVICELCMDKEYMASK;
+        return ((flags & NX_DEVICELCMDKEYMASK) && !left_command_is_ctrl) ||
+               ((flags & NX_DEVICERCMDKEYMASK) && !right_command_is_ctrl);
     }
 
     - (void) handleMouseButton:(NSEvent*)theEvent
@@ -1773,6 +2119,12 @@ static void fkeys_apply(void)
                             type == NSEventTypeRightMouseDown ||
                             type == NSEventTypeOtherMouseDown);
             CGPoint pt = CGEventGetLocation([theEvent CGEvent]);
+            /* Downs are matched with ups per button: every button past the
+               right one is an "other" mouse event, so matching by event type
+               let a middle button's up eat an X button's. */
+            NSInteger buttonNumber = [theEvent buttonNumber];
+            NSUInteger buttonMask = (buttonNumber >= 0 && buttonNumber < sizeof(NSUInteger) * 8) ?
+                                    (NSUInteger)1 << buttonNumber : 0;
 
             if (self.clippingCursor)
                 [clipCursorHandler clipCursorLocation:&pt];
@@ -1816,20 +2168,25 @@ static void fkeys_apply(void)
                     }
                 }
                 /* MetalSharp: Cmd+left click toggles the cursor confinement of the window; its button up
-                   isn't sent either */
+                   isn't sent either.  Not when that Command key is Ctrl (LeftCommandIsCtrl,
+                   RightCommandIsCtrl): then it's a Ctrl+click. */
                 if (process && type == NSEventTypeLeftMouseDown && !mouseCaptureWindow &&
-                    [theEvent wine_commandKeyDown])
+                    command_click_toggles_confinement(theEvent))
                     toggleConfine = TRUE;
                 else if (process)
-                    unmatchedMouseDowns |= NSEventMaskFromType(type);
+                    unmatchedMouseDowns |= buttonMask;
             }
             else
             {
-                NSEventType downType = type - 1;
-                NSUInteger downMask = NSEventMaskFromType(downType);
-                process = (unmatchedMouseDowns & downMask) != 0;
-                unmatchedMouseDowns &= ~downMask;
+                process = (unmatchedMouseDowns & buttonMask) != 0;
+                unmatchedMouseDowns &= ~buttonMask;
             }
+
+            /* Windows has no mouse buttons past X2 without a vendor driver.
+               Sent on, they would become XBUTTON messages with an invalid
+               button and DirectInput state past its button array. */
+            if (buttonNumber > 4)
+                process = FALSE;
 
             if (process)
             {
@@ -1883,12 +2240,23 @@ static void fkeys_apply(void)
         // wouldn't exit until a mouse up.  In that case, we'd miss any mouse
         // dragged events and, after that, any notion of the cursor position
         // computed from accumulating deltas would be wrong.
-        forceNextMouseMoveAbsolute = TRUE;
+        // A click passed on while the cursor is clipped is where the cursor
+        // is, though, and a pinned cursor's next move must stay relative or
+        // mouselook loses that move's motion.
+        if (!process || !self.clippingCursor)
+            forceNextMouseMoveAbsolute = TRUE;
     }
 
     - (void) handleScrollWheel:(NSEvent*)theEvent
     {
         WineWindow* window;
+
+        /* MetalSharp: after a flick on a trackpad or Magic Mouse, macOS goes
+           on sending momentum scroll events for a second or so.  Windows has
+           no such thing: a game kept cycling weapons or zooming after the
+           fingers lifted.  "ScrollMomentum" passes them on. */
+        if (!scroll_momentum && [theEvent momentumPhase] != NSEventPhaseNone)
+            return;
 
         if (mouseCaptureWindow)
             window = mouseCaptureWindow;
@@ -1927,104 +2295,136 @@ static void fkeys_apply(void)
                 event->mouse_scroll.y = floor(pt.y);
                 event->mouse_scroll.time_ms = [self ticksForEventTime:[theEvent timestamp]];
 
-                if (CGEventGetIntegerValueField(cgevent, kCGScrollWheelEventIsContinuous))
+                if (!CGEventGetIntegerValueField(cgevent, kCGScrollWheelEventIsContinuous) &&
+                    !mac_style_scroll_wheel)
                 {
-                    continuous = TRUE;
+                    /* MetalSharp: a clicky wheel turns as it does on Windows: one
+                       WHEEL_DELTA per notch (each event is one), in the direction the
+                       wheel turned.  macOS's scroll acceleration made a fast spin
+                       several notches per event, and not a multiple of WHEEL_DELTA;
+                       with Shift held, macOS makes the wheel horizontal, where Windows
+                       apps see Shift+wheel and scroll sideways themselves; and natural
+                       scrolling (the default) reverses it, so zooming and weapon
+                       cycling went the wrong way.  "MacStyleScrollWheel" keeps macOS's
+                       handling. */
+                    double dx = [theEvent deltaX], dy = [theEvent deltaY];
 
-                    /* Continuous scroll wheel events come from high-precision scrolling
-                       hardware like Apple's Magic Mouse, Mighty Mouse, and trackpads.
-                       For these, we can get more precise data from the CGEvent API. */
-                    /* Axis 1 is vertical, axis 2 is horizontal. */
-                    x = CGEventGetDoubleValueField(cgevent, kCGScrollWheelEventPointDeltaAxis2);
-                    y = CGEventGetDoubleValueField(cgevent, kCGScrollWheelEventPointDeltaAxis1);
+                    if (([theEvent modifierFlags] & NSEventModifierFlagShift) && !dy && dx)
+                    {
+                        dy = dx;
+                        dx = 0;
+                    }
+                    if ([theEvent isDirectionInvertedFromDevice])
+                    {
+                        dx = -dx;
+                        dy = -dy;
+                    }
+
+                    /* Mac: positive is left or up.  Win32: positive is right or up. */
+                    event->mouse_scroll.x_scroll = dx > 0 ? -WHEEL_DELTA : dx < 0 ? WHEEL_DELTA : 0;
+                    event->mouse_scroll.y_scroll = dy > 0 ? WHEEL_DELTA : dy < 0 ? -WHEEL_DELTA : 0;
                 }
                 else
                 {
-                    double pixelsPerLine = 10;
-                    CGEventSourceRef source;
-
-                    /* The non-continuous values are in units of "lines", not pixels. */
-                    if ((source = CGEventCreateSourceFromEvent(cgevent)))
+                    if (CGEventGetIntegerValueField(cgevent, kCGScrollWheelEventIsContinuous))
                     {
-                        pixelsPerLine = CGEventSourceGetPixelsPerLine(source);
-                        CFRelease(source);
+                        continuous = TRUE;
+
+                        /* Continuous scroll wheel events come from high-precision scrolling
+                           hardware like Apple's Magic Mouse, Mighty Mouse, and trackpads.
+                           For these, we can get more precise data from the CGEvent API. */
+                        /* Axis 1 is vertical, axis 2 is horizontal. */
+                        x = CGEventGetDoubleValueField(cgevent, kCGScrollWheelEventPointDeltaAxis2);
+                        y = CGEventGetDoubleValueField(cgevent, kCGScrollWheelEventPointDeltaAxis1);
                     }
-
-                    x = pixelsPerLine * [theEvent deltaX];
-                    y = pixelsPerLine * [theEvent deltaY];
-                }
-
-                /* Mac: negative is right or down, positive is left or up.
-                   Win32: negative is left or down, positive is right or up.
-                   So, negate the X scroll value to translate. */
-                x = -x;
-
-                /* The x,y values so far are in pixels.  Win32 expects to receive some
-                   fraction of WHEEL_DELTA == 120.  By my estimation, that's roughly
-                   6 times the pixel value. */
-                x *= 6;
-                y *= 6;
-
-                if (use_precise_scrolling)
-                {
-                    event->mouse_scroll.x_scroll = x;
-                    event->mouse_scroll.y_scroll = y;
-
-                    if (!continuous)
-                    {
-                        /* For non-continuous "clicky" wheels, if there was any motion, make
-                           sure there was at least WHEEL_DELTA motion.  This is so, at slow
-                           speeds where the system's acceleration curve is actually reducing the
-                           scroll distance, the user is sure to get some action out of each click.
-                           For example, this is important for rotating though weapons in a
-                           first-person shooter. */
-                        if (0 < event->mouse_scroll.x_scroll && event->mouse_scroll.x_scroll < 120)
-                            event->mouse_scroll.x_scroll = 120;
-                        else if (-120 < event->mouse_scroll.x_scroll && event->mouse_scroll.x_scroll < 0)
-                            event->mouse_scroll.x_scroll = -120;
-
-                        if (0 < event->mouse_scroll.y_scroll && event->mouse_scroll.y_scroll < 120)
-                            event->mouse_scroll.y_scroll = 120;
-                        else if (-120 < event->mouse_scroll.y_scroll && event->mouse_scroll.y_scroll < 0)
-                            event->mouse_scroll.y_scroll = -120;
-                    }
-                }
-                else
-                {
-                    /* If it's been a while since the last scroll event or if the scrolling has
-                       reversed direction, reset the accumulated scroll value. */
-                    if ([theEvent timestamp] - lastScrollTime > 1)
-                        accumScrollX = accumScrollY = 0;
                     else
                     {
-                        /* The accumulated scroll value is in the opposite direction/sign of the last
-                           scroll.  That's because it's the "debt" resulting from over-scrolling in
-                           that direction.  We accumulate by adding in the scroll amount and then, if
-                           it has the same sign as the scroll value, we subtract any whole or partial
-                           WHEEL_DELTAs, leaving it 0 or the opposite sign.  So, the user switched
-                           scroll direction if the accumulated debt and the new scroll value have the
-                           same sign. */
-                        if ((accumScrollX < 0 && x < 0) || (accumScrollX > 0 && x > 0))
-                            accumScrollX = 0;
-                        if ((accumScrollY < 0 && y < 0) || (accumScrollY > 0 && y > 0))
-                            accumScrollY = 0;
+                        double pixelsPerLine = 10;
+                        CGEventSourceRef source;
+
+                        /* The non-continuous values are in units of "lines", not pixels. */
+                        if ((source = CGEventCreateSourceFromEvent(cgevent)))
+                        {
+                            pixelsPerLine = CGEventSourceGetPixelsPerLine(source);
+                            CFRelease(source);
+                        }
+
+                        x = pixelsPerLine * [theEvent deltaX];
+                        y = pixelsPerLine * [theEvent deltaY];
                     }
-                    lastScrollTime = [theEvent timestamp];
 
-                    accumScrollX += x;
-                    accumScrollY += y;
+                    /* Mac: negative is right or down, positive is left or up.
+                       Win32: negative is left or down, positive is right or up.
+                       So, negate the X scroll value to translate. */
+                    x = -x;
 
-                    if (accumScrollX > 0 && x > 0)
-                        event->mouse_scroll.x_scroll = 120 * ceil(accumScrollX / 120);
-                    if (accumScrollX < 0 && x < 0)
-                        event->mouse_scroll.x_scroll = 120 * -ceil(-accumScrollX / 120);
-                    if (accumScrollY > 0 && y > 0)
-                        event->mouse_scroll.y_scroll = 120 * ceil(accumScrollY / 120);
-                    if (accumScrollY < 0 && y < 0)
-                        event->mouse_scroll.y_scroll = 120 * -ceil(-accumScrollY / 120);
+                    /* The x,y values so far are in pixels.  Win32 expects to receive some
+                       fraction of WHEEL_DELTA == 120.  By my estimation, that's roughly
+                       6 times the pixel value. */
+                    x *= 6;
+                    y *= 6;
 
-                    accumScrollX -= event->mouse_scroll.x_scroll;
-                    accumScrollY -= event->mouse_scroll.y_scroll;
+                    if (use_precise_scrolling)
+                    {
+                        event->mouse_scroll.x_scroll = x;
+                        event->mouse_scroll.y_scroll = y;
+
+                        if (!continuous)
+                        {
+                            /* For non-continuous "clicky" wheels, if there was any motion, make
+                               sure there was at least WHEEL_DELTA motion.  This is so, at slow
+                               speeds where the system's acceleration curve is actually reducing the
+                               scroll distance, the user is sure to get some action out of each click.
+                               For example, this is important for rotating though weapons in a
+                               first-person shooter. */
+                            if (0 < event->mouse_scroll.x_scroll && event->mouse_scroll.x_scroll < 120)
+                                event->mouse_scroll.x_scroll = 120;
+                            else if (-120 < event->mouse_scroll.x_scroll && event->mouse_scroll.x_scroll < 0)
+                                event->mouse_scroll.x_scroll = -120;
+
+                            if (0 < event->mouse_scroll.y_scroll && event->mouse_scroll.y_scroll < 120)
+                                event->mouse_scroll.y_scroll = 120;
+                            else if (-120 < event->mouse_scroll.y_scroll && event->mouse_scroll.y_scroll < 0)
+                                event->mouse_scroll.y_scroll = -120;
+                        }
+                    }
+                    else
+                    {
+                        /* If it's been a while since the last scroll event or if the scrolling has
+                           reversed direction, reset the accumulated scroll value. */
+                        if ([theEvent timestamp] - lastScrollTime > 1)
+                            accumScrollX = accumScrollY = 0;
+                        else
+                        {
+                            /* The accumulated scroll value is in the opposite direction/sign of the last
+                               scroll.  That's because it's the "debt" resulting from over-scrolling in
+                               that direction.  We accumulate by adding in the scroll amount and then, if
+                               it has the same sign as the scroll value, we subtract any whole or partial
+                               WHEEL_DELTAs, leaving it 0 or the opposite sign.  So, the user switched
+                               scroll direction if the accumulated debt and the new scroll value have the
+                               same sign. */
+                            if ((accumScrollX < 0 && x < 0) || (accumScrollX > 0 && x > 0))
+                                accumScrollX = 0;
+                            if ((accumScrollY < 0 && y < 0) || (accumScrollY > 0 && y > 0))
+                                accumScrollY = 0;
+                        }
+                        lastScrollTime = [theEvent timestamp];
+
+                        accumScrollX += x;
+                        accumScrollY += y;
+
+                        if (accumScrollX > 0 && x > 0)
+                            event->mouse_scroll.x_scroll = 120 * ceil(accumScrollX / 120);
+                        if (accumScrollX < 0 && x < 0)
+                            event->mouse_scroll.x_scroll = 120 * -ceil(-accumScrollX / 120);
+                        if (accumScrollY > 0 && y > 0)
+                            event->mouse_scroll.y_scroll = 120 * ceil(accumScrollY / 120);
+                        if (accumScrollY < 0 && y < 0)
+                            event->mouse_scroll.y_scroll = 120 * -ceil(-accumScrollY / 120);
+
+                        accumScrollX -= event->mouse_scroll.x_scroll;
+                        accumScrollY -= event->mouse_scroll.y_scroll;
+                    }
                 }
 
                 if (event->mouse_scroll.x_scroll || event->mouse_scroll.y_scroll)
@@ -2034,8 +2434,10 @@ static void fkeys_apply(void)
 
                 // Since scroll wheel events deliver absolute cursor position, the
                 // accumulating delta from move events is invalidated.  Make sure next
-                // mouse move event starts over from an absolute baseline.
-                forceNextMouseMoveAbsolute = TRUE;
+                // mouse move event starts over from an absolute baseline.  Not while
+                // clipping: see -handleMouseButton:.
+                if (!self.clippingCursor)
+                    forceNextMouseMoveAbsolute = TRUE;
             }
         }
     }
@@ -2145,6 +2547,7 @@ static void fkeys_apply(void)
             TRACE("NSWindowDidBecomeKeyNotification win %p\n", window);
             [keyWindows removeObjectIdenticalTo:window];
             [keyWindows insertObject:window atIndex:0];
+            macdrv_gcmouse_update_target(false);
         }];
 
         [nc addObserverForName:NSWindowWillCloseNotification
@@ -2160,6 +2563,7 @@ static void fkeys_apply(void)
                 lastTargetWindow = nil;
             if (window == self.mouseCaptureWindow)
                 self.mouseCaptureWindow = nil;
+            macdrv_gcmouse_update_target(true);
             if ([window isKindOfClass:[WineWindow class]] && [(WineWindow*)window isFullscreen])
             {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 0), dispatch_get_main_queue(), ^{
@@ -2200,6 +2604,22 @@ static void fkeys_apply(void)
                  selector:@selector(activeSpaceDidChange)
                      name:NSWorkspaceActiveSpaceDidChangeNotification
                    object:nil];
+
+        /* MetalSharp: AppKit may update its screens after CoreGraphics reports the change; the camera housing's
+           strip comes from them */
+        [nc addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(NSNotification *note){
+            CGFloat old_strip = macdrv_desktop_offset.y;
+
+            macdrv_notch_displays_changed();
+            update_notch_offset();
+            if (macdrv_desktop_offset.y != old_strip)
+                [self sendDisplaysChanged:FALSE];
+            [self adjustWindowLevels];
+        }];
+        update_notch_offset();
 
         [nc addObserver:self
                selector:@selector(releaseMouseCapture)
@@ -2431,7 +2851,7 @@ static void fkeys_apply(void)
     {
         retina_on = mode;
 
-        [clipCursorHandler setRetinaMode:mode];
+        /* The clip rect is in points, which Retina mode doesn't change. */
 
         for (WineWindow* window in [NSApp windows])
         {
@@ -2451,6 +2871,8 @@ static void fkeys_apply(void)
         TRACE("display %u flags %x\n", display, flags);
 
         primaryScreenHeightValid = FALSE;
+        macdrv_notch_displays_changed();
+        update_notch_offset();
         [self sendDisplaysChanged:FALSE];
         [self adjustWindowLevels];
 
@@ -2458,6 +2880,7 @@ static void fkeys_apply(void)
            Accumulated mouse movement deltas are invalidated.  Make sure the
            next mouse move event starts over from an absolute baseline. */
         forceNextMouseMoveAbsolute = TRUE;
+        postedMouseLocationValid = FALSE;
 
         userInfo = @{
             WineDisplayConfigurationNotificationDisplayIDKey: @(display),
@@ -2475,6 +2898,9 @@ static void fkeys_apply(void)
            ignore it; the actual changes will come in separate callbacks. */
         if (flags == kCGDisplayBeginConfigurationFlag)
             return;
+
+        /* MetalSharp: the camera housing's strip is worked out again for the new configuration */
+        macdrv_notch_displays_changed();
 
         /* We're called back on an internal CG thread, so kick this over to the
            main thread. */
@@ -2528,6 +2954,9 @@ static void fkeys_apply(void)
         // movement deltas are invalidated.  Make sure the next mouse move event
         // starts over from an absolute baseline.
         forceNextMouseMoveAbsolute = TRUE;
+        postedMouseLocationValid = FALSE;
+
+        macdrv_gcmouse_update_target(false);
     }
 
     - (void)applicationDidResignActive:(NSNotification *)notification
@@ -2550,6 +2979,8 @@ static void fkeys_apply(void)
         macdrv_release_event(event);
 
         [self releaseMouseCapture];
+
+        macdrv_gcmouse_update_target(false);
     }
 
     - (void) applicationDidUnhide:(NSNotification*)aNotification
@@ -2739,10 +3170,18 @@ void macdrv_beep(void)
 int macdrv_set_display_mode(CGDirectDisplayID displayID, CGDisplayModeRef display_mode)
 {
     __block int ret;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
 
-    OnMainThread(^{
+    /* MetalSharp: win32u holds its display lock while the driver sets a mode, so this thread must not handle the
+       main thread's queries while it waits, as OnMainThread() does: a query for the size limits of one of its
+       windows (a window going native fullscreen, a resize) gets the monitor's info, which takes that lock again,
+       and the thread hangs for good. The main thread's queries time out instead. */
+    OnMainThreadAsync(^{
         ret = [[WineApplicationController sharedController] setMode:display_mode forDisplay:displayID];
+        dispatch_semaphore_signal(done);
     });
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    dispatch_release(done);
 
     return ret;
 }
@@ -2830,7 +3269,8 @@ int macdrv_set_cursor_position(CGPoint pos)
     __block int ret;
 
     OnMainThread(^{
-        ret = [[WineApplicationController sharedController] setCursorPosition:cgpoint_mac_from_win_screen(pos)];
+        ret = [[WineApplicationController sharedController] setCursorPosition:cgpoint_mac_from_win_screen(pos)
+                                                                         forApp:TRUE];
     });
 
     return ret;
@@ -2843,7 +3283,7 @@ int macdrv_set_cursor_position(CGPoint pos)
  * full-monitor confinement. Older systems use Wine's desktop containment rule.
  * Returns zero on failure, non-zero on success.
  */
-int macdrv_clip_cursor(CGRect r)
+int macdrv_clip_cursor(CGRect r, WineWindow *owner)
 {
     __block int ret;
 
@@ -2852,8 +3292,11 @@ int macdrv_clip_cursor(CGRect r)
         BOOL clipping = FALSE;
         CGRect rect = r;
 
+        /* Round out to whole points: in Retina mode a 1x1 pixel clip (SDL's
+           relative mode, many shooters) is half a point, which a confinement
+           rect may round to nothing, leaving the cursor free. */
         if (!CGRectIsInfinite(rect))
-            rect = cgrect_mac_from_win_screen(rect);
+            rect = CGRectIntegral(cgrect_mac_from_win_screen(rect));
 
         if (!CGRectIsInfinite(rect))
         {
@@ -2877,7 +3320,7 @@ int macdrv_clip_cursor(CGRect r)
         }
 
         if (clipping)
-            ret = [controller startClippingCursor:rect];
+            ret = [controller startClippingCursor:rect owner:owner];
         else
             ret = [controller stopClippingCursor];
     });
@@ -2935,6 +3378,7 @@ void macdrv_set_mouse_capture_window(WineWindow *window)
 
     OnMainThread(^{
         [[WineApplicationController sharedController] setMouseCaptureWindow:window];
+        macdrv_gcmouse_update_target(false);
     });
 }
 

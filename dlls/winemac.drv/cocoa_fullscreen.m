@@ -274,7 +274,10 @@ void macdrv_cocoa_fullscreen_reconcile(NSWindow *window)
     BOOL native = !!(window.styleMask & NSWindowStyleMaskFullScreen);
     if (!state || state->transitioning || state->failed) return;
 
-    if (!state->requested)
+    /* MetalSharp: a window in a virtual desktop's frame stays in the desktop. Native fullscreen would take it to a
+     * Space of its own at the screen's size, out of the frame and the letterbox (WINEMAC_DESKTOP_FRAME=fullscreen),
+     * at a Win32 position outside the desktop. Wine's own fullscreen keeps it in the frame. */
+    if (!state->requested || macdrv_desktop_frame_shown())
     {
         if (native && state->managed)
         {

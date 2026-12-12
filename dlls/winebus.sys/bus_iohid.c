@@ -123,6 +123,8 @@ const char *debugstr_cf(CFTypeRef t)
     return ret;
 }
 
+/* protects device_list, between the IOHID callbacks, which run on the bus
+ * thread, and iohid_device_stop(), called from other threads */
 static pthread_mutex_t iohid_cs = PTHREAD_MUTEX_INITIALIZER;
 
 static IOHIDManagerRef hid_manager;
@@ -173,7 +175,17 @@ static void handle_IOHIDDeviceIOHIDReportCallback(void *context,
         uint32_t reportID, uint8_t *report, CFIndex report_length)
 {
     struct unix_device *iface = (struct unix_device *)context;
-    bus_event_queue_input_report(&event_queue, iface, report, report_length);
+    struct iohid_device *impl;
+
+    /* the device may have been stopped, and released, by another thread */
+    pthread_mutex_lock(&iohid_cs);
+    LIST_FOR_EACH_ENTRY(impl, &device_list, struct iohid_device, unix_device.entry)
+    {
+        if (&impl->unix_device != iface) continue;
+        bus_event_queue_input_report(&event_queue, iface, report, report_length);
+        break;
+    }
+    pthread_mutex_unlock(&iohid_cs);
 }
 
 static void iohid_device_destroy(struct unix_device *iface)
@@ -411,6 +423,7 @@ static void handle_DeviceMatchingCallback(void *context, IOReturn result, void *
     struct iohid_device *impl;
     USAGE_AND_PAGE usages;
     CFStringRef str;
+    IOReturn ret;
 
     usages.UsagePage = CFNumberToDWORD(IOHIDDeviceGetProperty(IOHIDDevice, CFSTR(kIOHIDPrimaryUsagePageKey)));
     usages.Usage = CFNumberToDWORD(IOHIDDeviceGetProperty(IOHIDDevice, CFSTR(kIOHIDPrimaryUsageKey)));
@@ -445,9 +458,14 @@ static void handle_DeviceMatchingCallback(void *context, IOReturn result, void *
 
     if (desc.bus_type == BUS_TYPE_USB) get_usb_device_info(IOHIDDeviceGetService(IOHIDDevice), &desc);
 
-    if (IOHIDDeviceOpen(IOHIDDevice, 0) != kIOReturnSuccess)
+    if ((ret = IOHIDDeviceOpen(IOHIDDevice, 0)) != kIOReturnSuccess)
     {
-        ERR("Failed to open HID device %p (vid %04x, pid %04x)\n", IOHIDDevice, desc.vid, desc.pid);
+        const char *reason = "";
+        if (ret == kIOReturnExclusiveAccess) reason = ", another program has seized it";
+        else if (ret == kIOReturnNotPermitted || ret == kIOReturnNotPrivileged)
+            reason = ", it needs the Input Monitoring permission";
+        ERR("Failed to open HID device %p (vid %04x, pid %04x), error %#x%s\n", IOHIDDevice,
+            desc.vid, desc.pid, ret, reason);
         return;
     }
     IOHIDDeviceScheduleWithRunLoop(IOHIDDevice, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
@@ -459,21 +477,25 @@ static void handle_DeviceMatchingCallback(void *context, IOReturn result, void *
     str = IOHIDDeviceGetProperty(IOHIDDevice, CFSTR(kIOHIDSerialNumberKey));
     if (str) CFStringToWSTR(str, desc.serialnumber, ARRAY_SIZE(desc.serialnumber));
 
-    if (IOHIDDeviceConformsTo(IOHIDDevice, kHIDPage_GenericDesktop, kHIDUsage_GD_GamePad) ||
-       IOHIDDeviceConformsTo(IOHIDDevice, kHIDPage_GenericDesktop, kHIDUsage_GD_Joystick))
-    {
-        if (is_xbox_gamepad(desc.vid, desc.pid))
-            desc.is_gamepad = TRUE;
-    }
+    /* Leave desc.is_gamepad unset. winexinput.sys and xinput read an is_gamepad
+     * device's own report descriptor as winebus's gamepad layout: sticks on X/Y
+     * and Rx/Ry, triggers on Z and Rz, buttons 1-10 in Xbox order. The raw
+     * descriptors IOHID gives us don't follow it: Xbox pads over Bluetooth put
+     * the right stick on Z/Rz and the triggers on Simulation Brake/Accelerator,
+     * with a different button order, and the 360Controller driver reports the
+     * raw XUSB button bits. As plain HID joysticks they still work in DInput
+     * and as WGI raw controllers; the SDL bus gives them an XInput mapping. */
 
     TRACE("dev %p, desc %s.\n", IOHIDDevice, debugstr_device_desc(&desc));
 
     if (!(impl = raw_device_create(&iohid_device_vtbl, sizeof(struct iohid_device)))) return;
-    list_add_tail(&device_list, &impl->unix_device.entry);
     impl->device = IOHIDDevice;
     impl->buffer = NULL;
 
+    pthread_mutex_lock(&iohid_cs);
+    list_add_tail(&device_list, &impl->unix_device.entry);
     bus_event_queue_device_created(&event_queue, &impl->unix_device, &desc);
+    pthread_mutex_unlock(&iohid_cs);
 }
 
 static void handle_RemovalCallback(void *context, IOReturn result, void *sender, IOHIDDeviceRef IOHIDDevice)
@@ -487,9 +509,11 @@ static void handle_RemovalCallback(void *context, IOReturn result, void *sender,
     IOHIDDeviceUnscheduleFromRunLoop(IOHIDDevice, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
     IOHIDDeviceClose(IOHIDDevice, 0);
 
+    pthread_mutex_lock(&iohid_cs);
     impl = find_device_from_iohid(IOHIDDevice);
     if (impl) bus_event_queue_device_removed(&event_queue, &impl->unix_device);
     else WARN("failed to find device for iohid device %p\n", IOHIDDevice);
+    pthread_mutex_unlock(&iohid_cs);
 }
 
 NTSTATUS iohid_bus_init(void *args)
@@ -524,9 +548,9 @@ NTSTATUS iohid_bus_wait(void *args)
     do
     {
         if (bus_event_queue_pop(&event_queue, result)) return STATUS_PENDING;
-        pthread_mutex_lock(&iohid_cs);
+        /* don't hold iohid_cs here: iohid_device_stop() would wait for the
+         * next HID event, or for the 10 s timeout */
         ret = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 10, TRUE);
-        pthread_mutex_unlock(&iohid_cs);
     } while (ret != kCFRunLoopRunStopped);
 
     TRACE("IOHID main loop exiting\n");

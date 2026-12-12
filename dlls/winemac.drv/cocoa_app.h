@@ -34,6 +34,12 @@ enum {
 };
 
 
+/* MetalSharp: the camera housing (cocoa_display.m) */
+extern CGFloat macdrv_screen_notch_strip(NSScreen* screen);
+extern NSRect macdrv_screen_safe_frame(NSScreen* screen);
+extern CGFloat macdrv_primary_notch_strip(void);
+
+
 @class WineEventQueue;
 @class WineWindow;
 @protocol WineClipCursorHandler;
@@ -69,6 +75,10 @@ enum {
     WineWindow* mouseCaptureWindow;
     BOOL forceNextMouseMoveAbsolute;
     double mouseMoveDeltaX, mouseMoveDeltaY;
+    CGPoint postedMouseLocation;
+    BOOL postedMouseLocationValid;
+    NSTimeInterval postedMouseMoveTime;
+    double rawMoveDeltaX, rawMoveDeltaY;
     NSUInteger unmatchedMouseDowns;
 
     NSTimeInterval lastScrollTime;

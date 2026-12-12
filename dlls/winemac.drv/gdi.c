@@ -32,6 +32,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
 typedef struct
 {
     struct gdi_physdev  dev;
+    CGDirectDisplayID   display_id;  /* MetalSharp: the display a DC was created for, else 0 */
 } MACDRV_PDEVICE;
 
 static inline MACDRV_PDEVICE *get_macdrv_dev(PHYSDEV dev)
@@ -58,9 +59,20 @@ static const struct user_driver_funcs macdrv_funcs;
 static void compute_desktop_rect(void)
 {
     CGDirectDisplayID displayIDs[32];
+    struct macdrv_monitor *monitors;
+    int monitor_count;
     uint32_t count, i;
 
+    /* MetalSharp: the monitors Windows is shown, which leave out the strip beside a camera housing */
     desktop_rect = CGRectNull;
+    if (!macdrv_get_monitors(kCGNullDirectDisplay, &monitors, &monitor_count))
+    {
+        for (i = 0; i < monitor_count; i++)
+            desktop_rect = CGRectUnion(desktop_rect, monitors[i].rc_monitor);
+        free(monitors);
+        if (!CGRectIsNull(desktop_rect)) return;
+    }
+
     if (CGGetOnlineDisplayList(ARRAY_SIZE(displayIDs), displayIDs, &count) != kCGErrorSuccess ||
         !count)
     {
@@ -71,32 +83,6 @@ static void compute_desktop_rect(void)
     for (i = 0; i < count; i++)
         desktop_rect = CGRectUnion(desktop_rect, CGDisplayBounds(displayIDs[i]));
     desktop_rect = cgrect_win_from_mac(desktop_rect);
-}
-
-
-/***********************************************************************
- *              macdrv_get_desktop_rect
- *
- * Returns the rectangle encompassing all the screens.
- */
-CGRect macdrv_get_desktop_rect(void)
-{
-    CGRect ret;
-
-    pthread_mutex_lock(&device_data_mutex);
-
-    if (!device_data_valid)
-    {
-        check_retina_status();
-        compute_desktop_rect();
-    }
-    ret = desktop_rect;
-
-    pthread_mutex_unlock(&device_data_mutex);
-
-    TRACE("%s\n", wine_dbgstr_cgrect(ret));
-
-    return ret;
 }
 
 
@@ -119,6 +105,28 @@ static void device_init(void)
     compute_desktop_rect();
 
     device_data_valid = true;
+}
+
+
+/***********************************************************************
+ *              macdrv_get_desktop_rect
+ *
+ * Returns the rectangle encompassing all the screens.
+ */
+CGRect macdrv_get_desktop_rect(void)
+{
+    CGRect ret;
+
+    pthread_mutex_lock(&device_data_mutex);
+
+    if (!device_data_valid) device_init();
+    ret = desktop_rect;
+
+    pthread_mutex_unlock(&device_data_mutex);
+
+    TRACE("%s\n", wine_dbgstr_cgrect(ret));
+
+    return ret;
 }
 
 
@@ -152,9 +160,23 @@ static BOOL macdrv_CreateDC(PHYSDEV *pdev, LPCWSTR device, LPCWSTR output, const
     MACDRV_PDEVICE *physDev = create_mac_physdev();
 
     if (!physDev) return FALSE;
+    if (device) physDev->display_id = display_id_from_device_name(device);
+    TRACE("device %s display %u\n", debugstr_w(device), physDev->display_id);
 
     push_dc_driver(pdev, &physDev->dev, &macdrv_funcs.dc_funcs);
     return TRUE;
+}
+
+
+/**********************************************************************
+ *              macdrv_get_dc_display
+ *
+ * MetalSharp: the display a DC was created for (CreateDC with \\.\DISPLAYn), else the main display.
+ */
+CGDirectDisplayID macdrv_get_dc_display(PHYSDEV dev)
+{
+    CGDirectDisplayID display_id = get_macdrv_dev(dev)->display_id;
+    return display_id ? display_id : CGMainDisplayID();
 }
 
 
@@ -231,6 +253,7 @@ static const struct user_driver_funcs macdrv_funcs =
     .pDestroyCursorIcon = macdrv_DestroyCursorIcon,
     .pDestroyWindow = macdrv_DestroyWindow,
     .pUpdateDisplayDevices = macdrv_UpdateDisplayDevices,
+    .pGetVerticalBlank = macdrv_GetVerticalBlank,
     .pGetCursorPos = macdrv_GetCursorPos,
     .pGetKeyboardLayoutList = macdrv_GetKeyboardLayoutList,
     .pGetKeyNameText = macdrv_GetKeyNameText,

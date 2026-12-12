@@ -109,6 +109,109 @@ static inline ULONGLONG monotonic_counter(void)
     return ticks_from_time_t( now.tv_sec ) + now.tv_usec * 10 - server_start_time;
 }
 
+C_ASSERT( offsetof( struct qpc_arm64_info, base_cnt ) == 0x10 );
+C_ASSERT( offsetof( struct qpc_arm64_info, base_qpc ) == 0x20 );
+C_ASSERT( offsetof( struct qpc_arm64_info, probes ) == 0x28 );
+
+static struct qpc_arm64_info *qpc_arm64_info;
+
+#ifdef __aarch64__
+static inline ULONGLONG read_cntvct(void)
+{
+    ULONGLONG ret;
+    __asm__ __volatile__( "isb\n\tmrs %0, CNTVCT_EL0" : "=r" (ret) :: "memory" );
+    return ret;
+}
+#endif
+
+/***********************************************************************
+ *           init_qpc_arm64_info
+ *
+ * Set up the ARM64EC ntdll's __wine_qpc_arm64_info, which lets FEX compute QueryPerformanceCounter
+ * in x86 code from the counter register rather than making a syscall. NtQueryPerformanceCounter
+ * then computes it the same way, so that the two never disagree.
+ */
+void init_qpc_arm64_info( struct qpc_arm64_info *info )
+{
+#ifdef __aarch64__
+    const char *env = getenv( "WINE_DISABLE_QPC_TSC" );
+    ULONGLONG freq, cnt, qpc;
+    int tries;
+
+    __asm__ __volatile__( "mrs %0, CNTFRQ_EL0" : "=r" (freq) );
+    info->version = QPC_ARM64_INFO_VERSION;
+    if (!freq || (env && atoi( env )))
+    {
+        info->state = QPC_ARM64_DISABLED;
+        return;
+    }
+    /* anchor the counter to a QPC tick that ends after it was read */
+    for (tries = 0; tries < 16; tries++)
+    {
+        qpc = monotonic_counter();
+        cnt = read_cntvct();
+        if (monotonic_counter() == qpc) break;
+    }
+    info->use_ecv  = 0;  /* ID_AA64MMFR0_EL1 isn't reported, so the emulator doesn't know of ECV */
+    info->shift64  = freq > TICKSPERSEC;
+    info->mult     = ((unsigned __int128)TICKSPERSEC << (info->shift64 ? 64 : 32)) / freq;
+    info->base_cnt = cnt;
+    info->base_qpc = qpc;
+    qpc_arm64_info = info;
+    __atomic_store_n( &info->state, QPC_ARM64_READY, __ATOMIC_RELEASE );
+    TRACE( "counter %llu Hz, mult %#llx shift64 %u\n", (unsigned long long)freq,
+           (unsigned long long)info->mult, info->shift64 );
+#else
+    info->version = QPC_ARM64_INFO_VERSION;
+    info->state = QPC_ARM64_DISABLED;
+#endif
+}
+
+#ifdef __aarch64__
+/* The counter, as the ARM64EC fast path turns it into QPC. On Apple silicon it runs during sleep
+ * like mach_continuous_time() does, but if it ever falls behind (or is reset), take the base
+ * forward rather than letting the fast path's QPC lag. */
+static LONGLONG qpc_arm64_counter( LONGLONG now )
+{
+    struct qpc_arm64_info *info = qpc_arm64_info;
+    ULONGLONG cnt = read_cntvct(), delta;
+    LONGLONG base, qpc;
+
+    if (__atomic_load_n( &info->state, __ATOMIC_ACQUIRE ) != QPC_ARM64_READY) return now;
+    if (cnt < info->base_cnt)
+    {
+        __atomic_store_n( &info->state, QPC_ARM64_DISABLED, __ATOMIC_RELEASE );
+        return now;
+    }
+    delta = cnt - info->base_cnt;
+    if (info->shift64) delta = ((unsigned __int128)delta * info->mult) >> 64;
+    else delta = ((unsigned __int128)delta * info->mult) >> 32;
+    base = __atomic_load_n( &info->base_qpc, __ATOMIC_RELAXED );
+    for (;;)
+    {
+        qpc = base + delta;
+        /* the formula ends a tick early at most; now was read first, so it is no later than the counter */
+        if (qpc + 1 >= now) return qpc;
+        if (__atomic_compare_exchange_n( &info->base_qpc, &base, base + now - qpc, FALSE,
+                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED ))
+        {
+            WARN( "counter fell %lld ticks behind, moved forward\n", (long long)(now - qpc) );
+            return now;
+        }
+    }
+}
+#endif
+
+/* A wait can try msync, inproc and server waits in turn, and a later one only starts once an
+ * earlier one gave up, maybe after sleeping. Give it what is left of a relative timeout. */
+static const LARGE_INTEGER *remaining_timeout( const LARGE_INTEGER *timeout, ULONGLONG start,
+                                               LARGE_INTEGER *left )
+{
+    if (!timeout || timeout->QuadPart >= 0) return timeout;
+    left->QuadPart = min( timeout->QuadPart + (LONGLONG)(monotonic_counter() - start), 0 );
+    return left;
+}
+
 #ifdef __linux__
 
 #define USE_FUTEX
@@ -2459,6 +2562,10 @@ NTSTATUS WINAPI NtWaitForMultipleObjects( DWORD count, const HANDLE *handles, WA
     SYSCALL_SMALL_ARG( alertable );
     union select_op select_op;
     UINT i, flags = SELECT_INTERRUPTIBLE;
+    ULONGLONG start = timeout && timeout->QuadPart < 0 ? monotonic_counter() : 0;
+    HANDLE wait_handles[MAXIMUM_WAIT_OBJECTS];
+    struct msync_wait_ref ref;
+    LARGE_INTEGER left;
     unsigned int ret;
 
     if (!count || count > MAXIMUM_WAIT_OBJECTS) return STATUS_INVALID_PARAMETER_1;
@@ -2477,30 +2584,38 @@ NTSTATUS WINAPI NtWaitForMultipleObjects( DWORD count, const HANDLE *handles, WA
         if (is_pseudo_handle( handles[i] )) return STATUS_INVALID_HANDLE;
     }
 
-    if ((ret = msync_wait_multiple( count, handles, type, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
-    {
-        TRACE( "-> %#x\n", ret );
-        return ret;
-    }
+    msync_wait_begin( &ref, count, handles );
 
-    if ((ret = inproc_wait( count, handles, type, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
-    {
-        TRACE( "-> %#x\n", ret );
-        return ret;
-    }
-
-#ifdef __APPLE__
     if ((ret = msync_wait_multiple( count, handles, type, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
-    {
-        TRACE( "-> %#x\n", ret );
-        return ret;
-    }
-#endif
+        goto done;
 
     if (alertable) flags |= SELECT_ALERTABLE;
-    select_op.wait.op = type == WaitAll ? SELECT_WAIT_ALL : SELECT_WAIT;
-    for (i = 0; i < count; i++) select_op.wait.handles[i] = wine_server_obj_handle( handles[i] );
-    ret = server_wait( &select_op, offsetof( union select_op, wait.handles[count] ), flags, timeout );
+    for (;;)
+    {
+        LONG kept = msync_wait_kept( &ref );
+        const HANDLE *waits = msync_wait_handles( &ref, wait_handles );
+
+        if ((ret = inproc_wait( count, waits, type, alertable,
+                                remaining_timeout( timeout, start, &left ) )) != STATUS_NOT_IMPLEMENTED)
+            ;
+#ifdef __APPLE__
+        else if ((ret = msync_wait_multiple( count, waits, type, alertable,
+                                             remaining_timeout( timeout, start, &left ) )) != STATUS_NOT_IMPLEMENTED)
+            ;
+#endif
+        else
+        {
+            select_op.wait.op = type == WaitAll ? SELECT_WAIT_ALL : SELECT_WAIT;
+            for (i = 0; i < count; i++) select_op.wait.handles[i] = wine_server_obj_handle( waits[i] );
+            ret = server_wait( &select_op, offsetof( union select_op, wait.handles[count] ), flags,
+                               remaining_timeout( timeout, start, &left ) );
+        }
+        /* a handle was closed while this waited: go on with the object, as Windows does */
+        if (ret != STATUS_INVALID_HANDLE || msync_wait_kept( &ref ) == kept) break;
+    }
+
+done:
+    msync_wait_end( &ref );
     TRACE( "-> %#x\n", ret );
     return ret;
 }
@@ -2514,6 +2629,9 @@ NTSTATUS WINAPI NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const L
     SYSCALL_SMALL_ARG( alertable );
     union select_op select_op;
     UINT flags = SELECT_INTERRUPTIBLE;
+    ULONGLONG start = timeout && timeout->QuadPart < 0 ? monotonic_counter() : 0;
+    struct msync_wait_ref ref;
+    LARGE_INTEGER left;
     unsigned int ret;
 
     TRACE( "handle %p, alertable %u, timeout %s\n", handle, alertable, debugstr_timeout(timeout) );
@@ -2530,52 +2648,43 @@ NTSTATUS WINAPI NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const L
     }
 #endif
 
-    if ((ret = msync_wait_event( handle, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
-    {
-        TRACE( "-> %#x\n", ret );
-        return ret;
-    }
+    msync_wait_begin( &ref, 1, &handle );
 
-    if ((ret = msync_wait_semaphore( handle, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
-    {
-        TRACE( "-> %#x\n", ret );
-        return ret;
-    }
-
-    if ((ret = msync_wait_mutex( handle, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
-    {
-        TRACE( "-> %#x\n", ret );
-        return ret;
-    }
-
-    if ((ret = inproc_wait( 1, &handle, WaitAny, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
-    {
-        TRACE( "-> %#x\n", ret );
-        return ret;
-    }
-
-    if ((ret = msync_wait_event( handle, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
-    {
-        TRACE( "-> %#x\n", ret );
-        return ret;
-    }
-
-    if ((ret = msync_wait_semaphore( handle, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
-    {
-        TRACE( "-> %#x\n", ret );
-        return ret;
-    }
-
-    if ((ret = msync_wait_mutex( handle, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
-    {
-        TRACE( "-> %#x\n", ret );
-        return ret;
-    }
+    if ((ret = msync_wait_event( handle, alertable, timeout )) != STATUS_NOT_IMPLEMENTED) goto done;
+    if ((ret = msync_wait_semaphore( handle, alertable, timeout )) != STATUS_NOT_IMPLEMENTED) goto done;
+    if ((ret = msync_wait_mutex( handle, alertable, timeout )) != STATUS_NOT_IMPLEMENTED) goto done;
 
     if (alertable) flags |= SELECT_ALERTABLE;
-    select_op.wait.op = SELECT_WAIT;
-    select_op.wait.handles[0] = wine_server_obj_handle( handle );
-    ret = server_wait( &select_op, offsetof( union select_op, wait.handles[1] ), flags, timeout );
+    for (;;)
+    {
+        LONG kept = msync_wait_kept( &ref );
+        HANDLE buffer, wait = *msync_wait_handles( &ref, &buffer );
+
+        if ((ret = inproc_wait( 1, &wait, WaitAny, alertable,
+                                remaining_timeout( timeout, start, &left ) )) != STATUS_NOT_IMPLEMENTED)
+            ;
+        else if ((ret = msync_wait_event( wait, alertable,
+                                          remaining_timeout( timeout, start, &left ) )) != STATUS_NOT_IMPLEMENTED)
+            ;
+        else if ((ret = msync_wait_semaphore( wait, alertable,
+                                              remaining_timeout( timeout, start, &left ) )) != STATUS_NOT_IMPLEMENTED)
+            ;
+        else if ((ret = msync_wait_mutex( wait, alertable,
+                                          remaining_timeout( timeout, start, &left ) )) != STATUS_NOT_IMPLEMENTED)
+            ;
+        else
+        {
+            select_op.wait.op = SELECT_WAIT;
+            select_op.wait.handles[0] = wine_server_obj_handle( wait );
+            ret = server_wait( &select_op, offsetof( union select_op, wait.handles[1] ), flags,
+                               remaining_timeout( timeout, start, &left ) );
+        }
+        /* the handle was closed while this waited: go on with the object, as Windows does */
+        if (ret != STATUS_INVALID_HANDLE || msync_wait_kept( &ref ) == kept) break;
+    }
+
+done:
+    msync_wait_end( &ref );
     TRACE( "-> %#x\n", ret );
     return ret;
 }
@@ -2695,6 +2804,9 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
 NTSTATUS WINAPI NtQueryPerformanceCounter( LARGE_INTEGER *counter, LARGE_INTEGER *frequency )
 {
     counter->QuadPart = monotonic_counter();
+#ifdef __aarch64__
+    if (qpc_arm64_info) counter->QuadPart = qpc_arm64_counter( counter->QuadPart );
+#endif
     if (frequency) frequency->QuadPart = TICKSPERSEC;
     return STATUS_SUCCESS;
 }

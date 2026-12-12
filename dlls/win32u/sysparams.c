@@ -115,6 +115,7 @@ struct source
     LONG refcount;
     struct list entry;
     char path[MAX_PATH];
+    char name[64];  /* the driver's name for it */
     unsigned int id;
     struct gpu *gpu;
     HKEY key;
@@ -165,7 +166,11 @@ static INT64 last_query_display_time;
 static UINT64 monitor_update_serial;
 static pthread_mutex_t display_lock = PTHREAD_MUTEX_INITIALIZER;
 
-BOOL emulate_modeset = FALSE;
+/* MetalSharp: on by default. A real mode change on macOS switches the display under every app,
+ * captures all displays, turns Retina off for the session, and on 5K and other HiDPI displays offers
+ * modes at one pixel per point that shrink everything. Emulated modes keep the display as it is and
+ * scale the game's resolution to it, aspect kept. EmulateModeset=N switches real modes again. */
+BOOL emulate_modeset = TRUE;
 BOOL decorated_mode = TRUE;
 BOOL use_egl = TRUE;
 UINT64 thunk_lock_callback = 0;
@@ -774,6 +779,14 @@ static BOOL read_source_from_registry( unsigned int index, struct source *source
     /* Dpi */
     if (query_reg_ascii_value( hkey, "Dpi", value, sizeof(buffer) ) && value->Type == REG_DWORD)
         source->dpi = *(DWORD *)value->Data;
+
+    /* SourceName */
+    if (query_reg_ascii_value( hkey, "SourceName", value, sizeof(buffer) ) && value->Type == REG_SZ)
+    {
+        for (i = 0; i < value->DataLength / sizeof(WCHAR) && i < sizeof(source->name) - 1; i++)
+            source->name[i] = value_str[i];
+        source->name[i] = 0;
+    }
 
     /* Depth */
     if (query_reg_ascii_value( hkey, "Depth", value, sizeof(buffer) ) && value->Type == REG_DWORD)
@@ -2091,6 +2104,7 @@ static BOOL write_source_to_registry( struct source *source )
     set_reg_value( source->key, state_flagsW, REG_DWORD, &source->state_flags,
                    sizeof(source->state_flags) );
     set_reg_value( source->key, dpiW, REG_DWORD, &source->dpi, sizeof(source->dpi) );
+    set_reg_ascii_value( source->key, "SourceName", source->name );
 
     snprintf( buffer, sizeof(buffer), "System\\CurrentControlSet\\Control\\Video\\%s\\%04x", gpu->guid, source_index );
     hkey = reg_create_ascii_key( config_key, buffer, REG_OPTION_VOLATILE | REG_OPTION_CREATE_LINK, NULL );
@@ -2130,6 +2144,7 @@ static void add_source( const char *name, UINT state_flags, UINT dpi, void *para
         ctx->has_primary = TRUE;
     }
     source->dpi = dpi;
+    lstrcpynA( source->name, name, sizeof(source->name) );
 
     /* Wine specific config key where source settings will be held, symlinked with the logically indexed config key */
     snprintf( source->path, sizeof(source->path), "%s\\%s\\Video\\%s\\Sources\\%s", config_keyA,
@@ -2362,7 +2377,7 @@ static SIZE *get_screen_sizes( const DEVMODEW *maximum, const DEVMODEW *modes, U
 static DEVMODEW *get_virtual_modes( const DEVMODEW *initial, const DEVMODEW *maximum,
                                     const DEVMODEW *host_modes, UINT host_modes_count, UINT32 *modes_count )
 {
-    UINT depths[] = {8, 16, initial->dmBitsPerPel}, freqs[] = {60, -1}, sizes_count, i, j, f, count = 0;
+    UINT depths[] = {8, 16, initial->dmBitsPerPel}, freqs[16] = {60, -1}, freqs_count = 2, sizes_count, i, j, f, count = 0;
     DEVMODEW *modes = NULL;
     SIZE *screen_sizes;
     BOOL vertical;
@@ -2375,11 +2390,24 @@ static DEVMODEW *get_virtual_modes( const DEVMODEW *initial, const DEVMODEW *max
     freqs[1] = devmode_get( initial, DM_DISPLAYFREQUENCY );
     if (freqs[1] <= 60) freqs[1] = 0;
 
+    /* MetalSharp: the other rates the display has at its own size, so that a game asking for one of
+     * them (120 Hz on a 144 Hz display) gets it rather than DISP_CHANGE_BADMODE; the display keeps
+     * its own rate, as every emulated mode is shown in the display's current one */
+    for (i = 0; i < host_modes_count && freqs_count < ARRAY_SIZE(freqs); ++i)
+    {
+        UINT freq = devmode_get( &host_modes[i], DM_DISPLAYFREQUENCY );
+
+        if (freq <= 1 || host_modes[i].dmPelsWidth != maximum->dmPelsWidth ||
+            host_modes[i].dmPelsHeight != maximum->dmPelsHeight) continue;
+        for (f = 0; f < freqs_count; ++f) if (freqs[f] == freq) break;
+        if (f == freqs_count) freqs[freqs_count++] = freq;
+    }
+
     if (!(screen_sizes = get_screen_sizes( maximum, host_modes, host_modes_count, &sizes_count ))) return NULL;
-    modes = malloc( ARRAY_SIZE(freqs) * ARRAY_SIZE(depths) * (sizes_count + 2) * sizeof(*modes) );
+    modes = malloc( freqs_count * ARRAY_SIZE(depths) * (sizes_count + 2) * sizeof(*modes) );
 
     for (i = 0; modes && i < ARRAY_SIZE(depths); ++i)
-    for (f = 0; f < ARRAY_SIZE(freqs); ++f)
+    for (f = 0; f < freqs_count; ++f)
     {
         DEVMODEW mode =
         {
@@ -3018,6 +3046,30 @@ static BOOL get_default_desktop_size( DWORD *width, DWORD *height )
     return TRUE;
 }
 
+/* MetalSharp: a desktop of WINE_DESKTOP_SIZE larger than the primary display is fitted into it with its shape kept,
+ * so a desktop held to an aspect ratio taller than the area a display with a camera housing shows (4:3 on a MacBook
+ * Pro, from the whole panel's size) stays out from under the housing. Explorer asks for the size it was given, which
+ * then means the fitted one. */
+static DWORD desktop_asked_width, desktop_asked_height, desktop_fitted_width, desktop_fitted_height;
+
+static BOOL fit_desktop_size( DWORD *width, DWORD *height, const DEVMODEW *maximum )
+{
+    DWORD max_width = maximum->dmPelsWidth, max_height = maximum->dmPelsHeight;
+
+    if (!max_width || !max_height || (*width <= max_width && *height <= max_height)) return FALSE;
+    if ((UINT64)*width * max_height >= (UINT64)*height * max_width)
+    {
+        *height = (DWORD)((UINT64)*height * max_width / *width) & ~1u;
+        *width = max_width;
+    }
+    else
+    {
+        *width = (DWORD)((UINT64)*width * max_height / *height) & ~1u;
+        *height = max_height;
+    }
+    return TRUE;
+}
+
 static BOOL add_virtual_source( struct device_manager_ctx *ctx )
 {
     DEVMODEW current = {.dmSize = sizeof(current)}, initial = ctx->primary, maximum = ctx->primary, *modes;
@@ -3043,10 +3095,11 @@ static BOOL add_virtual_source( struct device_manager_ctx *ctx )
         ctx->has_primary = TRUE;
     }
     source->gpu = gpu_acquire( gpu );
+    strcpy( source->name, "Virtual" );
 
     /* Wine specific config key where source settings will be held, symlinked with the logically indexed config key */
     snprintf( source->path, sizeof(source->path), "%s\\%s\\Video\\%s\\Sources\\%s", config_keyA,
-              control_keyA + strlen( "\\Registry\\Machine" ), gpu->guid, "Virtual" );
+              control_keyA + strlen( "\\Registry\\Machine" ), gpu->guid, source->name );
 
     if (!write_source_to_registry( source ))
     {
@@ -3064,9 +3117,22 @@ static BOOL add_virtual_source( struct device_manager_ctx *ctx )
         initial.dmPelsWidth = maximum.dmPelsWidth;
         initial.dmPelsHeight = maximum.dmPelsHeight;
     }
-
-    if (!read_source_mode( source->key, ENUM_CURRENT_SETTINGS, &current ))
+    else if (getenv( "WINE_DESKTOP_SIZE" ))
     {
+        desktop_asked_width = initial.dmPelsWidth;
+        desktop_asked_height = initial.dmPelsHeight;
+        if (fit_desktop_size( &initial.dmPelsWidth, &initial.dmPelsHeight, &maximum ))
+            TRACE( "desktop %ux%u fitted to %ux%u\n", (UINT)desktop_asked_width, (UINT)desktop_asked_height,
+                   (UINT)initial.dmPelsWidth, (UINT)initial.dmPelsHeight );
+        desktop_fitted_width = initial.dmPelsWidth;
+        desktop_fitted_height = initial.dmPelsHeight;
+    }
+
+    if (!read_source_mode( source->key, ENUM_CURRENT_SETTINGS, &current ) ||
+        (desktop_fitted_width && (current.dmPelsWidth > maximum.dmPelsWidth ||
+                                  current.dmPelsHeight > maximum.dmPelsHeight)))
+    {
+        /* MetalSharp: or a mode left by an earlier desktop that this display can't show */
         current = ctx->primary;
         current.dmDisplayFrequency = 60;
         current.dmPelsWidth = initial.dmPelsWidth;
@@ -4179,6 +4245,41 @@ static void monitor_get_interface_name( struct monitor *monitor, WCHAR *interfac
     asciiz_to_unicode( interface_name, buffer );
 }
 
+/* time since the last vertical blank of a D3DKMT video present source and its refresh period, in 100 ns
+ * units, after waiting for the next one if wait is set */
+NTSTATUS get_source_vertical_blank( D3DDDI_VIDEO_PRESENT_SOURCE_ID id, BOOL wait, UINT64 *elapsed,
+                                    UINT64 *period, UINT *height )
+{
+    char name[64];
+    LARGE_INTEGER now, timeout;
+    struct source *source;
+    UINT frequency;
+
+    if (!id || !lock_display_devices( FALSE )) return STATUS_INVALID_PARAMETER;
+    if ((source = find_source_by_index( id - 1 )))
+    {
+        strcpy( name, source->name );
+        *height = source->current.dmPelsHeight;
+        frequency = source->current.dmDisplayFrequency;
+    }
+    unlock_display_devices();
+    if (!source) return STATUS_INVALID_PARAMETER;
+
+    if (user_driver->pGetVerticalBlank( name, wait, elapsed, period ) && *period) return STATUS_SUCCESS;
+
+    /* the driver doesn't know: assume the refresh rate the mode reports, at an arbitrary phase */
+    *period = 10000000 / (frequency > 1 ? frequency : 60);
+    NtQueryPerformanceCounter( &now, NULL );
+    *elapsed = now.QuadPart % *period;
+    if (wait)
+    {
+        timeout.QuadPart = -(LONGLONG)(*period - *elapsed);
+        NtDelayExecution( FALSE, &timeout );
+        *elapsed = 0;
+    }
+    return STATUS_SUCCESS;
+}
+
 /* see D3DKMTOpenAdapterFromGdiDisplayName */
 static NTSTATUS d3dkmt_open_adapter_from_gdi_display_name( D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME *desc )
 {
@@ -4435,6 +4536,14 @@ static BOOL source_get_full_mode( const struct source *source, const DEVMODEW *d
             full_mode->dmPosition = current_mode.dmPosition;
             full_mode->dmFields |= DM_POSITION;
         }
+    }
+
+    /* MetalSharp: the size of WINE_DESKTOP_SIZE, which the virtual desktop shows fitted to the display */
+    if (desktop_fitted_width && full_mode->dmPelsWidth == desktop_asked_width &&
+        full_mode->dmPelsHeight == desktop_asked_height && strstr( source->path, "\\Virtual" ))
+    {
+        full_mode->dmPelsWidth = desktop_fitted_width;
+        full_mode->dmPelsHeight = desktop_fitted_height;
     }
 
     if ((source_mode = find_display_mode( source->modes, full_mode )) && source_mode != full_mode)

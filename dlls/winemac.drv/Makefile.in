@@ -7,6 +7,7 @@ UNIX_LIBS    = \
 	-framework Accelerate \
 	-framework AppKit \
 	-framework Carbon \
+	-framework CoreVideo \
 	-framework Foundation \
 	-weak_framework GameController \
 	-framework IOKit \
