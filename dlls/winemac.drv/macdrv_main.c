@@ -51,6 +51,7 @@ bool use_confinement_cursor_clipping = true;
 bool cursor_clipping_locks_windows = true;
 bool use_precise_scrolling = true;
 bool mac_style_scroll_wheel = false;
+bool scroll_momentum = false;
 bool native_fullscreen = true;
 bool use_gcmouse = true;
 bool disable_controller_gestures = true;
@@ -352,6 +353,9 @@ static void setup_options(void)
 
     if (!get_config_key(hkey, appkey, "MacStyleScrollWheel", buffer, sizeof(buffer)))
         mac_style_scroll_wheel = IS_OPTION_TRUE(buffer[0]);
+
+    if (!get_config_key(hkey, appkey, "ScrollMomentum", buffer, sizeof(buffer)))
+        scroll_momentum = IS_OPTION_TRUE(buffer[0]);
 
     /* MetalSharp hack: ELDEN RING can't change its resolution or screen mode
      * in native macOS fullscreen, which keeps resizing its window back to the

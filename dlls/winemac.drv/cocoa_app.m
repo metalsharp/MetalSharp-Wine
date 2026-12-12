@@ -2082,6 +2082,13 @@ static void fkeys_apply(void)
     {
         WineWindow* window;
 
+        /* MetalSharp: after a flick on a trackpad or Magic Mouse, macOS goes
+           on sending momentum scroll events for a second or so.  Windows has
+           no such thing: a game kept cycling weapons or zooming after the
+           fingers lifted.  "ScrollMomentum" passes them on. */
+        if (!scroll_momentum && [theEvent momentumPhase] != NSEventPhaseNone)
+            return;
+
         if (mouseCaptureWindow)
             window = mouseCaptureWindow;
         else
