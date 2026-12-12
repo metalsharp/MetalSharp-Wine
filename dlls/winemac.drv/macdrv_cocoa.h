@@ -295,6 +295,7 @@ extern int macdrv_get_adapters(uint64_t gpu_id, struct macdrv_adapter** adapters
 extern void macdrv_free_adapters(struct macdrv_adapter* adapters);
 extern int macdrv_get_monitors(CGDirectDisplayID adapter_id, struct macdrv_monitor** monitors, int* count);
 extern CFDataRef macdrv_copy_display_edid(CGDirectDisplayID display_id);
+extern double macdrv_get_display_max_refresh(CGDirectDisplayID display_id);
 
 
 /* event */
