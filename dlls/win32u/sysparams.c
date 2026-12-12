@@ -3018,6 +3018,30 @@ static BOOL get_default_desktop_size( DWORD *width, DWORD *height )
     return TRUE;
 }
 
+/* MetalSharp: a desktop of WINE_DESKTOP_SIZE larger than the primary display is fitted into it with its shape kept,
+ * so a desktop held to an aspect ratio taller than the area a display with a camera housing shows (4:3 on a MacBook
+ * Pro, from the whole panel's size) stays out from under the housing. Explorer asks for the size it was given, which
+ * then means the fitted one. */
+static DWORD desktop_asked_width, desktop_asked_height, desktop_fitted_width, desktop_fitted_height;
+
+static BOOL fit_desktop_size( DWORD *width, DWORD *height, const DEVMODEW *maximum )
+{
+    DWORD max_width = maximum->dmPelsWidth, max_height = maximum->dmPelsHeight;
+
+    if (!max_width || !max_height || (*width <= max_width && *height <= max_height)) return FALSE;
+    if ((UINT64)*width * max_height >= (UINT64)*height * max_width)
+    {
+        *height = (DWORD)((UINT64)*height * max_width / *width) & ~1u;
+        *width = max_width;
+    }
+    else
+    {
+        *width = (DWORD)((UINT64)*width * max_height / *height) & ~1u;
+        *height = max_height;
+    }
+    return TRUE;
+}
+
 static BOOL add_virtual_source( struct device_manager_ctx *ctx )
 {
     DEVMODEW current = {.dmSize = sizeof(current)}, initial = ctx->primary, maximum = ctx->primary, *modes;
@@ -3064,9 +3088,22 @@ static BOOL add_virtual_source( struct device_manager_ctx *ctx )
         initial.dmPelsWidth = maximum.dmPelsWidth;
         initial.dmPelsHeight = maximum.dmPelsHeight;
     }
-
-    if (!read_source_mode( source->key, ENUM_CURRENT_SETTINGS, &current ))
+    else if (getenv( "WINE_DESKTOP_SIZE" ))
     {
+        desktop_asked_width = initial.dmPelsWidth;
+        desktop_asked_height = initial.dmPelsHeight;
+        if (fit_desktop_size( &initial.dmPelsWidth, &initial.dmPelsHeight, &maximum ))
+            TRACE( "desktop %ux%u fitted to %ux%u\n", (UINT)desktop_asked_width, (UINT)desktop_asked_height,
+                   (UINT)initial.dmPelsWidth, (UINT)initial.dmPelsHeight );
+        desktop_fitted_width = initial.dmPelsWidth;
+        desktop_fitted_height = initial.dmPelsHeight;
+    }
+
+    if (!read_source_mode( source->key, ENUM_CURRENT_SETTINGS, &current ) ||
+        (desktop_fitted_width && (current.dmPelsWidth > maximum.dmPelsWidth ||
+                                  current.dmPelsHeight > maximum.dmPelsHeight)))
+    {
+        /* MetalSharp: or a mode left by an earlier desktop that this display can't show */
         current = ctx->primary;
         current.dmDisplayFrequency = 60;
         current.dmPelsWidth = initial.dmPelsWidth;
@@ -4435,6 +4472,14 @@ static BOOL source_get_full_mode( const struct source *source, const DEVMODEW *d
             full_mode->dmPosition = current_mode.dmPosition;
             full_mode->dmFields |= DM_POSITION;
         }
+    }
+
+    /* MetalSharp: the size of WINE_DESKTOP_SIZE, which the virtual desktop shows fitted to the display */
+    if (desktop_fitted_width && full_mode->dmPelsWidth == desktop_asked_width &&
+        full_mode->dmPelsHeight == desktop_asked_height && strstr( source->path, "\\Virtual" ))
+    {
+        full_mode->dmPelsWidth = desktop_fitted_width;
+        full_mode->dmPelsHeight = desktop_fitted_height;
     }
 
     if ((source_mode = find_display_mode( source->modes, full_mode )) && source_mode != full_mode)
