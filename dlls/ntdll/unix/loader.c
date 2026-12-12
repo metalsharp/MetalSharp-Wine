@@ -2098,6 +2098,7 @@ static void load_ntdll_functions( HMODULE module )
     void **p__wine_syscall_dispatcher;
     void **p__wine_unix_call_dispatcher;
     void **p__wine_unix_call_dispatcher_arm64ec = NULL;
+    struct qpc_arm64_info *p__wine_qpc_arm64_info = NULL;
     unixlib_handle_t *p__wine_unixlib_handle;
     struct _KUSER_SHARED_DATA **p__wine_user_shared_data;
     const IMAGE_EXPORT_DIRECTORY *exports;
@@ -2126,6 +2127,7 @@ static void load_ntdll_functions( HMODULE module )
     {
         GET_FUNC( __wine_unix_call_dispatcher_arm64ec );
         GET_FUNC( KiUserEmulationDispatcher );
+        GET_FUNC( __wine_qpc_arm64_info );
     }
     *p__wine_syscall_dispatcher = __wine_syscall_dispatcher;
     *p__wine_unixlib_handle = (UINT_PTR)unix_call_funcs;
@@ -2137,6 +2139,7 @@ static void load_ntdll_functions( HMODULE module )
         *p__wine_unix_call_dispatcher_arm64ec = __wine_unix_call_dispatcher;
     }
     else *p__wine_unix_call_dispatcher = __wine_unix_call_dispatcher;
+    if (p__wine_qpc_arm64_info) init_qpc_arm64_info( p__wine_qpc_arm64_info );
 #undef GET_FUNC
 }
 

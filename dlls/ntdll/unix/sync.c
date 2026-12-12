@@ -109,6 +109,99 @@ static inline ULONGLONG monotonic_counter(void)
     return ticks_from_time_t( now.tv_sec ) + now.tv_usec * 10 - server_start_time;
 }
 
+C_ASSERT( offsetof( struct qpc_arm64_info, base_cnt ) == 0x10 );
+C_ASSERT( offsetof( struct qpc_arm64_info, base_qpc ) == 0x20 );
+C_ASSERT( offsetof( struct qpc_arm64_info, probes ) == 0x28 );
+
+static struct qpc_arm64_info *qpc_arm64_info;
+
+#ifdef __aarch64__
+static inline ULONGLONG read_cntvct(void)
+{
+    ULONGLONG ret;
+    __asm__ __volatile__( "isb\n\tmrs %0, CNTVCT_EL0" : "=r" (ret) :: "memory" );
+    return ret;
+}
+#endif
+
+/***********************************************************************
+ *           init_qpc_arm64_info
+ *
+ * Set up the ARM64EC ntdll's __wine_qpc_arm64_info, which lets FEX compute QueryPerformanceCounter
+ * in x86 code from the counter register rather than making a syscall. NtQueryPerformanceCounter
+ * then computes it the same way, so that the two never disagree.
+ */
+void init_qpc_arm64_info( struct qpc_arm64_info *info )
+{
+#ifdef __aarch64__
+    const char *env = getenv( "WINE_DISABLE_QPC_TSC" );
+    ULONGLONG freq, cnt, qpc;
+    int tries;
+
+    __asm__ __volatile__( "mrs %0, CNTFRQ_EL0" : "=r" (freq) );
+    info->version = QPC_ARM64_INFO_VERSION;
+    if (!freq || (env && atoi( env )))
+    {
+        info->state = QPC_ARM64_DISABLED;
+        return;
+    }
+    /* anchor the counter to a QPC tick that ends after it was read */
+    for (tries = 0; tries < 16; tries++)
+    {
+        qpc = monotonic_counter();
+        cnt = read_cntvct();
+        if (monotonic_counter() == qpc) break;
+    }
+    info->use_ecv  = 0;  /* ID_AA64MMFR0_EL1 isn't reported, so the emulator doesn't know of ECV */
+    info->shift64  = freq > TICKSPERSEC;
+    info->mult     = ((unsigned __int128)TICKSPERSEC << (info->shift64 ? 64 : 32)) / freq;
+    info->base_cnt = cnt;
+    info->base_qpc = qpc;
+    qpc_arm64_info = info;
+    __atomic_store_n( &info->state, QPC_ARM64_READY, __ATOMIC_RELEASE );
+    TRACE( "counter %llu Hz, mult %#llx shift64 %u\n", (unsigned long long)freq,
+           (unsigned long long)info->mult, info->shift64 );
+#else
+    info->version = QPC_ARM64_INFO_VERSION;
+    info->state = QPC_ARM64_DISABLED;
+#endif
+}
+
+#ifdef __aarch64__
+/* The counter, as the ARM64EC fast path turns it into QPC. On Apple silicon it runs during sleep
+ * like mach_continuous_time() does, but if it ever falls behind (or is reset), take the base
+ * forward rather than letting the fast path's QPC lag. */
+static LONGLONG qpc_arm64_counter( LONGLONG now )
+{
+    struct qpc_arm64_info *info = qpc_arm64_info;
+    ULONGLONG cnt = read_cntvct(), delta;
+    LONGLONG base, qpc;
+
+    if (__atomic_load_n( &info->state, __ATOMIC_ACQUIRE ) != QPC_ARM64_READY) return now;
+    if (cnt < info->base_cnt)
+    {
+        __atomic_store_n( &info->state, QPC_ARM64_DISABLED, __ATOMIC_RELEASE );
+        return now;
+    }
+    delta = cnt - info->base_cnt;
+    if (info->shift64) delta = ((unsigned __int128)delta * info->mult) >> 64;
+    else delta = ((unsigned __int128)delta * info->mult) >> 32;
+    base = __atomic_load_n( &info->base_qpc, __ATOMIC_RELAXED );
+    for (;;)
+    {
+        qpc = base + delta;
+        /* the formula ends a tick early at most; now was read first, so it is no later than the counter */
+        if (qpc + 1 >= now) return qpc;
+        if (__atomic_compare_exchange_n( &info->base_qpc, &base, base + now - qpc, FALSE,
+                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED ))
+        {
+            WARN( "counter fell %lld ticks behind, moved forward\n", (long long)(now - qpc) );
+            return now;
+        }
+    }
+}
+#endif
+
 /* A wait can try msync, inproc and server waits in turn, and a later one only starts once an
  * earlier one gave up, maybe after sleeping. Give it what is left of a relative timeout. */
 static const LARGE_INTEGER *remaining_timeout( const LARGE_INTEGER *timeout, ULONGLONG start,
@@ -2717,6 +2810,9 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
 NTSTATUS WINAPI NtQueryPerformanceCounter( LARGE_INTEGER *counter, LARGE_INTEGER *frequency )
 {
     counter->QuadPart = monotonic_counter();
+#ifdef __aarch64__
+    if (qpc_arm64_info) counter->QuadPart = qpc_arm64_counter( counter->QuadPart );
+#endif
     if (frequency) frequency->QuadPart = TICKSPERSEC;
     return STATUS_SUCCESS;
 }

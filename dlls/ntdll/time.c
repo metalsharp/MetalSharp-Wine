@@ -376,6 +376,11 @@ LONGLONG WINAPI RtlGetSystemTimePrecise( void )
     return ret;
 }
 
+#ifdef __arm64ec__
+/* set up by the Unix side, which computes NtQueryPerformanceCounter the same way */
+struct qpc_arm64_info DECLSPEC_ALIGN(64) __wine_qpc_arm64_info = { 0 };
+#endif
+
 /******************************************************************************
  *  RtlQueryPerformanceCounter   [NTDLL.@]
  */

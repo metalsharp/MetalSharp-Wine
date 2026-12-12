@@ -80,6 +80,25 @@ struct compat_wine_nt_to_unix_file_name_params
     unsigned int disposition;
 };
 
+/* __wine_qpc_arm64_info, exported by the ARM64EC ntdll: QueryPerformanceCounter as a function of the
+ * counter register, which an emulator (FEX) evaluates in place of RtlQueryPerformanceCounter:
+ * qpc = base_qpc + (cnt - base_cnt) * mult >> (shift64 ? 64 : 32). Its layout is FEX's WineQpcArm64Info. */
+struct qpc_arm64_info
+{
+    UINT      version;   /* QPC_ARM64_INFO_VERSION */
+    LONG      state;     /* QPC_ARM64_* */
+    UINT      use_ecv;   /* read CNTVCTSS_EL0 rather than ISB + CNTVCT_EL0 */
+    UINT      shift64;
+    ULONGLONG base_cnt;
+    ULONGLONG mult;
+    LONGLONG  base_qpc;  /* only ever moves forward, while the rest stays as it was set up */
+    LONG      probes;
+};
+
+#define QPC_ARM64_INFO_VERSION 1
+#define QPC_ARM64_DISABLED     (-1)
+#define QPC_ARM64_READY        2
+
 enum ntdll_unix_funcs
 {
     unix_load_so_dll,
