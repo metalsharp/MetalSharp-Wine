@@ -130,6 +130,7 @@ extern bool scroll_momentum;  /* MetalSharp: "ScrollMomentum" Mac Driver option 
 extern bool native_fullscreen;  /* MetalSharp: "NativeFullscreen" Mac Driver option */
 extern bool use_gcmouse;
 extern bool disable_controller_gestures;  /* MetalSharp: "DisableControllerGestures" Mac Driver option */
+extern bool use_notch_area;  /* MetalSharp: "UseNotchArea" Mac Driver option */
 extern int gl_surface_mode;
 extern CFDictionaryRef localized_strings;
 extern bool retina_enabled;  /* Whether Retina mode is enabled via registry setting. */
@@ -305,6 +306,10 @@ extern void macdrv_free_adapters(struct macdrv_adapter* adapters);
 extern int macdrv_get_monitors(CGDirectDisplayID adapter_id, struct macdrv_monitor** monitors, int* count);
 extern CFDataRef macdrv_copy_display_edid(CGDirectDisplayID display_id);
 extern double macdrv_get_display_max_refresh(CGDirectDisplayID display_id);
+extern double macdrv_display_notch_strip(CGDirectDisplayID display_id);
+extern CGDisplayModeRef macdrv_find_notch_twin(CFArrayRef modes, CGDisplayModeRef mode, double min_strip,
+                                               double max_strip);
+extern void macdrv_notch_displays_changed(void);
 
 
 /* event */

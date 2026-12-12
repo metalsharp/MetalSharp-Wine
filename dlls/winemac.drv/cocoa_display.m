@@ -20,12 +20,14 @@
 
 #import "config.h"
 #import "macdrv.h"
+#import "cocoa_app.h"
 
 #import <AppKit/AppKit.h>
 #define NO_CFPLUGIN
 #import <IOKit/graphics/IOGraphicsLib.h>
 #import <Metal/Metal.h>
 #include <dlfcn.h>
+#include <os/lock.h>
 
 #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
 
@@ -868,6 +870,203 @@ static CFDataRef generate_edid(CGDirectDisplayID display_id, uint32_t vendor_num
     return data;
 }
 
+
+/*
+ * MetalSharp: the camera housing.
+ *
+ * A built-in panel with a camera housing (the 14- and 16-inch MacBook Pro since 2021, the MacBook Air since 2022)
+ * keeps a strip at its top for the menu bar beside the housing. macOS's own fullscreen and every display mode made
+ * for fullscreen use only the area below that strip: CoreGraphics lists each scaled size twice, the whole panel and
+ * the area below the strip (1512x982 and 1512x945 points on a 14-inch MacBook Pro, 3024x1964 and 3024x1890 pixels),
+ * and a window that macOS makes fullscreen gets the latter. The strip is the menu bar's height there, 37 points at the
+ * default scale, a little more than NSScreen.safeAreaInsets.top (32 points, the housing itself).
+ *
+ * So on such a display Windows is shown the area below the strip: the monitor, its work area, its current mode and
+ * its modes (each whole-panel mode at the height of its below-the-strip twin; the twins themselves are not listed,
+ * so a mode change keeps the panel's own family of modes). A game sizes itself to that, and both Wine's fullscreen
+ * and macOS's put it below the strip without resizing it. Where the main display has the housing, Win32's (0,0) is
+ * the top-left of the area below the strip: macdrv_desktop_offset moves every Win32 position down by the strip.
+ *
+ * The UseNotchArea Mac Driver option (Y) shows Windows the whole panel instead, as before.
+ *
+ * WINEMAC_SIMULATE_NOTCH=<points>, a test hook read once, has the main display count as one with a housing and a
+ * strip that many points tall in its current mode (other modes in proportion), to try this on a Mac without one.
+ */
+
+static int notch_generation;  /* changes with the displays' configuration */
+
+void macdrv_notch_displays_changed(void)
+{
+    __atomic_add_fetch(&notch_generation, 1, __ATOMIC_SEQ_CST);
+}
+
+static double simulated_notch_strip(void)
+{
+    static double strip = -1;
+
+    if (strip < 0)
+    {
+        const char* env = getenv("WINEMAC_SIMULATE_NOTCH");
+        double value = env ? strtod(env, NULL) : 0;
+        strip = value > 0 ? value : 0;
+    }
+    return strip;
+}
+
+/***********************************************************************
+ *              macdrv_find_notch_twin
+ *
+ * The mode in `modes` that is `mode` without a strip at its top between min_strip and max_strip points tall: the same
+ * width in points and pixels, and as tall as such a twin can be.
+ */
+CGDisplayModeRef macdrv_find_notch_twin(CFArrayRef modes, CGDisplayModeRef mode, double min_strip, double max_strip)
+{
+    size_t width = CGDisplayModeGetWidth(mode), height = CGDisplayModeGetHeight(mode);
+    size_t pixel_width = CGDisplayModeGetPixelWidth(mode), pixel_height = CGDisplayModeGetPixelHeight(mode);
+    CGDisplayModeRef ret = NULL;
+    size_t ret_height = 0;
+    CFIndex i, count = CFArrayGetCount(modes);
+
+    for (i = 0; i < count; i++)
+    {
+        CGDisplayModeRef candidate = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        size_t candidate_height = CGDisplayModeGetHeight(candidate);
+
+        if (CGDisplayModeGetWidth(candidate) != width || CGDisplayModeGetPixelWidth(candidate) != pixel_width ||
+            candidate_height >= height || CGDisplayModeGetPixelHeight(candidate) >= pixel_height)
+            continue;
+        if (height - candidate_height < min_strip || height - candidate_height > max_strip) continue;
+        if (candidate_height > ret_height)
+        {
+            ret = candidate;
+            ret_height = candidate_height;
+        }
+    }
+    return ret;
+}
+
+static NSScreen* screen_for_display(CGDirectDisplayID display_id)
+{
+    for (NSScreen* screen in [NSScreen screens])
+    {
+        if ([[screen deviceDescription][@"NSScreenNumber"] unsignedIntValue] == display_id)
+            return screen;
+    }
+    return nil;
+}
+
+/* the strip's height in points in the display's current mode, worked out */
+static double compute_notch_strip(CGDirectDisplayID display_id, NSScreen* screen, CGDisplayModeRef mode)
+{
+    NSDictionary* options = @{ (NSString*)kCGDisplayShowDuplicateLowResolutionModes: @YES };
+    CGDisplayModeRef twin;
+    CFArrayRef modes;
+    double safe, strip;
+
+    if (display_id == CGMainDisplayID() && simulated_notch_strip() > 0) return simulated_notch_strip();
+    if (!screen || (safe = screen.safeAreaInsets.top) <= 0) return 0;
+
+    /* the strip macOS keeps clear is the height between the panel's whole mode and its twin below the strip; the
+       menu bar can be a little taller than the housing (37 against 32 points), or deeper still on some panels */
+    strip = safe;
+    if ((modes = CGDisplayCopyAllDisplayModes(display_id, (CFDictionaryRef)options)))
+    {
+        if ((twin = macdrv_find_notch_twin(modes, mode, safe * 0.75, safe * 1.75 + 1)))
+            strip = CGDisplayModeGetHeight(mode) - CGDisplayModeGetHeight(twin);
+        CFRelease(modes);
+    }
+    return strip;
+}
+
+/***********************************************************************
+ *              macdrv_display_notch_strip
+ *
+ * The height in points, in the display's current mode, of the strip at its top beside a camera housing, which Windows
+ * isn't shown; 0 for a display without one, or with the UseNotchArea option. Any thread.
+ */
+double macdrv_display_notch_strip(CGDirectDisplayID display_id)
+{
+@autoreleasepool
+{
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    static struct
+    {
+        CGDirectDisplayID id;
+        size_t width, height, pixel_width, pixel_height;
+        int generation;
+        double strip;
+    } cache[8];
+    static unsigned int next;
+    int generation = __atomic_load_n(&notch_generation, __ATOMIC_SEQ_CST);
+    size_t width, height, pixel_width, pixel_height;
+    CGDisplayModeRef mode;
+    double strip = -1;
+    unsigned int i;
+
+    if (use_notch_area) return 0;
+    if (!(mode = CGDisplayCopyDisplayMode(display_id))) return 0;
+    width = CGDisplayModeGetWidth(mode);
+    height = CGDisplayModeGetHeight(mode);
+    pixel_width = CGDisplayModeGetPixelWidth(mode);
+    pixel_height = CGDisplayModeGetPixelHeight(mode);
+
+    os_unfair_lock_lock(&lock);
+    for (i = 0; i < ARRAY_SIZE(cache); i++)
+    {
+        if (cache[i].id == display_id && cache[i].generation == generation && cache[i].width == width &&
+            cache[i].height == height && cache[i].pixel_width == pixel_width && cache[i].pixel_height == pixel_height)
+        {
+            strip = cache[i].strip;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&lock);
+
+    if (strip < 0)
+    {
+        strip = compute_notch_strip(display_id, screen_for_display(display_id), mode);
+        if (strip >= height) strip = 0;
+        os_unfair_lock_lock(&lock);
+        i = next++ % ARRAY_SIZE(cache);
+        cache[i].id = display_id;
+        cache[i].width = width;
+        cache[i].height = height;
+        cache[i].pixel_width = pixel_width;
+        cache[i].pixel_height = pixel_height;
+        cache[i].generation = generation;
+        cache[i].strip = strip;
+        os_unfair_lock_unlock(&lock);
+    }
+    CGDisplayModeRelease(mode);
+    return strip;
+}
+}
+
+/* the strip of an NSScreen, in its points */
+CGFloat macdrv_screen_notch_strip(NSScreen* screen)
+{
+    if (!screen) return 0;
+    return macdrv_display_notch_strip([[screen deviceDescription][@"NSScreenNumber"] unsignedIntValue]);
+}
+
+/* the part of an NSScreen Windows is shown: its frame without the strip */
+NSRect macdrv_screen_safe_frame(NSScreen* screen)
+{
+    NSRect frame = [screen frame];
+    frame.size.height -= macdrv_screen_notch_strip(screen);
+    return frame;
+}
+
+/* the primary screen's strip: how far Win32's (0,0) is below the top-left of the Mac's desktop */
+CGFloat macdrv_primary_notch_strip(void)
+{
+@autoreleasepool
+{
+    NSArray<NSScreen*>* screens = [NSScreen screens];
+    return screens.count ? macdrv_screen_notch_strip(screens[0]) : 0;
+}
+}
+
 /***********************************************************************
  *              macdrv_get_monitors
  *
@@ -886,6 +1085,7 @@ int macdrv_get_monitors(CGDirectDisplayID adapter_id, struct macdrv_monitor** ne
     uint32_t display_id_count;
     NSArray<NSScreen *> *screens = [NSScreen screens];
     NSRect primary_frame;
+    CGFloat primary_strip;
     int primary_index = 0;
     int monitor_count = 0;
     int capacity;
@@ -907,6 +1107,7 @@ int macdrv_get_monitors(CGDirectDisplayID adapter_id, struct macdrv_monitor** ne
         goto done;
 
     primary_frame = screens[0].frame;
+    primary_strip = macdrv_screen_notch_strip(screens[0]);
 
     for (i = 0; i < display_id_count; i++)
     {
@@ -937,9 +1138,18 @@ int macdrv_get_monitors(CGDirectDisplayID adapter_id, struct macdrv_monitor** ne
                 if (j == 0)
                     primary_index = monitor_count;
 
+                /* MetalSharp: a screen with a camera housing is the area below its strip, and Win32's (0,0) is
+                   below the primary screen's */
+                NSRect frame = macdrv_screen_safe_frame(screen);
+                NSRect work = NSIntersectionRect(screen.visibleFrame, frame);
+                CGRect rc_monitor = convert_display_rect(frame, primary_frame);
+                CGRect rc_work = convert_display_rect(work, primary_frame);
+
+                rc_monitor.origin.y -= primary_strip;
+                rc_work.origin.y -= primary_strip;
                 monitors[monitor_count].id = display_ids[i];
-                monitors[monitor_count].rc_monitor = cgrect_win_from_mac(convert_display_rect(screen.frame, primary_frame));
-                monitors[monitor_count].rc_work = cgrect_win_from_mac(convert_display_rect(screen.visibleFrame, primary_frame));
+                monitors[monitor_count].rc_monitor = cgrect_win_from_mac(rc_monitor);
+                monitors[monitor_count].rc_work = cgrect_win_from_mac(rc_work);
 
                 monitors[monitor_count].hdr_enabled = (screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0) ? true : false;
                 monitor_count++;

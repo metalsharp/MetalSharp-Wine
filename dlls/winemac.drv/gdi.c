@@ -58,9 +58,20 @@ static const struct user_driver_funcs macdrv_funcs;
 static void compute_desktop_rect(void)
 {
     CGDirectDisplayID displayIDs[32];
+    struct macdrv_monitor *monitors;
+    int monitor_count;
     uint32_t count, i;
 
+    /* MetalSharp: the monitors Windows is shown, which leave out the strip beside a camera housing */
     desktop_rect = CGRectNull;
+    if (!macdrv_get_monitors(kCGNullDirectDisplay, &monitors, &monitor_count))
+    {
+        for (i = 0; i < monitor_count; i++)
+            desktop_rect = CGRectUnion(desktop_rect, monitors[i].rc_monitor);
+        free(monitors);
+        if (!CGRectIsNull(desktop_rect)) return;
+    }
+
     if (CGGetOnlineDisplayList(ARRAY_SIZE(displayIDs), displayIDs, &count) != kCGErrorSuccess ||
         !count)
     {

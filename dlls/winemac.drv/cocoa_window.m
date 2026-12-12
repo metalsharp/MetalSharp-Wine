@@ -103,11 +103,13 @@ static BOOL frame_intersects_screens(NSRect frame, NSArray* screens)
 }
 
 
+/* MetalSharp: on a screen with a camera housing, a window that covers the area below the strip beside it (what
+   Windows is shown as the monitor) is fullscreen */
 static NSScreen* screen_covered_by_rect(NSRect rect, NSArray* screens)
 {
     for (NSScreen* screen in screens)
     {
-        if (NSContainsRect(rect, [screen frame]))
+        if (NSContainsRect(rect, macdrv_screen_safe_frame(screen)))
             return screen;
     }
     return nil;

@@ -55,6 +55,7 @@ bool scroll_momentum = false;
 bool native_fullscreen = true;
 bool use_gcmouse = true;
 bool disable_controller_gestures = true;
+bool use_notch_area = false;
 int gl_surface_mode = GL_SURFACE_IN_FRONT_OPAQUE;
 bool retina_enabled = false;
 bool enable_app_nap = false;
@@ -413,6 +414,11 @@ static void setup_options(void)
         retina_enabled = IS_OPTION_TRUE(buffer[0]);
 
     retina_on = retina_enabled;
+
+    /* MetalSharp: Y shows Windows the whole of a display with a camera housing, the strip beside the housing
+       included, rather than the area below it. Like RetinaMode, the same for every process in the prefix. */
+    if (!get_config_key(hkey, NULL, "UseNotchArea", buffer, sizeof(buffer)))
+        use_notch_area = IS_OPTION_TRUE(buffer[0]);
 
     if (appkey) NtClose(appkey);
     if (hkey) NtClose(hkey);
