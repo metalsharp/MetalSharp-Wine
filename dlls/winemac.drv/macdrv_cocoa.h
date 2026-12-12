@@ -258,7 +258,7 @@ extern void macdrv_set_cocoa_retina_mode(bool new_mode);
 extern void macdrv_set_cursor(CFStringRef name, CFArrayRef frames);
 extern int macdrv_get_cursor_position(CGPoint *pos);
 extern int macdrv_set_cursor_position(CGPoint pos);
-extern int macdrv_clip_cursor(CGRect rect);
+extern int macdrv_clip_cursor(CGRect rect, WineWindow *owner);
 
 
 /* display */
