@@ -107,7 +107,7 @@ GPU_TEST(gpu_multidraw_elements_flat_provoking) {
     CHECK(gpu::near(gpu::readRGBA8(16, 16, 1, 1).data(), green));
     CHECK(gpu::near(gpu::readRGBA8(48, 16, 1, 1).data(), red));
 
-    // 3. Unaligned triangle offset (starts at index 1 instead of multiple of 3): must fall back accurately.
+    // 3. Non-zero triangle phase offset (starts at index 1 instead of multiple of 3): stays on GPU-rotated path.
     const uint32_t idx32Unaligned[5] = {0, 2, 0, 1, 0};  // slice at index 1 is [2, 0, 1] -> Green
     glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(idx32Unaligned), idx32Unaligned, GL_STATIC_DRAW);
     const GLsizei singleCount[1] = {3};
@@ -424,6 +424,112 @@ GPU_TEST(gpu_narrow_int_vertex_sign_flip_multidraw) {
     CHECK(gpu::near(gpu::readRGBA8(48, 16, 1, 1).data(), blue));
 
     glDeleteBuffers(1, &ebo);
+    glDeleteBuffers(1, &vbo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(p);
+    CHECK_GL();
+}
+
+// Sub-allocated index arenas (e.g. power-of-2 aligned slices) place triangle
+// draws at offsets whose index modulo 3 is 1 or 2 as well as 0. All three
+// phases should stay on the GPU-rotated batched path with exact provoking colors.
+GPU_TEST_VERSION(gpu_multidraw_elements_flat_mixed_phases, 44) {
+    GLuint p = flatColorProgram();
+    glUseProgram(p);
+    glEnable(GL_CULL_FACE);
+    glProvokingVertex(GL_LAST_VERTEX_CONVENTION);
+
+    GLuint vao = 0, vbo = 0, ebo32 = 0, ebo16 = 0;
+    glGenVertexArrays(1, &vao);
+    glGenBuffers(1, &vbo);
+    glGenBuffers(1, &ebo32);
+    glGenBuffers(1, &ebo16);
+
+    glBindVertexArray(vao);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(kTwoTriangles), kTwoTriangles, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(ColoredVertex), reinterpret_cast<void*>(0));
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(ColoredVertex), reinterpret_cast<void*>(2 * sizeof(float)));
+    glEnableVertexAttribArray(1);
+
+    const uint8_t red[4] = {255, 0, 0, 255};
+    const uint8_t green[4] = {0, 255, 0, 255};
+    const uint8_t blue[4] = {0, 0, 255, 255};
+    const GLsizei counts[2] = {3, 3};
+    const GLint bases[2] = {0, 3};
+
+    // U32: index 1 (phase 1) = [2,0,1] -> Green; index 5 (phase 2) = [1,2,0] -> Red.
+    const uint32_t idx32[9] = {0, 2, 0, 1, 0, 1, 2, 0, 0};
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo32);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(idx32), idx32, GL_STATIC_DRAW);
+    const void* off32[2] = {reinterpret_cast<void*>(1 * sizeof(uint32_t)), reinterpret_cast<void*>(5 * sizeof(uint32_t))};
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    {
+        gpu::Counters counters;
+        glMultiDrawElementsBaseVertex(GL_TRIANGLES, counts, GL_UNSIGNED_INT, off32, 2, bases);
+        CHECK_EQ(counters["cpuIndexDraws"], 0ull);
+        CHECK_EQ(counters["draws"], 2ull);
+    }
+    CHECK(gpu::near(gpu::readRGBA8(16, 16, 1, 1).data(), green));
+    CHECK(gpu::near(gpu::readRGBA8(48, 16, 1, 1).data(), red));
+
+    // Update both phases via glBufferSubData: phase 1 -> [0,1,2] Blue, phase 2 -> [2,0,1] Green.
+    const uint32_t idx32Updated[9] = {0, 0, 1, 2, 0, 2, 0, 1, 0};
+    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof(idx32Updated), idx32Updated);
+    glClear(GL_COLOR_BUFFER_BIT);
+    {
+        gpu::Counters counters;
+        glMultiDrawElementsBaseVertex(GL_TRIANGLES, counts, GL_UNSIGNED_INT, off32, 2, bases);
+        CHECK_EQ(counters["cpuIndexDraws"], 0ull);
+        CHECK_EQ(counters["draws"], 2ull);
+    }
+    CHECK(gpu::near(gpu::readRGBA8(16, 16, 1, 1).data(), blue));
+    CHECK(gpu::near(gpu::readRGBA8(48, 16, 1, 1).data(), green));
+
+    // U16: index 1 (phase 1, 2-byte offset) = [1,2,0] -> Red; index 5 (phase 2, 10-byte offset) = [0,1,2] -> Blue.
+    const uint16_t idx16[9] = {0, 1, 2, 0, 0, 0, 1, 2, 0};
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo16);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(idx16), idx16, GL_STATIC_DRAW);
+    const void* off16[2] = {reinterpret_cast<void*>(1 * sizeof(uint16_t)), reinterpret_cast<void*>(5 * sizeof(uint16_t))};
+    glClear(GL_COLOR_BUFFER_BIT);
+    {
+        gpu::Counters counters;
+        glMultiDrawElementsBaseVertex(GL_TRIANGLES, counts, GL_UNSIGNED_SHORT, off16, 2, bases);
+        CHECK_EQ(counters["cpuIndexDraws"], 0ull);
+        CHECK_EQ(counters["draws"], 2ull);
+    }
+    CHECK(gpu::near(gpu::readRGBA8(16, 16, 1, 1).data(), red));
+    CHECK(gpu::near(gpu::readRGBA8(48, 16, 1, 1).data(), blue));
+
+    // Persistently mapped EBO with mixed phases (1 and 2) to exercise phase-offset chunk hashing.
+    GLuint pEbo = 0;
+    glGenBuffers(1, &pEbo);
+    const GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, pEbo);
+    glBufferStorage(GL_ELEMENT_ARRAY_BUFFER, 9 * sizeof(uint32_t), nullptr, flags);
+    auto* mapped = static_cast<uint32_t*>(glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER, 0, 9 * sizeof(uint32_t), flags));
+    CHECK(mapped != nullptr);
+    if (mapped) {
+        const uint32_t init[9] = {0, 2, 0, 1, 0, 0, 1, 2, 0};  // phase 1 -> Green, phase 2 -> Blue
+        std::memcpy(mapped, init, sizeof(init));
+        glClear(GL_COLOR_BUFFER_BIT);
+        {
+            gpu::Counters counters;
+            glMultiDrawElementsBaseVertex(GL_TRIANGLES, counts, GL_UNSIGNED_INT, off32, 2, bases);
+            CHECK_EQ(counters["cpuIndexDraws"], 0ull);
+            CHECK_EQ(counters["draws"], 2ull);
+        }
+        CHECK(gpu::near(gpu::readRGBA8(16, 16, 1, 1).data(), green));
+        CHECK(gpu::near(gpu::readRGBA8(48, 16, 1, 1).data(), blue));
+        glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER);
+    }
+    glDeleteBuffers(1, &pEbo);
+
+    glDisable(GL_CULL_FACE);
+    glDeleteBuffers(1, &ebo16);
+    glDeleteBuffers(1, &ebo32);
     glDeleteBuffers(1, &vbo);
     glDeleteVertexArrays(1, &vao);
     glDeleteProgram(p);

@@ -1871,8 +1871,8 @@ void DrawState::prepareSamplerStorage(LinkedProgram& program) {
     CommandStream& stream = ctx_.stream();
     for (size_t i = 0; i < program.link.samplers.size(); ++i) {
         samplerBinding(program, i, preparedSamplers_[i].view, preparedSamplers_[i].sampler, &preparedSamplers_[i].texture);
-        if (stream.hasPendingClears() && preparedSamplers_[i].texture && preparedSamplers_[i].texture->mtl)
-            stream.resolvePendingClearFor(preparedSamplers_[i].texture->mtl);
+        if (stream.hasPendingClears() && preparedSamplers_[i].texture)
+            stream.resolvePendingClearForRoot(preparedSamplers_[i].texture->root().mtl);
     }
     preparedProgram_ = &program;
     for (size_t i = 0; i < program.link.images.size(); ++i) {
@@ -2669,9 +2669,10 @@ bool DrawState::issue(GLenum mode, GLint first, GLsizei count, GLsizei instances
                 if (off > multi->bufferSize || static_cast<size_t>(n) * multi->indexSize > multi->bufferSize - off) continue;
                 const NSUInteger drawCount = multi->rotated ? static_cast<NSUInteger>(n) / 3 * 3 : static_cast<NSUInteger>(n);
                 if (!drawCount) continue;
+                id<MTLBuffer> buf = multi->rotated ? multi->rotatedBuffers[(off / multi->indexSize) % 3] : indexBuffer;
                 const GLint bv = multi->baseVertex ? multi->baseVertex[i] : 0;
                 [encoder drawIndexedPrimitives:native indexCount:drawCount indexType:indexType
-                                   indexBuffer:indexBuffer indexBufferOffset:off
+                                   indexBuffer:buf indexBufferOffset:off
                                  instanceCount:1 baseVertex:bv baseInstance:baseInstance_];
             } else {
                 [encoder drawPrimitives:native vertexStart:static_cast<NSUInteger>(multi->first[i])
@@ -2884,13 +2885,17 @@ id<MTLBuffer> DrawState::expandedByteIndices(Buffer& elements) {
     return exp.mtl;
 }
 
-id<MTLBuffer> DrawState::rotatedTriangleIndices(Buffer& elements, GLenum type, size_t minByte, size_t maxByte) {
-    if (!elements.mtl || elements.size <= 0 || elements.mappedNonPersistent()) return nil;
+id<MTLBuffer> DrawState::rotatedTriangleIndices(Buffer& elements, GLenum type, size_t minByte, size_t maxByte, uint32_t phase) {
+    if (!elements.mtl || elements.size <= 0 || elements.mappedNonPersistent() || phase >= 3) return nil;
     const bool wide = type == GL_UNSIGNED_INT;
     const size_t indexSize = wide ? 4 : 2;
+    const size_t phaseBytes = static_cast<size_t>(phase) * indexSize;
     const size_t triBytes = 3 * indexSize;
-    const size_t totalTris = static_cast<size_t>(elements.size) / triBytes;
-    if (totalTris == 0 || totalTris > UINT32_MAX / 3 || minByte >= maxByte || maxByte > totalTris * triBytes) return nil;
+    if (static_cast<size_t>(elements.size) <= phaseBytes) return nil;
+    const size_t totalTris = (static_cast<size_t>(elements.size) - phaseBytes) / triBytes;
+    if (totalTris == 0 || totalTris > (UINT32_MAX - phase) / 3 || minByte < phaseBytes || minByte >= maxByte ||
+        maxByte > phaseBytes + totalTris * triBytes)
+        return nil;
     id<MTLComputePipelineState> kernel = rotateTrisKernel(wide);
     if (!kernel) return nil;
 
@@ -2901,8 +2906,8 @@ id<MTLBuffer> DrawState::rotatedTriangleIndices(Buffer& elements, GLenum type, s
         return nil;
     }
 
-    Buffer::RotatedTriangles& rot = elements.rotatedTriangles[wide ? 1 : 0];
-    const size_t neededBytes = (totalTris * triBytes + 3u) & ~size_t(3u);
+    Buffer::RotatedTriangles& rot = elements.rotatedTriangles[wide ? 1 : 0][phase];
+    const size_t neededBytes = (phaseBytes + totalTris * triBytes + 3u) & ~size_t(3u);
     if (rot.version != elements.version || !rot.mtl || rot.bytes != neededBytes) {
         rot.wholeValid = false;
         rot.chunks.clear();
@@ -2942,8 +2947,8 @@ id<MTLBuffer> DrawState::rotatedTriangleIndices(Buffer& elements, GLenum type, s
         const NSUInteger tg = std::min<NSUInteger>(256, kernel.maxTotalThreadsPerThreadgroup);
         for (const auto& [firstTri, triCount] : runs) {
             struct {
-                uint32_t firstTri, triCount;
-            } params{static_cast<uint32_t>(firstTri), static_cast<uint32_t>(triCount)};
+                uint32_t firstTri, triCount, phase;
+            } params{static_cast<uint32_t>(firstTri), static_cast<uint32_t>(triCount), phase};
             [enc setBytes:&params length:sizeof(params) atIndex:2];
             [enc dispatchThreadgroups:MTLSizeMake((triCount + tg - 1) / tg, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
@@ -2970,11 +2975,11 @@ id<MTLBuffer> DrawState::rotatedTriangleIndices(Buffer& elements, GLenum type, s
     constexpr size_t kChunkTris = Buffer::RotatedTriangles::kChunkTris;
     const size_t numChunks = (totalTris + kChunkTris - 1) / kChunkTris;
     if (rot.chunks.size() != numChunks) rot.chunks.assign(numChunks, {});
-    const size_t firstTri = minByte / triBytes;
-    const size_t endTri = maxByte / triBytes;
+    const size_t firstTri = (minByte - phaseBytes) / triBytes;
+    const size_t endTri = (maxByte - phaseBytes) / triBytes;
     const size_t firstChunk = firstTri / kChunkTris;
     const size_t endChunk = (endTri + kChunkTris - 1) / kChunkTris;
-    const uint8_t* base = elements.contents();
+    const uint8_t* base = elements.contents() + phaseBytes;
     Queue& queue = ctx_.stream().queue();
     struct DirtyChunk {
         size_t index;
@@ -3016,16 +3021,21 @@ id<MTLBuffer> DrawState::rotatedTriangleIndices(Buffer& elements, GLenum type, s
     return rot.mtl;
 }
 
-void DrawState::markRotatedTrianglesUsed(Buffer& elements, GLenum type, size_t minByte, size_t maxByte, uint64_t serial) {
+void DrawState::markRotatedTrianglesUsed(Buffer& elements, GLenum type, size_t minByte, size_t maxByte, uint64_t serial,
+                                         uint32_t phase) {
+    if (phase >= 3) return;
     const bool wide = type == GL_UNSIGNED_INT;
-    Buffer::RotatedTriangles& rot = elements.rotatedTriangles[wide ? 1 : 0];
+    Buffer::RotatedTriangles& rot = elements.rotatedTriangles[wide ? 1 : 0][phase];
     rot.lastUseSerial = serial;
     if (rot.chunks.empty()) return;
-    const size_t triBytes = 3 * (wide ? 4u : 2u);
-    const size_t totalTris = static_cast<size_t>(elements.size) / triBytes;
+    const size_t indexSize = wide ? 4u : 2u;
+    const size_t phaseBytes = static_cast<size_t>(phase) * indexSize;
+    if (static_cast<size_t>(elements.size) <= phaseBytes || minByte < phaseBytes) return;
+    const size_t triBytes = 3 * indexSize;
+    const size_t totalTris = (static_cast<size_t>(elements.size) - phaseBytes) / triBytes;
     constexpr size_t kChunkTris = Buffer::RotatedTriangles::kChunkTris;
-    const size_t firstTri = minByte / triBytes;
-    const size_t endTri = std::min(totalTris, maxByte / triBytes);
+    const size_t firstTri = (minByte - phaseBytes) / triBytes;
+    const size_t endTri = std::min(totalTris, (maxByte - phaseBytes) / triBytes);
     const size_t firstChunk = firstTri / kChunkTris;
     const size_t endChunk = std::min(rot.chunks.size(), (endTri + kChunkTris - 1) / kChunkTris);
     Queue& queue = ctx_.stream().queue();
@@ -5885,6 +5895,26 @@ void DrawState::drawElements(GLenum mode, GLsizei count, GLenum type, const void
     const uint32_t metalRestart = indexSize == 2 ? 0xffffu : 0xffffffffu;
     const bool drawnAsIs = !hasRestart && !needsIndices && !rotate && indexSize != 1 && offset % indexSize == 0 &&
                            maxIndex != metalRestart;
+    if (elementBuffer && rotate && mode == GL_TRIANGLES && !hasRestart && !pointPolygons(mode) && indexSize != 1 &&
+        offset % indexSize == 0 && !Device::get().caps().drawOffsets16 && count >= 3) {
+        const uint32_t phase = static_cast<uint32_t>((offset / indexSize) % 3);
+        const bool alreadyRotated = elementBuffer->rotatedTriangles[indexSize == 4 ? 1 : 0][phase].mtl != nil;
+        const bool useGpuRotate = elementBuffer->mapped ? count >= 3072
+                                                        : (!elementBuffer->pinned && (count >= 3072 || alreadyRotated));
+        if (useGpuRotate) {
+            const size_t triBytes = 3 * indexSize;
+            const size_t usedBytes = (static_cast<size_t>(count) / 3) * triBytes;
+            if (id<MTLBuffer> rotated = rotatedTriangleIndices(*elementBuffer, type, offset, offset + usedBytes, phase)) {
+                if (issue(GL_TRIANGLES, 0, static_cast<GLsizei>(count / 3 * 3), instances, nullptr, rotated, offset,
+                          indexSize == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32, baseVertex, spanFirst, span, true)) {
+                    const uint64_t serial = ctx_.stream().serial();
+                    elementBuffer->lastUseSerial = serial;
+                    markRotatedTrianglesUsed(*elementBuffer, type, offset, offset + usedBytes, serial, phase);
+                }
+                return;
+            }
+        }
+    }
     if (elementBuffer && !drawnAsIs && !elementBuffer->mapped && !elementBuffer->pinned && !pointPolygons(mode)) {
         // An element buffer range whose indices are rewritten (restart
         // segments, provoking-vertex rotation, fans, quads and loops, byte
@@ -5930,20 +5960,6 @@ void DrawState::drawElements(GLenum mode, GLsizei count, GLenum type, const void
             issue(listMode(mode), 0, static_cast<GLsizei>(list.size()), instances, list.data(), nil, 0, MTLIndexTypeUInt32,
                   baseVertex, spanFirst, span, true);
         return;
-    }
-    if (elementBuffer && rotate && mode == GL_TRIANGLES && !hasRestart && !pointPolygons(mode) && indexSize != 1 &&
-        offset % (3 * indexSize) == 0 && elementBuffer->mapped && count >= 3072 && !Device::get().caps().drawOffsets16) {
-        const size_t triBytes = 3 * indexSize;
-        const size_t usedBytes = (static_cast<size_t>(count) / 3) * triBytes;
-        if (id<MTLBuffer> rotated = rotatedTriangleIndices(*elementBuffer, type, offset, offset + usedBytes)) {
-            if (issue(GL_TRIANGLES, 0, static_cast<GLsizei>(count / 3 * 3), instances, nullptr, rotated, offset,
-                      indexSize == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32, baseVertex, spanFirst, span, true)) {
-                const uint64_t serial = ctx_.stream().serial();
-                elementBuffer->lastUseSerial = serial;
-                markRotatedTrianglesUsed(*elementBuffer, type, offset, offset + usedBytes, serial);
-            }
-            return;
-        }
     }
     if (elementBuffer && drawnAsIs && !pointPolygons(mode)) {
         elementBuffer->lastUseSerial = ctx_.stream().serial();
@@ -6040,29 +6056,48 @@ bool DrawState::multiDrawElements(GLenum mode, const GLsizei* count, GLenum type
     }
 
     const size_t bufSize = static_cast<size_t>(elements->size);
-    const size_t reqAlign = rotate ? 3 * indexSize : indexSize;
     const bool limited = Device::get().caps().drawOffsets16;
     size_t minByte = SIZE_MAX, maxByte = 0;
+    size_t phaseMin[3] = {SIZE_MAX, SIZE_MAX, SIZE_MAX};
+    size_t phaseMax[3] = {0, 0, 0};
+    uint8_t phaseMask = 0;
     bool any = false;
     for (GLsizei i = 0; i < drawcount; ++i) {
         const GLsizei n = count[i];
         if (n == 0) continue;
         const uintptr_t off = reinterpret_cast<uintptr_t>(indices[i]);
         if (off > bufSize || static_cast<size_t>(n) * indexSize > bufSize - off) continue;
-        if (off % reqAlign != 0) return false;
+        if (off % indexSize != 0) return false;
         const size_t usedCount = rotate ? (static_cast<size_t>(n) / 3) * 3 : static_cast<size_t>(n);
         if (usedCount == 0) continue;
         if (limited && baseVertex && !drawOffsetFits(baseVertex[i])) return false;
-        minByte = std::min(minByte, static_cast<size_t>(off));
-        maxByte = std::max(maxByte, static_cast<size_t>(off) + usedCount * indexSize);
+        const size_t start = static_cast<size_t>(off);
+        const size_t end = start + usedCount * indexSize;
+        minByte = std::min(minByte, start);
+        maxByte = std::max(maxByte, end);
+        if (rotate) {
+            const uint32_t p = static_cast<uint32_t>((start / indexSize) % 3);
+            phaseMask |= static_cast<uint8_t>(1u << p);
+            phaseMin[p] = std::min(phaseMin[p], start);
+            phaseMax[p] = std::max(phaseMax[p], end);
+        }
         any = true;
     }
     if (!any) return true;
 
+    MultiDrawSource multi;
     id<MTLBuffer> indexBuffer = nil;
     if (rotate) {
-        indexBuffer = rotatedTriangleIndices(*elements, type, minByte, maxByte);
-        if (!indexBuffer) return false;
+        for (uint32_t p = 0; p < 3; ++p) {
+            if (!(phaseMask & (1u << p))) continue;
+            id<MTLBuffer> buf = rotatedTriangleIndices(*elements, type, phaseMin[p], phaseMax[p], p);
+            if (!buf) {
+                if (indexBuffer) elements->lastUseSerial = ctx_.stream().serial();
+                return false;
+            }
+            multi.rotatedBuffers[p] = buf;
+            if (!indexBuffer) indexBuffer = buf;
+        }
     } else {
         const bool writableMapped = (elements->mapped && (elements->mapAccess & GL_MAP_WRITE_BIT)) || elements->pinned;
         if (!writableMapped) {
@@ -6078,7 +6113,6 @@ bool DrawState::multiDrawElements(GLenum mode, const GLsizei* count, GLenum type
         indexBuffer = elements->mtl;
     }
 
-    MultiDrawSource multi;
     multi.count = count;
     multi.indices = indices;
     multi.baseVertex = baseVertex;
@@ -6091,7 +6125,10 @@ bool DrawState::multiDrawElements(GLenum mode, const GLsizei* count, GLenum type
     if (!ok) return false;
     const uint64_t serial = ctx_.stream().serial();
     elements->lastUseSerial = serial;
-    if (rotate) markRotatedTrianglesUsed(*elements, type, minByte, maxByte, serial);
+    if (rotate) {
+        for (uint32_t p = 0; p < 3; ++p)
+            if (phaseMask & (1u << p)) markRotatedTrianglesUsed(*elements, type, phaseMin[p], phaseMax[p], serial, p);
+    }
     return true;
 }
 
