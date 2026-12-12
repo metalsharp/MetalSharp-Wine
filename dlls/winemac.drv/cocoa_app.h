@@ -70,6 +70,7 @@ enum {
     double mouseMoveDeltaX, mouseMoveDeltaY;
     CGPoint postedMouseLocation;
     BOOL postedMouseLocationValid;
+    NSTimeInterval postedMouseMoveTime;
     double rawMoveDeltaX, rawMoveDeltaY;
     NSUInteger unmatchedMouseDowns;
 

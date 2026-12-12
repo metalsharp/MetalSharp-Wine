@@ -392,6 +392,8 @@ typedef struct macdrv_event {
             int             y;
             int             raw_x;  /* MOUSE_MOVED_ABSOLUTE/RELATIVE: the motion in points, for raw input */
             int             raw_y;
+            CGPoint         origin; /* MOUSE_MOVED_ABSOLUTE/RELATIVE: where the cursor was last sent, if has_origin */
+            bool            has_origin;
             bool            drag;
             unsigned long   time_ms;
         }                                           mouse_moved;
