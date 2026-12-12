@@ -53,6 +53,10 @@ extern NTSTATUS WINAPI disk_driver_entry( DRIVER_OBJECT *driver, UNICODE_STRING 
 extern NTSTATUS WINAPI serial_driver_entry( DRIVER_OBJECT *driver, UNICODE_STRING *path );
 extern NTSTATUS WINAPI parallel_driver_entry( DRIVER_OBJECT *driver, UNICODE_STRING *path );
 
+/* Discord pipe */
+
+extern DWORD WINAPI discord_pipe_thread( void *arg );
+
 enum scsi_device_type
 {
     SCSI_DISK_PERIPHERAL = 0x00,

@@ -184,6 +184,27 @@ struct ioctl_params
     ULONG *info;
 };
 
+struct discord_conn;
+
+struct discord_connect_params
+{
+    struct discord_conn **conn;
+};
+
+struct discord_data_params
+{
+    struct discord_conn *conn;
+    void  *data;
+    ULONG  size;
+    ULONG *ret_size;
+};
+
+struct discord_show_params
+{
+    struct discord_conn *conn;
+    BOOL shown;
+};
+
 enum mountmgr_funcs
 {
     unix_run_loop,
@@ -211,6 +232,12 @@ enum mountmgr_funcs
     unix_write_credential,
     unix_delete_credential,
     unix_enumerate_credentials,
+    unix_discord_connect,
+    unix_discord_send,
+    unix_discord_recv,
+    unix_discord_show,
+    unix_discord_shutdown,
+    unix_discord_close,
     unix_funcs_count
 };
 
@@ -234,3 +261,9 @@ extern NTSTATUS read_credential( void *args );
 extern NTSTATUS write_credential( void *args );
 extern NTSTATUS delete_credential( void *args );
 extern NTSTATUS enumerate_credentials( void *args );
+extern NTSTATUS discord_connect( void *args );
+extern NTSTATUS discord_send( void *args );
+extern NTSTATUS discord_recv( void *args );
+extern NTSTATUS discord_show( void *args );
+extern NTSTATUS discord_shutdown( void *args );
+extern NTSTATUS discord_close( void *args );
