@@ -257,26 +257,26 @@ static void apply_thread_priority( struct thread *thread )
     /* effective priority 15 is for time-critical threads, so not compute-bound */
     thread_extended_policy.timeshare = effective_priority > 14 ? 0 : 1;
     thread_precedence_policy.importance = get_mach_importance( effective_priority );
+    /* The latency tier only sets how late the kernel may fire the thread's timers: tier 1 lets a
+     * Sleep(16) or a 16 ms timeout end 4 ms late, tier 3 64 ms late. Windows timers don't get later
+     * with priority, so every class gets tier 0, the slack of an unboosted thread (1/8, at most 1 ms). */
+    latency_qos = LATENCY_QOS_TIER_0;
     /* adapted from the QoS table at xnu/osfmk/kern/thread_policy.c */
     switch (thread->base_priority)
     {
     case THREAD_PRIORITY_IDLE: /* THREAD_QOS_MAINTENANCE */
     case THREAD_PRIORITY_LOWEST: /* THREAD_QOS_BACKGROUND */
         throughput_qos = THROUGHPUT_QOS_TIER_5;
-        latency_qos = LATENCY_QOS_TIER_3;
         break;
     case THREAD_PRIORITY_BELOW_NORMAL: /* THREAD_QOS_UTILITY */
         throughput_qos = THROUGHPUT_QOS_TIER_2;
-        latency_qos = LATENCY_QOS_TIER_3;
         break;
     case THREAD_PRIORITY_NORMAL: /* THREAD_QOS_LEGACY */
     case THREAD_PRIORITY_ABOVE_NORMAL: /* THREAD_QOS_USER_INITIATED */
         throughput_qos = THROUGHPUT_QOS_TIER_1;
-        latency_qos = LATENCY_QOS_TIER_1;
         break;
     case THREAD_PRIORITY_HIGHEST: /* THREAD_QOS_USER_INTERACTIVE */
         throughput_qos = THROUGHPUT_QOS_TIER_0;
-        latency_qos = LATENCY_QOS_TIER_0;
         break;
     case THREAD_PRIORITY_TIME_CRITICAL:
     default: /* THREAD_QOS_UNSPECIFIED */
