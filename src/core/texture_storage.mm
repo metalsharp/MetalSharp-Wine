@@ -203,12 +203,14 @@ void writePendingImages(Context& ctx, Texture& tex) {
             if (image.pending.size() == rowBytes * static_cast<size_t>(h)) {
                 id<MTLBuffer> staging = [Device::get().mtl() newBufferWithBytes:image.pending.data() length:image.pending.size()
                                                                          options:MTLResourceStorageModeShared];
-                if (staging) tex.root().touchSerial = ctx.stream().serial();
-                if (staging)
-                    [ctx.stream().uploadBlit(!ctx.stream().pendingClearUses(tex.mtl)) copyFromBuffer:staging sourceOffset:0 sourceBytesPerRow:rowBytes
+                if (staging) {
+                    tex.root().touchSerial = ctx.stream().serial();
+                    ctx.stream().resolvePendingClearFor(tex.mtl);
+                    [ctx.stream().uploadBlit(true) copyFromBuffer:staging sourceOffset:0 sourceBytesPerRow:rowBytes
                                     sourceBytesPerImage:image.pending.size() sourceSize:MTLSizeMake(w, h, 1)
                                               toTexture:tex.mtl destinationSlice:static_cast<NSUInteger>(face)
                                        destinationLevel:static_cast<NSUInteger>(level) destinationOrigin:MTLOriginMake(0, 0, 0)];
+                }
             }
             image.pending.clear();
         }
@@ -297,7 +299,8 @@ bool ensureTextureStorage(Context& ctx, Texture& tex) {
     // Keep existing contents of levels that still match.
     if (tex.mtl && tex.storage == format->storage && tex.mtl.pixelFormat == texture.pixelFormat &&
         tex.mtl.textureType == texture.textureType && tex.mtl.sampleCount == texture.sampleCount) {
-        id<MTLBlitCommandEncoder> blit = ctx.stream().uploadBlit();
+        ctx.stream().resolvePendingClearFor(tex.mtl);
+        id<MTLBlitCommandEncoder> blit = ctx.stream().uploadBlit(true);
         tex.root().touchSerial = ctx.stream().serial();  // copied in order: later uploads follow
         // Slices are faces for cube maps and cube map arrays.
         auto sliceCount = [](id<MTLTexture> t) {
@@ -916,7 +919,8 @@ void uploadTexels(Context& ctx, Texture& tex, int face, int level, int x, int y,
             std::memcpy(static_cast<uint8_t*>(depthStaging.data) + i * 4, in + i * 8, 4);
             static_cast<uint8_t*>(stencilStaging.data)[i] = in[i * 8 + 4];
         }
-        id<MTLBlitCommandEncoder> blit = ctx.stream().uploadBlit(!ctx.stream().pendingClearUses(tex.mtl));
+        ctx.stream().resolvePendingClearFor(tex.mtl);
+        id<MTLBlitCommandEncoder> blit = ctx.stream().uploadBlit(true);
         tex.root().touchSerial = ctx.stream().serial();
         for (int layer = 0; layer < depth; ++layer) {
             const NSUInteger slice = static_cast<NSUInteger>(tex.target == GL_TEXTURE_CUBE_MAP ? face : array ? z + layer : 0);
@@ -962,7 +966,8 @@ void uploadFromBuffer(Context& ctx, Texture& tex, int face, int level, int x, in
     const bool clearPending = stream.pendingClearUses(tex.mtl);
     id<MTLBlitCommandEncoder> blit = !inOrder && root.touchSerial != serial && !clearPending ? stream.preludeUpload() : nil;
     if (!blit) {
-        blit = stream.uploadBlit(!clearPending);
+        if (clearPending) stream.resolvePendingClearFor(tex.mtl);
+        blit = stream.uploadBlit(true);
         root.touchSerial = serial;
     }
     if (tex.mtl.textureType == MTLTextureType3D) {

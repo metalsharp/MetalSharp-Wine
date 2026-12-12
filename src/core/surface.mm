@@ -331,7 +331,7 @@ void Surface::deferBlit(CommandStream& stream, id<MTLTexture> source) {
         pendingBlitStream_ = nullptr;
         pendingBlit_ = nil;
     }
-    stream.prepareSurfaceBlit(color_);
+    stream.prepareSurfaceBlit(color_, source);
     pendingBlit_ = source;
     pendingBlitStream_ = &stream;
     stream.setSurfaceBlit([this, &stream] { materializeBlit(stream); });
