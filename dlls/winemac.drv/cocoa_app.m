@@ -1846,6 +1846,12 @@ static void fkeys_apply(void)
                 unmatchedMouseDowns &= ~buttonMask;
             }
 
+            /* Windows has no mouse buttons past X2 without a vendor driver.
+               Sent on, they would become XBUTTON messages with an invalid
+               button and DirectInput state past its button array. */
+            if (buttonNumber > 4)
+                process = FALSE;
+
             if (process)
             {
                 macdrv_event* event;
