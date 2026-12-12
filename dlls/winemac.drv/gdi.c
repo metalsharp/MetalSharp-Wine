@@ -74,32 +74,6 @@ static void compute_desktop_rect(void)
 }
 
 
-/***********************************************************************
- *              macdrv_get_desktop_rect
- *
- * Returns the rectangle encompassing all the screens.
- */
-CGRect macdrv_get_desktop_rect(void)
-{
-    CGRect ret;
-
-    pthread_mutex_lock(&device_data_mutex);
-
-    if (!device_data_valid)
-    {
-        check_retina_status();
-        compute_desktop_rect();
-    }
-    ret = desktop_rect;
-
-    pthread_mutex_unlock(&device_data_mutex);
-
-    TRACE("%s\n", wine_dbgstr_cgrect(ret));
-
-    return ret;
-}
-
-
 /**********************************************************************
  *              device_init
  *
@@ -119,6 +93,28 @@ static void device_init(void)
     compute_desktop_rect();
 
     device_data_valid = true;
+}
+
+
+/***********************************************************************
+ *              macdrv_get_desktop_rect
+ *
+ * Returns the rectangle encompassing all the screens.
+ */
+CGRect macdrv_get_desktop_rect(void)
+{
+    CGRect ret;
+
+    pthread_mutex_lock(&device_data_mutex);
+
+    if (!device_data_valid) device_init();
+    ret = desktop_rect;
+
+    pthread_mutex_unlock(&device_data_mutex);
+
+    TRACE("%s\n", wine_dbgstr_cgrect(ret));
+
+    return ret;
 }
 
 

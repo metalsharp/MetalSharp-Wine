@@ -1049,6 +1049,12 @@ void macdrv_displays_changed(const macdrv_event *event)
 {
     HWND hwnd = NtUserGetDesktopWindow();
 
+    /* MetalSharp: the displays changed (macOS or another process changed a mode, a display was plugged in or the lid
+       closed): this process's desktop rectangle, screen size and Retina state are worked out again, as after a mode
+       change it made itself. Upstream did this on WM_WINE_DESKTOP_RESIZED in every process until 7db10092d99. */
+    macdrv_reset_device_metrics();
+    check_retina_status();
+
     /* A system display change will get delivered to all GUI-attached threads,
        so the desktop-window-owning thread will get it and all others should
        ignore it.  A synthesized display change event due to activation
