@@ -1871,8 +1871,8 @@ void DrawState::prepareSamplerStorage(LinkedProgram& program) {
     CommandStream& stream = ctx_.stream();
     for (size_t i = 0; i < program.link.samplers.size(); ++i) {
         samplerBinding(program, i, preparedSamplers_[i].view, preparedSamplers_[i].sampler, &preparedSamplers_[i].texture);
-        if (stream.hasPendingClears() && preparedSamplers_[i].texture && preparedSamplers_[i].texture->mtl)
-            stream.resolvePendingClearFor(preparedSamplers_[i].texture->mtl);
+        if (stream.hasPendingClears() && preparedSamplers_[i].texture)
+            stream.resolvePendingClearForRoot(preparedSamplers_[i].texture->root().mtl);
     }
     preparedProgram_ = &program;
     for (size_t i = 0; i < program.link.images.size(); ++i) {
