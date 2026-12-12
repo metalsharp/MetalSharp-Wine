@@ -142,12 +142,14 @@ public:
     // while `version` is maxIndexScanVersion[0 for 16-bit, 1 for 32-bit].
     uint64_t maxIndexScanVersion[2] = {~0ull, ~0ull};
     bool hasMaxIndex[2] = {};
-    // GPU-rotated copy of this element buffer for GL_TRIANGLES with
+    // GPU-rotated copies of this element buffer for GL_TRIANGLES with
     // GL_LAST_VERTEX_CONVENTION (flat inputs): each triangle (i0, i1, i2)
-    // becomes (i2, i0, i1) at the same byte offset, indexed by 0 = 16-bit,
-    // 1 = 32-bit. Static buffers rotate whole once per `version`; persistently
-    // mapped writable (or pinned) buffers track triangle-aligned chunks by
-    // content hash so unchanged chunks skip GPU work.
+    // becomes (i2, i0, i1) at the same byte offset, indexed by [0 = 16-bit,
+    // 1 = 32-bit][phase = (offset / indexSize) % 3] (lazily allocated per used
+    // phase so power-of-2 sub-allocated index arenas keep GPU batching).
+    // Static buffers rotate whole once per `version`; persistently mapped
+    // writable (or pinned) buffers track triangle-aligned chunks by content
+    // hash so unchanged chunks skip GPU work.
     struct RotatedTriangles {
         static constexpr size_t kChunkTris = 4096;  // 48 KiB (U32) / 24 KiB (U16)
         struct Chunk {
@@ -176,7 +178,7 @@ public:
         }
         ~RotatedTriangles() { clear(); }
     };
-    RotatedTriangles rotatedTriangles[2];
+    RotatedTriangles rotatedTriangles[2][3];
     // DrawState::drawIndirect's 16-bit copy of a GL_UNSIGNED_BYTE element
     // buffer (Metal has no 8-bit index type), valid while `version` matches.
     struct ExpandedByteIndices {
