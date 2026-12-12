@@ -126,6 +126,13 @@ void wmgl_window_place( void *opaque, const struct wmgl_placement *placement )
     pthread_mutex_unlock( &lock );
 }
 
+/* wsd shows frames from memory: no screen refresh to pace against. */
+double wmgl_window_refresh_period( void *opaque )
+{
+    (void)opaque;
+    return 0.0;
+}
+
 /* Under lock. */
 static void free_buffers( struct wsd_host *host )
 {

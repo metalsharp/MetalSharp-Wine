@@ -16,6 +16,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #include <dlfcn.h>
+#include <time.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 
@@ -69,6 +70,9 @@ struct macdrv_functions_t
     CAMetalLayer *layer;
     NSView *clip, *view;            /* ours (no winemac metal view): the layer's view in a clipping one */
     macdrv_metal_view winemac_view; /* winemac's */
+    __weak NSView *metal_view;      /* the same, for its window's screen (nil once winemac frees it) */
+    uint64_t refresh_ns;            /* the screen's refresh period (atomic; 0: not read yet) */
+    uint64_t refresh_asked;         /* CLOCK_UPTIME_RAW ns of the last read asked for (atomic) */
     struct wmgl_placement placement;
     int placed;                     /* in a Cocoa window that is open (atomic) */
     id closing;                     /* the observer of that window closing */
@@ -265,6 +269,7 @@ void *wmgl_window_create( const struct wmgl_placement *placement, void *device, 
         if (host->winemac_view)
         {
             host->layer = (__bridge CAMetalLayer *)(void *)functions->macdrv_view_get_metal_layer( host->winemac_view );
+            host->metal_view = (__bridge NSView *)(void *)host->winemac_view;  /* a WineMetalView */
             *layer = (__bridge void *)host->layer;
             trace( "winemac metal view", placement );
             return (__bridge_retained void *)host;
@@ -295,6 +300,38 @@ void wmgl_window_place( void *handle, const struct wmgl_placement *placement )
     host->placement = *placement;
     struct wmgl_placement where = *placement;
     dispatch_async( dispatch_get_main_queue(), ^{ place_on_main_thread( host, where ); } );
+}
+
+/* Reads the refresh period of the screen the host's window is on (main
+ * thread). NSScreen has the exact period (Wine's display modes have whole
+ * hertz: 59 for 59.94 Hz), and the highest rate of a ProMotion or
+ * Adaptive-Sync screen, whose display mode may report 0 Hz. */
+static void read_refresh( WineMetalGLHost *host )
+{
+    NSView *view = host->view ? host->view : host->metal_view;
+    NSScreen *screen = host->gone ? nil : view.window.screen;
+    NSTimeInterval period;
+
+    if (!screen) return;  /* off screen (or gone): the last one stays */
+    period = screen.minimumRefreshInterval;
+    if (!(period > 0) && screen.maximumFramesPerSecond > 0) period = 1.0 / screen.maximumFramesPerSecond;
+    if (period > 0) __atomic_store_n( &host->refresh_ns, (uint64_t)(period * 1e9 + 0.5), __ATOMIC_RELAXED );
+}
+
+double wmgl_window_refresh_period( void *handle )
+{
+    WineMetalGLHost *host = (__bridge WineMetalGLHost *)handle;
+    uint64_t now = clock_gettime_nsec_np( CLOCK_UPTIME_RAW );
+
+    if (!host) return 0.0;
+    /* NSWindow.screen is the main thread's: ask it, and answer with what it
+     * read last time. The block keeps the host until it has run. */
+    if (now - __atomic_load_n( &host->refresh_asked, __ATOMIC_RELAXED ) >= NSEC_PER_SEC)
+    {
+        __atomic_store_n( &host->refresh_asked, now, __ATOMIC_RELAXED );
+        dispatch_async( dispatch_get_main_queue(), ^{ read_refresh( host ); } );
+    }
+    return __atomic_load_n( &host->refresh_ns, __ATOMIC_RELAXED ) / 1e9;
 }
 
 void wmgl_window_destroy( void *handle )
