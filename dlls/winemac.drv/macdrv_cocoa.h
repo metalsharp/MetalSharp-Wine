@@ -487,6 +487,7 @@ extern void macdrv_unregister_hot_key(WineEventQueue *queue, unsigned int vkey, 
  * Elvin Hayatov, Wine MR !11799 (bfa3c0fdc2da); Cocoa declarations ported to 11.19. */
 extern void macdrv_start_gcmouse_input(void);
 extern bool macdrv_gcmouse_input_active(void);
+extern void macdrv_gcmouse_update_target(bool later);
 
 
 /* window */

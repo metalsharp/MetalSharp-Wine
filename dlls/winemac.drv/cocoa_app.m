@@ -1535,6 +1535,8 @@ static void fkeys_apply(void)
 
     - (void) windowWillOrderOut:(WineWindow*)window
     {
+        macdrv_gcmouse_update_target(true);
+
         if ([windowsBeingDragged containsObject:window])
         {
             [self window:window isBeingDragged:NO];
@@ -2145,6 +2147,7 @@ static void fkeys_apply(void)
             TRACE("NSWindowDidBecomeKeyNotification win %p\n", window);
             [keyWindows removeObjectIdenticalTo:window];
             [keyWindows insertObject:window atIndex:0];
+            macdrv_gcmouse_update_target(false);
         }];
 
         [nc addObserverForName:NSWindowWillCloseNotification
@@ -2160,6 +2163,7 @@ static void fkeys_apply(void)
                 lastTargetWindow = nil;
             if (window == self.mouseCaptureWindow)
                 self.mouseCaptureWindow = nil;
+            macdrv_gcmouse_update_target(true);
             if ([window isKindOfClass:[WineWindow class]] && [(WineWindow*)window isFullscreen])
             {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 0), dispatch_get_main_queue(), ^{
@@ -2528,6 +2532,8 @@ static void fkeys_apply(void)
         // movement deltas are invalidated.  Make sure the next mouse move event
         // starts over from an absolute baseline.
         forceNextMouseMoveAbsolute = TRUE;
+
+        macdrv_gcmouse_update_target(false);
     }
 
     - (void)applicationDidResignActive:(NSNotification *)notification
@@ -2550,6 +2556,8 @@ static void fkeys_apply(void)
         macdrv_release_event(event);
 
         [self releaseMouseCapture];
+
+        macdrv_gcmouse_update_target(false);
     }
 
     - (void) applicationDidUnhide:(NSNotification*)aNotification
@@ -2935,6 +2943,7 @@ void macdrv_set_mouse_capture_window(WineWindow *window)
 
     OnMainThread(^{
         [[WineApplicationController sharedController] setMouseCaptureWindow:window];
+        macdrv_gcmouse_update_target(false);
     });
 }
 
