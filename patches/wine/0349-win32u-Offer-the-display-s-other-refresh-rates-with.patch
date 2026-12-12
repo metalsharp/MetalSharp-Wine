@@ -1,0 +1,51 @@
+From 6287cb754e2dd855b919abd051ed0675754c0446 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 21:42:37 -0700
+Subject: [PATCH 349/349] win32u: Offer the display's other refresh rates with emulated
+ display modes.
+
+The emulated mode list only had 60 Hz and the current rate, so a game asking for 1280x720 at 120 Hz on a 144 Hz display got DISP_CHANGE_BADMODE, where a real mode change succeeded. Add every rate the display has at its own size. The display keeps its own rate, as all emulated modes are shown in the current one.
+---
+ dlls/win32u/sysparams.c | 19 ++++++++++++++++---
+ 1 file changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index 36260569f91..b9df6c81746 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -2377,7 +2377,7 @@ static SIZE *get_screen_sizes( const DEVMODEW *maximum, const DEVMODEW *modes, U
+ static DEVMODEW *get_virtual_modes( const DEVMODEW *initial, const DEVMODEW *maximum,
+                                     const DEVMODEW *host_modes, UINT host_modes_count, UINT32 *modes_count )
+ {
+-    UINT depths[] = {8, 16, initial->dmBitsPerPel}, freqs[] = {60, -1}, sizes_count, i, j, f, count = 0;
++    UINT depths[] = {8, 16, initial->dmBitsPerPel}, freqs[16] = {60, -1}, freqs_count = 2, sizes_count, i, j, f, count = 0;
+     DEVMODEW *modes = NULL;
+     SIZE *screen_sizes;
+     BOOL vertical;
+@@ -2390,11 +2390,24 @@ static DEVMODEW *get_virtual_modes( const DEVMODEW *initial, const DEVMODEW *max
+     freqs[1] = devmode_get( initial, DM_DISPLAYFREQUENCY );
+     if (freqs[1] <= 60) freqs[1] = 0;
+ 
++    /* MetalSharp: the other rates the display has at its own size, so that a game asking for one of
++     * them (120 Hz on a 144 Hz display) gets it rather than DISP_CHANGE_BADMODE; the display keeps
++     * its own rate, as every emulated mode is shown in the display's current one */
++    for (i = 0; i < host_modes_count && freqs_count < ARRAY_SIZE(freqs); ++i)
++    {
++        UINT freq = devmode_get( &host_modes[i], DM_DISPLAYFREQUENCY );
++
++        if (freq <= 1 || host_modes[i].dmPelsWidth != maximum->dmPelsWidth ||
++            host_modes[i].dmPelsHeight != maximum->dmPelsHeight) continue;
++        for (f = 0; f < freqs_count; ++f) if (freqs[f] == freq) break;
++        if (f == freqs_count) freqs[freqs_count++] = freq;
++    }
++
+     if (!(screen_sizes = get_screen_sizes( maximum, host_modes, host_modes_count, &sizes_count ))) return NULL;
+-    modes = malloc( ARRAY_SIZE(freqs) * ARRAY_SIZE(depths) * (sizes_count + 2) * sizeof(*modes) );
++    modes = malloc( freqs_count * ARRAY_SIZE(depths) * (sizes_count + 2) * sizeof(*modes) );
+ 
+     for (i = 0; modes && i < ARRAY_SIZE(depths); ++i)
+-    for (f = 0; f < ARRAY_SIZE(freqs); ++f)
++    for (f = 0; f < freqs_count; ++f)
+     {
+         DEVMODEW mode =
+         {

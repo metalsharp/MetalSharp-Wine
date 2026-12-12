@@ -1,0 +1,113 @@
+From 6f51601558f4a6be537b8b0101906384e3878bce Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 21:45:11 -0700
+Subject: [PATCH 175/175] winemac.drv: Set the gamma ramp of the display a DC was
+ created for.
+
+Get/SetDeviceGammaRamp always used the main display, so a game that sets gamma on the display it runs on (a DC from CreateDC("\\\\.\\DISPLAYn")) changed the main one instead. Record the display when the DC is created and use it; a DC for no particular display still uses the main one.
+---
+ dlls/winemac.drv/display.c | 12 ++++++------
+ dlls/winemac.drv/gdi.c     | 15 +++++++++++++++
+ dlls/winemac.drv/macdrv.h  |  2 ++
+ 3 files changed, 23 insertions(+), 6 deletions(-)
+
+diff --git a/dlls/winemac.drv/display.c b/dlls/winemac.drv/display.c
+index fbddea7e896..3abf9620db6 100644
+--- a/dlls/winemac.drv/display.c
++++ b/dlls/winemac.drv/display.c
+@@ -969,7 +969,7 @@ static void display_get_mode(CGDirectDisplayID display_id, DEVMODEW *devmode)
+  * MetalSharp: the display a win32u device name (\\.\DISPLAYn) is. win32u numbers the sources in the order
+  * macdrv_UpdateDisplayDevices adds them, the primary one first: the same is done here.
+  */
+-static CGDirectDisplayID display_id_from_device_name(const WCHAR *name)
++CGDirectDisplayID display_id_from_device_name(const WCHAR *name)
+ {
+     struct macdrv_gpu *gpus;
+     struct macdrv_adapter *adapters;
+@@ -1213,20 +1213,21 @@ UINT macdrv_GetDeviceGammaRamp(PHYSDEV dev, LPVOID ramp)
+     uint32_t mac_entries;
+     int win_entries = ARRAY_SIZE(r->red);
+     CGGammaValue *red, *green, *blue;
++    CGDirectDisplayID display_id;
+     CGError err;
+     int win_entry;
+ 
+     TRACE("dev %p ramp %p\n", dev, ramp);
+ 
+-    /* TODO: support displays other than the main one */
+-    mac_entries = CGDisplayGammaTableCapacity(CGMainDisplayID());
++    display_id = macdrv_get_dc_display(dev);
++    mac_entries = CGDisplayGammaTableCapacity(display_id);
+     red = malloc(mac_entries * sizeof(red[0]) * 3);
+     if (!red)
+         goto done;
+     green = red + mac_entries;
+     blue = green + mac_entries;
+ 
+-    err = CGGetDisplayTransferByTable(CGMainDisplayID(), mac_entries, red, green,
++    err = CGGetDisplayTransferByTable(display_id, mac_entries, red, green,
+                                       blue, &mac_entries);
+     if (err != kCGErrorSuccess)
+     {
+@@ -1311,8 +1312,7 @@ UINT macdrv_SetDeviceGammaRamp(PHYSDEV dev, LPVOID ramp)
+         blue[i]     = r->blue[i] / 65535.0;
+     }
+ 
+-    /* TODO: support displays other than the main one */
+-    err = CGSetDisplayTransferByTable(CGMainDisplayID(), win_entries, red, green, blue);
++    err = CGSetDisplayTransferByTable(macdrv_get_dc_display(dev), win_entries, red, green, blue);
+     if (err != kCGErrorSuccess)
+         WARN("failed to set display gamma table: %d\n", err);
+ 
+diff --git a/dlls/winemac.drv/gdi.c b/dlls/winemac.drv/gdi.c
+index 7b25b20de63..c75f3bc5fcd 100644
+--- a/dlls/winemac.drv/gdi.c
++++ b/dlls/winemac.drv/gdi.c
+@@ -32,6 +32,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
+ typedef struct
+ {
+     struct gdi_physdev  dev;
++    CGDirectDisplayID   display_id;  /* MetalSharp: the display a DC was created for, else 0 */
+ } MACDRV_PDEVICE;
+ 
+ static inline MACDRV_PDEVICE *get_macdrv_dev(PHYSDEV dev)
+@@ -159,12 +160,26 @@ static BOOL macdrv_CreateDC(PHYSDEV *pdev, LPCWSTR device, LPCWSTR output, const
+     MACDRV_PDEVICE *physDev = create_mac_physdev();
+ 
+     if (!physDev) return FALSE;
++    if (device) physDev->display_id = display_id_from_device_name(device);
++    TRACE("device %s display %u\n", debugstr_w(device), physDev->display_id);
+ 
+     push_dc_driver(pdev, &physDev->dev, &macdrv_funcs.dc_funcs);
+     return TRUE;
+ }
+ 
+ 
++/**********************************************************************
++ *              macdrv_get_dc_display
++ *
++ * MetalSharp: the display a DC was created for (CreateDC with \\.\DISPLAYn), else the main display.
++ */
++CGDirectDisplayID macdrv_get_dc_display(PHYSDEV dev)
++{
++    CGDirectDisplayID display_id = get_macdrv_dev(dev)->display_id;
++    return display_id ? display_id : CGMainDisplayID();
++}
++
++
+ /**********************************************************************
+  *              CreateCompatibleDC (MACDRV.@)
+  */
+diff --git a/dlls/winemac.drv/macdrv.h b/dlls/winemac.drv/macdrv.h
+index 6898cb79f0c..be8c6ea0bbb 100644
+--- a/dlls/winemac.drv/macdrv.h
++++ b/dlls/winemac.drv/macdrv.h
+@@ -184,6 +184,8 @@ extern LONG macdrv_ChangeDisplaySettings(LPDEVMODEW displays, LPCWSTR primary_na
+ extern LRESULT macdrv_ClipboardWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+ extern UINT macdrv_UpdateDisplayDevices(const struct gdi_device_manager *device_manager, void *param);
+ extern BOOL macdrv_GetVerticalBlank(const char *source, BOOL wait, UINT64 *elapsed, UINT64 *period);
++extern CGDirectDisplayID macdrv_get_dc_display(PHYSDEV dev);
++extern CGDirectDisplayID display_id_from_device_name(const WCHAR *name);
+ extern UINT macdrv_GetDeviceGammaRamp(PHYSDEV dev, LPVOID ramp);
+ extern UINT macdrv_SetDeviceGammaRamp(PHYSDEV dev, LPVOID ramp);
+ extern BOOL macdrv_ClipCursor(const RECT *clip, BOOL reset);

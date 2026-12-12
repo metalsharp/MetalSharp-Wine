@@ -41,7 +41,7 @@ steps=(
   "vkd3d-proton|zsh $S/build-vkd3d-proton.sh"
   "dxvk|zsh $S/build-dxvk-macos.sh && zsh $S/stage-dxvk.sh"
   "shader-compilers|zsh $S/stage-shader-compilers.sh"
-  "addons|zsh $S/fetch-addons.sh"
+  "addons|zsh $S/fetch-addons.sh && zsh $S/fetch-controllerdb.sh"
   "fonts|zsh $S/fetch-fonts.sh"
   "innoextract|zsh $S/build-innoextract.sh"
   "cabextract|zsh $S/build-cabextract.sh"

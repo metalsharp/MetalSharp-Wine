@@ -1,0 +1,244 @@
+From 45945c50bb64b555c0f85ba4d4a5f2f04c7acffa Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 18:41:48 -0700
+Subject: [PATCH 336/336] ntdll: Export __wine_qpc_arm64_info for the ARM64EC
+ QueryPerformanceCounter fast path.
+
+FEX's ARM64EC frontend looks for __wine_qpc_arm64_info in ntdll and,
+when it is there and ready, computes RtlQueryPerformanceCounter for x86
+code from the counter register instead of leaving the emulator and
+making a syscall. Without the export the fast path never engaged.
+
+The Unix side fills it in when it loads the ARM64EC ntdll: the counter
+frequency, a counter value read inside one QPC tick and that tick, and
+the multiplier in the layout FEX reads (version 1, no ECV, since
+ID_AA64MMFR0_EL1 isn't reported). NtQueryPerformanceCounter then
+evaluates the same formula in such a process, so x86 callers and
+native callers get the same values and QPC can't step back between
+them. The counter runs while the Mac sleeps, like
+mach_continuous_time(); should it ever fall behind it, the base moves
+forward (only base_qpc changes, with one atomic store, as FEX reads it
+without a lock), and a counter reset turns the fast path off.
+
+WINE_DISABLE_QPC_TSC=1 leaves the fast path off.
+---
+ dlls/ntdll/ntdll.spec          |  1 +
+ dlls/ntdll/time.c              |  5 ++
+ dlls/ntdll/unix/loader.c       |  3 ++
+ dlls/ntdll/unix/sync.c         | 96 ++++++++++++++++++++++++++++++++++
+ dlls/ntdll/unix/unix_private.h |  1 +
+ dlls/ntdll/unixlib.h           | 19 +++++++
+ 6 files changed, 125 insertions(+)
+
+diff --git a/dlls/ntdll/ntdll.spec b/dlls/ntdll/ntdll.spec
+index 64368b0bfc7..f4f110aacf0 100644
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -1779,6 +1779,7 @@
+ @ extern -private __wine_syscall_dispatcher
+ @ extern -private __wine_unix_call_dispatcher
+ @ extern -private -arch=arm64ec __wine_unix_call_dispatcher_arm64ec
++@ extern -private -arch=arm64ec __wine_qpc_arm64_info
+ @ extern -private __wine_unixlib_handle
+ @ extern __wine_user_shared_data
+ 
+diff --git a/dlls/ntdll/time.c b/dlls/ntdll/time.c
+index 5a96a1e2746..cf6d52cade8 100644
+--- a/dlls/ntdll/time.c
++++ b/dlls/ntdll/time.c
+@@ -376,6 +376,11 @@ LONGLONG WINAPI RtlGetSystemTimePrecise( void )
+     return ret;
+ }
+ 
++#ifdef __arm64ec__
++/* set up by the Unix side, which computes NtQueryPerformanceCounter the same way */
++struct qpc_arm64_info DECLSPEC_ALIGN(64) __wine_qpc_arm64_info = { 0 };
++#endif
++
+ /******************************************************************************
+  *  RtlQueryPerformanceCounter   [NTDLL.@]
+  */
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index 374f4a02c55..ef9260928ab 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -2098,6 +2098,7 @@ static void load_ntdll_functions( HMODULE module )
+     void **p__wine_syscall_dispatcher;
+     void **p__wine_unix_call_dispatcher;
+     void **p__wine_unix_call_dispatcher_arm64ec = NULL;
++    struct qpc_arm64_info *p__wine_qpc_arm64_info = NULL;
+     unixlib_handle_t *p__wine_unixlib_handle;
+     struct _KUSER_SHARED_DATA **p__wine_user_shared_data;
+     const IMAGE_EXPORT_DIRECTORY *exports;
+@@ -2126,6 +2127,7 @@ static void load_ntdll_functions( HMODULE module )
+     {
+         GET_FUNC( __wine_unix_call_dispatcher_arm64ec );
+         GET_FUNC( KiUserEmulationDispatcher );
++        GET_FUNC( __wine_qpc_arm64_info );
+     }
+     *p__wine_syscall_dispatcher = __wine_syscall_dispatcher;
+     *p__wine_unixlib_handle = (UINT_PTR)unix_call_funcs;
+@@ -2137,6 +2139,7 @@ static void load_ntdll_functions( HMODULE module )
+         *p__wine_unix_call_dispatcher_arm64ec = __wine_unix_call_dispatcher;
+     }
+     else *p__wine_unix_call_dispatcher = __wine_unix_call_dispatcher;
++    if (p__wine_qpc_arm64_info) init_qpc_arm64_info( p__wine_qpc_arm64_info );
+ #undef GET_FUNC
+ }
+ 
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index 1e738b6351b..2c8359318e8 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -109,6 +109,99 @@ static inline ULONGLONG monotonic_counter(void)
+     return ticks_from_time_t( now.tv_sec ) + now.tv_usec * 10 - server_start_time;
+ }
+ 
++C_ASSERT( offsetof( struct qpc_arm64_info, base_cnt ) == 0x10 );
++C_ASSERT( offsetof( struct qpc_arm64_info, base_qpc ) == 0x20 );
++C_ASSERT( offsetof( struct qpc_arm64_info, probes ) == 0x28 );
++
++static struct qpc_arm64_info *qpc_arm64_info;
++
++#ifdef __aarch64__
++static inline ULONGLONG read_cntvct(void)
++{
++    ULONGLONG ret;
++    __asm__ __volatile__( "isb\n\tmrs %0, CNTVCT_EL0" : "=r" (ret) :: "memory" );
++    return ret;
++}
++#endif
++
++/***********************************************************************
++ *           init_qpc_arm64_info
++ *
++ * Set up the ARM64EC ntdll's __wine_qpc_arm64_info, which lets FEX compute QueryPerformanceCounter
++ * in x86 code from the counter register rather than making a syscall. NtQueryPerformanceCounter
++ * then computes it the same way, so that the two never disagree.
++ */
++void init_qpc_arm64_info( struct qpc_arm64_info *info )
++{
++#ifdef __aarch64__
++    const char *env = getenv( "WINE_DISABLE_QPC_TSC" );
++    ULONGLONG freq, cnt, qpc;
++    int tries;
++
++    __asm__ __volatile__( "mrs %0, CNTFRQ_EL0" : "=r" (freq) );
++    info->version = QPC_ARM64_INFO_VERSION;
++    if (!freq || (env && atoi( env )))
++    {
++        info->state = QPC_ARM64_DISABLED;
++        return;
++    }
++    /* anchor the counter to a QPC tick that ends after it was read */
++    for (tries = 0; tries < 16; tries++)
++    {
++        qpc = monotonic_counter();
++        cnt = read_cntvct();
++        if (monotonic_counter() == qpc) break;
++    }
++    info->use_ecv  = 0;  /* ID_AA64MMFR0_EL1 isn't reported, so the emulator doesn't know of ECV */
++    info->shift64  = freq > TICKSPERSEC;
++    info->mult     = ((unsigned __int128)TICKSPERSEC << (info->shift64 ? 64 : 32)) / freq;
++    info->base_cnt = cnt;
++    info->base_qpc = qpc;
++    qpc_arm64_info = info;
++    __atomic_store_n( &info->state, QPC_ARM64_READY, __ATOMIC_RELEASE );
++    TRACE( "counter %llu Hz, mult %#llx shift64 %u\n", (unsigned long long)freq,
++           (unsigned long long)info->mult, info->shift64 );
++#else
++    info->version = QPC_ARM64_INFO_VERSION;
++    info->state = QPC_ARM64_DISABLED;
++#endif
++}
++
++#ifdef __aarch64__
++/* The counter, as the ARM64EC fast path turns it into QPC. On Apple silicon it runs during sleep
++ * like mach_continuous_time() does, but if it ever falls behind (or is reset), take the base
++ * forward rather than letting the fast path's QPC lag. */
++static LONGLONG qpc_arm64_counter( LONGLONG now )
++{
++    struct qpc_arm64_info *info = qpc_arm64_info;
++    ULONGLONG cnt = read_cntvct(), delta;
++    LONGLONG base, qpc;
++
++    if (__atomic_load_n( &info->state, __ATOMIC_ACQUIRE ) != QPC_ARM64_READY) return now;
++    if (cnt < info->base_cnt)
++    {
++        __atomic_store_n( &info->state, QPC_ARM64_DISABLED, __ATOMIC_RELEASE );
++        return now;
++    }
++    delta = cnt - info->base_cnt;
++    if (info->shift64) delta = ((unsigned __int128)delta * info->mult) >> 64;
++    else delta = ((unsigned __int128)delta * info->mult) >> 32;
++    base = __atomic_load_n( &info->base_qpc, __ATOMIC_RELAXED );
++    for (;;)
++    {
++        qpc = base + delta;
++        /* the formula ends a tick early at most; now was read first, so it is no later than the counter */
++        if (qpc + 1 >= now) return qpc;
++        if (__atomic_compare_exchange_n( &info->base_qpc, &base, base + now - qpc, FALSE,
++                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED ))
++        {
++            WARN( "counter fell %lld ticks behind, moved forward\n", (long long)(now - qpc) );
++            return now;
++        }
++    }
++}
++#endif
++
+ /* A wait can try msync, inproc and server waits in turn, and a later one only starts once an
+  * earlier one gave up, maybe after sleeping. Give it what is left of a relative timeout. */
+ static const LARGE_INTEGER *remaining_timeout( const LARGE_INTEGER *timeout, ULONGLONG start,
+@@ -2717,6 +2810,9 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
+ NTSTATUS WINAPI NtQueryPerformanceCounter( LARGE_INTEGER *counter, LARGE_INTEGER *frequency )
+ {
+     counter->QuadPart = monotonic_counter();
++#ifdef __aarch64__
++    if (qpc_arm64_info) counter->QuadPart = qpc_arm64_counter( counter->QuadPart );
++#endif
+     if (frequency) frequency->QuadPart = TICKSPERSEC;
+     return STATUS_SUCCESS;
+ }
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index b436dd8a46a..0e4bdc5720c 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -504,6 +504,7 @@ extern NTSTATUS wow64_wine_spawnvp( void *args );
+ extern void dbg_init(void);
+ 
+ extern void close_inproc_sync( HANDLE handle );
++extern void init_qpc_arm64_info( struct qpc_arm64_info *info );
+ 
+ extern NTSTATUS call_user_apc_dispatcher( CONTEXT *context_ptr, unsigned int flags, ULONG_PTR arg1, ULONG_PTR arg2,
+                                           ULONG_PTR arg3, PNTAPCFUNC func, NTSTATUS status );
+diff --git a/dlls/ntdll/unixlib.h b/dlls/ntdll/unixlib.h
+index 52b0e4c3751..ed1943445d2 100644
+--- a/dlls/ntdll/unixlib.h
++++ b/dlls/ntdll/unixlib.h
+@@ -80,6 +80,25 @@ struct compat_wine_nt_to_unix_file_name_params
+     unsigned int disposition;
+ };
+ 
++/* __wine_qpc_arm64_info, exported by the ARM64EC ntdll: QueryPerformanceCounter as a function of the
++ * counter register, which an emulator (FEX) evaluates in place of RtlQueryPerformanceCounter:
++ * qpc = base_qpc + (cnt - base_cnt) * mult >> (shift64 ? 64 : 32). Its layout is FEX's WineQpcArm64Info. */
++struct qpc_arm64_info
++{
++    UINT      version;   /* QPC_ARM64_INFO_VERSION */
++    LONG      state;     /* QPC_ARM64_* */
++    UINT      use_ecv;   /* read CNTVCTSS_EL0 rather than ISB + CNTVCT_EL0 */
++    UINT      shift64;
++    ULONGLONG base_cnt;
++    ULONGLONG mult;
++    LONGLONG  base_qpc;  /* only ever moves forward, while the rest stays as it was set up */
++    LONG      probes;
++};
++
++#define QPC_ARM64_INFO_VERSION 1
++#define QPC_ARM64_DISABLED     (-1)
++#define QPC_ARM64_READY        2
++
+ enum ntdll_unix_funcs
+ {
+     unix_load_so_dll,

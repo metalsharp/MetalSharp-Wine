@@ -1,0 +1,52 @@
+From 534111a56cc7d37014260c8cc4063f5f90dfd324 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 16:37:30 -0700
+Subject: [PATCH 292/292] winebus.sys: Don't present IOHID Xbox pads as XInput
+ gamepads.
+
+desc.is_gamepad gives a device the WINE_COMP_XINPUT compatible ID, so
+winexinput.sys attaches to it and xinput, DInput's &IG_ device and the
+WGI Gamepad read its report descriptor as winebus's own gamepad layout:
+sticks on X/Y and Rx/Ry, triggers on Z and Rz, buttons 1-10 in Xbox
+order. That holds for the SDL and evdev buses, which build that
+descriptor, but not for IOHID, which passes the device's own descriptor
+through. The Xbox pads that reach IOHID on macOS are Bluetooth ones
+(on USB they are vendor-class GIP/XUSB devices, not HID), and their
+descriptor puts the right stick on Z/Rz, the triggers on Simulation
+Brake/Accelerator and View/Menu/LS/RS on buttons 11-15, so XInput saw
+the right stick as the triggers, no right stick, and wrong buttons.
+The flag was added in 2018, when &IG_ only hid a device from DInput,
+and was never revisited when winexinput started to rely on the layout.
+
+Keep IOHID devices plain HID joysticks: DInput and the WGI raw game
+controller read them by their real usages. The SDL bus remains the
+path that maps these pads for XInput.
+---
+ dlls/winebus.sys/bus_iohid.c | 14 ++++++++------
+ 1 file changed, 8 insertions(+), 6 deletions(-)
+
+diff --git a/dlls/winebus.sys/bus_iohid.c b/dlls/winebus.sys/bus_iohid.c
+index 9696b610c9b..c4746ccaa47 100644
+--- a/dlls/winebus.sys/bus_iohid.c
++++ b/dlls/winebus.sys/bus_iohid.c
+@@ -459,12 +459,14 @@ static void handle_DeviceMatchingCallback(void *context, IOReturn result, void *
+     str = IOHIDDeviceGetProperty(IOHIDDevice, CFSTR(kIOHIDSerialNumberKey));
+     if (str) CFStringToWSTR(str, desc.serialnumber, ARRAY_SIZE(desc.serialnumber));
+ 
+-    if (IOHIDDeviceConformsTo(IOHIDDevice, kHIDPage_GenericDesktop, kHIDUsage_GD_GamePad) ||
+-       IOHIDDeviceConformsTo(IOHIDDevice, kHIDPage_GenericDesktop, kHIDUsage_GD_Joystick))
+-    {
+-        if (is_xbox_gamepad(desc.vid, desc.pid))
+-            desc.is_gamepad = TRUE;
+-    }
++    /* Leave desc.is_gamepad unset. winexinput.sys and xinput read an is_gamepad
++     * device's own report descriptor as winebus's gamepad layout: sticks on X/Y
++     * and Rx/Ry, triggers on Z and Rz, buttons 1-10 in Xbox order. The raw
++     * descriptors IOHID gives us don't follow it: Xbox pads over Bluetooth put
++     * the right stick on Z/Rz and the triggers on Simulation Brake/Accelerator,
++     * with a different button order, and the 360Controller driver reports the
++     * raw XUSB button bits. As plain HID joysticks they still work in DInput
++     * and as WGI raw controllers; the SDL bus gives them an XInput mapping. */
+ 
+     TRACE("dev %p, desc %s.\n", IOHIDDevice, debugstr_device_desc(&desc));
+ 

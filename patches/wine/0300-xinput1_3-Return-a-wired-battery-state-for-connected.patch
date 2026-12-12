@@ -1,0 +1,62 @@
+From 2fc555b4e8cdcd828338db78a6868ab2e6157279 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 16:44:31 -0700
+Subject: [PATCH 300/300] xinput1_3: Return a wired battery state for connected
+ gamepads.
+
+XInputGetBatteryInformation failed with ERROR_NOT_SUPPORTED for every
+connected controller, which Windows never does: some games log errors
+for it, show a battery warning, or treat the pad as disconnected in
+their UI.
+
+The HID devices don't report a battery state, so answer as Windows
+does for a wired pad: BATTERY_TYPE_WIRED and BATTERY_LEVEL_FULL for
+the gamepad, and BATTERY_TYPE_DISCONNECTED for the headset, which is
+never present. For a slot without a controller, fill in a disconnected
+state too, rather than leaving the structure untouched.
+---
+ dlls/xinput1_3/main.c | 27 +++++++++++++++++++++++++--
+ 1 file changed, 25 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/xinput1_3/main.c b/dlls/xinput1_3/main.c
+index d916adf1860..74ac556825f 100644
+--- a/dlls/xinput1_3/main.c
++++ b/dlls/xinput1_3/main.c
+@@ -1218,12 +1218,35 @@ DWORD WINAPI DECLSPEC_HOTPATCH XInputGetBatteryInformation(DWORD index, BYTE typ
+     static int once;
+     DWORD ret;
+ 
+-    if (!once++) FIXME("index %lu, type %u, battery %p.\n", index, type, battery);
++    if (!once++) FIXME("index %lu, type %u, battery %p semi-stub!\n", index, type, battery);
+ 
+     if (index >= XUSER_MAX_COUNT) return ERROR_BAD_ARGUMENTS;
+ 
++    start_update_thread();
++
+     EnterCriticalSection(&xinput_cs);
+-    ret = controllers[index].device ? ERROR_NOT_SUPPORTED : ERROR_DEVICE_NOT_CONNECTED;
++    if (!controllers[index].device) update_controller_list();
++    if (!controllers[index].device)
++    {
++        battery->BatteryType = BATTERY_TYPE_DISCONNECTED;
++        battery->BatteryLevel = BATTERY_LEVEL_EMPTY;
++        ret = ERROR_DEVICE_NOT_CONNECTED;
++    }
++    else if (type == BATTERY_DEVTYPE_GAMEPAD)
++    {
++        /* the HID devices don't report a battery state: answer as Windows does
++         * for a wired pad, so that games don't show a low battery warning */
++        battery->BatteryType = BATTERY_TYPE_WIRED;
++        battery->BatteryLevel = BATTERY_LEVEL_FULL;
++        ret = ERROR_SUCCESS;
++    }
++    else
++    {
++        /* no headset is ever attached */
++        battery->BatteryType = BATTERY_TYPE_DISCONNECTED;
++        battery->BatteryLevel = BATTERY_LEVEL_EMPTY;
++        ret = ERROR_SUCCESS;
++    }
+     LeaveCriticalSection(&xinput_cs);
+ 
+     return ret;

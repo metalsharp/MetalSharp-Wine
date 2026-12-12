@@ -1,0 +1,35 @@
+From c0a65a9f50409ce9a240aa49601422eb806d8b7b Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 18:03:39 -0700
+Subject: [PATCH 320/320] server: Align GetRawInputBuffer records to 8 bytes for WoW64
+ processes.
+
+GetRawInputBuffer hands 32-bit callers under WoW64 the 64-bit RAWINPUT
+layout, as Windows does, but the server packed the records on 4-byte
+boundaries because the process's machine is 32-bit. Windows aligns them
+to 8 bytes there, and its documentation tells WoW64 callers to step by
+8. HID records whose size is 4 mod 8 (24 + 8 + dwSizeHid * dwCount
+bytes, such as an odd-sized gamepad or HOTAS report) then made every
+record after the first start 4 bytes early for such readers, which got
+garbage axes and buttons. Mouse and keyboard records are multiples of 8
+and were unaffected.
+
+Use 8-byte alignment for WoW64 processes too.
+---
+ server/queue.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/server/queue.c b/server/queue.c
+index 811c0b9cbb4..8e4295b93ab 100644
+--- a/server/queue.c
++++ b/server/queue.c
+@@ -4066,7 +4066,8 @@ DECL_HANDLER(get_cursor_history)
+ 
+ DECL_HANDLER(get_rawinput_buffer)
+ {
+-    const size_t align = is_machine_64bit( current->process->machine ) ? 7 : 3;
++    /* WoW64 processes get the 64-bit RAWINPUT layout, which Windows aligns to 8 bytes there too */
++    const size_t align = is_machine_64bit( current->process->machine ) || is_wow64_process( current->process ) ? 7 : 3;
+     data_size_t buffer_size = get_reply_max_size() & ~align;
+     struct msg_queue *queue = current->queue;
+     struct message *msg, *next_msg;

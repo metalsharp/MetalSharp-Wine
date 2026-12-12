@@ -1,0 +1,907 @@
+From 9f85cddf1be45e1a6f6a2ed73de9380a3e86116d Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 17:35:36 -0700
+Subject: [PATCH 153/153] winemac.drv: Show Windows the area below a camera housing's
+ strip.
+
+On a MacBook Pro or Air with a camera housing, macOS keeps a strip at the
+top of the built-in panel for the menu bar beside the housing: its own
+fullscreen and every mode made for fullscreen use only the area below it
+(CoreGraphics lists each scaled size twice, 1512x982 and 1512x945 points
+on a 14-inch MacBook Pro). Wine showed Windows the whole panel, so a game
+sized to it either reached under the housing (Wine's fullscreen) or was
+cut off at the bottom (macOS's, which gave the window the shorter area).
+
+On such a display Windows is now shown the area below the strip: the
+monitor and its work area, the current mode, and the modes, each
+whole-panel mode at the height of its twin below the strip (a mode
+without a twin loses a strip in proportion), the twins themselves not
+listed. A mode a game sets is the panel's whole mode, so the panel keeps
+its family of modes. The strip is the height between the current mode
+and its twin (37 points at the default scale), falling back to
+NSScreen.safeAreaInsets.top (32 points, the housing alone), and is worked
+out again when the displays change.
+
+Where the main display has the housing, Win32's (0,0) is the top-left of
+the area below the strip: macdrv_desktop_offset moves every Win32
+position down by it, and the process's windows move with it when it
+changes. A window that covers the area below the strip counts as
+fullscreen, and while the program is active a black window covers the
+strip above a Wine-fullscreen window, as macOS's fullscreen shows it. A
+virtual desktop held to an aspect ratio is centred below the strip, not
+the housing. The desktop rectangle is the union of the monitors shown.
+
+The UseNotchArea Mac Driver option (Y) shows Windows the whole panel, as
+before. WINEMAC_SIMULATE_NOTCH=<points>, a test hook, has the main
+display count as one with a strip that many points tall.
+---
+ dlls/winemac.drv/cocoa_app.h     |   6 +
+ dlls/winemac.drv/cocoa_app.m     | 141 ++++++++++++++++++--
+ dlls/winemac.drv/cocoa_display.m | 214 ++++++++++++++++++++++++++++++-
+ dlls/winemac.drv/cocoa_window.m  |   4 +-
+ dlls/winemac.drv/display.c       | 139 ++++++++++++++++++--
+ dlls/winemac.drv/gdi.c           |  11 ++
+ dlls/winemac.drv/macdrv_cocoa.h  |   5 +
+ dlls/winemac.drv/macdrv_main.c   |   6 +
+ 8 files changed, 501 insertions(+), 25 deletions(-)
+
+diff --git a/dlls/winemac.drv/cocoa_app.h b/dlls/winemac.drv/cocoa_app.h
+index 7122edde3e0..420a8d1328d 100644
+--- a/dlls/winemac.drv/cocoa_app.h
++++ b/dlls/winemac.drv/cocoa_app.h
+@@ -34,6 +34,12 @@ enum {
+ };
+ 
+ 
++/* MetalSharp: the camera housing (cocoa_display.m) */
++extern CGFloat macdrv_screen_notch_strip(NSScreen* screen);
++extern NSRect macdrv_screen_safe_frame(NSScreen* screen);
++extern CGFloat macdrv_primary_notch_strip(void);
++
++
+ @class WineEventQueue;
+ @class WineWindow;
+ @protocol WineClipCursorHandler;
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index 3c76a82b08a..276c1039f49 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -154,22 +154,21 @@ - (void) coverScreenWithDesktopOfSize:(NSSize)size
+         desktopSize = size;
+     }
+ 
+-    /* where the desktop is on the Mac: the frame's content, or the middle of the screen the frame covers */
++    /* where the desktop is on the Mac: the frame's content, or the middle of the screen the frame covers, below the
++       strip beside a camera housing (win32u fits the desktop into that area); one taller than it keeps its top
++       below the strip */
+     - (NSRect) desktopRect
+     {
+         NSScreen* screen;
+         NSRect area, rect;
+-        CGFloat top = 0;
+ 
+         if (!coversScreen) return [self contentRectForFrameRect:[self frame]];
+         screen = [self screen] ? [self screen] : [NSScreen mainScreen];
+-        area = [screen frame];
+-        if (@available(macOS 12.0, *)) top = [screen safeAreaInsets].top;
++        area = macdrv_screen_safe_frame(screen);
+         rect.size = desktopSize;
+         rect.origin.x = NSMinX(area) + MAX(0, floor((NSWidth(area) - desktopSize.width) / 2));
+-        rect.origin.y = NSMinY(area) + MAX(0, floor((NSHeight(area) - desktopSize.height) / 2));
+-        if (top > 0 && NSMaxY(rect) > NSMaxY(area) - top)
+-            rect.origin.y = MAX(NSMinY(area), NSMaxY(area) - top - desktopSize.height);
++        rect.origin.y = NSMinY(area) + floor((NSHeight(area) - desktopSize.height) / 2);
++        if (NSHeight(area) < desktopSize.height) rect.origin.y = NSMaxY(area) - desktopSize.height;
+         return rect;
+     }
+ 
+@@ -240,6 +239,99 @@ BOOL macdrv_desktop_frame_shown(void)
+     return desktop_frame != nil;
+ }
+ 
++/*
++ * MetalSharp: without a desktop frame, Win32's (0,0) is the top-left of the primary screen below the strip beside its
++ * camera housing (cocoa_display.m). When that changes with the displays, the process's top-level windows move with
++ * it, so their Win32 positions stay as they were. Main thread.
++ */
++static void update_notch_offset(void)
++{
++    CGFloat dy;
++
++    if (desktop_frame) return;
++    dy = macdrv_primary_notch_strip() - macdrv_desktop_offset.y;
++    if (!dy && !macdrv_desktop_offset.x) return;
++    macdrv_desktop_offset = CGPointMake(0, macdrv_desktop_offset.y + dy);
++    for (NSWindow* window in [NSApp windows])
++    {
++        if (![window isKindOfClass:[WineWindow class]] || [window parentWindow]) continue;
++        if ([window styleMask] & NSWindowStyleMaskFullScreen) continue;
++        [window setFrameOrigin:NSMakePoint(NSMinX([window frame]), NSMinY([window frame]) - dy)];
++    }
++}
++
++
++/*
++ * MetalSharp: on a screen with a camera housing, Wine's own fullscreen puts a fullscreen window in the area below the
++ * strip, above the menu bar. While the program is active, a black strip covers the rest of the screen above the
++ * window, as macOS's fullscreen shows it, so the menu bar does not show beside the housing.
++ */
++@interface WineNotchBackdrop : NSWindow
++@end
++
++@implementation WineNotchBackdrop
++    - (BOOL) canBecomeKeyWindow { return NO; }
++    - (BOOL) canBecomeMainWindow { return NO; }
++@end
++
++static NSMutableDictionary<NSNumber*, WineNotchBackdrop*>* notch_backdrops;
++
++static void update_notch_backdrops(BOOL active)
++{
++    NSMutableSet<NSNumber*>* shown = [NSMutableSet set];
++
++    for (NSScreen* screen in [NSScreen screens])
++    {
++        NSNumber* number = [screen deviceDescription][@"NSScreenNumber"];
++        CGFloat strip = macdrv_screen_notch_strip(screen);
++        WineWindow* covering = nil;
++        WineNotchBackdrop* backdrop;
++        NSRect frame;
++
++        if (strip <= 0 || !active) continue;
++        for (NSWindow* window in [NSApp orderedWindows])
++        {
++            if ([window isKindOfClass:[WineWindow class]] && ((WineWindow*)window).fullscreen &&
++                [window isVisible] && [window isOnActiveSpace] && ![window isMiniaturized] &&
++                [window screen] == screen && [window level] > NSMainMenuWindowLevel)
++            {
++                covering = (WineWindow*)window;
++                break;
++            }
++        }
++        if (!covering) continue;
++
++        frame = [screen frame];
++        frame.origin.y = NSMaxY(frame) - strip;
++        frame.size.height = strip;
++        if (!notch_backdrops) notch_backdrops = [[NSMutableDictionary alloc] init];
++        if (!(backdrop = notch_backdrops[number]))
++        {
++            backdrop = [[[WineNotchBackdrop alloc] initWithContentRect:frame
++                                                             styleMask:NSWindowStyleMaskBorderless
++                                                               backing:NSBackingStoreBuffered
++                                                                 defer:NO] autorelease];
++            [backdrop setReleasedWhenClosed:NO];
++            [backdrop setBackgroundColor:[NSColor blackColor]];
++            [backdrop setOpaque:YES];
++            [backdrop setHasShadow:NO];
++            [backdrop setCollectionBehavior:NSWindowCollectionBehaviorTransient |
++                                            NSWindowCollectionBehaviorIgnoresCycle |
++                                            NSWindowCollectionBehaviorFullScreenAuxiliary];
++            notch_backdrops[number] = backdrop;
++        }
++        if (!NSEqualRects([backdrop frame], frame)) [backdrop setFrame:frame display:NO];
++        if ([backdrop level] != [covering level]) [backdrop setLevel:[covering level]];
++        [backdrop orderWindow:NSWindowBelow relativeTo:[covering windowNumber]];
++        [shown addObject:number];
++    }
++
++    for (NSNumber* number in [notch_backdrops allKeys])
++    {
++        if (![shown containsObject:number]) [notch_backdrops[number] orderOut:nil];
++    }
++}
++
+ /***********************************************************************
+  *              macdrv_show_desktop_frame
+  *
+@@ -256,6 +348,7 @@ void macdrv_show_desktop_frame(CGSize size)
+         NSSize content = NSSizeFromCGSize(cgsize_mac_from_win(size));
+         NSRect visible = [[NSScreen mainScreen] visibleFrame], rect;
+         WineDesktopFrame* frame;
++        CGPoint old_offset;
+ 
+         if (desktop_frame) return;
+         if (setting && !strcmp(setting, "fullscreen"))
+@@ -291,16 +384,17 @@ void macdrv_show_desktop_frame(CGSize size)
+         [frame setBackgroundColor:[NSColor blackColor]];
+         [frame setDelegate:frame];
+         [frame setCollectionBehavior:NSWindowCollectionBehaviorManaged | NSWindowCollectionBehaviorParticipatesInCycle];
++        old_offset = macdrv_desktop_offset;
+         [frame updateDesktopOffset];
+         [frame orderFront:nil];
+         desktop_frame = frame;
+-        /* windows made before it, at the desktop's old place (the screen's top-left), move into it; the Mac's y
+-           grows upward where the driver's grows downward */
++        /* windows made before it, at the desktop's old place (the screen's top-left, below a camera housing's
++           strip), move into it; the Mac's y grows upward where the driver's grows downward */
+         for (NSWindow* window in [NSApp windows])
+         {
+             if (![window isKindOfClass:[WineWindow class]] || [window parentWindow]) continue;
+-            [window setFrameOrigin:NSMakePoint(NSMinX([window frame]) + macdrv_desktop_offset.x,
+-                                               NSMinY([window frame]) - macdrv_desktop_offset.y)];
++            [window setFrameOrigin:NSMakePoint(NSMinX([window frame]) + macdrv_desktop_offset.x - old_offset.x,
++                                               NSMinY([window frame]) - macdrv_desktop_offset.y + old_offset.y)];
+             /* one already in native fullscreen comes back into the desktop */
+             macdrv_cocoa_fullscreen_reconcile(window);
+         }
+@@ -947,6 +1041,8 @@ - (void) adjustWindowLevels:(BOOL)active
+                     [window setLevel:newLevel];
+             }
+         }
++
++        update_notch_backdrops(active);
+     }
+ 
+     - (void) adjustWindowLevels
+@@ -956,6 +1052,8 @@ - (void) adjustWindowLevels
+ 
+     - (void) updateFullscreenWindows
+     {
++        update_notch_backdrops([NSApp isActive]);
++
+         if (capture_displays_for_fullscreen && [NSApp isActive])
+         {
+             BOOL anyFullscreen = FALSE;
+@@ -2462,6 +2560,22 @@ - (void) setupObservations
+                      name:NSWorkspaceActiveSpaceDidChangeNotification
+                    object:nil];
+ 
++        /* MetalSharp: AppKit may update its screens after CoreGraphics reports the change; the camera housing's
++           strip comes from them */
++        [nc addObserverForName:NSApplicationDidChangeScreenParametersNotification
++                        object:nil
++                         queue:nil
++                    usingBlock:^(NSNotification *note){
++            CGFloat old_strip = macdrv_desktop_offset.y;
++
++            macdrv_notch_displays_changed();
++            update_notch_offset();
++            if (macdrv_desktop_offset.y != old_strip)
++                [self sendDisplaysChanged:FALSE];
++            [self adjustWindowLevels];
++        }];
++        update_notch_offset();
++
+         [nc addObserver:self
+                selector:@selector(releaseMouseCapture)
+                    name:NSMenuDidBeginTrackingNotification
+@@ -2712,6 +2826,8 @@ - (void)cgDisplay:(CGDirectDisplayID)display wasReconfiguredWithFlags:(CGDisplay
+         TRACE("display %u flags %x\n", display, flags);
+ 
+         primaryScreenHeightValid = FALSE;
++        macdrv_notch_displays_changed();
++        update_notch_offset();
+         [self sendDisplaysChanged:FALSE];
+         [self adjustWindowLevels];
+ 
+@@ -2738,6 +2854,9 @@ static void DisplayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
+         if (flags == kCGDisplayBeginConfigurationFlag)
+             return;
+ 
++        /* MetalSharp: the camera housing's strip is worked out again for the new configuration */
++        macdrv_notch_displays_changed();
++
+         /* We're called back on an internal CG thread, so kick this over to the
+            main thread. */
+         OnMainThreadAsync(^{
+diff --git a/dlls/winemac.drv/cocoa_display.m b/dlls/winemac.drv/cocoa_display.m
+index d4232465c70..42e7c6fdb7b 100644
+--- a/dlls/winemac.drv/cocoa_display.m
++++ b/dlls/winemac.drv/cocoa_display.m
+@@ -20,12 +20,14 @@
+ 
+ #import "config.h"
+ #import "macdrv.h"
++#import "cocoa_app.h"
+ 
+ #import <AppKit/AppKit.h>
+ #define NO_CFPLUGIN
+ #import <IOKit/graphics/IOGraphicsLib.h>
+ #import <Metal/Metal.h>
+ #include <dlfcn.h>
++#include <os/lock.h>
+ 
+ #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
+ 
+@@ -868,6 +870,203 @@ static CFDataRef generate_edid(CGDirectDisplayID display_id, uint32_t vendor_num
+     return data;
+ }
+ 
++
++/*
++ * MetalSharp: the camera housing.
++ *
++ * A built-in panel with a camera housing (the 14- and 16-inch MacBook Pro since 2021, the MacBook Air since 2022)
++ * keeps a strip at its top for the menu bar beside the housing. macOS's own fullscreen and every display mode made
++ * for fullscreen use only the area below that strip: CoreGraphics lists each scaled size twice, the whole panel and
++ * the area below the strip (1512x982 and 1512x945 points on a 14-inch MacBook Pro, 3024x1964 and 3024x1890 pixels),
++ * and a window that macOS makes fullscreen gets the latter. The strip is the menu bar's height there, 37 points at the
++ * default scale, a little more than NSScreen.safeAreaInsets.top (32 points, the housing itself).
++ *
++ * So on such a display Windows is shown the area below the strip: the monitor, its work area, its current mode and
++ * its modes (each whole-panel mode at the height of its below-the-strip twin; the twins themselves are not listed,
++ * so a mode change keeps the panel's own family of modes). A game sizes itself to that, and both Wine's fullscreen
++ * and macOS's put it below the strip without resizing it. Where the main display has the housing, Win32's (0,0) is
++ * the top-left of the area below the strip: macdrv_desktop_offset moves every Win32 position down by the strip.
++ *
++ * The UseNotchArea Mac Driver option (Y) shows Windows the whole panel instead, as before.
++ *
++ * WINEMAC_SIMULATE_NOTCH=<points>, a test hook read once, has the main display count as one with a housing and a
++ * strip that many points tall in its current mode (other modes in proportion), to try this on a Mac without one.
++ */
++
++static int notch_generation;  /* changes with the displays' configuration */
++
++void macdrv_notch_displays_changed(void)
++{
++    __atomic_add_fetch(&notch_generation, 1, __ATOMIC_SEQ_CST);
++}
++
++static double simulated_notch_strip(void)
++{
++    static double strip = -1;
++
++    if (strip < 0)
++    {
++        const char* env = getenv("WINEMAC_SIMULATE_NOTCH");
++        double value = env ? strtod(env, NULL) : 0;
++        strip = value > 0 ? value : 0;
++    }
++    return strip;
++}
++
++/***********************************************************************
++ *              macdrv_find_notch_twin
++ *
++ * The mode in `modes` that is `mode` without a strip at its top between min_strip and max_strip points tall: the same
++ * width in points and pixels, and as tall as such a twin can be.
++ */
++CGDisplayModeRef macdrv_find_notch_twin(CFArrayRef modes, CGDisplayModeRef mode, double min_strip, double max_strip)
++{
++    size_t width = CGDisplayModeGetWidth(mode), height = CGDisplayModeGetHeight(mode);
++    size_t pixel_width = CGDisplayModeGetPixelWidth(mode), pixel_height = CGDisplayModeGetPixelHeight(mode);
++    CGDisplayModeRef ret = NULL;
++    size_t ret_height = 0;
++    CFIndex i, count = CFArrayGetCount(modes);
++
++    for (i = 0; i < count; i++)
++    {
++        CGDisplayModeRef candidate = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
++        size_t candidate_height = CGDisplayModeGetHeight(candidate);
++
++        if (CGDisplayModeGetWidth(candidate) != width || CGDisplayModeGetPixelWidth(candidate) != pixel_width ||
++            candidate_height >= height || CGDisplayModeGetPixelHeight(candidate) >= pixel_height)
++            continue;
++        if (height - candidate_height < min_strip || height - candidate_height > max_strip) continue;
++        if (candidate_height > ret_height)
++        {
++            ret = candidate;
++            ret_height = candidate_height;
++        }
++    }
++    return ret;
++}
++
++static NSScreen* screen_for_display(CGDirectDisplayID display_id)
++{
++    for (NSScreen* screen in [NSScreen screens])
++    {
++        if ([[screen deviceDescription][@"NSScreenNumber"] unsignedIntValue] == display_id)
++            return screen;
++    }
++    return nil;
++}
++
++/* the strip's height in points in the display's current mode, worked out */
++static double compute_notch_strip(CGDirectDisplayID display_id, NSScreen* screen, CGDisplayModeRef mode)
++{
++    NSDictionary* options = @{ (NSString*)kCGDisplayShowDuplicateLowResolutionModes: @YES };
++    CGDisplayModeRef twin;
++    CFArrayRef modes;
++    double safe, strip;
++
++    if (display_id == CGMainDisplayID() && simulated_notch_strip() > 0) return simulated_notch_strip();
++    if (!screen || (safe = screen.safeAreaInsets.top) <= 0) return 0;
++
++    /* the strip macOS keeps clear is the height between the panel's whole mode and its twin below the strip; the
++       menu bar can be a little taller than the housing (37 against 32 points), or deeper still on some panels */
++    strip = safe;
++    if ((modes = CGDisplayCopyAllDisplayModes(display_id, (CFDictionaryRef)options)))
++    {
++        if ((twin = macdrv_find_notch_twin(modes, mode, safe * 0.75, safe * 1.75 + 1)))
++            strip = CGDisplayModeGetHeight(mode) - CGDisplayModeGetHeight(twin);
++        CFRelease(modes);
++    }
++    return strip;
++}
++
++/***********************************************************************
++ *              macdrv_display_notch_strip
++ *
++ * The height in points, in the display's current mode, of the strip at its top beside a camera housing, which Windows
++ * isn't shown; 0 for a display without one, or with the UseNotchArea option. Any thread.
++ */
++double macdrv_display_notch_strip(CGDirectDisplayID display_id)
++{
++@autoreleasepool
++{
++    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
++    static struct
++    {
++        CGDirectDisplayID id;
++        size_t width, height, pixel_width, pixel_height;
++        int generation;
++        double strip;
++    } cache[8];
++    static unsigned int next;
++    int generation = __atomic_load_n(&notch_generation, __ATOMIC_SEQ_CST);
++    size_t width, height, pixel_width, pixel_height;
++    CGDisplayModeRef mode;
++    double strip = -1;
++    unsigned int i;
++
++    if (use_notch_area) return 0;
++    if (!(mode = CGDisplayCopyDisplayMode(display_id))) return 0;
++    width = CGDisplayModeGetWidth(mode);
++    height = CGDisplayModeGetHeight(mode);
++    pixel_width = CGDisplayModeGetPixelWidth(mode);
++    pixel_height = CGDisplayModeGetPixelHeight(mode);
++
++    os_unfair_lock_lock(&lock);
++    for (i = 0; i < ARRAY_SIZE(cache); i++)
++    {
++        if (cache[i].id == display_id && cache[i].generation == generation && cache[i].width == width &&
++            cache[i].height == height && cache[i].pixel_width == pixel_width && cache[i].pixel_height == pixel_height)
++        {
++            strip = cache[i].strip;
++            break;
++        }
++    }
++    os_unfair_lock_unlock(&lock);
++
++    if (strip < 0)
++    {
++        strip = compute_notch_strip(display_id, screen_for_display(display_id), mode);
++        if (strip >= height) strip = 0;
++        os_unfair_lock_lock(&lock);
++        i = next++ % ARRAY_SIZE(cache);
++        cache[i].id = display_id;
++        cache[i].width = width;
++        cache[i].height = height;
++        cache[i].pixel_width = pixel_width;
++        cache[i].pixel_height = pixel_height;
++        cache[i].generation = generation;
++        cache[i].strip = strip;
++        os_unfair_lock_unlock(&lock);
++    }
++    CGDisplayModeRelease(mode);
++    return strip;
++}
++}
++
++/* the strip of an NSScreen, in its points */
++CGFloat macdrv_screen_notch_strip(NSScreen* screen)
++{
++    if (!screen) return 0;
++    return macdrv_display_notch_strip([[screen deviceDescription][@"NSScreenNumber"] unsignedIntValue]);
++}
++
++/* the part of an NSScreen Windows is shown: its frame without the strip */
++NSRect macdrv_screen_safe_frame(NSScreen* screen)
++{
++    NSRect frame = [screen frame];
++    frame.size.height -= macdrv_screen_notch_strip(screen);
++    return frame;
++}
++
++/* the primary screen's strip: how far Win32's (0,0) is below the top-left of the Mac's desktop */
++CGFloat macdrv_primary_notch_strip(void)
++{
++@autoreleasepool
++{
++    NSArray<NSScreen*>* screens = [NSScreen screens];
++    return screens.count ? macdrv_screen_notch_strip(screens[0]) : 0;
++}
++}
++
+ /***********************************************************************
+  *              macdrv_get_monitors
+  *
+@@ -886,6 +1085,7 @@ int macdrv_get_monitors(CGDirectDisplayID adapter_id, struct macdrv_monitor** ne
+     uint32_t display_id_count;
+     NSArray<NSScreen *> *screens = [NSScreen screens];
+     NSRect primary_frame;
++    CGFloat primary_strip;
+     int primary_index = 0;
+     int monitor_count = 0;
+     int capacity;
+@@ -907,6 +1107,7 @@ int macdrv_get_monitors(CGDirectDisplayID adapter_id, struct macdrv_monitor** ne
+         goto done;
+ 
+     primary_frame = screens[0].frame;
++    primary_strip = macdrv_screen_notch_strip(screens[0]);
+ 
+     for (i = 0; i < display_id_count; i++)
+     {
+@@ -937,9 +1138,18 @@ int macdrv_get_monitors(CGDirectDisplayID adapter_id, struct macdrv_monitor** ne
+                 if (j == 0)
+                     primary_index = monitor_count;
+ 
++                /* MetalSharp: a screen with a camera housing is the area below its strip, and Win32's (0,0) is
++                   below the primary screen's */
++                NSRect frame = macdrv_screen_safe_frame(screen);
++                NSRect work = NSIntersectionRect(screen.visibleFrame, frame);
++                CGRect rc_monitor = convert_display_rect(frame, primary_frame);
++                CGRect rc_work = convert_display_rect(work, primary_frame);
++
++                rc_monitor.origin.y -= primary_strip;
++                rc_work.origin.y -= primary_strip;
+                 monitors[monitor_count].id = display_ids[i];
+-                monitors[monitor_count].rc_monitor = cgrect_win_from_mac(convert_display_rect(screen.frame, primary_frame));
+-                monitors[monitor_count].rc_work = cgrect_win_from_mac(convert_display_rect(screen.visibleFrame, primary_frame));
++                monitors[monitor_count].rc_monitor = cgrect_win_from_mac(rc_monitor);
++                monitors[monitor_count].rc_work = cgrect_win_from_mac(rc_work);
+ 
+                 monitors[monitor_count].hdr_enabled = (screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0) ? true : false;
+                 monitor_count++;
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index 7907b502c75..4dfd806cd70 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -103,11 +103,13 @@ static BOOL frame_intersects_screens(NSRect frame, NSArray* screens)
+ }
+ 
+ 
++/* MetalSharp: on a screen with a camera housing, a window that covers the area below the strip beside it (what
++   Windows is shown as the monitor) is fullscreen */
+ static NSScreen* screen_covered_by_rect(NSRect rect, NSArray* screens)
+ {
+     for (NSScreen* screen in screens)
+     {
+-        if (NSContainsRect(rect, [screen frame]))
++        if (NSContainsRect(rect, macdrv_screen_safe_frame(screen)))
+             return screen;
+     }
+     return nil;
+diff --git a/dlls/winemac.drv/display.c b/dlls/winemac.drv/display.c
+index 06ef8a4dabb..192b6f1b662 100644
+--- a/dlls/winemac.drv/display.c
++++ b/dlls/winemac.drv/display.c
+@@ -157,7 +157,106 @@ static DWORD windows_refresh(double rate)
+ }
+ 
+ 
+-static void display_mode_to_devmode_fields(CGDirectDisplayID display_id, CGDisplayModeRef display_mode, DEVMODEW *devmode)
++/***********************************************************************
++ *              struct display_notch
++ *
++ * MetalSharp: the heights Windows is shown for the modes of a display with a camera housing, without the strip at
++ * their top (cocoa_display.m). CoreGraphics lists most whole-panel modes with a twin below the strip; one without a
++ * twin loses a strip in proportion to the current mode's. The twins themselves aren't listed: a mode Windows sets is
++ * the panel's whole mode, so the panel keeps its family of modes and the strip stays where macOS keeps it.
++ */
++struct display_notch
++{
++    double strip;                   /* in the current mode, in points; 0 without a housing */
++    size_t height;                  /* the current mode's height */
++    CFMutableDictionaryRef heights; /* a whole-panel mode -> the height of its twin */
++    CFMutableSetRef twins;
++};
++
++static void display_notch_init(struct display_notch *notch, CGDirectDisplayID display_id)
++{
++    CFDictionaryRef options;
++    CGDisplayModeRef mode;
++    CFArrayRef modes;
++    CFIndex i, count;
++
++    memset(notch, 0, sizeof(*notch));
++    if (!(notch->strip = macdrv_display_notch_strip(display_id))) return;
++    if ((mode = CGDisplayCopyDisplayMode(display_id)))
++    {
++        notch->height = CGDisplayModeGetHeight(mode);
++        CGDisplayModeRelease(mode);
++    }
++    if (!notch->height)
++    {
++        notch->strip = 0;
++        return;
++    }
++
++    options = CFDictionaryCreate(NULL, (const void**)&kCGDisplayShowDuplicateLowResolutionModes,
++                                 (const void**)&kCFBooleanTrue, 1, &kCFTypeDictionaryKeyCallBacks,
++                                 &kCFTypeDictionaryValueCallBacks);
++    modes = CGDisplayCopyAllDisplayModes(display_id, options);
++    if (options) CFRelease(options);
++    if (!modes) return;
++
++    notch->heights = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++    notch->twins = CFSetCreateMutable(NULL, 0, &kCFTypeSetCallBacks);
++    count = CFArrayGetCount(modes);
++    for (i = 0; i < count; i++)
++    {
++        CGDisplayModeRef full = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
++        double strip = notch->strip * CGDisplayModeGetHeight(full) / notch->height;
++        CGDisplayModeRef twin = macdrv_find_notch_twin(modes, full, strip * 0.75 - 1, strip * 1.25 + 1);
++        SInt64 height;
++        CFNumberRef value;
++
++        if (!twin) continue;
++        height = CGDisplayModeGetHeight(twin);
++        value = CFNumberCreate(NULL, kCFNumberSInt64Type, &height);
++        CFDictionarySetValue(notch->heights, full, value);
++        CFRelease(value);
++        CFSetAddValue(notch->twins, twin);
++    }
++    /* a twin is listed as nothing else's whole-panel mode */
++    for (i = 0; i < count; i++)
++    {
++        CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
++        if (CFSetContainsValue(notch->twins, mode)) CFDictionaryRemoveValue(notch->heights, mode);
++    }
++    CFRelease(modes);
++    TRACE("display %#x: a %g point strip above %ld twins\n", display_id, notch->strip,
++          (long)CFSetGetCount(notch->twins));
++}
++
++static void display_notch_free(struct display_notch *notch)
++{
++    if (notch->heights) CFRelease(notch->heights);
++    if (notch->twins) CFRelease(notch->twins);
++}
++
++/* the height Windows is shown for a mode */
++static size_t display_notch_height(const struct display_notch *notch, CGDisplayModeRef mode)
++{
++    size_t height = CGDisplayModeGetHeight(mode);
++    CFNumberRef value;
++    SInt64 twin_height;
++
++    if (!notch || !notch->strip) return height;
++    if (notch->heights && (value = CFDictionaryGetValue(notch->heights, mode)) &&
++        CFNumberGetValue(value, kCFNumberSInt64Type, &twin_height))
++        return twin_height;
++    return height - lround(notch->strip * height / notch->height);
++}
++
++static BOOL display_notch_is_twin(const struct display_notch *notch, CGDisplayModeRef mode)
++{
++    return notch && notch->twins && CFSetContainsValue(notch->twins, mode);
++}
++
++
++static void display_mode_to_devmode_fields(CGDirectDisplayID display_id, CGDisplayModeRef display_mode,
++                                           const struct display_notch *notch, DEVMODEW *devmode)
+ {
+     uint32_t io_flags;
+     double rotation;
+@@ -178,7 +277,7 @@ static void display_mode_to_devmode_fields(CGDirectDisplayID display_id, CGDispl
+         devmode->dmFields |= DM_BITSPERPEL;
+ 
+     devmode->dmPelsWidth = CGDisplayModeGetWidth(display_mode);
+-    devmode->dmPelsHeight = CGDisplayModeGetHeight(display_mode);
++    devmode->dmPelsHeight = display_notch_height(notch, display_mode);
+     devmode->dmFields |= DM_PELSWIDTH | DM_PELSHEIGHT;
+ 
+     devmode->dmDisplayFlags = 0;
+@@ -484,12 +583,13 @@ static BOOL retina_applies(void)
+ }
+ 
+ 
+-static CFDictionaryRef create_mode_dict(CGDirectDisplayID display_id, CGDisplayModeRef display_mode, BOOL doubled)
++static CFDictionaryRef create_mode_dict(CGDirectDisplayID display_id, CGDisplayModeRef display_mode, BOOL doubled,
++                                       const struct display_notch *notch)
+ {
+     CFDictionaryRef ret;
+     SInt32 io_flags = CGDisplayModeGetIOFlags(display_mode);
+     SInt64 width = CGDisplayModeGetWidth(display_mode);
+-    SInt64 height = CGDisplayModeGetHeight(display_mode);
++    SInt64 height = display_notch_height(notch, display_mode);
+     /* MetalSharp: modes Windows would see as the same, by the rate it reports (60 and 59.999 Hz, or 0 and the
+        display's own rate), are one */
+     SInt64 refresh_rate = windows_refresh(display_mode_refresh(display_id, display_mode));
+@@ -691,6 +791,7 @@ static CFArrayRef copy_display_modes(CGDirectDisplayID display, BOOL include_uns
+     CFMutableDictionaryRef modes_by_size;
+     CFIndex i, count;
+     CGDisplayModeRef* mode_array;
++    struct display_notch notch;
+     BOOL retina;
+ 
+     options = CFDictionaryCreate(NULL, (const void**)&kCGDisplayShowDuplicateLowResolutionModes,
+@@ -705,6 +806,7 @@ static CFArrayRef copy_display_modes(CGDirectDisplayID display, BOOL include_uns
+ 
+     desc = create_original_display_mode_descriptor(display);
+     retina = retina_applies();
++    display_notch_init(&notch, display);
+ 
+     modes_by_size = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+     count = CFArrayGetCount(modes);
+@@ -712,8 +814,12 @@ static CFArrayRef copy_display_modes(CGDirectDisplayID display, BOOL include_uns
+     {
+         CGDisplayModeRef new_mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+         BOOL new_is_original = display_mode_matches_descriptor(new_mode, desc);
+-        CFDictionaryRef key = create_mode_dict(display, new_mode, retina && new_is_original);
+-        CGDisplayModeRef old_mode = (CGDisplayModeRef)CFDictionaryGetValue(modes_by_size, key);
++        CFDictionaryRef key;
++        CGDisplayModeRef old_mode;
++
++        if (display_notch_is_twin(&notch, new_mode)) continue;
++        key = create_mode_dict(display, new_mode, retina && new_is_original, &notch);
++        old_mode = (CGDisplayModeRef)CFDictionaryGetValue(modes_by_size, key);
+ 
+         if (mode_is_preferred(new_mode, old_mode, desc, include_unsupported))
+             CFDictionarySetValue(modes_by_size, key, new_mode);
+@@ -722,6 +828,7 @@ static CFArrayRef copy_display_modes(CGDirectDisplayID display, BOOL include_uns
+     }
+ 
+     free_display_mode_descriptor(desc);
++    display_notch_free(&notch);
+     CFRelease(modes);
+ 
+     count = CFDictionaryGetCount(modes_by_size);
+@@ -770,7 +877,8 @@ static BOOL is_detached_mode(const DEVMODEW *mode)
+ }
+ 
+ static CGDisplayModeRef find_best_display_mode(CGDirectDisplayID display_id, DEVMODEW *devmode, CFArrayRef display_modes,
+-                                               int bpp, struct display_mode_descriptor *desc)
++                                               int bpp, struct display_mode_descriptor *desc,
++                                               const struct display_notch *notch)
+ {
+     BOOL retina = retina_applies();
+     CFIndex count, i, best;
+@@ -787,7 +895,7 @@ static CGDisplayModeRef find_best_display_mode(CGDirectDisplayID display_id, DEV
+         uint32_t io_flags = CGDisplayModeGetIOFlags(display_mode);
+         int mode_bpp = display_mode_bits_per_pixel(display_mode);
+         size_t width = CGDisplayModeGetWidth(display_mode);
+-        size_t height = CGDisplayModeGetHeight(display_mode);
++        size_t height = display_notch_height(notch, display_mode);
+         double refresh_rate = display_mode_refresh(display_id, display_mode), distance;
+ 
+         if (is_original && retina)
+@@ -836,9 +944,12 @@ static CGDisplayModeRef find_best_display_mode(CGDirectDisplayID display_id, DEV
+ static void display_get_mode(CGDirectDisplayID display_id, DEVMODEW *devmode)
+ {
+     CGDisplayModeRef display_mode = CGDisplayCopyDisplayMode(display_id);
++    struct display_notch notch;
+ 
+     if (!display_mode) return;
+-    display_mode_to_devmode_fields(display_id, display_mode, devmode);
++    display_notch_init(&notch, display_id);
++    display_mode_to_devmode_fields(display_id, display_mode, &notch, devmode);
++    display_notch_free(&notch);
+     if (retina_applies())
+     {
+         struct display_mode_descriptor *desc = create_original_display_mode_descriptor(display_id);
+@@ -916,6 +1027,7 @@ LONG macdrv_ChangeDisplaySettings(LPDEVMODEW displays, LPCWSTR primary_name, HWN
+     {
+         DEVMODEW current = { .dmSize = sizeof(current) };
+         CGDirectDisplayID display_id;
++        struct display_notch notch;
+ 
+         /* MetalSharp: each display's mode is set, not only the main one's. A mode for another display used to be
+            skipped while the call succeeded, so a game told it had set "Display 2" to 1280x720 drew a 1280x720 box
+@@ -949,8 +1061,9 @@ LONG macdrv_ChangeDisplaySettings(LPDEVMODEW displays, LPCWSTR primary_name, HWN
+             break;
+         }
+         desc = create_original_display_mode_descriptor(display_id);
++        display_notch_init(&notch, display_id);
+ 
+-        if (!(best_display_mode = find_best_display_mode(display_id, mode, display_modes, bpp, desc)))
++        if (!(best_display_mode = find_best_display_mode(display_id, mode, display_modes, bpp, desc, &notch)))
+         {
+             /* win32u passes every display's mode: one left as it is may be in a mode that isn't listed for
+                setting (an unsafe one) */
+@@ -971,6 +1084,7 @@ LONG macdrv_ChangeDisplaySettings(LPDEVMODEW displays, LPCWSTR primary_name, HWN
+             ret = DISP_CHANGE_FAILED;
+         }
+ 
++        display_notch_free(&notch);
+         free_display_mode_descriptor(desc);
+         CFRelease(display_modes);
+     }
+@@ -986,6 +1100,7 @@ static DEVMODEW *display_get_modes(CGDirectDisplayID display_id, int *modes_coun
+     int default_bpp = get_default_bpp(), synth_count = 0, count, i, n;
+     BOOL modes_has_8bpp = FALSE, modes_has_16bpp = FALSE, retina;
+     struct display_mode_descriptor *desc;
++    struct display_notch notch;
+     DEVMODEW *devmodes;
+     CFArrayRef modes;
+ 
+@@ -1012,6 +1127,7 @@ static DEVMODEW *display_get_modes(CGDirectDisplayID display_id, int *modes_coun
+ 
+     desc = create_original_display_mode_descriptor(display_id);
+     retina = retina_applies();
++    display_notch_init(&notch, display_id);
+     for (i = 0; i < count; i++)
+     {
+         CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+@@ -1019,7 +1135,7 @@ static DEVMODEW *display_get_modes(CGDirectDisplayID display_id, int *modes_coun
+         memset(devmodes + i, 0, sizeof(*devmodes));
+         devmodes[i].dmSize = sizeof(*devmodes);
+ 
+-        display_mode_to_devmode_fields(display_id, mode, devmodes + i);
++        display_mode_to_devmode_fields(display_id, mode, &notch, devmodes + i);
+ 
+         if (retina && display_mode_matches_descriptor(mode, desc))
+         {
+@@ -1028,6 +1144,7 @@ static DEVMODEW *display_get_modes(CGDirectDisplayID display_id, int *modes_coun
+         }
+     }
+     free_display_mode_descriptor(desc);
++    display_notch_free(&notch);
+ 
+     /* MetalSharp: an N*1000/1001 Hz mode, listed at N-1 Hz, is listed at N Hz too unless the display has an N Hz mode
+        of its own, as Windows lists them */
+diff --git a/dlls/winemac.drv/gdi.c b/dlls/winemac.drv/gdi.c
+index a7569f54b61..1bd2fc798ea 100644
+--- a/dlls/winemac.drv/gdi.c
++++ b/dlls/winemac.drv/gdi.c
+@@ -58,9 +58,20 @@ static const struct user_driver_funcs macdrv_funcs;
+ static void compute_desktop_rect(void)
+ {
+     CGDirectDisplayID displayIDs[32];
++    struct macdrv_monitor *monitors;
++    int monitor_count;
+     uint32_t count, i;
+ 
++    /* MetalSharp: the monitors Windows is shown, which leave out the strip beside a camera housing */
+     desktop_rect = CGRectNull;
++    if (!macdrv_get_monitors(kCGNullDirectDisplay, &monitors, &monitor_count))
++    {
++        for (i = 0; i < monitor_count; i++)
++            desktop_rect = CGRectUnion(desktop_rect, monitors[i].rc_monitor);
++        free(monitors);
++        if (!CGRectIsNull(desktop_rect)) return;
++    }
++
+     if (CGGetOnlineDisplayList(ARRAY_SIZE(displayIDs), displayIDs, &count) != kCGErrorSuccess ||
+         !count)
+     {
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index f097ad17e17..715c1170037 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -130,6 +130,7 @@ extern bool scroll_momentum;  /* MetalSharp: "ScrollMomentum" Mac Driver option
+ extern bool native_fullscreen;  /* MetalSharp: "NativeFullscreen" Mac Driver option */
+ extern bool use_gcmouse;
+ extern bool disable_controller_gestures;  /* MetalSharp: "DisableControllerGestures" Mac Driver option */
++extern bool use_notch_area;  /* MetalSharp: "UseNotchArea" Mac Driver option */
+ extern int gl_surface_mode;
+ extern CFDictionaryRef localized_strings;
+ extern bool retina_enabled;  /* Whether Retina mode is enabled via registry setting. */
+@@ -305,6 +306,10 @@ extern void macdrv_free_adapters(struct macdrv_adapter* adapters);
+ extern int macdrv_get_monitors(CGDirectDisplayID adapter_id, struct macdrv_monitor** monitors, int* count);
+ extern CFDataRef macdrv_copy_display_edid(CGDirectDisplayID display_id);
+ extern double macdrv_get_display_max_refresh(CGDirectDisplayID display_id);
++extern double macdrv_display_notch_strip(CGDirectDisplayID display_id);
++extern CGDisplayModeRef macdrv_find_notch_twin(CFArrayRef modes, CGDisplayModeRef mode, double min_strip,
++                                               double max_strip);
++extern void macdrv_notch_displays_changed(void);
+ 
+ 
+ /* event */
+diff --git a/dlls/winemac.drv/macdrv_main.c b/dlls/winemac.drv/macdrv_main.c
+index 4dba3908661..36fddff4e9e 100644
+--- a/dlls/winemac.drv/macdrv_main.c
++++ b/dlls/winemac.drv/macdrv_main.c
+@@ -55,6 +55,7 @@ bool scroll_momentum = false;
+ bool native_fullscreen = true;
+ bool use_gcmouse = true;
+ bool disable_controller_gestures = true;
++bool use_notch_area = false;
+ int gl_surface_mode = GL_SURFACE_IN_FRONT_OPAQUE;
+ bool retina_enabled = false;
+ bool enable_app_nap = false;
+@@ -414,6 +415,11 @@ static void setup_options(void)
+ 
+     retina_on = retina_enabled;
+ 
++    /* MetalSharp: Y shows Windows the whole of a display with a camera housing, the strip beside the housing
++       included, rather than the area below it. Like RetinaMode, the same for every process in the prefix. */
++    if (!get_config_key(hkey, NULL, "UseNotchArea", buffer, sizeof(buffer)))
++        use_notch_area = IS_OPTION_TRUE(buffer[0]);
++
+     if (appkey) NtClose(appkey);
+     if (hkey) NtClose(hkey);
+ }

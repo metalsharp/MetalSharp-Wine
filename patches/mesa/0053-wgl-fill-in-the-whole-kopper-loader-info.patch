@@ -1,0 +1,41 @@
+From c9448fb54fc90426d85bc40954779487ba201d91 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 16:40:07 -0700
+Subject: [PATCH 53/56] wgl: fill in the whole kopper loader info
+
+stw_st_fill_private_loader_data left initial_swap_interval,
+present_opaque and compression as stack garbage. Zero the struct, hand
+zink the framebuffer's swap interval for the swapchain it creates, and
+present opaque: the alpha of a non-layered GL window doesn't show
+through on Windows, and a driver that offers PRE_MULTIPLIED composite
+alpha (KosmicKrisp) would otherwise blend the window with what is
+behind it whenever the garbage happened to be zero.
+---
+ src/gallium/frontends/wgl/stw_st.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/src/gallium/frontends/wgl/stw_st.c b/src/gallium/frontends/wgl/stw_st.c
+index 1816b2c..573ae9b 100644
+--- a/src/gallium/frontends/wgl/stw_st.c
++++ b/src/gallium/frontends/wgl/stw_st.c
+@@ -144,12 +144,17 @@ static void
+ stw_st_fill_private_loader_data(struct stw_st_framebuffer *stwfb, struct kopper_loader_info *out)
+ {
+    VkWin32SurfaceCreateInfoKHR *win32 = (VkWin32SurfaceCreateInfoKHR *)&out->bos;
++   memset(out, 0, sizeof(*out));
+    win32->sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;
+    win32->pNext = NULL;
+    win32->flags = 0;
+    win32->hinstance = GetModuleHandle(NULL);
+    win32->hwnd = stwfb->fb->hWnd;
+    out->has_alpha = true;
++   /* the alpha of a GL window doesn't show through on Windows */
++   out->present_opaque = true;
++   out->initial_swap_interval = stwfb->fb->swap_interval == -1 ?
++      stw_dev->swap_interval : stwfb->fb->swap_interval;
+ }
+ #endif
+ /**
+-- 
+2.54.0 (Apple Git-157)
+

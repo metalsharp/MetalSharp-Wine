@@ -1,0 +1,90 @@
+From 4d3f3e8dbe8e5bcb9627bd1e90e9d2e5ad396923 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 18:01:38 -0700
+Subject: [PATCH 142/142] winemac.drv: Don't rescale the cursor clip rect when Retina
+ mode changes.
+
+The clip handlers keep cursorClipRect in Mac points: macdrv_clip_cursor
+converts the Win32 rect with cgrect_mac_from_win_screen before handing
+it over. Toggling Retina mode still halved or doubled it, as if it were
+in pixels, while the window's real confinement rect stayed as it was.
+Until the app clipped again, the pinned-cursor test and
+-clipCursorLocation: worked against a rect a quarter or four times the
+right size.
+
+Points don't change with Retina mode; drop the rescaling.
+---
+ dlls/winemac.drv/cocoa_app.m            |  2 +-
+ dlls/winemac.drv/cocoa_cursorclipping.h |  2 --
+ dlls/winemac.drv/cocoa_cursorclipping.m | 20 --------------------
+ 3 files changed, 1 insertion(+), 23 deletions(-)
+
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index ddf76e2f05a..1dddbe42efc 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -2679,7 +2679,7 @@ - (void) setRetinaMode:(BOOL)mode
+     {
+         retina_on = mode;
+ 
+-        [clipCursorHandler setRetinaMode:mode];
++        /* The clip rect is in points, which Retina mode doesn't change. */
+ 
+         for (WineWindow* window in [NSApp windows])
+         {
+diff --git a/dlls/winemac.drv/cocoa_cursorclipping.h b/dlls/winemac.drv/cocoa_cursorclipping.h
+index 05b9404f194..5107744a014 100644
+--- a/dlls/winemac.drv/cocoa_cursorclipping.h
++++ b/dlls/winemac.drv/cocoa_cursorclipping.h
+@@ -34,8 +34,6 @@
+ 
+     - (void) clipCursorLocation:(CGPoint*)location;
+ 
+-    - (void) setRetinaMode:(BOOL)mode;
+-
+     @optional
+     /* Reapply an existing clip without releasing or repositioning the cursor. */
+     - (BOOL) refreshClippingCursor;
+diff --git a/dlls/winemac.drv/cocoa_cursorclipping.m b/dlls/winemac.drv/cocoa_cursorclipping.m
+index 44b88313e6c..15f127cadf6 100644
+--- a/dlls/winemac.drv/cocoa_cursorclipping.m
++++ b/dlls/winemac.drv/cocoa_cursorclipping.m
+@@ -108,16 +108,6 @@ static void clip_cursor_location(CGRect cursorClipRect, CGPoint *location)
+ }
+ 
+ 
+-static void scale_rect_for_retina_mode(BOOL mode, CGRect *cursorClipRect)
+-{
+-    double scale = mode ? 0.5 : 2.0;
+-    cursorClipRect->origin.x *= scale;
+-    cursorClipRect->origin.y *= scale;
+-    cursorClipRect->size.width *= scale;
+-    cursorClipRect->size.height *= scale;
+-}
+-
+-
+ @implementation WineEventTapClipCursorHandler
+ 
+ @synthesize clippingCursor, cursorClipRect;
+@@ -385,11 +375,6 @@ - (void) clipCursorLocation:(CGPoint*)location
+         clip_cursor_location(cursorClipRect, location);
+     }
+ 
+-    - (void) setRetinaMode:(BOOL)mode
+-    {
+-        scale_rect_for_retina_mode(mode, &cursorClipRect);
+-    }
+-
+ @end
+ 
+ 
+@@ -573,9 +558,4 @@ - (void) clipCursorLocation:(CGPoint*)location
+         clip_cursor_location(cursorClipRect, location);
+     }
+ 
+-    - (void) setRetinaMode:(BOOL)mode
+-    {
+-        scale_rect_for_retina_mode(mode, &cursorClipRect);
+-    }
+-
+ @end

@@ -1,0 +1,142 @@
+From 5c4e0cd667f772a93c10dd29b9bcc049f05cf542 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 16:47:13 -0700
+Subject: [PATCH 128/128] winemac.drv: Keep the pad's Home button from opening
+ Launchpad in games.
+
+On macOS the Home button of a pad that GameController supports (Xbox,
+PlayStation and Switch pads) runs a system gesture, opening Launchpad
+or the Games app, unless the frontmost app sets the button's
+preferredSystemGestureState to disabled. SDL does that, but in
+winedevice.exe, which reads the pad for winebus.sys and is never
+frontmost, so pressing Guide or PS in a game, for its own menu or the
+Steam overlay, threw the user out of the game.
+
+Turn the gesture off in the GUI process for each connected controller
+and for the ones connecting later. The button still reaches the game
+through winebus.sys. The "DisableControllerGestures" Mac Driver option,
+on by default, turns this off.
+---
+ dlls/winemac.drv/cocoa_gcmouse.m | 47 +++++++++++++++++++++++++++++++-
+ dlls/winemac.drv/macdrv_cocoa.h  |  1 +
+ dlls/winemac.drv/macdrv_main.c   |  4 +++
+ 3 files changed, 51 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/winemac.drv/cocoa_gcmouse.m b/dlls/winemac.drv/cocoa_gcmouse.m
+index 5096768e7af..29aa39860c5 100644
+--- a/dlls/winemac.drv/cocoa_gcmouse.m
++++ b/dlls/winemac.drv/cocoa_gcmouse.m
+@@ -33,6 +33,7 @@
+ static dispatch_queue_t gcmouse_queue;
+ static BOOL observing_mice;
+ static bool gcmouse_active;
++static BOOL observing_controllers;
+ 
+ 
+ @interface WineApplicationController (GCMouseAccess)
+@@ -46,6 +47,7 @@ @interface WineApplicationController (GCMouseNotifications)
+ 
+     - (void) gcmouseDidConnect:(NSNotification *)notification;
+     - (void) gcmouseDidDisconnect:(NSNotification *)notification;
++    - (void) gccontrollerDidConnect:(NSNotification *)notification;
+ 
+ @end
+ 
+@@ -132,6 +134,41 @@ static void start_gcmouse_input(void)
+ }
+ 
+ 
++/* The Home button of a pad that GameController supports (Xbox, PS, Switch
++ * pads) runs a system gesture, opening Launchpad or the Games app, unless the
++ * frontmost app turns it off. The game reads the pad through winebus.sys in
++ * winedevice.exe, which is never frontmost, so the game process turns it off
++ * here; the button still reaches the game as XINPUT_GAMEPAD_GUIDE. */
++static void disable_system_gestures(GCController *controller)
++{
++    GCPhysicalInputProfile *profile = [controller physicalInputProfile];
++    NSDictionary<NSString *, GCControllerButtonInput *> *buttons = [profile buttons];
++
++    for (NSString *name in buttons)
++    {
++        GCControllerButtonInput *button = [buttons objectForKey:name];
++        if ([button isBoundToSystemGesture])
++            [button setPreferredSystemGestureState:GCSystemGestureStateDisabled];
++    }
++}
++
++
++static void start_controller_gestures(void)
++{
++    GCController *controller;
++
++    if (!disable_controller_gestures || observing_controllers) return;
++    if (!NSClassFromString(@"GCController")) return;
++    observing_controllers = TRUE;
++
++    [[NSNotificationCenter defaultCenter] addObserver:[WineApplicationController sharedController]
++                                             selector:@selector(gccontrollerDidConnect:)
++                                                 name:GCControllerDidConnectNotification object:nil];
++    for (controller in [GCController controllers])
++        disable_system_gestures(controller);
++}
++
++
+ @implementation WineApplicationController (GCMouseNotifications)
+ 
+     - (void) gcmouseDidConnect:(NSNotification *)notification
+@@ -144,12 +181,20 @@ - (void) gcmouseDidDisconnect:(NSNotification *)notification
+         remove_mouse([notification object]);
+     }
+ 
++    - (void) gccontrollerDidConnect:(NSNotification *)notification
++    {
++        disable_system_gestures([notification object]);
++    }
++
+ @end
+ 
+ 
+ void macdrv_start_gcmouse_input(void)
+ {
+-    OnMainThreadAsync(^{ start_gcmouse_input(); });
++    OnMainThreadAsync(^{
++        start_gcmouse_input();
++        start_controller_gestures();
++    });
+ }
+ 
+ 
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index 63b9df3f632..9da867db1d9 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -127,6 +127,7 @@ extern bool cursor_clipping_locks_windows;
+ extern bool use_precise_scrolling;
+ extern bool native_fullscreen;  /* MetalSharp: "NativeFullscreen" Mac Driver option */
+ extern bool use_gcmouse;
++extern bool disable_controller_gestures;  /* MetalSharp: "DisableControllerGestures" Mac Driver option */
+ extern int gl_surface_mode;
+ extern CFDictionaryRef localized_strings;
+ extern bool retina_enabled;  /* Whether Retina mode is enabled via registry setting. */
+diff --git a/dlls/winemac.drv/macdrv_main.c b/dlls/winemac.drv/macdrv_main.c
+index eba98b606ce..fff22ff141e 100644
+--- a/dlls/winemac.drv/macdrv_main.c
++++ b/dlls/winemac.drv/macdrv_main.c
+@@ -52,6 +52,7 @@ bool cursor_clipping_locks_windows = true;
+ bool use_precise_scrolling = true;
+ bool native_fullscreen = true;
+ bool use_gcmouse = true;
++bool disable_controller_gestures = true;
+ int gl_surface_mode = GL_SURFACE_IN_FRONT_OPAQUE;
+ bool retina_enabled = false;
+ bool enable_app_nap = false;
+@@ -380,6 +381,9 @@ static void setup_options(void)
+     if (!get_config_key(hkey, appkey, "UseGCMouse", buffer, sizeof(buffer)))
+         use_gcmouse = IS_OPTION_TRUE(buffer[0]);
+ 
++    if (!get_config_key(hkey, appkey, "DisableControllerGestures", buffer, sizeof(buffer)))
++        disable_controller_gestures = IS_OPTION_TRUE(buffer[0]);
++
+     if (!get_config_key(hkey, appkey, "OpenGLSurfaceMode", buffer, sizeof(buffer)))
+     {
+         static const WCHAR transparentW[] = {'t','r','a','n','s','p','a','r','e','n','t',0};

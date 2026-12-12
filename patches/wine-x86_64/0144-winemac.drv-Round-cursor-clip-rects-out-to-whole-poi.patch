@@ -1,0 +1,34 @@
+From 0fa80c179b1eeb44b49236e8ac245818d623d7e0 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 18:02:24 -0700
+Subject: [PATCH 144/144] winemac.drv: Round cursor clip rects out to whole points.
+
+In Retina mode a Win32 pixel is half a point, so a 1x1 ClipCursor rect
+(SDL's relative mouse mode and many shooters clip to one pixel at the
+center) became a 0.5 point confinement rect. If WindowServer rounds that
+down to nothing, the cursor isn't confined and can wander to the Dock or
+another display, where clicks escape the game.
+
+Round the rect out to whole points before clipping. The server still
+clamps the Win32 cursor to the app's rect.
+---
+ dlls/winemac.drv/cocoa_app.m | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index 1dddbe42efc..cbea4c58935 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -3097,8 +3097,11 @@ int macdrv_clip_cursor(CGRect r)
+         BOOL clipping = FALSE;
+         CGRect rect = r;
+ 
++        /* Round out to whole points: in Retina mode a 1x1 pixel clip (SDL's
++           relative mode, many shooters) is half a point, which a confinement
++           rect may round to nothing, leaving the cursor free. */
+         if (!CGRectIsInfinite(rect))
+-            rect = cgrect_mac_from_win_screen(rect);
++            rect = CGRectIntegral(cgrect_mac_from_win_screen(rect));
+ 
+         if (!CGRectIsInfinite(rect))
+         {

@@ -1,0 +1,24 @@
+From 6ed1db9d6ef5cb452b8b4d005bb97a170f961221 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 19:35:57 -0700
+Subject: [PATCH 161/161] ntdll: Set QpcFrequency in the user shared data.
+
+Windows 10 and later store the QueryPerformanceCounter frequency there,
+and code that reads it from 0x7ffe0300 rather than calling
+QueryPerformanceFrequency() otherwise divides by zero.
+---
+ dlls/ntdll/unix/virtual.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 62e6fa20412..69de2c62c03 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -4490,6 +4490,7 @@ void virtual_init_user_shared_data(void)
+     data->NXSupportPolicy       = NX_SUPPORT_POLICY_OPTIN;
+     data->ActiveProcessorCount  = cpu_count;
+     data->ActiveGroupCount      = 1;
++    data->QpcFrequency          = TICKSPERSEC;
+ 
+     switch (native_machine)
+     {

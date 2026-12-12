@@ -1,0 +1,107 @@
+From e94213d6a30049ef1e4209b02d62c0e09b8bd2c6 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 17:14:34 -0700
+Subject: [PATCH 149/149] winemac.drv: Work out the desktop rectangle and Retina state
+ again after any display change.
+
+Only the process that changed the display mode reset its device metrics. After
+a change it did not make itself (another Wine process such as a launcher or the
+game it started changing the mode, macOS switching it, the user changing the
+resolution, a display plugged in or the lid closed) a process kept its old
+desktop rectangle, screen size and, most important, its old Retina state: with
+RetinaMode on, win32u got the new, undoubled modes while the Mac driver kept
+halving every coordinate, so windows shrank to a quarter and clicks landed in
+the wrong place. Upstream reset them on WM_WINE_DESKTOP_RESIZED in every
+process until 7db10092d99 removed it.
+
+Each thread that gets a DISPLAYS_CHANGED event now resets them and checks the
+Retina state again, and macdrv_get_desktop_rect, which recomputed the rectangle
+on every call once it was invalid, marks the metrics valid again.
+---
+ dlls/winemac.drv/display.c |  6 +++++
+ dlls/winemac.drv/gdi.c     | 48 +++++++++++++++++---------------------
+ 2 files changed, 28 insertions(+), 26 deletions(-)
+
+diff --git a/dlls/winemac.drv/display.c b/dlls/winemac.drv/display.c
+index 9e273e2b5d9..9bc6fc20b0e 100644
+--- a/dlls/winemac.drv/display.c
++++ b/dlls/winemac.drv/display.c
+@@ -1049,6 +1049,12 @@ void macdrv_displays_changed(const macdrv_event *event)
+ {
+     HWND hwnd = NtUserGetDesktopWindow();
+ 
++    /* MetalSharp: the displays changed (macOS or another process changed a mode, a display was plugged in or the lid
++       closed): this process's desktop rectangle, screen size and Retina state are worked out again, as after a mode
++       change it made itself. Upstream did this on WM_WINE_DESKTOP_RESIZED in every process until 7db10092d99. */
++    macdrv_reset_device_metrics();
++    check_retina_status();
++
+     /* A system display change will get delivered to all GUI-attached threads,
+        so the desktop-window-owning thread will get it and all others should
+        ignore it.  A synthesized display change event due to activation
+diff --git a/dlls/winemac.drv/gdi.c b/dlls/winemac.drv/gdi.c
+index b0d4fa33044..a7569f54b61 100644
+--- a/dlls/winemac.drv/gdi.c
++++ b/dlls/winemac.drv/gdi.c
+@@ -74,32 +74,6 @@ static void compute_desktop_rect(void)
+ }
+ 
+ 
+-/***********************************************************************
+- *              macdrv_get_desktop_rect
+- *
+- * Returns the rectangle encompassing all the screens.
+- */
+-CGRect macdrv_get_desktop_rect(void)
+-{
+-    CGRect ret;
+-
+-    pthread_mutex_lock(&device_data_mutex);
+-
+-    if (!device_data_valid)
+-    {
+-        check_retina_status();
+-        compute_desktop_rect();
+-    }
+-    ret = desktop_rect;
+-
+-    pthread_mutex_unlock(&device_data_mutex);
+-
+-    TRACE("%s\n", wine_dbgstr_cgrect(ret));
+-
+-    return ret;
+-}
+-
+-
+ /**********************************************************************
+  *              device_init
+  *
+@@ -122,6 +96,28 @@ static void device_init(void)
+ }
+ 
+ 
++/***********************************************************************
++ *              macdrv_get_desktop_rect
++ *
++ * Returns the rectangle encompassing all the screens.
++ */
++CGRect macdrv_get_desktop_rect(void)
++{
++    CGRect ret;
++
++    pthread_mutex_lock(&device_data_mutex);
++
++    if (!device_data_valid) device_init();
++    ret = desktop_rect;
++
++    pthread_mutex_unlock(&device_data_mutex);
++
++    TRACE("%s\n", wine_dbgstr_cgrect(ret));
++
++    return ret;
++}
++
++
+ void macdrv_reset_device_metrics(void)
+ {
+     pthread_mutex_lock(&device_data_mutex);

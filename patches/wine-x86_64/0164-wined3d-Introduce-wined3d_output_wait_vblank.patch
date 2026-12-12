@@ -1,0 +1,62 @@
+From b1b950897b82fb4c8ab9cd3d19901373e9eced2c Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 18:59:20 -0700
+Subject: [PATCH 164/164] wined3d: Introduce wined3d_output_wait_vblank().
+
+It waits for the next vertical blank of the output's display with
+D3DKMTWaitForVerticalBlankEvent().
+---
+ dlls/wined3d/directx.c    | 14 ++++++++++++++
+ dlls/wined3d/wined3d.spec |  1 +
+ include/wine/wined3d.h    |  1 +
+ 3 files changed, 16 insertions(+)
+
+diff --git a/dlls/wined3d/directx.c b/dlls/wined3d/directx.c
+index 22919b409fb..eec345714f9 100644
+--- a/dlls/wined3d/directx.c
++++ b/dlls/wined3d/directx.c
+@@ -1847,6 +1847,20 @@ HRESULT CDECL wined3d_adapter_get_decode_profile(struct wined3d_adapter *adapter
+     return S_OK;
+ }
+ 
++HRESULT CDECL wined3d_output_wait_vblank(const struct wined3d_output *output)
++{
++    D3DKMT_WAITFORVERTICALBLANKEVENT wait_desc;
++
++    TRACE("output %p.\n", output);
++
++    wait_desc.hAdapter = output->adapter->kmt_adapter;
++    wait_desc.hDevice = output->kmt_device;
++    wait_desc.VidPnSourceId = output->vidpn_source_id;
++    if (D3DKMTWaitForVerticalBlankEvent(&wait_desc))
++        return WINED3DERR_INVALIDCALL;
++    return WINED3D_OK;
++}
++
+ HRESULT CDECL wined3d_output_get_raster_status(const struct wined3d_output *output,
+         struct wined3d_raster_status *raster_status)
+ {
+diff --git a/dlls/wined3d/wined3d.spec b/dlls/wined3d/wined3d.spec
+index 66467d65c94..96fce3753d1 100644
+--- a/dlls/wined3d/wined3d.spec
++++ b/dlls/wined3d/wined3d.spec
+@@ -177,6 +177,7 @@
+ @ cdecl wined3d_output_set_display_mode(ptr ptr)
+ @ cdecl wined3d_output_set_gamma_ramp(ptr ptr)
+ @ cdecl wined3d_output_take_ownership(ptr long)
++@ cdecl wined3d_output_wait_vblank(ptr)
+ 
+ @ cdecl wined3d_palette_apply_to_dc(ptr ptr)
+ @ cdecl wined3d_palette_create(ptr long long ptr ptr)
+diff --git a/include/wine/wined3d.h b/include/wine/wined3d.h
+index 17133edb4f6..be0b5196fce 100644
+--- a/include/wine/wined3d.h
++++ b/include/wine/wined3d.h
+@@ -2644,6 +2644,7 @@ HRESULT __cdecl wined3d_output_set_display_mode(struct wined3d_output *output,
+         const struct wined3d_display_mode *mode);
+ HRESULT __cdecl wined3d_output_set_gamma_ramp(struct wined3d_output *output, const struct wined3d_gamma_ramp *ramp);
+ HRESULT __cdecl wined3d_output_take_ownership(const struct wined3d_output *output, BOOL exclusive);
++HRESULT __cdecl wined3d_output_wait_vblank(const struct wined3d_output *output);
+ 
+ HRESULT __cdecl wined3d_palette_create(struct wined3d_device *device, uint32_t flags,
+         unsigned int entry_count, const PALETTEENTRY *entries, struct wined3d_palette **palette);

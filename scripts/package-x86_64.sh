@@ -47,8 +47,9 @@
 #   ..." (modules rebuilt there, which replace the bundle's; server for the wineserver)]
 #   [WFDX_SRC=<src/wfdxcompat>: WFDXCompat's license, by default the submodule]
 #   WINEMETALGL=<install-x86_64/winemetalgl> VCRUN_X64=<Microsoft's x64 VC++ runtime DLLs> DEPS_SRC=<deps/src-x86_64:deps/src> LICENSES_EXTRA=<dir of license folders> (share/licenses)
-#   PREFIX_FILES=<install/ of build-all.sh's fonts and shader-compilers steps> (default: install/): what wine.inf copies
-#   into every prefix (Liberation as arial/times/cour .ttf, Microsoft's x64 and x86 shader compilers) and their licenses
+#   PREFIX_FILES=<install/ of build-all.sh's fonts, shader-compilers and addons steps> (default: install/): what wine.inf
+#   copies into every prefix (Liberation as arial/times/cour .ttf, Microsoft's x64 and x86 shader compilers), the
+#   SDL_GameControllerDB winebus loads, and their licenses
 #   [ZINK=<install-x86_64/zink, from build-zink.sh x86_64>: OpenGL on Zink with SharpGL_Switch=1]
 #   [KOSMICKRISP=<install-x86_64/kosmickrisp, from build-kosmickrisp.sh x86_64>: Vulkan on KosmicKrisp with SharpVK_Switch=1]
 #   [METALVR=<MetalSharp Wine's install/ after build-metalvr.sh: bin/metalvrd and lib/metalvr>: VR, as in MetalSharp-Wine.app]
@@ -255,8 +256,12 @@ for f in libmetalirconverter.dylib libdxbcconverter.dylib; do
   [ -f "$U/$f" ] && ln -s "../wine/x86_64-unix/$f" "$V/$f"
 done
 
-# SDL2 for winebus (controllers), as setup links it: the universal SDL2 from the shims
+# SDL2 for winebus (controllers), as setup links it: the universal SDL2 from the shims. winebus.so dlopens it by name
+# from lib/wine/x86_64-unix (its only rpath is @loader_path/), as it does FreeType and GnuTLS there: without the link
+# there, SDL loads only when the launcher's DYLD_FALLBACK_LIBRARY_PATH has lib/, and pads have no XInput
+need "$M/runtime/shims/libSDL2-2.0.0.dylib"
 ln -sf ../share/metalsharp/runtime/shims/libSDL2-2.0.0.dylib "$C/lib/libSDL2-2.0.0.dylib"
+ln -sf ../../libSDL2-2.0.0.dylib "$C/lib/wine/x86_64-unix/libSDL2-2.0.0.dylib"
 
 # --- ~/.metalsharp/runtime/<name> -----------------------------------------------------------------------------------
 R="$M/runtime"
@@ -381,7 +386,9 @@ mkdir -p "$C/share/wine/shadercompilers"
 cp -Rp "$PREFIX_FILES/share/wine/shadercompilers/x64" "$PREFIX_FILES/share/wine/shadercompilers/x86" \
   "$C/share/wine/shadercompilers/"
 [ -f "$PREFIX_FILES/share/wine/shadercompilers/VERSION" ] && cp -p "$PREFIX_FILES/share/wine/shadercompilers/VERSION" "$C/share/wine/shadercompilers/"
-for l in liberation-fonts dxc windows-sdk; do
+# SDL_GameControllerDB, which winebus loads before the registry's mappings (scripts/fetch-controllerdb.sh)
+cp -p "$PREFIX_FILES/share/wine/gamecontrollerdb.txt" "$C/share/wine/"
+for l in liberation-fonts dxc windows-sdk sdl-gamecontrollerdb; do
   [ -d "$PREFIX_FILES/share/licenses/$l" ] && mkdir -p "$C/share/licenses/$l" && cp -Rp "$PREFIX_FILES/share/licenses/$l/." "$C/share/licenses/$l/"
 done
 # Wine Mono 11.3.99 (Wine Mono's main at c019b64ba8; its x86 package, with the x86 and x86_64 runtimes), unpacked in
@@ -473,7 +480,6 @@ cat > "$C/Info.plist" <<EOF
   <key>LSArchitecturePriority</key><array><string>x86_64</string></array>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.games</string>
-  <key>NSPrefersDisplaySafeAreaCompatibilityMode</key><true/>
 </dict></plist>
 EOF
 

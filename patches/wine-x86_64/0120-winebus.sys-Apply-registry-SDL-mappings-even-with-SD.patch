@@ -1,0 +1,51 @@
+From 3859f0514595375139f9d7631f9dca0f64b9d0c9 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 16:39:02 -0700
+Subject: [PATCH 120/120] winebus.sys: Apply registry SDL mappings even with
+ SDL_GAMECONTROLLERCONFIG set.
+
+The registry mappings under HKLM\...\winebus\map were skipped entirely
+whenever SDL_GAMECONTROLLERCONFIG was in winedevice's environment, so a
+variable meant for one device, or inherited from whatever started the
+wineserver session, silently disabled the per-prefix configuration.
+
+Add the registry mappings first and the environment one after it, so
+the environment still wins for a device that both describe.
+---
+ dlls/winebus.sys/bus_sdl.c | 15 ++++++++-------
+ 1 file changed, 8 insertions(+), 7 deletions(-)
+
+diff --git a/dlls/winebus.sys/bus_sdl.c b/dlls/winebus.sys/bus_sdl.c
+index 9225efbcb58..2127330652e 100644
+--- a/dlls/winebus.sys/bus_sdl.c
++++ b/dlls/winebus.sys/bus_sdl.c
+@@ -1167,21 +1167,22 @@ NTSTATUS sdl_bus_init(void *args)
+     pSDL_JoystickEventState(SDL_ENABLE);
+     pSDL_GameControllerEventState(SDL_ENABLE);
+ 
+-    /* Process mappings */
++    /* Process mappings: the registry ones, then the environment, which wins
++     * for a device that both map. */
+     if (pSDL_GameControllerAddMapping)
+     {
++        for (i = 0; i < options->mappings_count; ++i)
++        {
++            TRACE("Setting registry mapping %s\n", debugstr_a(options->mappings[i]));
++            if (pSDL_GameControllerAddMapping(options->mappings[i]) < 0)
++                WARN("Failed to add registry mapping %s\n", pSDL_GetError());
++        }
+         if ((mapping = getenv("SDL_GAMECONTROLLERCONFIG")))
+         {
+             TRACE("Setting environment mapping %s\n", debugstr_a(mapping));
+             if (pSDL_GameControllerAddMapping(mapping) < 0)
+                 WARN("Failed to add environment mapping %s\n", pSDL_GetError());
+         }
+-        else for (i = 0; i < options->mappings_count; ++i)
+-        {
+-            TRACE("Setting registry mapping %s\n", debugstr_a(options->mappings[i]));
+-            if (pSDL_GameControllerAddMapping(options->mappings[i]) < 0)
+-                WARN("Failed to add registry mapping %s\n", pSDL_GetError());
+-        }
+     }
+ 
+     return STATUS_SUCCESS;

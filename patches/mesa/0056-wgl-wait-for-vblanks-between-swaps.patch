@@ -1,0 +1,298 @@
+From 1a06e18d3fb2d2345c2dac8c3be0a8777876543b Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 16:41:26 -0700
+Subject: [PATCH] wgl: wait for vblanks between swaps
+
+FIFO shows a frame for at least one refresh, so with the previous change
+an interval of 2 or more ran at the full refresh rate. Vulkan only has
+longer intervals through VK_GOOGLE_display_timing or
+VK_EXT_present_timing, and Wine's winevulkan exposes neither.
+
+So when the driver syncs to vblank itself, count vblanks on the display
+the window is on with D3DKMTWaitForVerticalBlankEvent: a frame queued
+just after the vblank that ends interval refreshes after the previous
+wait shows exactly interval refreshes after the previous frame. A frame
+that is already late is queued at once, and counting goes on from the
+last vblank before it. The refresh period, which only sets the
+half-refresh margins, comes from the window's display rather than the
+primary display's rate clamped to 30-120 Hz.
+
+The D3DKMT calls are looked up at run time, since older Wine has no
+D3DKMTWaitForVerticalBlankEvent. Without them, swaps are kept interval
+refreshes apart on the CPU clock against absolute deadlines, and FIFO
+puts each on a vblank; that can land a frame a refresh early or late
+when the clock drifts across a vblank.
+
+Interval 1 waits too: FIFO alone doesn't hold every driver to one frame a
+refresh. Zink on MoltenVK under Wine ran at thousands of frames a second
+at interval 1, as MoltenVK hands back swapchain images once the GPU is
+done with them.
+---
+ src/gallium/frontends/wgl/stw_framebuffer.c | 202 +++++++++++++++++++-
+ src/gallium/frontends/wgl/stw_framebuffer.h |   9 +
+ 2 files changed, 210 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/frontends/wgl/stw_framebuffer.c b/src/gallium/frontends/wgl/stw_framebuffer.c
+index 8a6ca72..4826018 100644
+--- a/src/gallium/frontends/wgl/stw_framebuffer.c
++++ b/src/gallium/frontends/wgl/stw_framebuffer.c
+@@ -35,6 +35,7 @@
+ #include "util/u_memory.h"
+ #include "hud/hud_context.h"
+ #include "util/os_time.h"
++#include "util/u_call_once.h"
+ #include "frontend/api.h"
+ 
+ #include <GL/gl.h>
+@@ -79,6 +80,9 @@ stw_framebuffer_from_hwnd_hdc_locked(HWND hwnd, HDC hdc)
+ }
+ 
+ 
++static void
++stw_framebuffer_close_vblank(struct stw_framebuffer *fb);
++
+ /**
+  * Decrement the reference count on the given stw_framebuffer object.
+  * If the reference count hits zero, destroy the object.
+@@ -120,6 +124,8 @@ stw_framebuffer_release_locked(struct stw_framebuffer *fb,
+    if (fb->winsys_framebuffer)
+       fb->winsys_framebuffer->destroy(fb->winsys_framebuffer, st ? st->pipe : NULL);
+ 
++   stw_framebuffer_close_vblank(fb);
++
+    stw_st_destroy_framebuffer_locked(fb->drawable);
+ 
+    stw_framebuffer_unlock(fb);
+@@ -732,6 +738,193 @@ wait_swap_interval(struct stw_framebuffer *fb, int interval)
+    fb->prev_swap_time = cur_time;
+ }
+ 
++
++/*
++ * The D3DKMT calls that intervals above 1 wait for vblanks with. They're
++ * looked up at run time, as gdi32 may not have
++ * D3DKMTWaitForVerticalBlankEvent (Wine had only a stub for a long time).
++ * The structures are the documented D3DKMT ones.
++ */
++struct stw_kmt_open_adapter {
++   WCHAR DeviceName[32];
++   UINT hAdapter;
++   LUID AdapterLuid;
++   UINT VidPnSourceId;
++};
++
++struct stw_kmt_wait_vblank {
++   UINT hAdapter;
++   UINT hDevice;
++   UINT VidPnSourceId;
++};
++
++struct stw_kmt_close_adapter {
++   UINT hAdapter;
++};
++
++static LONG (APIENTRY *stw_kmt_open)(struct stw_kmt_open_adapter *);
++static LONG (APIENTRY *stw_kmt_wait)(const struct stw_kmt_wait_vblank *);
++static LONG (APIENTRY *stw_kmt_close)(const struct stw_kmt_close_adapter *);
++
++static void
++stw_kmt_load(void)
++{
++   HMODULE gdi32 = GetModuleHandleA("gdi32.dll");
++
++   if (!gdi32)
++      return;
++   stw_kmt_open = (void *)GetProcAddress(gdi32, "D3DKMTOpenAdapterFromGdiDisplayName");
++   stw_kmt_wait = (void *)GetProcAddress(gdi32, "D3DKMTWaitForVerticalBlankEvent");
++   stw_kmt_close = (void *)GetProcAddress(gdi32, "D3DKMTCloseAdapter");
++   if (!stw_kmt_open || !stw_kmt_wait || !stw_kmt_close)
++      stw_kmt_open = NULL;
++}
++
++static bool
++stw_kmt_available(void)
++{
++   static util_once_flag once = UTIL_ONCE_FLAG_INIT;
++
++   util_call_once(&once, stw_kmt_load);
++   return stw_kmt_open != NULL;
++}
++
++static void
++stw_framebuffer_close_vblank(struct stw_framebuffer *fb)
++{
++   if (fb->vblank_adapter) {
++      struct stw_kmt_close_adapter close = { fb->vblank_adapter };
++      stw_kmt_close(&close);
++      fb->vblank_adapter = 0;
++   }
++   fb->prev_vblank_time = 0;
++}
++
++/**
++ * The display a window is on: its GDI device name, and its refresh period in
++ * microseconds. EnumDisplaySettings has whole hertz only, so 59.94 Hz
++ * comes back as 59.
++ */
++static bool
++get_window_display(HWND hwnd, WCHAR name[32], int64_t *period)
++{
++   MONITORINFOEXW info = { .cbSize = sizeof(info) };
++   DEVMODEW mode = { .dmSize = sizeof(mode) };
++   HMONITOR monitor;
++
++   if (!hwnd || !(monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) ||
++       !GetMonitorInfoW(monitor, (MONITORINFO *)&info) ||
++       !EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode) ||
++       mode.dmDisplayFrequency <= 1)
++      return false;
++   lstrcpynW(name, info.szDevice, 32);
++   *period = 1000000 / mode.dmDisplayFrequency;
++   return true;
++}
++
++/**
++ * For a driver that presents with vsync itself, put interval refreshes
++ * between swaps by waiting for vblanks. FIFO shows a frame at the first
++ * vblank after it's queued, so a frame queued just after the vblank at
++ * which the previous wait ended plus (interval - 1) more shows interval
++ * refreshes after the previous one. Vulkan has no longer intervals of its
++ * own, and Wine exposes neither VK_GOOGLE_display_timing nor
++ * VK_EXT_present_timing.
++ *
++ * Returns false if D3DKMT can't wait for this window's display.
++ */
++static bool
++wait_swap_vblanks(struct stw_framebuffer *fb, int interval, int64_t period,
++                  const WCHAR *display)
++{
++   struct stw_kmt_wait_vblank wait;
++   int64_t now, target;
++
++   if (!stw_kmt_available())
++      return false;
++
++   if (!fb->vblank_adapter || lstrcmpW(display, fb->vblank_display)) {
++      struct stw_kmt_open_adapter open = { 0 };
++
++      stw_framebuffer_close_vblank(fb);
++      lstrcpynW(open.DeviceName, display, 32);
++      if (stw_kmt_open(&open))
++         return false;
++      fb->vblank_adapter = open.hAdapter;
++      fb->vblank_source = open.VidPnSourceId;
++      lstrcpynW(fb->vblank_display, display, 32);
++   }
++
++   wait.hAdapter = fb->vblank_adapter;
++   wait.hDevice = 0;
++   wait.VidPnSourceId = fb->vblank_source;
++
++   now = os_time_get_nano() / 1000;
++   if (fb->prev_vblank_time == 0 ||
++       now - fb->prev_vblank_time > (interval + 4) * period) {
++      /* nothing recent to count from: start from the next vblank */
++      target = now;
++   } else {
++      /* half a refresh early, as the period is only roughly known */
++      target = fb->prev_vblank_time + interval * period - period / 2;
++      if (now >= target) {
++         /* the frame is late: queue it now, counting on from the last
++          * vblank before now
++          */
++         fb->prev_vblank_time += (now - fb->prev_vblank_time) / period * period;
++         return true;
++      }
++   }
++
++   do {
++      if (stw_kmt_wait(&wait)) {
++         stw_framebuffer_close_vblank(fb);
++         return false;
++      }
++      now = os_time_get_nano() / 1000;
++   } while (now < target);
++
++   fb->prev_vblank_time = now;
++   return true;
++}
++
++/**
++ * Without D3DKMT, keep swaps interval refreshes apart on the CPU clock and
++ * let FIFO snap them to vblank. The deadlines are absolute, so that sleeps
++ * rounded up to whole milliseconds don't add up. A frame can land a refresh
++ * early or late when the clock drifts across a vblank.
++ */
++static void
++wait_swap_deadline(struct stw_framebuffer *fb, int interval, int64_t period)
++{
++   /* Note: all time variables here are in units of microseconds */
++   int64_t cur_time = os_time_get_nano() / 1000;
++   int64_t deadline = fb->prev_swap_time + interval * period;
++
++   if (fb->prev_swap_time != 0 && cur_time < deadline &&
++       deadline - cur_time <= interval * period) {
++      os_time_sleep(deadline - cur_time);
++      fb->prev_swap_time = deadline;
++   } else {
++      /* the first swap, or one past its deadline: start over from now */
++      fb->prev_swap_time = cur_time;
++   }
++}
++
++static void
++wait_driver_swap_interval(struct stw_framebuffer *fb, int interval)
++{
++   WCHAR display[32];
++   int64_t period;
++
++   if (!get_window_display(fb->hWnd, display, &period)) {
++      wait_swap_deadline(fb, interval, 1000000 / stw_dev->refresh_rate);
++      return;
++   }
++   if (!wait_swap_vblanks(fb, interval, period, display))
++      wait_swap_deadline(fb, interval, period);
++}
++
+ BOOL
+ stw_framebuffer_swap_locked(HDC hdc, struct stw_framebuffer *fb)
+ {
+@@ -766,7 +959,14 @@ stw_framebuffer_swap_locked(HDC hdc, struct stw_framebuffer *fb)
+          stw_get_framebuffer_resource(fb->drawable, ST_ATTACHMENT_BACK_LEFT);
+       driver_vsync = stw_dev->stw_winsys->set_swap_interval(ctx->st->pipe, back, interval);
+    }
+-   if (interval != 0 && !fb->winsys_framebuffer && !driver_vsync) {
++   if (driver_vsync) {
++      /* also at interval 1: FIFO alone doesn't hold every driver to one
++       * frame a refresh (MoltenVK under Wine hands back images as soon as
++       * the GPU is done with them)
++       */
++      if (interval > 0)
++         wait_driver_swap_interval(fb, interval);
++   } else if (interval != 0 && !fb->winsys_framebuffer) {
+       wait_swap_interval(fb, interval);
+    }
+ 
+diff --git a/src/gallium/frontends/wgl/stw_framebuffer.h b/src/gallium/frontends/wgl/stw_framebuffer.h
+index bb3c242..e9ec4d2 100644
+--- a/src/gallium/frontends/wgl/stw_framebuffer.h
++++ b/src/gallium/frontends/wgl/stw_framebuffer.h
+@@ -133,6 +133,15 @@ struct stw_framebuffer
+    int swap_interval;
+    int64_t prev_swap_time;
+ 
++   /* For swap intervals above 1 with a driver that syncs to vblank: the
++    * D3DKMT adapter of the display the window was last on, and the time the
++    * last wait for its vblank ended
++    */
++   UINT vblank_adapter;
++   UINT vblank_source;
++   WCHAR vblank_display[32];
++   int64_t prev_vblank_time;
++
+ #ifdef _GAMING_XBOX
+    /* For the WndProc hook chain */
+    WNDPROC prev_wndproc;
+-- 
+2.54.0 (Apple Git-157)
+

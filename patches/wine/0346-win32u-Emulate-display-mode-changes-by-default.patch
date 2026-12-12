@@ -1,0 +1,37 @@
+From 174e34b680e939e2f3e144b5504e6676d180a532 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 20:59:33 -0700
+Subject: [PATCH 346/346] win32u: Emulate display mode changes by default.
+
+A real mode change on macOS switches the display under every app,
+captures all displays, and turns Retina off for the rest of the session.
+On a 5K or other HiDPI display the mode list also has modes at one pixel
+per point, which shrink everything to a quarter, and a mode switch under
+a game's Metal swap chain can take the game down.
+
+With emulated modes the display stays as it is: Windows is offered the
+display's own size and the standard sizes below it, and a game's mode is
+scaled to fill the display with its aspect kept, as MetalSharp already
+does when MetalFX upscales. EmulateModeset=N in the registry switches
+real modes again, for the whole prefix or one program.
+---
+ dlls/win32u/sysparams.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index f17defe087b..36260569f91 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -166,7 +166,11 @@ static INT64 last_query_display_time;
+ static UINT64 monitor_update_serial;
+ static pthread_mutex_t display_lock = PTHREAD_MUTEX_INITIALIZER;
+ 
+-BOOL emulate_modeset = FALSE;
++/* MetalSharp: on by default. A real mode change on macOS switches the display under every app,
++ * captures all displays, turns Retina off for the session, and on 5K and other HiDPI displays offers
++ * modes at one pixel per point that shrink everything. Emulated modes keep the display as it is and
++ * scale the game's resolution to it, aspect kept. EmulateModeset=N switches real modes again. */
++BOOL emulate_modeset = TRUE;
+ BOOL decorated_mode = TRUE;
+ BOOL use_egl = TRUE;
+ UINT64 thunk_lock_callback = 0;

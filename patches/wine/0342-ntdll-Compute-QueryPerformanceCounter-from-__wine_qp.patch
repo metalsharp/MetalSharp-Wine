@@ -1,0 +1,43 @@
+From 7f705c316d02cb207fa64421657c249b4caaf90d Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 19:26:11 -0700
+Subject: [PATCH 342/342] ntdll: Compute QueryPerformanceCounter from
+ __wine_qpc_arm64_info in ARM64EC code.
+
+x86 code gets QPC from the counter register through FEX's fast path,
+while ARM64EC code, such as winmm's timeGetTime(), made the syscall,
+which now reads both clocks. Use the same formula as the emulator when
+the Unix side has set it up: timeGetTime() in an x86_64 process takes
+47 ns instead of 62 (50 before the export).
+---
+ dlls/ntdll/time.c | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/dlls/ntdll/time.c b/dlls/ntdll/time.c
+index cf6d52cade8..6667d1053c2 100644
+--- a/dlls/ntdll/time.c
++++ b/dlls/ntdll/time.c
+@@ -386,6 +386,23 @@ struct qpc_arm64_info DECLSPEC_ALIGN(64) __wine_qpc_arm64_info = { 0 };
+  */
+ BOOL WINAPI DECLSPEC_HOTPATCH RtlQueryPerformanceCounter( LARGE_INTEGER *counter )
+ {
++#ifdef __arm64ec__
++    /* what x86 code gets from the emulator, without a syscall */
++    const struct qpc_arm64_info *info = &__wine_qpc_arm64_info;
++    ULONGLONG cnt;
++
++    if (__atomic_load_n( &info->state, __ATOMIC_ACQUIRE ) == QPC_ARM64_READY)
++    {
++        __asm__ __volatile__( "isb\n\tmrs %0, CNTVCT_EL0" : "=r" (cnt) :: "memory" );
++        if (cnt >= info->base_cnt)
++        {
++            cnt -= info->base_cnt;
++            cnt = ((unsigned __int128)cnt * info->mult) >> (info->shift64 ? 64 : 32);
++            counter->QuadPart = __atomic_load_n( &info->base_qpc, __ATOMIC_RELAXED ) + cnt;
++            return TRUE;
++        }
++    }
++#endif
+     NtQueryPerformanceCounter( counter, NULL );
+     return TRUE;
+ }

@@ -1,0 +1,484 @@
+From bf238f9415881337a76e07382f61b4b26dace1f2 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 18:59:11 -0700
+Subject: [PATCH 162/162] win32u: Implement NtGdiDdDDIWaitForVerticalBlankEvent and
+ NtGdiDdDDIGetScanLine.
+
+Both were stubs, and gdi32 didn't export D3DKMTWaitForVerticalBlankEvent
+or D3DKMTGetScanLine, so games and layers that pace to the display found
+neither.
+
+The timing comes from a new user driver entry point, GetVerticalBlank,
+which reports how long ago the vertical blank of a source was and the
+refresh period, after waiting for the next one if asked. The source is
+the one the VidPnSourceId names (D3DKMTOpenAdapterFromGdiDisplayName
+gives it for the display a window or output is on), identified to the
+driver by the name the driver gave it. That name only lived in a
+registry path the other processes don't see, so it is now stored with
+the source. A driver that can't tell falls back to the refresh rate of
+the current mode at an arbitrary phase.
+
+The scan line counts through a vertical blank of 1/25 of the lines at
+the start of each period, after the visible ones, so it wraps at the
+vertical blank event.
+---
+ dlls/gdi32/gdi32.spec        |  2 ++
+ dlls/win32u/d3dkmt.c         | 39 ++++++++++++++++++++++++++++
+ dlls/win32u/driver.c         | 12 +++++++++
+ dlls/win32u/main.c           | 10 ++++++++
+ dlls/win32u/sysparams.c      | 49 +++++++++++++++++++++++++++++++++++-
+ dlls/win32u/win32syscalls.h  | 10 +++-----
+ dlls/win32u/win32u.spec      |  4 +--
+ dlls/win32u/win32u_private.h |  2 ++
+ dlls/wow64win/gdi.c          | 14 +++++++++++
+ include/ddk/d3dkmthk.h       | 17 +++++++++++++
+ include/ntgdi.h              |  2 ++
+ include/wine/gdi_driver.h    |  3 ++-
+ 12 files changed, 154 insertions(+), 10 deletions(-)
+
+diff --git a/dlls/gdi32/gdi32.spec b/dlls/gdi32/gdi32.spec
+index 70e502c37d6..79ba770f418 100644
+--- a/dlls/gdi32/gdi32.spec
++++ b/dlls/gdi32/gdi32.spec
+@@ -121,6 +121,7 @@
+ @ stdcall D3DKMTEnumAdapters(ptr) win32u.NtGdiDdDDIEnumAdapters
+ @ stdcall D3DKMTEnumAdapters2(ptr) win32u.NtGdiDdDDIEnumAdapters2
+ @ stdcall D3DKMTEscape(ptr) win32u.NtGdiDdDDIEscape
++@ stdcall D3DKMTGetScanLine(ptr) win32u.NtGdiDdDDIGetScanLine
+ @ stdcall D3DKMTGetProcessSchedulingPriorityClass(ptr ptr)
+ @ stdcall D3DKMTOpenAdapterFromDeviceName(ptr) win32u.NtGdiDdDDIOpenAdapterFromDeviceName
+ @ stdcall D3DKMTOpenAdapterFromGdiDisplayName(ptr)
+@@ -150,6 +151,7 @@
+ @ stdcall D3DKMTShareObjects(long ptr ptr long ptr) win32u.NtGdiDdDDIShareObjects
+ @ stdcall D3DKMTSignalSynchronizationObjectFromCpu(ptr) win32u.NtGdiDdDDISignalSynchronizationObjectFromCpu
+ @ stdcall D3DKMTWaitForSynchronizationObjectFromCpu(ptr) win32u.NtGdiDdDDIWaitForSynchronizationObjectFromCpu
++@ stdcall D3DKMTWaitForVerticalBlankEvent(ptr) win32u.NtGdiDdDDIWaitForVerticalBlankEvent
+ @ stdcall DPtoLP(long ptr long)
+ @ stdcall DeleteColorSpace(long)
+ @ stdcall DeleteDC(long)
+diff --git a/dlls/win32u/d3dkmt.c b/dlls/win32u/d3dkmt.c
+index 30fb539737b..94c97186af3 100644
+--- a/dlls/win32u/d3dkmt.c
++++ b/dlls/win32u/d3dkmt.c
+@@ -1242,6 +1242,45 @@ NTSTATUS WINAPI NtGdiDdDDICheckOcclusion( const D3DKMT_CHECKOCCLUSION *desc )
+     return STATUS_PROCEDURE_NOT_FOUND;
+ }
+ 
++/******************************************************************************
++ *           NtGdiDdDDIWaitForVerticalBlankEvent    (win32u.@)
++ */
++NTSTATUS WINAPI NtGdiDdDDIWaitForVerticalBlankEvent( const D3DKMT_WAITFORVERTICALBLANKEVENT *desc )
++{
++    UINT64 elapsed, period;
++    UINT height;
++
++    TRACE( "(%p)\n", desc );
++
++    if (!desc || !get_d3dkmt_adapter( desc->hAdapter )) return STATUS_INVALID_PARAMETER;
++    return get_source_vertical_blank( desc->VidPnSourceId, TRUE, &elapsed, &period, &height );
++}
++
++/******************************************************************************
++ *           NtGdiDdDDIGetScanLine    (win32u.@)
++ */
++NTSTATUS WINAPI NtGdiDdDDIGetScanLine( D3DKMT_GETSCANLINE *desc )
++{
++    UINT64 elapsed, period, line;
++    UINT height, blank;
++    NTSTATUS status;
++
++    TRACE( "(%p)\n", desc );
++
++    if (!desc || !get_d3dkmt_adapter( desc->hAdapter )) return STATUS_INVALID_PARAMETER;
++    if ((status = get_source_vertical_blank( desc->VidPnSourceId, FALSE, &elapsed, &period, &height )))
++        return status;
++
++    /* A frame starts with the vertical blank, which takes about 1/25 of the lines (45 of 1125 at
++     * 1080p), and the scan line counts on through it after the visible ones. */
++    if (!height) height = 1;
++    blank = max( height / 24, 1 );
++    line = min( elapsed, period - 1 ) * (height + blank) / period;
++    desc->InVerticalBlank = line < blank;
++    desc->ScanLine = line < blank ? height + line : line - blank;
++    return STATUS_SUCCESS;
++}
++
+ /******************************************************************************
+  *           NtGdiDdDDICheckVidPnExclusiveOwnership    (win32u.@)
+  */
+diff --git a/dlls/win32u/driver.c b/dlls/win32u/driver.c
+index 0595a34e340..368f441c9b2 100644
+--- a/dlls/win32u/driver.c
++++ b/dlls/win32u/driver.c
+@@ -752,6 +752,11 @@ static UINT nulldrv_UpdateDisplayDevices( const struct gdi_device_manager *manag
+     return STATUS_NOT_IMPLEMENTED;
+ }
+ 
++static BOOL nulldrv_GetVerticalBlank( const char *source, BOOL wait, UINT64 *elapsed, UINT64 *period )
++{
++    return FALSE;
++}
++
+ static BOOL nulldrv_CreateDesktop( const WCHAR *name, UINT width, UINT height )
+ {
+     return TRUE;
+@@ -1216,6 +1221,11 @@ static UINT loaderdrv_UpdateDisplayDevices( const struct gdi_device_manager *man
+     return load_driver()->pUpdateDisplayDevices( manager, param );
+ }
+ 
++static BOOL loaderdrv_GetVerticalBlank( const char *source, BOOL wait, UINT64 *elapsed, UINT64 *period )
++{
++    return load_driver()->pGetVerticalBlank( source, wait, elapsed, period );
++}
++
+ static BOOL loaderdrv_CreateDesktop( const WCHAR *name, UINT width, UINT height )
+ {
+     return load_driver()->pCreateDesktop( name, width, height );
+@@ -1309,6 +1319,7 @@ static const struct user_driver_funcs lazy_load_driver =
+     /* display modes */
+     loaderdrv_ChangeDisplaySettings,
+     loaderdrv_UpdateDisplayDevices,
++    loaderdrv_GetVerticalBlank,
+     /* windowing functions */
+     loaderdrv_CreateDesktop,
+     loaderdrv_CreateWindow,
+@@ -1411,6 +1422,7 @@ void __wine_set_user_driver( const struct user_driver_funcs *funcs, UINT version
+     SET_USER_FUNC(UpdateClipboard);
+     SET_USER_FUNC(ChangeDisplaySettings);
+     SET_USER_FUNC(UpdateDisplayDevices);
++    SET_USER_FUNC(GetVerticalBlank);
+     SET_USER_FUNC(CreateDesktop);
+     SET_USER_FUNC(CreateWindow);
+     SET_USER_FUNC(DesktopWindowProc);
+diff --git a/dlls/win32u/main.c b/dlls/win32u/main.c
+index 22e5368b132..c2232aad477 100644
+--- a/dlls/win32u/main.c
++++ b/dlls/win32u/main.c
+@@ -320,6 +320,11 @@ NTSTATUS SYSCALL_API NtGdiDdDDIEscape( const D3DKMT_ESCAPE *desc )
+     SYSCALL_FUNC( NtGdiDdDDIEscape );
+ }
+ 
++NTSTATUS SYSCALL_API NtGdiDdDDIGetScanLine( D3DKMT_GETSCANLINE *desc )
++{
++    SYSCALL_FUNC( NtGdiDdDDIGetScanLine );
++}
++
+ NTSTATUS SYSCALL_API NtGdiDdDDIOpenAdapterFromDeviceName( D3DKMT_OPENADAPTERFROMDEVICENAME *desc )
+ {
+     SYSCALL_FUNC( NtGdiDdDDIOpenAdapterFromDeviceName );
+@@ -450,6 +455,11 @@ NTSTATUS SYSCALL_API NtGdiDdDDIWaitForSynchronizationObjectFromCpu( const D3DKMT
+     SYSCALL_FUNC( NtGdiDdDDIWaitForSynchronizationObjectFromCpu );
+ }
+ 
++NTSTATUS SYSCALL_API NtGdiDdDDIWaitForVerticalBlankEvent( const D3DKMT_WAITFORVERTICALBLANKEVENT *desc )
++{
++    SYSCALL_FUNC( NtGdiDdDDIWaitForVerticalBlankEvent );
++}
++
+ BOOL SYSCALL_API NtGdiDeleteClientObj( HGDIOBJ handle )
+ {
+     SYSCALL_FUNC( NtGdiDeleteClientObj );
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index 3f592ce0101..f17defe087b 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -115,6 +115,7 @@ struct source
+     LONG refcount;
+     struct list entry;
+     char path[MAX_PATH];
++    char name[64];  /* the driver's name for it */
+     unsigned int id;
+     struct gpu *gpu;
+     HKEY key;
+@@ -775,6 +776,14 @@ static BOOL read_source_from_registry( unsigned int index, struct source *source
+     if (query_reg_ascii_value( hkey, "Dpi", value, sizeof(buffer) ) && value->Type == REG_DWORD)
+         source->dpi = *(DWORD *)value->Data;
+ 
++    /* SourceName */
++    if (query_reg_ascii_value( hkey, "SourceName", value, sizeof(buffer) ) && value->Type == REG_SZ)
++    {
++        for (i = 0; i < value->DataLength / sizeof(WCHAR) && i < sizeof(source->name) - 1; i++)
++            source->name[i] = value_str[i];
++        source->name[i] = 0;
++    }
++
+     /* Depth */
+     if (query_reg_ascii_value( hkey, "Depth", value, sizeof(buffer) ) && value->Type == REG_DWORD)
+         source->depth = *(const DWORD *)value->Data;
+@@ -2091,6 +2100,7 @@ static BOOL write_source_to_registry( struct source *source )
+     set_reg_value( source->key, state_flagsW, REG_DWORD, &source->state_flags,
+                    sizeof(source->state_flags) );
+     set_reg_value( source->key, dpiW, REG_DWORD, &source->dpi, sizeof(source->dpi) );
++    set_reg_ascii_value( source->key, "SourceName", source->name );
+ 
+     snprintf( buffer, sizeof(buffer), "System\\CurrentControlSet\\Control\\Video\\%s\\%04x", gpu->guid, source_index );
+     hkey = reg_create_ascii_key( config_key, buffer, REG_OPTION_VOLATILE | REG_OPTION_CREATE_LINK, NULL );
+@@ -2130,6 +2140,7 @@ static void add_source( const char *name, UINT state_flags, UINT dpi, void *para
+         ctx->has_primary = TRUE;
+     }
+     source->dpi = dpi;
++    lstrcpynA( source->name, name, sizeof(source->name) );
+ 
+     /* Wine specific config key where source settings will be held, symlinked with the logically indexed config key */
+     snprintf( source->path, sizeof(source->path), "%s\\%s\\Video\\%s\\Sources\\%s", config_keyA,
+@@ -3067,10 +3078,11 @@ static BOOL add_virtual_source( struct device_manager_ctx *ctx )
+         ctx->has_primary = TRUE;
+     }
+     source->gpu = gpu_acquire( gpu );
++    strcpy( source->name, "Virtual" );
+ 
+     /* Wine specific config key where source settings will be held, symlinked with the logically indexed config key */
+     snprintf( source->path, sizeof(source->path), "%s\\%s\\Video\\%s\\Sources\\%s", config_keyA,
+-              control_keyA + strlen( "\\Registry\\Machine" ), gpu->guid, "Virtual" );
++              control_keyA + strlen( "\\Registry\\Machine" ), gpu->guid, source->name );
+ 
+     if (!write_source_to_registry( source ))
+     {
+@@ -4216,6 +4228,41 @@ static void monitor_get_interface_name( struct monitor *monitor, WCHAR *interfac
+     asciiz_to_unicode( interface_name, buffer );
+ }
+ 
++/* time since the last vertical blank of a D3DKMT video present source and its refresh period, in 100 ns
++ * units, after waiting for the next one if wait is set */
++NTSTATUS get_source_vertical_blank( D3DDDI_VIDEO_PRESENT_SOURCE_ID id, BOOL wait, UINT64 *elapsed,
++                                    UINT64 *period, UINT *height )
++{
++    char name[64];
++    LARGE_INTEGER now, timeout;
++    struct source *source;
++    UINT frequency;
++
++    if (!id || !lock_display_devices( FALSE )) return STATUS_INVALID_PARAMETER;
++    if ((source = find_source_by_index( id - 1 )))
++    {
++        strcpy( name, source->name );
++        *height = source->current.dmPelsHeight;
++        frequency = source->current.dmDisplayFrequency;
++    }
++    unlock_display_devices();
++    if (!source) return STATUS_INVALID_PARAMETER;
++
++    if (user_driver->pGetVerticalBlank( name, wait, elapsed, period ) && *period) return STATUS_SUCCESS;
++
++    /* the driver doesn't know: assume the refresh rate the mode reports, at an arbitrary phase */
++    *period = 10000000 / (frequency > 1 ? frequency : 60);
++    NtQueryPerformanceCounter( &now, NULL );
++    *elapsed = now.QuadPart % *period;
++    if (wait)
++    {
++        timeout.QuadPart = -(LONGLONG)(*period - *elapsed);
++        NtDelayExecution( FALSE, &timeout );
++        *elapsed = 0;
++    }
++    return STATUS_SUCCESS;
++}
++
+ /* see D3DKMTOpenAdapterFromGdiDisplayName */
+ static NTSTATUS d3dkmt_open_adapter_from_gdi_display_name( D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME *desc )
+ {
+diff --git a/dlls/win32u/win32syscalls.h b/dlls/win32u/win32syscalls.h
+index 132ac47836b..894482b693a 100644
+--- a/dlls/win32u/win32syscalls.h
++++ b/dlls/win32u/win32syscalls.h
+@@ -280,7 +280,7 @@
+     SYSCALL_ENTRY( 0x1114, NtGdiDdDDIGetProcessSchedulingPriorityClass, 0 ) \
+     SYSCALL_ENTRY( 0x1115, NtGdiDdDDIGetResourcePresentPrivateDriverData, 0 ) \
+     SYSCALL_ENTRY( 0x1116, NtGdiDdDDIGetRuntimeData, 0 ) \
+-    SYSCALL_ENTRY( 0x1117, NtGdiDdDDIGetScanLine, 0 ) \
++    SYSCALL_ENTRY( 0x1117, NtGdiDdDDIGetScanLine, 4 ) \
+     SYSCALL_ENTRY( 0x1118, NtGdiDdDDIGetSetSwapChainMetadata, 0 ) \
+     SYSCALL_ENTRY( 0x1119, NtGdiDdDDIGetSharedPrimaryHandle, 0 ) \
+     SYSCALL_ENTRY( 0x111a, NtGdiDdDDIGetSharedResourceAdapterLuid, 0 ) \
+@@ -392,7 +392,7 @@
+     SYSCALL_ENTRY( 0x1184, NtGdiDdDDIWaitForSynchronizationObject, 0 ) \
+     SYSCALL_ENTRY( 0x1185, NtGdiDdDDIWaitForSynchronizationObjectFromCpu, 4 ) \
+     SYSCALL_ENTRY( 0x1186, NtGdiDdDDIWaitForSynchronizationObjectFromGpu, 0 ) \
+-    SYSCALL_ENTRY( 0x1187, NtGdiDdDDIWaitForVerticalBlankEvent, 0 ) \
++    SYSCALL_ENTRY( 0x1187, NtGdiDdDDIWaitForVerticalBlankEvent, 4 ) \
+     SYSCALL_ENTRY( 0x1188, NtGdiDdDDIWaitForVerticalBlankEvent2, 0 ) \
+     SYSCALL_ENTRY( 0x1189, NtGdiDdDestroyFullscreenSprite, 0 ) \
+     SYSCALL_ENTRY( 0x118a, NtGdiDdNotifyFullscreenSpriteUpdate, 0 ) \
+@@ -1822,7 +1822,7 @@
+     SYSCALL_ENTRY( 0x1114, NtGdiDdDDIGetProcessSchedulingPriorityClass, 0 ) \
+     SYSCALL_ENTRY( 0x1115, NtGdiDdDDIGetResourcePresentPrivateDriverData, 0 ) \
+     SYSCALL_ENTRY( 0x1116, NtGdiDdDDIGetRuntimeData, 0 ) \
+-    SYSCALL_ENTRY( 0x1117, NtGdiDdDDIGetScanLine, 0 ) \
++    SYSCALL_ENTRY( 0x1117, NtGdiDdDDIGetScanLine, 8 ) \
+     SYSCALL_ENTRY( 0x1118, NtGdiDdDDIGetSetSwapChainMetadata, 0 ) \
+     SYSCALL_ENTRY( 0x1119, NtGdiDdDDIGetSharedPrimaryHandle, 0 ) \
+     SYSCALL_ENTRY( 0x111a, NtGdiDdDDIGetSharedResourceAdapterLuid, 0 ) \
+@@ -1934,7 +1934,7 @@
+     SYSCALL_ENTRY( 0x1184, NtGdiDdDDIWaitForSynchronizationObject, 0 ) \
+     SYSCALL_ENTRY( 0x1185, NtGdiDdDDIWaitForSynchronizationObjectFromCpu, 8 ) \
+     SYSCALL_ENTRY( 0x1186, NtGdiDdDDIWaitForSynchronizationObjectFromGpu, 0 ) \
+-    SYSCALL_ENTRY( 0x1187, NtGdiDdDDIWaitForVerticalBlankEvent, 0 ) \
++    SYSCALL_ENTRY( 0x1187, NtGdiDdDDIWaitForVerticalBlankEvent, 8 ) \
+     SYSCALL_ENTRY( 0x1188, NtGdiDdDDIWaitForVerticalBlankEvent2, 0 ) \
+     SYSCALL_ENTRY( 0x1189, NtGdiDdDestroyFullscreenSprite, 0 ) \
+     SYSCALL_ENTRY( 0x118a, NtGdiDdNotifyFullscreenSpriteUpdate, 0 ) \
+@@ -3314,7 +3314,6 @@
+     SYSCALL_STUB( NtGdiDdDDIGetProcessSchedulingPriorityClass ) \
+     SYSCALL_STUB( NtGdiDdDDIGetResourcePresentPrivateDriverData ) \
+     SYSCALL_STUB( NtGdiDdDDIGetRuntimeData ) \
+-    SYSCALL_STUB( NtGdiDdDDIGetScanLine ) \
+     SYSCALL_STUB( NtGdiDdDDIGetSetSwapChainMetadata ) \
+     SYSCALL_STUB( NtGdiDdDDIGetSharedPrimaryHandle ) \
+     SYSCALL_STUB( NtGdiDdDDIGetSharedResourceAdapterLuid ) \
+@@ -3400,7 +3399,6 @@
+     SYSCALL_STUB( NtGdiDdDDIWaitForIdle ) \
+     SYSCALL_STUB( NtGdiDdDDIWaitForSynchronizationObject ) \
+     SYSCALL_STUB( NtGdiDdDDIWaitForSynchronizationObjectFromGpu ) \
+-    SYSCALL_STUB( NtGdiDdDDIWaitForVerticalBlankEvent ) \
+     SYSCALL_STUB( NtGdiDdDDIWaitForVerticalBlankEvent2 ) \
+     SYSCALL_STUB( NtGdiDdDestroyFullscreenSprite ) \
+     SYSCALL_STUB( NtGdiDdNotifyFullscreenSpriteUpdate ) \
+diff --git a/dlls/win32u/win32u.spec b/dlls/win32u/win32u.spec
+index 2c409010cd2..dcf1dd431a4 100644
+--- a/dlls/win32u/win32u.spec
++++ b/dlls/win32u/win32u.spec
+@@ -278,7 +278,7 @@
+ @ stub -syscall NtGdiDdDDIGetProcessSchedulingPriorityClass
+ @ stub -syscall NtGdiDdDDIGetResourcePresentPrivateDriverData
+ @ stub -syscall NtGdiDdDDIGetRuntimeData
+-@ stub -syscall NtGdiDdDDIGetScanLine
++@ stdcall -syscall NtGdiDdDDIGetScanLine(ptr)
+ @ stub -syscall NtGdiDdDDIGetSetSwapChainMetadata
+ @ stub -syscall NtGdiDdDDIGetSharedPrimaryHandle
+ @ stub -syscall NtGdiDdDDIGetSharedResourceAdapterLuid
+@@ -390,7 +390,7 @@
+ @ stub -syscall NtGdiDdDDIWaitForSynchronizationObject
+ @ stdcall -syscall NtGdiDdDDIWaitForSynchronizationObjectFromCpu(ptr)
+ @ stub -syscall NtGdiDdDDIWaitForSynchronizationObjectFromGpu
+-@ stub -syscall NtGdiDdDDIWaitForVerticalBlankEvent
++@ stdcall -syscall NtGdiDdDDIWaitForVerticalBlankEvent(ptr)
+ @ stub -syscall NtGdiDdDDIWaitForVerticalBlankEvent2
+ @ stub -syscall NtGdiDdDestroyFullscreenSprite
+ @ stub -syscall NtGdiDdNotifyFullscreenSpriteUpdate
+diff --git a/dlls/win32u/win32u_private.h b/dlls/win32u/win32u_private.h
+index 5ae00478c56..fb0145c7509 100644
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -171,6 +171,8 @@ extern HBITMAP get_display_bitmap(void);
+ extern INT get_display_depth( UNICODE_STRING *name );
+ extern RECT get_display_rect( const WCHAR *display );
+ extern UINT get_win_monitor_dpi( HWND hwnd );
++extern NTSTATUS get_source_vertical_blank( D3DDDI_VIDEO_PRESENT_SOURCE_ID id, BOOL wait, UINT64 *elapsed,
++                                           UINT64 *period, UINT *height );
+ extern struct ratio get_win_monitor_scale( HWND hwnd );
+ extern RECT get_primary_monitor_rect( UINT dpi );
+ extern DWORD get_process_layout(void);
+diff --git a/dlls/wow64win/gdi.c b/dlls/wow64win/gdi.c
+index 68bd7465972..e71c43c84bd 100644
+--- a/dlls/wow64win/gdi.c
++++ b/dlls/wow64win/gdi.c
+@@ -942,6 +942,13 @@ NTSTATUS WINAPI wow64_NtGdiDdDDIEscape( UINT *args )
+     return NtGdiDdDDIEscape( &desc );
+ }
+ 
++NTSTATUS WINAPI wow64_NtGdiDdDDIGetScanLine( UINT *args )
++{
++    D3DKMT_GETSCANLINE *desc = get_ptr( &args );
++
++    return NtGdiDdDDIGetScanLine( desc );
++}
++
+ NTSTATUS WINAPI wow64_NtGdiDdDDIOpenAdapterFromDeviceName( UINT *args )
+ {
+     struct _D3DKMT_OPENADAPTERFROMDEVICENAME
+@@ -1599,6 +1606,13 @@ NTSTATUS WINAPI wow64_NtGdiDdDDIWaitForSynchronizationObjectFromCpu( UINT *args
+     return NtGdiDdDDIWaitForSynchronizationObjectFromCpu( &desc );
+ }
+ 
++NTSTATUS WINAPI wow64_NtGdiDdDDIWaitForVerticalBlankEvent( UINT *args )
++{
++    const D3DKMT_WAITFORVERTICALBLANKEVENT *desc = get_ptr( &args );
++
++    return NtGdiDdDDIWaitForVerticalBlankEvent( desc );
++}
++
+ NTSTATUS WINAPI wow64_NtGdiDeleteClientObj( UINT *args )
+ {
+     HGDIOBJ obj = get_handle( &args );
+diff --git a/include/ddk/d3dkmthk.h b/include/ddk/d3dkmthk.h
+index b091938f58a..9bbdfefc7f3 100644
+--- a/include/ddk/d3dkmthk.h
++++ b/include/ddk/d3dkmthk.h
+@@ -756,6 +756,21 @@ typedef struct _D3DKMT_SETQUEUEDLIMIT
+     } DUMMYUNIONNAME;
+ } D3DKMT_SETQUEUEDLIMIT;
+ 
++typedef struct _D3DKMT_GETSCANLINE
++{
++    D3DKMT_HANDLE hAdapter;
++    D3DDDI_VIDEO_PRESENT_SOURCE_ID VidPnSourceId;
++    BOOLEAN InVerticalBlank;
++    UINT ScanLine;
++} D3DKMT_GETSCANLINE;
++
++typedef struct _D3DKMT_WAITFORVERTICALBLANKEVENT
++{
++    D3DKMT_HANDLE hAdapter;
++    D3DKMT_HANDLE hDevice;
++    D3DDDI_VIDEO_PRESENT_SOURCE_ID VidPnSourceId;
++} D3DKMT_WAITFORVERTICALBLANKEVENT;
++
+ typedef enum _D3DKMT_FD_TYPE_WINE
+ {
+     D3DKMT_FD_NONE_WINE    = 0,
+@@ -1279,6 +1294,7 @@ NTSTATUS WINAPI D3DKMTDestroyKeyedMutex( const D3DKMT_DESTROYKEYEDMUTEX *params
+ NTSTATUS WINAPI D3DKMTDestroySynchronizationObject( const D3DKMT_DESTROYSYNCHRONIZATIONOBJECT *params );
+ NTSTATUS WINAPI D3DKMTEnumAdapters2(D3DKMT_ENUMADAPTERS2 *desc);
+ NTSTATUS WINAPI D3DKMTEscape( const D3DKMT_ESCAPE *desc );
++NTSTATUS WINAPI D3DKMTGetScanLine( D3DKMT_GETSCANLINE *desc );
+ NTSTATUS WINAPI D3DKMTOpenAdapterFromDeviceName( D3DKMT_OPENADAPTERFROMDEVICENAME *desc );
+ NTSTATUS WINAPI D3DKMTOpenAdapterFromGdiDisplayName(D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME *desc);
+ NTSTATUS WINAPI D3DKMTOpenAdapterFromHdc( D3DKMT_OPENADAPTERFROMHDC *desc );
+@@ -1306,6 +1322,7 @@ NTSTATUS WINAPI D3DKMTSetVidPnSourceOwner(const D3DKMT_SETVIDPNSOURCEOWNER *desc
+ NTSTATUS WINAPI D3DKMTShareObjects( UINT count, const D3DKMT_HANDLE *handles, OBJECT_ATTRIBUTES *attr, UINT access, HANDLE *handle );
+ NTSTATUS WINAPI D3DKMTSignalSynchronizationObjectFromCpu( const D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU *params );
+ NTSTATUS WINAPI D3DKMTWaitForSynchronizationObjectFromCpu( const D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU *params );
++NTSTATUS WINAPI D3DKMTWaitForVerticalBlankEvent( const D3DKMT_WAITFORVERTICALBLANKEVENT *desc );
+ 
+ 
+ #ifdef __cplusplus
+diff --git a/include/ntgdi.h b/include/ntgdi.h
+index adb7647676d..8e3aca0ee5e 100644
+--- a/include/ntgdi.h
++++ b/include/ntgdi.h
+@@ -539,6 +539,7 @@ W32KAPI NTSTATUS WINAPI NtGdiDdDDIDestroySynchronizationObject( const D3DKMT_DES
+ W32KAPI NTSTATUS WINAPI NtGdiDdDDIEnumAdapters( D3DKMT_ENUMADAPTERS *desc );
+ W32KAPI NTSTATUS WINAPI NtGdiDdDDIEnumAdapters2( D3DKMT_ENUMADAPTERS2 *desc );
+ W32KAPI NTSTATUS WINAPI NtGdiDdDDIEscape( const D3DKMT_ESCAPE *desc );
++W32KAPI NTSTATUS WINAPI NtGdiDdDDIGetScanLine( D3DKMT_GETSCANLINE *desc );
+ W32KAPI NTSTATUS WINAPI NtGdiDdDDIOpenAdapterFromDeviceName( D3DKMT_OPENADAPTERFROMDEVICENAME *desc );
+ W32KAPI NTSTATUS WINAPI NtGdiDdDDIOpenAdapterFromHdc( D3DKMT_OPENADAPTERFROMHDC *desc );
+ W32KAPI NTSTATUS WINAPI NtGdiDdDDIOpenAdapterFromLuid( D3DKMT_OPENADAPTERFROMLUID *desc );
+@@ -565,6 +566,7 @@ W32KAPI NTSTATUS WINAPI NtGdiDdDDISetVidPnSourceOwner( const D3DKMT_SETVIDPNSOUR
+ W32KAPI NTSTATUS WINAPI NtGdiDdDDIShareObjects( UINT count, const D3DKMT_HANDLE *handles, OBJECT_ATTRIBUTES *attr, UINT access, HANDLE *handle );
+ W32KAPI NTSTATUS WINAPI NtGdiDdDDISignalSynchronizationObjectFromCpu( const D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU *params );
+ W32KAPI NTSTATUS WINAPI NtGdiDdDDIWaitForSynchronizationObjectFromCpu( const D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU *params );
++W32KAPI NTSTATUS WINAPI NtGdiDdDDIWaitForVerticalBlankEvent( const D3DKMT_WAITFORVERTICALBLANKEVENT *desc );
+ 
+ /* Wine extensions */
+ W32KAPI const struct vulkan_funcs *__wine_get_vulkan_driver( UINT version );
+diff --git a/include/wine/gdi_driver.h b/include/wine/gdi_driver.h
+index 03280b6dedb..fad58e2c0c2 100644
+--- a/include/wine/gdi_driver.h
++++ b/include/wine/gdi_driver.h
+@@ -225,7 +225,7 @@ struct gdi_dc_funcs
+ };
+ 
+ /* increment this when you change the DC function table */
+-#define WINE_GDI_DRIVER_VERSION 111
++#define WINE_GDI_DRIVER_VERSION 112
+ 
+ #define GDI_PRIORITY_NULL_DRV        0  /* null driver */
+ #define GDI_PRIORITY_FONT_DRV      100  /* any font driver */
+@@ -412,6 +412,7 @@ struct user_driver_funcs
+     /* display modes */
+     LONG    (*pChangeDisplaySettings)(LPDEVMODEW,LPCWSTR,HWND,DWORD,LPVOID);
+     UINT    (*pUpdateDisplayDevices)(const struct gdi_device_manager *,void*);
++    BOOL    (*pGetVerticalBlank)(const char *,BOOL,UINT64*,UINT64*);
+     /* windowing functions */
+     BOOL    (*pCreateDesktop)(const WCHAR *,UINT,UINT);
+     BOOL    (*pCreateWindow)(HWND);

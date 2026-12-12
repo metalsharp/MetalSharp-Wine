@@ -27,7 +27,8 @@ fi
 if [[ -n $X86_WINE_MODULES ]]; then
   targets=()
   for m in ${=X86_WINE_MODULES}; do
-    if [[ $m = server ]]; then targets+=(server/wineserver); else targets+=(dlls/$m); fi
+    # dlls/<mod> is a directory, so make 3.81 (macOS's) finds it up to date: dlls/<mod>/all builds it
+    if [[ $m = server ]]; then targets+=(server/wineserver); else targets+=(dlls/$m/all); fi
   done
   make -C $B -j${JOBS:-$(sysctl -n hw.ncpu)} $targets
   echo "built in $B: $X86_WINE_MODULES"

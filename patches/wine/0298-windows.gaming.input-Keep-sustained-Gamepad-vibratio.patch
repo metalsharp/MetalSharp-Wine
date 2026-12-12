@@ -1,0 +1,151 @@
+From 647d63949b035f2b6c1c31e66e701aea1de993a7 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 16:43:27 -0700
+Subject: [PATCH 298/298] windows.gaming.input: Keep sustained Gamepad vibration
+ running past the haptics cutoff.
+
+winebus.sys stops a haptics intensity report after the waveform cutoff
+time, 1000 ms by default. put_Vibration only wrote the report when the
+value changed, so Gamepad.Vibration set once, or set repeatedly to the
+same value, stopped after one second instead of lasting until changed
+as it does on Windows.
+
+While any motor runs, re-send the report every 500 ms from a
+threadpool timer, and stop the timer when the vibration is cleared,
+when a write fails because the device is gone, or when the provider is
+released. A critical section now serializes the shared report buffer
+between the timer and callers. put_Vibration also no longer writes to
+a device whose haptics couldn't be opened.
+---
+ dlls/windows.gaming.input/provider.c | 80 +++++++++++++++++++++++++---
+ 1 file changed, 73 insertions(+), 7 deletions(-)
+
+diff --git a/dlls/windows.gaming.input/provider.c b/dlls/windows.gaming.input/provider.c
+index e8ce9ae0b50..b558b34772a 100644
+--- a/dlls/windows.gaming.input/provider.c
++++ b/dlls/windows.gaming.input/provider.c
+@@ -52,7 +52,10 @@ struct provider
+     WCHAR device_path[MAX_PATH];
+     struct list entry;
+ 
++    /* vibration_cs protects vibration, vibration_timer and report_buf */
++    CRITICAL_SECTION vibration_cs;
+     struct WineGameControllerVibration vibration;
++    PTP_TIMER vibration_timer;
+ 
+     char *report_buf;
+     PHIDP_PREPARSED_DATA preparsed;
+@@ -113,6 +116,14 @@ static ULONG WINAPI wine_provider_Release( IWineGameControllerProvider *iface )
+ 
+     if (!ref)
+     {
++        if (impl->vibration_timer)
++        {
++            SetThreadpoolTimer( impl->vibration_timer, NULL, 0, 0 );
++            WaitForThreadpoolTimerCallbacks( impl->vibration_timer, TRUE );
++            CloseThreadpoolTimer( impl->vibration_timer );
++        }
++        impl->vibration_cs.DebugInfo->Spare[0] = 0;
++        DeleteCriticalSection( &impl->vibration_cs );
+         IDirectInputDevice8_Release( impl->dinput_device );
+         HidD_FreePreparsedData( impl->preparsed );
+         CloseHandle( impl->device );
+@@ -305,9 +316,19 @@ static HRESULT WINAPI wine_provider_get_Vibration( IWineGameControllerProvider *
+     return S_OK;
+ }
+ 
+-static HRESULT WINAPI wine_provider_put_Vibration( IWineGameControllerProvider *iface, struct WineGameControllerVibration value )
++/* winebus.sys stops a haptics intensity report after its waveform cutoff
++ * time, 1s by default, while a Gamepad vibration lasts until it is changed:
++ * re-send the report well before that while the motors are running. */
++#define VIBRATION_REFRESH_MS 500
++
++static BOOL vibration_is_active( const struct WineGameControllerVibration *value )
++{
++    return value->rumble || value->buzz || value->left || value->right;
++}
++
++/* write the current vibration state to the device, vibration_cs must be held */
++static BOOL send_vibration( struct provider *impl )
+ {
+-    struct provider *impl = impl_from_IWineGameControllerProvider( iface );
+     ULONG report_len = impl->caps.OutputReportByteLength;
+     PHIDP_PREPARSED_DATA preparsed = impl->preparsed;
+     char *report_buf = impl->report_buf;
+@@ -315,11 +336,6 @@ static HRESULT WINAPI wine_provider_put_Vibration( IWineGameControllerProvider *
+     NTSTATUS status;
+     BOOL ret;
+ 
+-    TRACE( "iface %p, value %p.\n", iface, &value );
+-
+-    if (!memcmp( &impl->vibration, &value, sizeof(value) )) return S_OK;
+-    impl->vibration = value;
+-
+     status = HidP_InitializeReportForID( HidP_Output, impl->haptics_report, preparsed, report_buf, report_len );
+     if (status != HIDP_STATUS_SUCCESS) WARN( "HidP_InitializeReportForID returned %#lx\n", status );
+ 
+@@ -345,7 +361,55 @@ static HRESULT WINAPI wine_provider_put_Vibration( IWineGameControllerProvider *
+ 
+     ret = HidD_SetOutputReport( impl->device, report_buf, report_len );
+     if (!ret) WARN( "HidD_SetOutputReport failed with error %lu\n", GetLastError() );
++    return ret;
++}
++
++static void CALLBACK vibration_timer_proc( TP_CALLBACK_INSTANCE *instance, void *context, TP_TIMER *timer )
++{
++    struct provider *impl = context;
++
++    EnterCriticalSection( &impl->vibration_cs );
++    /* stop refreshing a device that is gone */
++    if (vibration_is_active( &impl->vibration ) && !send_vibration( impl ))
++        SetThreadpoolTimer( timer, NULL, 0, 0 );
++    LeaveCriticalSection( &impl->vibration_cs );
++}
++
++static HRESULT WINAPI wine_provider_put_Vibration( IWineGameControllerProvider *iface, struct WineGameControllerVibration value )
++{
++    struct provider *impl = impl_from_IWineGameControllerProvider( iface );
++    FILETIME due = {0};
++
++    TRACE( "iface %p, value %p.\n", iface, &value );
++
++    EnterCriticalSection( &impl->vibration_cs );
++
++    if (!memcmp( &impl->vibration, &value, sizeof(value) ))
++    {
++        LeaveCriticalSection( &impl->vibration_cs );
++        return S_OK;
++    }
++    impl->vibration = value;
++
++    if (impl->device && impl->haptics_report)
++    {
++        send_vibration( impl );
++
++        if (!vibration_is_active( &impl->vibration ))
++        {
++            if (impl->vibration_timer) SetThreadpoolTimer( impl->vibration_timer, NULL, 0, 0 );
++        }
++        else if (impl->vibration_timer || (impl->vibration_timer = CreateThreadpoolTimer( vibration_timer_proc, impl, NULL )))
++        {
++            LARGE_INTEGER time = {.QuadPart = -(LONGLONG)VIBRATION_REFRESH_MS * 10000};
++            due.dwLowDateTime = time.u.LowPart;
++            due.dwHighDateTime = time.u.HighPart;
++            SetThreadpoolTimer( impl->vibration_timer, &due, VIBRATION_REFRESH_MS, 0 );
++        }
++        else WARN( "Failed to create vibration timer, error %lu\n", GetLastError() );
++    }
+ 
++    LeaveCriticalSection( &impl->vibration_cs );
+     return S_OK;
+ }
+ 
+@@ -792,6 +856,8 @@ void provider_create( const WCHAR *device_path )
+     IDirectInputDevice_AddRef( dinput_device );
+     impl->dinput_device = dinput_device;
+     impl->ref = 1;
++    InitializeCriticalSectionEx( &impl->vibration_cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    impl->vibration_cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": provider.vibration_cs");
+ 
+     wcscpy( impl->device_path, device_path );
+     list_init( &impl->entry );

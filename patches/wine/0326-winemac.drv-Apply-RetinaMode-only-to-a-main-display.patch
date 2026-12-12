@@ -1,0 +1,146 @@
+From 16e177fbc5c9c14ef6f413cb1fc2c8efb21ea28d Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 17:17:28 -0700
+Subject: [PATCH 326/326] winemac.drv: Apply RetinaMode only to a main display with two
+ pixels per point.
+
+RetinaMode doubled every size Windows sees whatever the screen: on a main
+display with one pixel per point, such as a 1080p or 1440p external display, a
+game was shown 3840x2160 on a 1920x1080 screen, rendered four times the pixels
+for macOS to scale back down, and got doubled mouse deltas.
+
+RetinaMode now takes effect only when the main display's original mode has two
+pixels per point; otherwise Windows sees the display's points, as with
+RetinaMode off. Displays of mixed scales still share the one Retina state.
+---
+ dlls/winemac.drv/display.c | 40 ++++++++++++++++++++++++++++++--------
+ 1 file changed, 32 insertions(+), 8 deletions(-)
+
+diff --git a/dlls/winemac.drv/display.c b/dlls/winemac.drv/display.c
+index 27fc60fe246..06ef8a4dabb 100644
+--- a/dlls/winemac.drv/display.c
++++ b/dlls/winemac.drv/display.c
+@@ -464,7 +464,27 @@ static int get_default_bpp(void)
+ }
+ 
+ 
+-static CFDictionaryRef create_mode_dict(CGDirectDisplayID display_id, CGDisplayModeRef display_mode, BOOL is_original)
++/***********************************************************************
++ *              retina_applies
++ *
++ * MetalSharp: RetinaMode shows Windows the pixels of a main display whose original mode has two of them per point.
++ * One with one pixel per point (a 1080p or 1440p external display) has no more pixels to show: doubling it showed
++ * 3840x2160 on a 1920x1080 screen, so a game rendered four times the pixels for macOS to scale down.
++ */
++static BOOL retina_applies(void)
++{
++    struct display_mode_descriptor *desc;
++    BOOL ret;
++
++    if (!retina_enabled) return FALSE;
++    desc = create_original_display_mode_descriptor(kCGDirectMainDisplay);
++    ret = desc && desc->pixel_width == 2 * desc->width && desc->pixel_height == 2 * desc->height;
++    free_display_mode_descriptor(desc);
++    return ret;
++}
++
++
++static CFDictionaryRef create_mode_dict(CGDirectDisplayID display_id, CGDisplayModeRef display_mode, BOOL doubled)
+ {
+     CFDictionaryRef ret;
+     SInt32 io_flags = CGDisplayModeGetIOFlags(display_mode);
+@@ -476,7 +496,7 @@ static CFDictionaryRef create_mode_dict(CGDirectDisplayID display_id, CGDisplayM
+     CFStringRef pixel_encoding = CGDisplayModeCopyPixelEncoding(display_mode);
+     CFNumberRef cf_io_flags, cf_width, cf_height, cf_refresh;
+ 
+-    if (retina_enabled && is_original)
++    if (doubled)
+     {
+         width *= 2;
+         height *= 2;
+@@ -671,6 +691,7 @@ static CFArrayRef copy_display_modes(CGDirectDisplayID display, BOOL include_uns
+     CFMutableDictionaryRef modes_by_size;
+     CFIndex i, count;
+     CGDisplayModeRef* mode_array;
++    BOOL retina;
+ 
+     options = CFDictionaryCreate(NULL, (const void**)&kCGDisplayShowDuplicateLowResolutionModes,
+                                  (const void**)&kCFBooleanTrue, 1, &kCFTypeDictionaryKeyCallBacks,
+@@ -683,6 +704,7 @@ static CFArrayRef copy_display_modes(CGDirectDisplayID display, BOOL include_uns
+         return NULL;
+ 
+     desc = create_original_display_mode_descriptor(display);
++    retina = retina_applies();
+ 
+     modes_by_size = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+     count = CFArrayGetCount(modes);
+@@ -690,7 +712,7 @@ static CFArrayRef copy_display_modes(CGDirectDisplayID display, BOOL include_uns
+     {
+         CGDisplayModeRef new_mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+         BOOL new_is_original = display_mode_matches_descriptor(new_mode, desc);
+-        CFDictionaryRef key = create_mode_dict(display, new_mode, new_is_original);
++        CFDictionaryRef key = create_mode_dict(display, new_mode, retina && new_is_original);
+         CGDisplayModeRef old_mode = (CGDisplayModeRef)CFDictionaryGetValue(modes_by_size, key);
+ 
+         if (mode_is_preferred(new_mode, old_mode, desc, include_unsupported))
+@@ -728,7 +750,7 @@ void check_retina_status(void)
+     {
+         struct display_mode_descriptor* desc = create_original_display_mode_descriptor(kCGDirectMainDisplay);
+         CGDisplayModeRef mode = CGDisplayCopyDisplayMode(kCGDirectMainDisplay);
+-        BOOL new_value = display_mode_matches_descriptor(mode, desc);
++        BOOL new_value = retina_applies() && display_mode_matches_descriptor(mode, desc);
+ 
+         CGDisplayModeRelease(mode);
+         free_display_mode_descriptor(desc);
+@@ -750,6 +772,7 @@ static BOOL is_detached_mode(const DEVMODEW *mode)
+ static CGDisplayModeRef find_best_display_mode(CGDirectDisplayID display_id, DEVMODEW *devmode, CFArrayRef display_modes,
+                                                int bpp, struct display_mode_descriptor *desc)
+ {
++    BOOL retina = retina_applies();
+     CFIndex count, i, best;
+     CGDisplayModeRef best_display_mode;
+     double best_distance = 0;
+@@ -767,7 +790,7 @@ static CGDisplayModeRef find_best_display_mode(CGDirectDisplayID display_id, DEV
+         size_t height = CGDisplayModeGetHeight(display_mode);
+         double refresh_rate = display_mode_refresh(display_id, display_mode), distance;
+ 
+-        if (is_original && retina_enabled)
++        if (is_original && retina)
+         {
+             width *= 2;
+             height *= 2;
+@@ -816,7 +839,7 @@ static void display_get_mode(CGDirectDisplayID display_id, DEVMODEW *devmode)
+ 
+     if (!display_mode) return;
+     display_mode_to_devmode_fields(display_id, display_mode, devmode);
+-    if (retina_enabled)
++    if (retina_applies())
+     {
+         struct display_mode_descriptor *desc = create_original_display_mode_descriptor(display_id);
+         if (display_mode_matches_descriptor(display_mode, desc))
+@@ -961,7 +984,7 @@ LONG macdrv_ChangeDisplaySettings(LPDEVMODEW displays, LPCWSTR primary_name, HWN
+ static DEVMODEW *display_get_modes(CGDirectDisplayID display_id, int *modes_count)
+ {
+     int default_bpp = get_default_bpp(), synth_count = 0, count, i, n;
+-    BOOL modes_has_8bpp = FALSE, modes_has_16bpp = FALSE;
++    BOOL modes_has_8bpp = FALSE, modes_has_16bpp = FALSE, retina;
+     struct display_mode_descriptor *desc;
+     DEVMODEW *devmodes;
+     CFArrayRef modes;
+@@ -988,6 +1011,7 @@ static DEVMODEW *display_get_modes(CGDirectDisplayID display_id, int *modes_coun
+     }
+ 
+     desc = create_original_display_mode_descriptor(display_id);
++    retina = retina_applies();
+     for (i = 0; i < count; i++)
+     {
+         CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+@@ -997,7 +1021,7 @@ static DEVMODEW *display_get_modes(CGDirectDisplayID display_id, int *modes_coun
+ 
+         display_mode_to_devmode_fields(display_id, mode, devmodes + i);
+ 
+-        if (retina_enabled && display_mode_matches_descriptor(mode, desc))
++        if (retina && display_mode_matches_descriptor(mode, desc))
+         {
+             devmodes[i].dmPelsWidth *= 2;
+             devmodes[i].dmPelsHeight *= 2;

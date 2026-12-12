@@ -1,0 +1,186 @@
+From af5445d0b5d6f252cbba8e2363bb344fc327b0e2 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 17:35:53 -0700
+Subject: [PATCH 331/331] winemac.drv: Let a virtual desktop's frame follow the
+ desktop's size.
+
+The frame of a virtual desktop (and the box a desktop held to an aspect
+ratio is shown in) kept the size the desktop had when the first window
+was shown. A game that changed the mode in the desktop then drew its
+smaller picture at the top-left of the old box, off centre, or its
+larger one past the box's edges.
+
+When a window changes size the desktop's size is checked again, and the
+frame takes a new one: its content keeps its top-left, the box stays in
+the middle of the screen, and the desktop's windows move with the
+desktop's top-left so their Win32 positions stay as they were.
+---
+ dlls/winemac.drv/cocoa_app.m    | 62 ++++++++++++++++++++++++++++-----
+ dlls/winemac.drv/macdrv_cocoa.h |  1 +
+ dlls/winemac.drv/window.c       | 38 +++++++++++++++-----
+ 3 files changed, 83 insertions(+), 18 deletions(-)
+
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index 80414202329..f7d25200f7e 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -181,6 +181,44 @@ - (void) updateDesktopOffset
+         macdrv_desktop_offset = CGPointMake(NSMinX(content), NSMinY(content));
+     }
+ 
++    /* the desktop's top-left moved from `old` (in the driver's coordinates): its windows go with it, so their Win32
++       positions stay as they were */
++    - (void) moveDesktopWindowsFromOffset:(CGPoint)old
++    {
++        CGFloat dx = macdrv_desktop_offset.x - old.x, dy = macdrv_desktop_offset.y - old.y;
++
++        if (!dx && !dy) return;
++        for (NSWindow* window in [NSApp windows])
++        {
++            if (![window isKindOfClass:[WineWindow class]] || [window parentWindow] || ![window isVisible]) continue;
++            if ([window styleMask] & NSWindowStyleMaskFullScreen) continue;
++            [window setFrameOrigin:NSMakePoint(NSMinX([window frame]) + dx, NSMinY([window frame]) - dy)];
++        }
++    }
++
++    /* the program changed the virtual desktop's size: the frame's content, or the box in the middle of the screen,
++       takes the new size; a frame keeps its top-left where it was */
++    - (void) setDesktopSize:(NSSize)size
++    {
++        CGPoint old = macdrv_desktop_offset;
++
++        if (coversScreen)
++        {
++            if (NSEqualSizes(size, desktopSize)) return;
++            desktopSize = size;
++        }
++        else
++        {
++            NSRect content = [self contentRectForFrameRect:[self frame]];
++            if (NSEqualSizes(size, content.size)) return;
++            content.origin.y = NSMaxY(content) - size.height;
++            content.size = size;
++            [self setFrame:[self frameRectForContentRect:content] display:YES];
++        }
++        [self updateDesktopOffset];
++        [self moveDesktopWindowsFromOffset:old];
++    }
++
+     /* the screen's size or arrangement changed: the frame covers it again, and the desktop's windows go with the
+        desktop's new place */
+     - (void) screenParametersChanged:(NSNotification *)notification
+@@ -217,17 +255,11 @@ - (void) sendEvent:(NSEvent*)event
+     - (void) windowDidMove:(NSNotification *)notification
+     {
+         NSRect frame = coversScreen ? [self desktopRect] : [self frame];
+-        CGFloat dx = NSMinX(frame) - NSMinX(lastFrame), dy = NSMinY(frame) - NSMinY(lastFrame);
+-        NSWindow* window;
++        CGPoint old = macdrv_desktop_offset;
+ 
+-        if (!dx && !dy) return;
++        if (NSEqualRects(frame, lastFrame)) return;
+         [self updateDesktopOffset];
+-        for (window in [NSApp windows])
+-        {
+-            if (![window isKindOfClass:[WineWindow class]] || [window parentWindow] || ![window isVisible]) continue;
+-            if ([window styleMask] & NSWindowStyleMaskFullScreen) continue;
+-            [window setFrameOrigin:NSMakePoint(NSMinX([window frame]) + dx, NSMinY([window frame]) + dy)];
+-        }
++        [self moveDesktopWindowsFromOffset:old];
+     }
+ 
+ @end
+@@ -402,6 +434,18 @@ void macdrv_show_desktop_frame(CGSize size)
+     });
+ }
+ 
++/***********************************************************************
++ *              macdrv_resize_desktop_frame
++ *
++ * The virtual desktop shown in a frame is now `size` Win32 pixels.
++ */
++void macdrv_resize_desktop_frame(CGSize size)
++{
++    OnMainThread(^{
++        if (desktop_frame) [desktop_frame setDesktopSize:NSSizeFromCGSize(cgsize_mac_from_win(size))];
++    });
++}
++
+ /*
+  * MetalSharp: WINEMAC_FKEYS=windows (a per-game setting, issue metalsharp/MetalSharp#802) has the Mac's top row
+  * send F1-F12 while the program is the active app, as "Use F1, F2, etc. keys as standard function keys" does, with
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index 69a26b2e3b8..51d4bddf8e1 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -235,6 +235,7 @@ static inline CGPoint cgpoint_win_from_mac_screen(CGPoint point)
+ 
+ /* MetalSharp: shows the virtual desktop's frame window, `size` in Win32 pixels (once per process) */
+ extern void macdrv_show_desktop_frame(CGSize size);
++extern void macdrv_resize_desktop_frame(CGSize size);
+ 
+ extern bool macdrv_start_cocoa_app(unsigned long long tickcount);
+ extern void macdrv_window_rejected_focus(const struct macdrv_event *event);
+diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+index fa6cc884865..c42333011a5 100644
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -475,22 +475,35 @@ static void sync_window_min_max_info(HWND hwnd)
+  *
+  * MetalSharp: in a Wine virtual desktop (explorer /desktop=name,WxH, MetalSharp's Windowed mode) the desktop's
+  * size differs from the Mac's displays; its windows then go in a frame that can be moved (macdrv_show_desktop_frame).
++ * When the program changes the desktop's size (a mode change in the virtual desktop), the frame takes the new size.
+  */
+ static void show_virtual_desktop_frame(void)
+ {
+-    static BOOL checked;
++    static LONG shown_width, shown_height;
++    static BOOL shown;
+     RECT desktop;
+     CGRect displays;
++    LONG width, height;
+ 
+-    if (checked) return;
+-    checked = TRUE;
+     desktop = NtUserGetVirtualScreenRect( MDT_RAW_DPI );
+-    displays = macdrv_get_desktop_rect();
+-    if (desktop.right - desktop.left == CGRectGetWidth(displays) &&
+-        desktop.bottom - desktop.top == CGRectGetHeight(displays))
+-        return;
+-    TRACE("virtual desktop %s, displays %s\n", wine_dbgstr_rect(&desktop), wine_dbgstr_cgrect(displays));
+-    macdrv_show_desktop_frame(CGSizeMake(desktop.right - desktop.left, desktop.bottom - desktop.top));
++    width = desktop.right - desktop.left;
++    height = desktop.bottom - desktop.top;
++    if (shown)
++    {
++        if (width == shown_width && height == shown_height) return;
++        TRACE("virtual desktop now %s\n", wine_dbgstr_rect(&desktop));
++        macdrv_resize_desktop_frame(CGSizeMake(width, height));
++    }
++    else
++    {
++        displays = macdrv_get_desktop_rect();
++        if (width == CGRectGetWidth(displays) && height == CGRectGetHeight(displays)) return;
++        TRACE("virtual desktop %s, displays %s\n", wine_dbgstr_rect(&desktop), wine_dbgstr_cgrect(displays));
++        macdrv_show_desktop_frame(CGSizeMake(width, height));
++        shown = TRUE;
++    }
++    shown_width = width;
++    shown_height = height;
+ }
+ 
+ 
+@@ -1812,6 +1825,13 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
+             hide_window(data);
+     }
+ 
++    /* MetalSharp: a window that changes size may follow a change of the virtual desktop's size, which the desktop's
++       frame takes before the window goes to its new place in it */
++    if ((new_style & WS_VISIBLE) &&
++        (new_rects->window.right - new_rects->window.left != old_rects.window.right - old_rects.window.left ||
++         new_rects->window.bottom - new_rects->window.top != old_rects.window.bottom - old_rects.window.top))
++        show_virtual_desktop_frame();
++
+     /* check if we are currently processing an event relevant to this window */
+     if (!thread_data || !thread_data->current_event ||
+         !data->cocoa_window || thread_data->current_event->window != data->cocoa_window ||

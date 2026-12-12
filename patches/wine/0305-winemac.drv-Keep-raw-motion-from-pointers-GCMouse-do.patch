@@ -1,0 +1,150 @@
+From bf68de30b52423a7066a8cf8fa95dc5b8b7e68af Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 17:53:50 -0700
+Subject: [PATCH 305/305] winemac.drv: Keep raw motion from pointers GCMouse doesn't
+ report.
+
+While any GCMouse was connected, every cursor move was sent with
+SEND_HWMSG_RAWINPUT and no raw frames, so the server derived no WM_INPUT
+motion from it. That is right for the GCMouse's own movement, which it
+sends as MOUSE_MOVED_RAW, but a pointer GameController doesn't report
+then produced no raw motion at all: tablets, Universal Control, Screen
+Sharing, Mouse Keys, and possibly trackpads (GCMouse's documentation
+speaks only of mice). A MacBook with a mouse plugged in but played with
+the trackpad gave raw input and DirectInput 8 games a camera that didn't
+move while the cursor did.
+
+Decide per move instead: a move counts as the GCMouse's when a GCMouse
+reported motion within 100 ms before it (GCMouse reports at the mouse's
+report rate while it moves). Other moves keep the raw motion the server
+derives from the cursor, as without GCMouse. Buttons and wheels carry no
+motion of their own and are sent as before.
+---
+ dlls/winemac.drv/cocoa_gcmouse.m | 27 +++++++++++++++++++++++++--
+ dlls/winemac.drv/macdrv_cocoa.h  |  1 +
+ dlls/winemac.drv/mouse.c         | 24 ++++++++++++++++++++++--
+ 3 files changed, 48 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/winemac.drv/cocoa_gcmouse.m b/dlls/winemac.drv/cocoa_gcmouse.m
+index e974ff9cc9f..21cd5e8036a 100644
+--- a/dlls/winemac.drv/cocoa_gcmouse.m
++++ b/dlls/winemac.drv/cocoa_gcmouse.m
+@@ -47,6 +47,10 @@
+ static NSTimeInterval target_time;
+ static bool target_update_pending;
+ 
++/* When GCMouse last reported motion, in event ticks (see macdrv_gcmouse_moved_since). */
++static unsigned long last_motion_time;
++static bool seen_motion;
++
+ 
+ @interface WineApplicationController (GCMouseAccess)
+ 
+@@ -106,7 +110,11 @@ static void post_mouse_movement(float delta_x, float delta_y)
+ 
+     if (!macdrv_gcmouse_input_active() || !NSApp || (!delta_x && !delta_y)) return;
+ 
++    controller = [WineApplicationController sharedController];
+     now = [[NSProcessInfo processInfo] systemUptime];
++    __atomic_store_n(&last_motion_time, (unsigned long)[controller ticksForEventTime:now], __ATOMIC_RELEASE);
++    __atomic_store_n(&seen_motion, true, __ATOMIC_RELEASE);
++
+     remainder_x += delta_x;
+     remainder_y -= delta_y;
+     x = (int)remainder_x;
+@@ -134,12 +142,11 @@ static void post_mouse_movement(float delta_x, float delta_y)
+ 
+     if (!event) return;
+ 
+-    controller = [WineApplicationController sharedController];
+     remainder_x -= x;
+     remainder_y -= y;
+     event->mouse_moved.x = x;
+     event->mouse_moved.y = y;
+-    event->mouse_moved.time_ms = [controller ticksForEventTime:now];
++    event->mouse_moved.time_ms = __atomic_load_n(&last_motion_time, __ATOMIC_RELAXED);
+     [queue postEvent:event];
+     [queue release];
+     macdrv_release_event(event);
+@@ -293,3 +300,19 @@ void macdrv_gcmouse_update_target(bool later)
+     else
+         update_target();
+ }
++
++
++/***********************************************************************
++ *              macdrv_gcmouse_moved_since
++ *
++ * Whether a GCMouse reported motion at or after the given event time. The time is in the ticks event times are
++ * in, which are Win32 tick counts; they are compared as such, so a wrap of the 32-bit count doesn't matter.
++ */
++bool macdrv_gcmouse_moved_since(unsigned long time_ms)
++{
++    unsigned long last;
++
++    if (!macdrv_gcmouse_input_active() || !__atomic_load_n(&seen_motion, __ATOMIC_ACQUIRE)) return false;
++    last = __atomic_load_n(&last_motion_time, __ATOMIC_ACQUIRE);
++    return (int)((unsigned int)last - (unsigned int)time_ms) >= 0;
++}
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index e32ce33f8d3..6d57cf4c83a 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -488,6 +488,7 @@ extern void macdrv_unregister_hot_key(WineEventQueue *queue, unsigned int vkey,
+ extern void macdrv_start_gcmouse_input(void);
+ extern bool macdrv_gcmouse_input_active(void);
+ extern void macdrv_gcmouse_update_target(bool later);
++extern bool macdrv_gcmouse_moved_since(unsigned long time_ms);
+ 
+ 
+ /* window */
+diff --git a/dlls/winemac.drv/mouse.c b/dlls/winemac.drv/mouse.c
+index 7900958c8a6..dd7049973f1 100644
+--- a/dlls/winemac.drv/mouse.c
++++ b/dlls/winemac.drv/mouse.c
+@@ -118,14 +118,25 @@ static const CFStringRef cocoa_cursor_names[] =
+ };
+ 
+ 
++/* How long after a GCMouse report a cursor move is taken to be that mouse's (ms). GCMouse reports at the mouse's
++ * report rate, 125 Hz or more, while it moves. */
++#define GCMOUSE_MOTION_WINDOW 100
++
+ /***********************************************************************
+  *              send_mouse_input
+  *
+  * Update the various window states on a mouse event.
++ *
++ * GCMouse sends WM_INPUT motion for its own movement (MOUSE_MOVED_RAW). The cursor events for that movement are
++ * sent with SEND_HWMSG_RAWINPUT and no raw frames, so the server doesn't derive raw motion from them too. That is
++ * decided per move: pointers GameController doesn't report (tablets, Universal Control, Screen Sharing, Mouse
++ * Keys, possibly trackpads) keep their raw motion, which is all the motion a raw input game sees from them.
++ * Buttons and wheels carry no motion of their own; they are always sent that way while a GCMouse is connected.
+  */
+ static void send_mouse_input(HWND hwnd, WineWindow *cocoa_window, UINT flags, int x, int y,
+                              DWORD mouse_data, BOOL drag, unsigned long time)
+ {
++    UINT hw_flags = 0;
+     INPUT input;
+ 
+     input.type              = INPUT_MOUSE;
+@@ -136,8 +147,17 @@ static void send_mouse_input(HWND hwnd, WineWindow *cocoa_window, UINT flags, in
+     input.mi.time           = time;
+     input.mi.dwExtraInfo    = 0;
+ 
+-    /* GCMouse provides WM_INPUT movement; keep NSEvents for legacy cursor updates without duplicating it. */
+-    NtUserSendHardwareInput(hwnd, macdrv_gcmouse_input_active() ? SEND_HWMSG_RAWINPUT : 0, &input, 0);
++    if (macdrv_gcmouse_input_active())
++    {
++        if (flags & (MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_LEFTUP | MOUSEEVENTF_RIGHTDOWN | MOUSEEVENTF_RIGHTUP |
++                     MOUSEEVENTF_MIDDLEDOWN | MOUSEEVENTF_MIDDLEUP | MOUSEEVENTF_XDOWN | MOUSEEVENTF_XUP |
++                     MOUSEEVENTF_WHEEL | MOUSEEVENTF_HWHEEL))
++            hw_flags = SEND_HWMSG_RAWINPUT;
++        else if (macdrv_gcmouse_moved_since(time - GCMOUSE_MOTION_WINDOW))
++            hw_flags = SEND_HWMSG_RAWINPUT;
++    }
++
++    NtUserSendHardwareInput(hwnd, hw_flags, &input, 0);
+ }
+ 
+ 

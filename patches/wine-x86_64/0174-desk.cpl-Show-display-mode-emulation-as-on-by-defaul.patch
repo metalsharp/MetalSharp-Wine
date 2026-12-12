@@ -1,0 +1,22 @@
+From 63dd641c6e38f8c80bc30a97da852dd4b96cca50 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 21:42:37 -0700
+Subject: [PATCH 174/174] desk.cpl: Show display mode emulation as on by default.
+
+---
+ dlls/desk.cpl/main.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/dlls/desk.cpl/main.c b/dlls/desk.cpl/main.c
+index 15ebbfde94f..401bceb9015 100644
+--- a/dlls/desk.cpl/main.c
++++ b/dlls/desk.cpl/main.c
+@@ -458,7 +458,7 @@ static INT_PTR CALLBACK desktop_dialog_proc( HWND hwnd, UINT msg, WPARAM wparam,
+         refresh_device_list( hwnd );
+         create_desktop_view( hwnd );
+         SendMessageW( GetDlgItem( hwnd, IDC_EMULATE_MODESET ), BM_SETCHECK,
+-                      get_option( L"EmulateModeset", FALSE ), 0 );
++                      get_option( L"EmulateModeset", TRUE ), 0 );
+         return TRUE;
+ 
+     case WM_COMMAND:

@@ -1,0 +1,39 @@
+From d1c4f8944c470d9158552fe380348b4f2d1b30e5 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 18:59:20 -0700
+Subject: [PATCH 166/166] wined3d: Get the raster status from D3DKMTGetScanLine().
+
+The raster status was made up from QueryPerformanceCounter() at the
+refresh rate of the mode, at a phase that had nothing to do with the
+display. Report the scan line of the output's display instead, and keep
+the made-up one for when that fails.
+---
+ dlls/wined3d/directx.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/dlls/wined3d/directx.c b/dlls/wined3d/directx.c
+index eec345714f9..8cfb38f2f49 100644
+--- a/dlls/wined3d/directx.c
++++ b/dlls/wined3d/directx.c
+@@ -1866,9 +1866,21 @@ HRESULT CDECL wined3d_output_get_raster_status(const struct wined3d_output *outp
+ {
+     LONGLONG freq_per_frame, freq_per_line;
+     LARGE_INTEGER counter, freq_per_sec;
++    D3DKMT_GETSCANLINE scan_line_desc;
+     struct wined3d_display_mode mode;
+     static UINT once;
+ 
++    TRACE("output %p, raster_status %p.\n", output, raster_status);
++
++    scan_line_desc.hAdapter = output->adapter->kmt_adapter;
++    scan_line_desc.VidPnSourceId = output->vidpn_source_id;
++    if (!D3DKMTGetScanLine(&scan_line_desc))
++    {
++        raster_status->in_vblank = scan_line_desc.InVerticalBlank;
++        raster_status->scan_line = scan_line_desc.InVerticalBlank ? 0 : scan_line_desc.ScanLine;
++        return WINED3D_OK;
++    }
++
+     if (!once++)
+         FIXME("output %p, raster_status %p semi-stub!\n", output, raster_status);
+     else
