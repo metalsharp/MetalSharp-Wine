@@ -842,3 +842,88 @@ void main() { o = texture(tex, uv); })";
     glDeleteProgram(pConst);
     CHECK_GL();
 }
+
+// A pending clear resolves when a texture sharing its storage is sampled: the
+// parent of a texture view, the view itself (another level, layer and
+// format), or a second view. Clears of other textures stay pending.
+GPU_TEST_VERSION(gpu_pending_clear_sampled_through_view, 43) {
+    static const char* vs = R"(#version 430 core
+layout(location = 0) in vec2 position;
+void main() { gl_Position = vec4(position, 0.0, 1.0); })";
+    static const char* fsView = R"(#version 430 core
+layout(binding = 0) uniform sampler2D tex;
+out vec4 o;
+void main() { o = texelFetch(tex, ivec2(0), 0); })";
+    static const char* fsParent = R"(#version 430 core
+layout(binding = 0) uniform sampler2DArray tex;
+out vec4 o;
+void main() { o = texelFetch(tex, ivec3(0, 0, 1), 1); })";
+    GLuint pView = gpu::program(vs, fsView), pParent = gpu::program(vs, fsParent), vao = gpu::quad();
+
+    // Both views are level 1, layer 1 of the parent.
+    GLuint parent = 0, views[2] = {}, fbParent = 0, fbView = 0;
+    glGenTextures(1, &parent);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, parent);
+    glTexStorage3D(GL_TEXTURE_2D_ARRAY, 2, GL_RGBA8, 32, 32, 2);
+    glGenTextures(2, views);
+    glTextureView(views[0], GL_TEXTURE_2D, parent, GL_RGBA8UI, 1, 1, 1, 1);
+    glTextureView(views[1], GL_TEXTURE_2D, parent, GL_RGBA8, 1, 1, 1, 1);
+    glGenFramebuffers(1, &fbParent);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbParent);
+    glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, parent, 1, 1);
+    glGenFramebuffers(1, &fbView);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbView);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, views[0], 0);
+    GLuint other = colorTexture(GL_RGBA8, 16, 16, GL_RGBA, GL_UNSIGNED_BYTE), out = colorTexture(GL_RGBA8, 16, 16, GL_RGBA, GL_UNSIGNED_BYTE);
+    GLuint fbOther = framebuffer(other), fbOut = framebuffer(out);
+    glViewport(0, 0, 16, 16);
+    glBindVertexArray(vao);
+
+    enum Cleared { Parent, View };
+    const auto check = [&](Cleared cleared, GLuint program, GLenum target, GLuint sampled, GLubyte red) {
+        const uint8_t want[4] = {red, 255, 0, 255};
+        const uint8_t blue[4] = {0, 0, 255, 255};
+        // The programs and views exist before the passes are counted.
+        glUseProgram(program);
+        glBindTexture(target, sampled);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbOut);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glFinish();
+        {
+            gpu::Counters counters;
+            glBindFramebuffer(GL_FRAMEBUFFER, fbOther);
+            glClearColor(0, 0, 1, 1);
+            glClear(GL_COLOR_BUFFER_BIT);
+            if (cleared == Parent) {
+                glBindFramebuffer(GL_FRAMEBUFFER, fbParent);
+                glClearColor(static_cast<float>(red) / 255.0f, 1, 0, 1);
+                glClear(GL_COLOR_BUFFER_BIT);
+            } else {
+                glBindFramebuffer(GL_FRAMEBUFFER, fbView);
+                const GLuint value[4] = {red, 255, 0, 255};
+                glClearBufferuiv(GL_COLOR, 0, value);
+            }
+            glBindFramebuffer(GL_FRAMEBUFFER, fbOut);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            // The sampled texture's clear and the draw, not the other clear.
+            CHECK_EQ(counters["passes"], 2ull);
+        }
+        CHECK(gpu::near(gpu::readRGBA8(8, 8, 1, 1).data(), want));
+        glBindFramebuffer(GL_FRAMEBUFFER, fbOther);
+        CHECK(gpu::near(gpu::readRGBA8(8, 8, 1, 1).data(), blue));
+    };
+    check(Parent, pView, GL_TEXTURE_2D, views[1], 51);
+    check(View, pParent, GL_TEXTURE_2D_ARRAY, parent, 102);
+    check(View, pView, GL_TEXTURE_2D, views[1], 153);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    const GLuint framebuffers[4] = {fbParent, fbView, fbOther, fbOut};
+    glDeleteFramebuffers(4, framebuffers);
+    glDeleteTextures(2, views);
+    const GLuint textures[3] = {parent, other, out};
+    glDeleteTextures(3, textures);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(pView);
+    glDeleteProgram(pParent);
+    CHECK_GL();
+}
