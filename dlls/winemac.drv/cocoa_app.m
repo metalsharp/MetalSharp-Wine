@@ -1577,7 +1577,7 @@ static void fkeys_apply(void)
         }
     }
 
-    - (BOOL) startClippingCursor:(CGRect)rect
+    - (BOOL) startClippingCursor:(CGRect)rect owner:(WineWindow*)owner
     {
         CGPoint location;
 
@@ -1595,7 +1595,12 @@ static void fkeys_apply(void)
             return TRUE;
         }
 
-        if (![clipCursorHandler startClippingCursor:rect])
+        if ([clipCursorHandler respondsToSelector:@selector(startClippingCursor:owner:)])
+        {
+            if (![clipCursorHandler startClippingCursor:rect owner:owner])
+                return FALSE;
+        }
+        else if (![clipCursorHandler startClippingCursor:rect])
             return FALSE;
 
         /* Move the cursor into the new rect.  A warp discards the moves not
@@ -3099,7 +3104,7 @@ int macdrv_set_cursor_position(CGPoint pos)
  * full-monitor confinement. Older systems use Wine's desktop containment rule.
  * Returns zero on failure, non-zero on success.
  */
-int macdrv_clip_cursor(CGRect r)
+int macdrv_clip_cursor(CGRect r, WineWindow *owner)
 {
     __block int ret;
 
@@ -3136,7 +3141,7 @@ int macdrv_clip_cursor(CGRect r)
         }
 
         if (clipping)
-            ret = [controller startClippingCursor:rect];
+            ret = [controller startClippingCursor:rect owner:owner];
         else
             ret = [controller stopClippingCursor];
     });

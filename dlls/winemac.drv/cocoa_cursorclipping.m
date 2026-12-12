@@ -491,10 +491,28 @@ static void clip_cursor_location(CGRect cursorClipRect, CGPoint *location)
 
     - (BOOL) startClippingCursor:(CGRect)rect
     {
+        return [self startClippingCursor:rect owner:nil];
+    }
+
+    - (BOOL) startClippingCursor:(CGRect)rect owner:(WineWindow*)owner
+    {
         if (clippingCursor && ![self stopClippingCursor])
             return FALSE;
 
-        WineWindow *ownerWindow = [[WineApplicationController sharedController] frontWineWindow];
+        /* The window the clip belongs to (the foreground one), else the key
+           window: a confinement rect works only for the key window and its
+           children.  The front Wine window may be a topmost overlay, tooltip
+           or splash.  The owner given may be a window that has just been
+           destroyed; only use it if it's still one of ours. */
+        WineWindow *ownerWindow = nil;
+        NSWindow *keyWindow = [NSApp keyWindow];
+        if (owner && [[NSApp windows] indexOfObjectIdenticalTo:owner] != NSNotFound &&
+            [owner isVisible] && [owner screen])
+            ownerWindow = owner;
+        else if ([keyWindow isKindOfClass:[WineWindow class]] && [keyWindow screen])
+            ownerWindow = (WineWindow*)keyWindow;
+        else
+            ownerWindow = [[WineApplicationController sharedController] frontWineWindow];
         if (!ownerWindow)
         {
             /* There's nothing we can do here in this case, since confinement

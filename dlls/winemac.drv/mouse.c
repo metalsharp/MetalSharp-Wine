@@ -666,6 +666,7 @@ void macdrv_DestroyCursorIcon(HCURSOR cursor)
  */
 BOOL macdrv_ClipCursor(const RECT *clip, BOOL reset)
 {
+    WineWindow *owner = NULL;
     CGRect rect;
 
     TRACE("%s %u\n", wine_dbgstr_rect(clip), reset);
@@ -678,10 +679,15 @@ BOOL macdrv_ClipCursor(const RECT *clip, BOOL reset)
     else
         rect = CGRectInfinite;
 
+    /* The clip is the foreground window's. A confinement rect belongs to a window, which must be the key window
+       (or its child) for it to work; the front Wine window may be a topmost overlay or splash instead. */
+    if (!CGRectIsInfinite(rect))
+        owner = macdrv_get_cocoa_window(NtUserGetAncestor(NtUserGetForegroundWindow(), GA_ROOT), TRUE);
+
     /* FIXME: This needs to be done not just in this process but in all of the
        ones for this WINEPREFIX.  Broadcast a message to do that. */
 
-    return macdrv_clip_cursor(rect);
+    return macdrv_clip_cursor(rect, owner);
 }
 
 

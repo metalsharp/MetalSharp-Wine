@@ -22,6 +22,8 @@
 
 #import <AppKit/AppKit.h>
 
+@class WineWindow;
+
 /* WineForge-Internal: fullscreen/native-window-v1. */
 
 @protocol WineClipCursorHandler <NSObject>
@@ -35,6 +37,10 @@
     - (void) clipCursorLocation:(CGPoint*)location;
 
     @optional
+    /* As -startClippingCursor:, for a clip that belongs to the given window,
+       if it isn't nil. */
+    - (BOOL) startClippingCursor:(CGRect)rect owner:(WineWindow*)owner;
+
     /* Reapply an existing clip without releasing or repositioning the cursor. */
     - (BOOL) refreshClippingCursor;
 
