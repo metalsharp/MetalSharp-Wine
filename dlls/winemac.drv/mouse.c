@@ -248,9 +248,10 @@ CFArrayRef create_monochrome_cursor(HDC hdc, const ICONINFOEXW *icon, int width,
     char buffer[FIELD_OFFSET(BITMAPINFO, bmiColors[256])];
     BITMAPINFO *info = (BITMAPINFO *)buffer;
     unsigned int width_bytes = (width + 31) / 32 * 4;
-    unsigned long *and_bits = NULL, *xor_bits;
-    unsigned long *data_bits;
-    int count, i;
+    uint32_t *and_bits = NULL, *xor_bits;
+    uint32_t *data_bits;
+    unsigned char *mask_bytes;
+    int count, i, x, y;
     CGColorSpaceRef colorspace;
     CFMutableDataRef data;
     CGDataProviderRef provider;
@@ -283,7 +284,7 @@ CFArrayRef create_monochrome_cursor(HDC hdc, const ICONINFOEXW *icon, int width,
         WARN("failed to allocate and_bits\n");
         return NULL;
     }
-    xor_bits = (unsigned long*)((char*)and_bits + info->bmiHeader.biSizeImage / 2);
+    xor_bits = (uint32_t*)((char*)and_bits + info->bmiHeader.biSizeImage / 2);
 
     if (!NtGdiGetDIBitsInternal(hdc, icon->hbmMask, 0, height * 2, and_bits, info, DIB_RGB_COLORS, 0, 0))
     {
@@ -295,9 +296,10 @@ CFArrayRef create_monochrome_cursor(HDC hdc, const ICONINFOEXW *icon, int width,
     /* On Windows, the pixels of a monochrome cursor can have four effects:
        draw black, draw white, leave unchanged (transparent), or invert.  The Mac
        only supports the first three.  It can't do pixels which invert the
-       background.  Since the background is usually white, I am arbitrarily
-       mapping "invert" to "draw black".  This entails bitwise math between the
-       cursor's AND mask and XOR mask:
+       background.  "Invert" is drawn white, and the transparent pixels around
+       it black, so a classic XOR crosshair or I-beam shows on dark and light
+       backgrounds alike (drawn black, it vanished on dark scenes).  This
+       entails bitwise math between the cursor's AND mask and XOR mask:
 
             AND | XOR | Windows cursor pixel
             --------------------------------
@@ -310,17 +312,17 @@ CFArrayRef create_monochrome_cursor(HDC hdc, const ICONINFOEXW *icon, int width,
             ---------------------
              0  |  0  | black (0)
              0  |  1  | white (1)
-             1  |  0  | don't care
-             1  |  1  | black (0)
+             1  |  0  | black (0), where painted
+             1  |  1  | white (1)
 
             AND | XOR | Mac mask
             ---------------------------
              0  |  0  | paint (0)
              0  |  1  | paint (0)
-             1  |  0  | don't paint (1)
+             1  |  0  | don't paint (1), unless next to an invert pixel
              1  |  1  | paint (0)
 
-       So, Mac image = AND ^ XOR and Mac mask = AND & ~XOR.
+       So, Mac image = XOR and Mac mask = AND & ~XOR, less the outline.
       */
     /* Create data for Mac image. */
     data = CFDataCreateMutable(NULL, info->bmiHeader.biSizeImage / 2);
@@ -331,13 +333,9 @@ CFArrayRef create_monochrome_cursor(HDC hdc, const ICONINFOEXW *icon, int width,
         return NULL;
     }
 
-    /* image data = AND mask */
-    CFDataAppendBytes(data, (UInt8*)and_bits, info->bmiHeader.biSizeImage / 2);
-    /* image data ^= XOR mask */
-    data_bits = (unsigned long*)CFDataGetMutableBytePtr(data);
+    /* image data = XOR mask */
+    CFDataAppendBytes(data, (UInt8*)xor_bits, info->bmiHeader.biSizeImage / 2);
     count = (info->bmiHeader.biSizeImage / 2) / sizeof(*data_bits);
-    for (i = 0; i < count; i++)
-        data_bits[i] ^= xor_bits[i];
 
     colorspace = CGColorSpaceCreateWithName(kCGColorSpaceGenericGrayGamma2_2);
     if (!colorspace)
@@ -383,9 +381,27 @@ CFArrayRef create_monochrome_cursor(HDC hdc, const ICONINFOEXW *icon, int width,
     /* mask data = AND mask */
     CFDataAppendBytes(data, (UInt8*)and_bits, info->bmiHeader.biSizeImage / 2);
     /* mask data &= ~XOR mask */
-    data_bits = (unsigned long*)CFDataGetMutableBytePtr(data);
+    data_bits = (uint32_t*)CFDataGetMutableBytePtr(data);
     for (i = 0; i < count; i++)
         data_bits[i] &= ~xor_bits[i];
+    /* paint the pixels around invert pixels (black in the image) */
+    mask_bytes = (unsigned char*)data_bits;
+    for (y = 0; y < height; y++)
+    {
+        const unsigned char *and_row = (const unsigned char*)and_bits + y * width_bytes;
+        const unsigned char *xor_row = (const unsigned char*)xor_bits + y * width_bytes;
+
+        for (x = 0; x < width; x++)
+        {
+            unsigned char bit = 0x80 >> (x % 8);
+            int nx, ny;
+
+            if (!(and_row[x / 8] & xor_row[x / 8] & bit)) continue;
+            for (ny = max(y - 1, 0); ny <= min(y + 1, height - 1); ny++)
+                for (nx = max(x - 1, 0); nx <= min(x + 1, width - 1); nx++)
+                    mask_bytes[ny * width_bytes + nx / 8] &= ~(0x80 >> (nx % 8));
+        }
+    }
     free(and_bits);
 
     provider = CGDataProviderCreateWithCFData(data);
