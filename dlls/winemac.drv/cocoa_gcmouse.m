@@ -20,6 +20,7 @@
 
 #import <AppKit/AppKit.h>
 #import <GameController/GameController.h>
+#include <os/lock.h>
 
 #include "macdrv_cocoa.h"
 #import "cocoa_app.h"
@@ -34,6 +35,17 @@ static dispatch_queue_t gcmouse_queue;
 static BOOL observing_mice;
 static bool gcmouse_active;
 static BOOL observing_controllers;
+
+
+/* The window whose queue GCMouse motion is posted to. AppKit is main-thread-only and the capture window is the main
+ * thread's, so only the main thread picks it (update_target); the GCMouse handler only reads it, under the lock.
+ * It's the capture window, else the key window, else the front Wine window, and none while another app is active:
+ * then the mouse is the other app's. target_time is when it was last picked; the handler has it picked again when
+ * it gets old, which catches ordering changes nothing tells us about. */
+static os_unfair_lock target_lock = OS_UNFAIR_LOCK_INIT;
+static WineWindow *target_window;
+static NSTimeInterval target_time;
+static bool target_update_pending;
 
 
 @interface WineApplicationController (GCMouseAccess)
@@ -58,36 +70,78 @@ static BOOL observing_controllers;
 static float remainder_x, remainder_y;
 
 
+/* Main thread only. */
+static void update_target(void)
+{
+    WineApplicationController *controller = [WineApplicationController sharedController];
+    WineWindow *window = nil, *old;
+
+    if ([NSApp isActive])
+    {
+        NSWindow *key = [NSApp keyWindow];
+
+        window = [controller mouseCaptureWindow];
+        if (!window && [key isKindOfClass:[WineWindow class]]) window = (WineWindow *)key;
+        if (!window) window = [controller frontWineWindow];
+    }
+
+    [window retain];
+    os_unfair_lock_lock(&target_lock);
+    old = target_window;
+    target_window = window;
+    target_time = [[NSProcessInfo processInfo] systemUptime];
+    os_unfair_lock_unlock(&target_lock);
+    [old release];
+}
+
+
 static void post_mouse_movement(float delta_x, float delta_y)
 {
     WineApplicationController *controller;
-    WineWindow *window;
-    macdrv_event *event;
+    WineEventQueue *queue = nil;
+    macdrv_event *event = NULL;
+    NSTimeInterval now;
+    bool stale;
     int x, y;
 
     if (!macdrv_gcmouse_input_active() || !NSApp || (!delta_x && !delta_y)) return;
 
+    now = [[NSProcessInfo processInfo] systemUptime];
     remainder_x += delta_x;
     remainder_y -= delta_y;
     x = (int)remainder_x;
     y = (int)remainder_y;
-    if (!x && !y) return;
+
+    /* The event retains the window, so the main thread can let go of it as soon as the lock is released. */
+    os_unfair_lock_lock(&target_lock);
+    stale = now - target_time > 0.25;
+    if (target_window && (x || y))
+    {
+        event = macdrv_create_event(MOUSE_MOVED_RAW, target_window);
+        queue = [target_window.queue retain];
+    }
+    else if (!target_window)
+        remainder_x = remainder_y = 0;
+    os_unfair_lock_unlock(&target_lock);
+
+    if (stale && !__atomic_exchange_n(&target_update_pending, true, __ATOMIC_ACQ_REL))
+    {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __atomic_store_n(&target_update_pending, false, __ATOMIC_RELEASE);
+            update_target();
+        });
+    }
+
+    if (!event) return;
 
     controller = [WineApplicationController sharedController];
-    window = [controller mouseCaptureWindow] ?: [controller frontWineWindow];
-    if (!window)
-    {
-        remainder_x = remainder_y = 0;
-        return;
-    }
     remainder_x -= x;
     remainder_y -= y;
-
-    event = macdrv_create_event(MOUSE_MOVED_RAW, window);
     event->mouse_moved.x = x;
     event->mouse_moved.y = y;
-    event->mouse_moved.time_ms = [controller ticksForEventTime:[[NSProcessInfo processInfo] systemUptime]];
-    [window.queue postEvent:event];
+    event->mouse_moved.time_ms = [controller ticksForEventTime:now];
+    [queue postEvent:event];
+    [queue release];
     macdrv_release_event(event);
 }
 
@@ -149,6 +203,7 @@ static void start_gcmouse_input(void)
 
         for (mouse in [GCMouse mice])
             configure_mouse(mouse);
+        update_target();
     }
 }
 
@@ -220,4 +275,21 @@ void macdrv_start_gcmouse_input(void)
 bool macdrv_gcmouse_input_active(void)
 {
     return __atomic_load_n(&gcmouse_active, __ATOMIC_SEQ_CST);
+}
+
+
+/***********************************************************************
+ *              macdrv_gcmouse_update_target
+ *
+ * Main thread: something that decides where GCMouse motion goes changed (capture, key window, a window closing or
+ * ordering out, app activation). When later is set, pick the window after the current event is handled, so a
+ * window that is closing or ordering out is gone from the window list.
+ */
+void macdrv_gcmouse_update_target(bool later)
+{
+    if (!observing_mice) return;
+    if (later)
+        dispatch_async(dispatch_get_main_queue(), ^{ update_target(); });
+    else
+        update_target();
 }
