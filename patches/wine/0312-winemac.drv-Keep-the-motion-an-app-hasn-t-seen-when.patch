@@ -1,0 +1,279 @@
+From 957b4e871921dfe12e9dbe178504f71c2a613309 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 17:58:48 -0700
+Subject: [PATCH 312/312] winemac.drv: Keep the motion an app hasn't seen when it warps
+ the cursor.
+
+GetCursorPos returns the server's cursor, which lags by the mouse moves
+still queued for Wine and those AppKit still holds. SetCursorPos then
+discarded all of them. On Windows GetCursorPos is live, so a game that
+warps to the center every frame loses only what moves between its
+GetCursorPos and SetCursorPos; here it lost up to a frame's worth, by
+an amount that varied with the frame rate. Mouselook in warp-to-center
+engines (and DirectInput's own warp when not clipped) felt slow and
+uneven.
+
+Have each mouse move record where the cursor was sent before it. On an
+app's SetCursorPos, take the motion from the server's position (the
+first queued move's origin, else the last position sent) to where the
+cursor is now, warp that far past the requested point, and send a move
+there, with that motion as raw input, after the warp, as if the motion
+had come after it. The next GetCursorPos reads the target plus that
+motion, and nothing is counted twice: the server's cursor was at the
+requested point, and the queued moves are still discarded.
+
+Only while the cursor is hidden or clipped and Wine is active, when a
+move was sent in the last 250 ms (otherwise the cursor may have moved
+where Wine doesn't see it, such as in Mission Control), and when the
+target is on a screen. Wine's own warps, such as moving the cursor into
+a new clip rect, are unchanged.
+---
+ dlls/winemac.drv/cocoa_app.h    |   1 +
+ dlls/winemac.drv/cocoa_app.m    | 119 +++++++++++++++++++++++++++++++-
+ dlls/winemac.drv/cocoa_event.h  |   1 +
+ dlls/winemac.drv/cocoa_event.m  |  29 ++++++++
+ dlls/winemac.drv/macdrv_cocoa.h |   2 +
+ 5 files changed, 151 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/winemac.drv/cocoa_app.h b/dlls/winemac.drv/cocoa_app.h
+index c9cb0849c83..7206c0d8abc 100644
+--- a/dlls/winemac.drv/cocoa_app.h
++++ b/dlls/winemac.drv/cocoa_app.h
+@@ -71,6 +71,7 @@ enum {
+     double mouseMoveDeltaX, mouseMoveDeltaY;
+     CGPoint postedMouseLocation;
+     BOOL postedMouseLocationValid;
++    NSTimeInterval postedMouseMoveTime;
+     double rawMoveDeltaX, rawMoveDeltaY;
+     NSUInteger unmatchedMouseDowns;
+ 
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index 97baa7fce71..baaea9a7c92 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -1395,6 +1395,62 @@ - (void) handleCommandTab
+ 
+     - (BOOL) setCursorPosition:(CGPoint)pos
+     {
++        return [self setCursorPosition:pos forApp:FALSE];
++    }
++
++    /* Motion the app hasn't seen when it warps the cursor: from where the
++       server's cursor is (where the first move still queued for Wine starts,
++       else where the last one went) to where the cursor is now.  Those moves
++       and the ones AppKit still holds are discarded with the warp.  On
++       Windows, GetCursorPos is live, so a game warping to the center every
++       frame loses only what moves between its GetCursorPos and SetCursorPos;
++       here it would lose up to a frame's worth.  Only while the cursor is
++       hidden or clipped (mouselook) and we're active, with a known position
++       to measure from and moves coming in: if none came for a while, the
++       cursor may have moved where we don't see it (Mission Control). */
++    - (BOOL) undeliveredMouseMotion:(CGPoint*)motion
++    {
++        WineEventQueue* queue;
++        CGPoint origin = postedMouseLocation, live;
++        CGEventRef cgevent;
++        int found = 0;
++
++        if (!postedMouseLocationValid || !lastTargetWindow || ![NSApp isActive] ||
++            !(clientWantsCursorHidden || self.clippingCursor) ||
++            [[NSProcessInfo processInfo] systemUptime] - postedMouseMoveTime > 0.25)
++            return FALSE;
++
++        [eventQueuesLock lock];
++        for (queue in eventQueues)
++        {
++            CGPoint queued;
++            int ret = [queue originOfFirstMouseMove:&queued];
++            if (ret < 0 || (ret > 0 && found))
++                found = -1;
++            else if (ret > 0)
++            {
++                found = 1;
++                origin = queued;
++            }
++        }
++        [eventQueuesLock unlock];
++        if (found < 0)
++            return FALSE;
++
++        /* The location now, in the coordinates mouse events carry. */
++        if (!(cgevent = CGEventCreate(NULL)))
++            return FALSE;
++        live = CGEventGetLocation(cgevent);
++        CFRelease(cgevent);
++        motion->x = live.x - origin.x;
++        motion->y = live.y - origin.y;
++        return fabs(motion->x) >= 0.5 || fabs(motion->y) >= 0.5;
++    }
++
++    - (BOOL) setCursorPosition:(CGPoint)pos forApp:(BOOL)forApp
++    {
++        CGPoint requested, target, motion = CGPointZero;
++        BOOL compensate = FALSE;
+         BOOL ret;
+ 
+         if ([windowsBeingDragged count])
+@@ -1406,6 +1462,35 @@ - (BOOL) setCursorPosition:(CGPoint)pos
+             if (self.clippingCursor)
+                 [clipCursorHandler clipCursorLocation:&pos];
+ 
++            /* Warp to where the motion the app hasn't seen takes the cursor
++               from the requested position; a move sent after the warp takes
++               the Win32 cursor there too. */
++            requested = target = pos;
++            if (forApp && [self undeliveredMouseMotion:&motion])
++            {
++                target.x += motion.x;
++                target.y += motion.y;
++                if (self.clippingCursor)
++                    [clipCursorHandler clipCursorLocation:&target];
++                compensate = !CGPointEqualToPoint(target, pos);
++            }
++            if (compensate)
++            {
++                const CGRect* rects;
++                NSUInteger count, i;
++
++                [self primaryScreenHeight];
++                rects = [screenFrameCGRects bytes];
++                count = [screenFrameCGRects length] / sizeof(rects[0]);
++                compensate = FALSE;
++                for (i = 0; i < count && !compensate; i++)
++                    compensate = CGRectContainsPoint(rects[i], target);
++            }
++            if (compensate)
++                pos = target;
++            else
++                motion = CGPointZero;
++
+             // Annoyingly, CGWarpMouseCursorPosition() effectively disassociates
+             // the mouse from the cursor position for 0.25 seconds.  This means
+             // that mouse movement during that interval doesn't move the cursor
+@@ -1451,6 +1536,32 @@ - (BOOL) setCursorPosition:(CGPoint)pos
+                 [queue resetMouseEventPositions:pos];
+             }
+             [eventQueuesLock unlock];
++
++            /* The server's cursor is at the requested position; take it on to
++               the warp target, with the motion as raw input, as if it had come
++               after the warp. */
++            if (compensate)
++            {
++                macdrv_event* event;
++                CGPoint winPos = cgpoint_win_from_mac_screen(pos);
++
++                rawMoveDeltaX += motion.x;
++                rawMoveDeltaY += motion.y;
++
++                event = macdrv_create_event(MOUSE_MOVED_ABSOLUTE, lastTargetWindow);
++                event->mouse_moved.x = floor(winPos.x);
++                event->mouse_moved.y = floor(winPos.y);
++                event->mouse_moved.raw_x = rawMoveDeltaX;
++                event->mouse_moved.raw_y = rawMoveDeltaY;
++                rawMoveDeltaX -= event->mouse_moved.raw_x;
++                rawMoveDeltaY -= event->mouse_moved.raw_y;
++                event->mouse_moved.origin = requested;
++                event->mouse_moved.has_origin = TRUE;
++                event->mouse_moved.drag = [NSEvent pressedMouseButtons] != 0;
++                event->mouse_moved.time_ms = [self ticksForEventTime:[[NSProcessInfo processInfo] systemUptime]];
++                [lastTargetWindow.queue postEvent:event];
++                macdrv_release_event(event);
++            }
+         }
+ 
+         return ret;
+@@ -1644,6 +1755,8 @@ - (void) handleMouseMove:(NSEvent*)anEvent
+         if ([targetWindow isKindOfClass:[WineWindow class]])
+         {
+             CGPoint point = CGEventGetLocation([anEvent CGEvent]);
++            CGPoint origin = postedMouseLocation;
++            BOOL hasOrigin = postedMouseLocationValid;
+             macdrv_event* event;
+             BOOL absolute;
+ 
+@@ -1771,6 +1884,9 @@ - (void) handleMouseMove:(NSEvent*)anEvent
+                 rawMoveDeltaX -= event->mouse_moved.raw_x;
+                 rawMoveDeltaY -= event->mouse_moved.raw_y;
+ 
++                event->mouse_moved.origin = origin;
++                event->mouse_moved.has_origin = hasOrigin;
++                postedMouseMoveTime = [anEvent timestamp];
+                 event->mouse_moved.time_ms = [self ticksForEventTime:[anEvent timestamp]];
+                 event->mouse_moved.drag = drag;
+ 
+@@ -2916,7 +3032,8 @@ int macdrv_set_cursor_position(CGPoint pos)
+     __block int ret;
+ 
+     OnMainThread(^{
+-        ret = [[WineApplicationController sharedController] setCursorPosition:cgpoint_mac_from_win_screen(pos)];
++        ret = [[WineApplicationController sharedController] setCursorPosition:cgpoint_mac_from_win_screen(pos)
++                                                                         forApp:TRUE];
+     });
+ 
+     return ret;
+diff --git a/dlls/winemac.drv/cocoa_event.h b/dlls/winemac.drv/cocoa_event.h
+index 7a85db40190..021ddcd809f 100644
+--- a/dlls/winemac.drv/cocoa_event.h
++++ b/dlls/winemac.drv/cocoa_event.h
+@@ -59,6 +59,7 @@ enum {
+     - (BOOL) query:(macdrv_query*)query timeout:(NSTimeInterval)timeout;
+ 
+     - (void) resetMouseEventPositions:(CGPoint)pos;
++    - (int) originOfFirstMouseMove:(CGPoint*)origin;
+ 
+ @end
+ 
+diff --git a/dlls/winemac.drv/cocoa_event.m b/dlls/winemac.drv/cocoa_event.m
+index 07b19996450..7f782ddadce 100644
+--- a/dlls/winemac.drv/cocoa_event.m
++++ b/dlls/winemac.drv/cocoa_event.m
+@@ -386,6 +386,35 @@ - (void) resetMouseEventPositions:(CGPoint)pos
+         [eventsLock unlock];
+     }
+ 
++    /* Where the cursor was sent before the first mouse move still queued:
++       where the server's cursor is, unless something has moved it since.
++       Returns 0 if no move is queued, -1 if the first doesn't know. */
++    - (int) originOfFirstMouseMove:(CGPoint*)origin
++    {
++        MacDrvEvent* event;
++        int ret = 0;
++
++        [eventsLock lock];
++
++        for (event in events)
++        {
++            if (event->event->type == MOUSE_MOVED_ABSOLUTE || event->event->type == MOUSE_MOVED_RELATIVE)
++            {
++                if (event->event->mouse_moved.has_origin)
++                {
++                    *origin = event->event->mouse_moved.origin;
++                    ret = 1;
++                }
++                else
++                    ret = -1;
++                break;
++            }
++        }
++
++        [eventsLock unlock];
++        return ret;
++    }
++
+     - (BOOL) postHotKeyEvent:(UInt32)hotKeyNumber time:(double)time
+     {
+         NSDictionary<NSString *, id> *hotKeyDict = hotKeysByMacID[@(hotKeyNumber)];
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index d95bd0f2089..55ad0bf3772 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -381,6 +381,8 @@ typedef struct macdrv_event {
+             int             y;
+             int             raw_x;  /* MOUSE_MOVED_ABSOLUTE/RELATIVE: the motion in points, for raw input */
+             int             raw_y;
++            CGPoint         origin; /* MOUSE_MOVED_ABSOLUTE/RELATIVE: where the cursor was last sent, if has_origin */
++            bool            has_origin;
+             bool            drag;
+             unsigned long   time_ms;
+         }                                           mouse_moved;

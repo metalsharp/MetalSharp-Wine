@@ -1,0 +1,53 @@
+From a5e058e738d3e6ffc752cff3a6fc0e0a483edafb Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 17:54:43 -0700
+Subject: [PATCH 307/307] winemac.drv: Match mouse button ups with downs per button.
+
+A button up is passed on only if its down was. The downs were recorded
+per event type, and every button past the right one comes as an "other"
+mouse event. Holding X1 and clicking the middle button let the middle
+button's up clear the record, so the X1 up was dropped: VK_XBUTTON1
+stayed down, and neither WM_XBUTTONUP nor RI_MOUSE_BUTTON_4_UP was sent.
+Push-to-talk on a side button with a middle-click ping left the
+microphone open.
+
+Record the downs per button number.
+---
+ dlls/winemac.drv/cocoa_app.m | 14 +++++++++-----
+ 1 file changed, 9 insertions(+), 5 deletions(-)
+
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index 2cbc07b3974..f033b703158 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -1784,6 +1784,12 @@ - (void) handleMouseButton:(NSEvent*)theEvent
+                             type == NSEventTypeRightMouseDown ||
+                             type == NSEventTypeOtherMouseDown);
+             CGPoint pt = CGEventGetLocation([theEvent CGEvent]);
++            /* Downs are matched with ups per button: every button past the
++               right one is an "other" mouse event, so matching by event type
++               let a middle button's up eat an X button's. */
++            NSInteger buttonNumber = [theEvent buttonNumber];
++            NSUInteger buttonMask = (buttonNumber >= 0 && buttonNumber < sizeof(NSUInteger) * 8) ?
++                                    (NSUInteger)1 << buttonNumber : 0;
+ 
+             if (self.clippingCursor)
+                 [clipCursorHandler clipCursorLocation:&pt];
+@@ -1832,14 +1838,12 @@ - (void) handleMouseButton:(NSEvent*)theEvent
+                     [theEvent wine_commandKeyDown])
+                     toggleConfine = TRUE;
+                 else if (process)
+-                    unmatchedMouseDowns |= NSEventMaskFromType(type);
++                    unmatchedMouseDowns |= buttonMask;
+             }
+             else
+             {
+-                NSEventType downType = type - 1;
+-                NSUInteger downMask = NSEventMaskFromType(downType);
+-                process = (unmatchedMouseDowns & downMask) != 0;
+-                unmatchedMouseDowns &= ~downMask;
++                process = (unmatchedMouseDowns & buttonMask) != 0;
++                unmatchedMouseDowns &= ~buttonMask;
+             }
+ 
+             if (process)

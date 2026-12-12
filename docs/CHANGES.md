@@ -17,6 +17,33 @@ Both builds:
 - **Zink (`SharpGL_Switch=1`) works in native arm64 programs.** `lib/zink/aarch64-windows` held an ARM64EC build, which an arm64 process can't load: `libgallium_wgl.dll` failed with `STATUS_INVALID_IMAGE_FORMAT`, so `OPENGL32.dll` was not found and the program exited before drawing. It is ARM64X now, as DXVK's: ARM64 code for arm64 programs and ARM64EC code for x86_64 ones. 14.0 had the same problem.
 - **A new MetalVulkan pin builds its own MoltenVK and VKD3D-Proton.** `build-vkd3d-proton.sh` kept the `src/metalvulkan/sources/` checkouts it found, so a build after a pin change still built the MoltenVK, SPIRV-Cross, VKD3D-Proton and dxil-spirv fetched for the earlier pin. Each checkout now records the revision and patches it was fetched from, and is fetched again when they change.
 
+- **5K and other HiDPI displays: games fill the screen at the right size, and changing resolution no longer crashes** (#235 for arm64, patches 0292 to 0351; #236 for x86_64, patches 0117 to 0175). Display mode changes are emulated by default: the display keeps its own mode and a game's resolution is scaled to it with its aspect kept, as on Windows' GPU scaling. A real mode change on macOS switched the display under every app and captured all displays. On a 5K display it also offered modes at one pixel per point that shrank everything. `HKCU\Software\Wine\X11 Driver\EmulateModeset=N` (or desk.cpl) switches real modes again. The emulated list has every refresh rate the display has at its own size, so 1280x720 at 120 Hz on a 144 Hz display is accepted. Gamma (brightness sliders) reaches the display, and the display the game asked for, not always the main one. A deadlock while waiting for a real mode change is fixed. Refresh rates are reported as Windows reports them, every display's mode can be set, and RetinaMode applies only to a 2x main display.
+- **On MacBooks with a notch, full-screen games stay below it.** Windows is shown the area below the camera housing as the screen, saved resolutions and `WINE_DESKTOP_SIZE` are fitted to it, and a virtual desktop's frame stays out of native full screen. The app no longer sets `NSPrefersDisplaySafeAreaCompatibilityMode`, which scaled the whole app.
+- **Mouse:**
+  - Raw input uses GCMouse, keeping fractional motion. Pointers GCMouse doesn't report keep their raw motion.
+  - Button ups match their downs, and motion isn't lost when a clip starts or ends or an app warps the cursor.
+  - A clicky wheel turns as on Windows, and momentum scrolling is dropped.
+  - The cursor is confined to the foreground window.
+  - DirectInput warps a clipped mouse back to the centre.
+  - GetRawInputBuffer is aligned for 32-bit programs.
+- **Controllers:**
+  - The SDL GameControllerDB ships in `share/wine/gamecontrollerdb.txt` (`scripts/fetch-controllerdb.sh`, pinned and checksummed) and is loaded before the registry's and `SDL_GAMECONTROLLERCONFIG`'s mappings, which are now parsed and applied correctly.
+  - The x86_64 app links SDL beside winebus.
+  - Xbox pads over IOHID aren't presented as XInput gamepads.
+  - The Joy-Con (L) is recognised.
+  - Sustained vibration keeps going, in XInput and Windows.Gaming.Input.
+  - XInput reports full stick and trigger resolution.
+  - The Home button no longer opens Launchpad.
+- **Frame pacing at every refresh rate.** A game's sync interval counts the refreshes of the screen its window is on, at their exact rate, and follows the window to another screen. At 144 Hz, intervals 1 to 4 give 144, 72, 48 and 36 fps on Mullion, WineMetalGL, Zink, DXVK and VKD3D-Proton, windowed and full screen. `D3DKMTWaitForVerticalBlankEvent`, `D3DKMTGetScanLine` and DXGI's `WaitForVBlank` wait for the display's real vblank (from a CVDisplayLink). Frame caps that divide the refresh rate are paced by the display. Zink (`SharpGL_Switch=1`) honours the swap interval: it presented without vsync before (patches/mesa 0053 to 0056). Wine's threads get latency QoS tier 0, `QpcFrequency` is set, and x86_64 programs under FEX read `QueryPerformanceCounter` without a system call (an ARM64EC fast path).
+- **msync (USync 6):**
+  - Closing a handle another thread waits on no longer fails the wait (WAIT_FAILED).
+  - Relative timeouts aren't restarted when a wait changes method.
+  - Waits spin briefly before sleeping.
+  - Untimed semaphore and mutex waits stay in process for 250 ms.
+- **Mullion `4ad2d723`** (from `2a8989a3`, aaf2tbz/mullion#33): the frame pacing above for Direct3D 11 and 12, and `WaitForVBlank` through D3DKMT.
+- **WineMetalGL `abc5657d`** (from `95cfaf79`, metalsharp/WineMetalGL#146, #237): the frame pacing above for OpenGL, including `WINEMETALGL_MAX_FRAME_RATE`.
+- **MetalVulkan `3ae9e30d`** (from `01093e18`, metalsharp/MetalVulkan#75): MoltenVK's presents complete when their frame is on screen and follow the window's screen; VKD3D-Proton's frame rate limits apply on MoltenVK; DXVK's display-mode frame rate limit follows the swap chain's refresh rate.
+
 ## 14.0
 
 arm64 build:

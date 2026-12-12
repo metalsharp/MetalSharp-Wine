@@ -1,0 +1,70 @@
+From 2b3e4977c29f8b98ed908e58c2620880205ae250 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 18:00:59 -0700
+Subject: [PATCH 140/140] winemac.drv: Don't pass on momentum scroll events.
+
+After a two-finger flick on a trackpad or Magic Mouse, macOS keeps
+sending scroll events with a momentum phase for about a second. They
+were sent on as wheel input, so a game kept cycling weapons or zooming
+after the fingers lifted. Windows has no inertial wheel input.
+
+Drop events in a momentum phase. A new Mac Driver option,
+ScrollMomentum=y, passes them on for apps where inertia is wanted.
+---
+ dlls/winemac.drv/cocoa_app.m    | 7 +++++++
+ dlls/winemac.drv/macdrv_cocoa.h | 1 +
+ dlls/winemac.drv/macdrv_main.c  | 4 ++++
+ 3 files changed, 12 insertions(+)
+
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index c6ed54c080b..cca78455e44 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -2081,6 +2081,13 @@ - (void) handleScrollWheel:(NSEvent*)theEvent
+     {
+         WineWindow* window;
+ 
++        /* MetalSharp: after a flick on a trackpad or Magic Mouse, macOS goes
++           on sending momentum scroll events for a second or so.  Windows has
++           no such thing: a game kept cycling weapons or zooming after the
++           fingers lifted.  "ScrollMomentum" passes them on. */
++        if (!scroll_momentum && [theEvent momentumPhase] != NSEventPhaseNone)
++            return;
++
+         if (mouseCaptureWindow)
+             window = mouseCaptureWindow;
+         else
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index d822e47b36c..87f319c487c 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -126,6 +126,7 @@ extern bool use_confinement_cursor_clipping;
+ extern bool cursor_clipping_locks_windows;
+ extern bool use_precise_scrolling;
+ extern bool mac_style_scroll_wheel;  /* MetalSharp: "MacStyleScrollWheel" Mac Driver option */
++extern bool scroll_momentum;  /* MetalSharp: "ScrollMomentum" Mac Driver option */
+ extern bool native_fullscreen;  /* MetalSharp: "NativeFullscreen" Mac Driver option */
+ extern bool use_gcmouse;
+ extern bool disable_controller_gestures;  /* MetalSharp: "DisableControllerGestures" Mac Driver option */
+diff --git a/dlls/winemac.drv/macdrv_main.c b/dlls/winemac.drv/macdrv_main.c
+index fca88a6d419..4dba3908661 100644
+--- a/dlls/winemac.drv/macdrv_main.c
++++ b/dlls/winemac.drv/macdrv_main.c
+@@ -51,6 +51,7 @@ bool use_confinement_cursor_clipping = true;
+ bool cursor_clipping_locks_windows = true;
+ bool use_precise_scrolling = true;
+ bool mac_style_scroll_wheel = false;
++bool scroll_momentum = false;
+ bool native_fullscreen = true;
+ bool use_gcmouse = true;
+ bool disable_controller_gestures = true;
+@@ -356,6 +357,9 @@ static void setup_options(void)
+     if (!get_config_key(hkey, appkey, "MacStyleScrollWheel", buffer, sizeof(buffer)))
+         mac_style_scroll_wheel = IS_OPTION_TRUE(buffer[0]);
+ 
++    if (!get_config_key(hkey, appkey, "ScrollMomentum", buffer, sizeof(buffer)))
++        scroll_momentum = IS_OPTION_TRUE(buffer[0]);
++
+     /* MetalSharp hack: ELDEN RING can't change its resolution or screen mode
+      * in native macOS fullscreen, which keeps resizing its window back to the
+      * screen, so it reverts every change. Steam starts it as

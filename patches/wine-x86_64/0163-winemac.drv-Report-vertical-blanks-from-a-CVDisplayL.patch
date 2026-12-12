@@ -1,0 +1,393 @@
+From f31b8c37614c9cf9a488b199dd4250017dd02c8e Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 18:59:11 -0700
+Subject: [PATCH 163/163] winemac.drv: Report vertical blanks from a CVDisplayLink.
+
+Each display gets a CVDisplayLink, started when someone asks and
+stopped from a dispatch queue after two seconds without asking. Its
+callback runs up to an eighth of a period early or late (a timer, not
+the display's interrupt), but the output times it is passed lie on the
+display's refresh grid to within a microsecond. So waits sleep until the
+next grid point on a critical kqueue timer, which fires within some
+tens of microseconds where nanosleep() may add an eighth of the
+interval. If the link doesn't run, the last reported grid and the
+nominal period carry on.
+
+Under Rosetta, CVDisplayLink is a 60 Hz timer of its own: its nominal
+period and output times say 60 Hz on a 144 Hz display, while NSScreen
+and the display mode say 144. There no link is made, and the vertical
+blanks follow the current mode's rate, looked up again each second, at
+an arbitrary phase. Intel Macs use the link.
+
+Measured on a 144 Hz display: D3DKMTWaitForVerticalBlankEvent returns
+every 6944.5 us with a mean deviation of 8 us under Rosetta (every
+16666.7 us with the link), and every 6944.6 us with a mean deviation of
+9 us in the arm64 build, which has the same link code.
+---
+ dlls/winemac.drv/Makefile.in     |   1 +
+ dlls/winemac.drv/cocoa_display.m | 263 +++++++++++++++++++++++++++++++
+ dlls/winemac.drv/display.c       |  20 +++
+ dlls/winemac.drv/gdi.c           |   1 +
+ dlls/winemac.drv/macdrv.h        |   1 +
+ dlls/winemac.drv/macdrv_cocoa.h  |   1 +
+ 6 files changed, 287 insertions(+)
+
+diff --git a/dlls/winemac.drv/Makefile.in b/dlls/winemac.drv/Makefile.in
+index c443ebd7533..4cb04ed5efb 100644
+--- a/dlls/winemac.drv/Makefile.in
++++ b/dlls/winemac.drv/Makefile.in
+@@ -7,6 +7,7 @@ UNIX_LIBS    = \
+ 	-framework Accelerate \
+ 	-framework AppKit \
+ 	-framework Carbon \
++	-framework CoreVideo \
+ 	-framework Foundation \
+ 	-weak_framework GameController \
+ 	-framework IOKit \
+diff --git a/dlls/winemac.drv/cocoa_display.m b/dlls/winemac.drv/cocoa_display.m
+index 42e7c6fdb7b..5b5142df3c0 100644
+--- a/dlls/winemac.drv/cocoa_display.m
++++ b/dlls/winemac.drv/cocoa_display.m
+@@ -26,8 +26,13 @@
+ #define NO_CFPLUGIN
+ #import <IOKit/graphics/IOGraphicsLib.h>
+ #import <Metal/Metal.h>
++#import <CoreVideo/CoreVideo.h>
+ #include <dlfcn.h>
+ #include <os/lock.h>
++#include <mach/mach_time.h>
++#include <pthread.h>
++#include <sys/event.h>
++#include <sys/sysctl.h>
+ 
+ #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
+ 
+@@ -1210,3 +1215,261 @@ CFDataRef macdrv_copy_display_edid(CGDirectDisplayID display_id)
+     if ((edid = get_edid_from_io_display_edid(vendor, model, serial))) return edid;
+     return generate_edid(display_id, vendor, model, serial);
+ }
++
++
++/* A display's vertical blanks, as its CVDisplayLink reports them. The callback itself runs up to
++ * 1/8 of a period early or late, but the output times it is given lie on the display's refresh grid
++ * (to within a microsecond), so waits sleep until the next grid point instead of waiting for the
++ * callback. The link only runs while someone asks: it stops itself when nobody has for two seconds.
++ * (CVDisplayLink is deprecated, but its replacement, CADisplayLink, needs a run loop to fire on.)
++ * Under Rosetta, CVDisplayLink is a 60 Hz timer whatever the display does: its nominal period and
++ * output times say 60 Hz on a 144 Hz display. There no link is made, and the period comes from the
++ * display's mode, at a phase of its own. */
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++
++struct vblank_source
++{
++    struct vblank_source* next;
++    CGDirectDisplayID display_id;
++    CVDisplayLinkRef link;  /* NULL under Rosetta */
++    pthread_mutex_t mutex;
++    pthread_cond_t cond;
++    uint64_t count;         /* callbacks seen */
++    uint64_t stamp;         /* when the last one ran (without a link: when the period was looked up) */
++    uint64_t grid;          /* a vertical blank it reported */
++    uint64_t period;        /* refresh period */
++    uint64_t used;          /* when someone last asked; all in mach_absolute_time() units */
++    int stopping;
++};
++
++static struct vblank_source* vblank_sources;
++static pthread_mutex_t vblank_sources_mutex = PTHREAD_MUTEX_INITIALIZER;
++static dispatch_queue_t vblank_queue;
++static mach_timebase_info_data_t vblank_timebase;
++
++static uint64_t host_time_to_ns(uint64_t host_time)
++{
++    return (unsigned __int128)host_time * vblank_timebase.numer / vblank_timebase.denom;
++}
++
++static uint64_t ns_to_host_time(uint64_t ns)
++{
++    return (unsigned __int128)ns * vblank_timebase.denom / vblank_timebase.numer;
++}
++
++static uint64_t cvtime_to_host_time(int64_t value, int32_t scale)
++{
++    return ns_to_host_time((unsigned __int128)value * 1000000000 / scale);
++}
++
++static int is_translated(void)
++{
++    static int translated = -1;
++
++    if (translated == -1)
++    {
++        int value = 0;
++        size_t size = sizeof(value);
++
++        if (sysctlbyname("sysctl.proc_translated", &value, &size, NULL, 0)) value = 0;
++        translated = value == 1;
++    }
++    return translated;
++}
++
++/* the refresh period of the display's current mode */
++static uint64_t display_mode_period(CGDirectDisplayID display_id)
++{
++    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display_id);
++    double rate = 0;
++
++    if (mode)
++    {
++        rate = CGDisplayModeGetRefreshRate(mode);
++        CGDisplayModeRelease(mode);
++    }
++    if (!(rate > 0)) rate = macdrv_get_display_max_refresh(display_id);
++    if (!(rate > 0)) rate = 60;
++    return ns_to_host_time(1000000000 / rate);
++}
++
++static CVReturn vblank_callback(CVDisplayLinkRef link, const CVTimeStamp* now, const CVTimeStamp* output_time,
++                                CVOptionFlags flags_in, CVOptionFlags* flags_out, void* context)
++{
++    struct vblank_source* source = context;
++    int stop = 0;
++
++    pthread_mutex_lock(&source->mutex);
++    source->stamp = mach_absolute_time();
++    if (output_time->flags & kCVTimeStampHostTimeValid)
++        source->grid = output_time->hostTime;
++    if ((output_time->flags & kCVTimeStampVideoRefreshPeriodValid) && output_time->videoRefreshPeriod &&
++        output_time->videoTimeScale > 0)
++        source->period = cvtime_to_host_time(output_time->videoRefreshPeriod, output_time->videoTimeScale);
++    source->count++;
++    pthread_cond_broadcast(&source->cond);
++    if (!source->stopping && source->stamp - source->used > ns_to_host_time(2000000000))
++        stop = source->stopping = 1;
++    pthread_mutex_unlock(&source->mutex);
++
++    /* stop it from elsewhere: CVDisplayLinkStop() waits for the callback to return */
++    if (stop) dispatch_async(vblank_queue, ^{
++        int idle;
++
++        pthread_mutex_lock(&source->mutex);
++        idle = mach_absolute_time() - source->used > ns_to_host_time(2000000000);
++        source->stopping = 0;
++        pthread_mutex_unlock(&source->mutex);
++        if (idle) CVDisplayLinkStop(source->link);
++    });
++    return kCVReturnSuccess;
++}
++
++static struct vblank_source* get_vblank_source(CGDirectDisplayID display_id)
++{
++    struct vblank_source* source;
++
++    pthread_mutex_lock(&vblank_sources_mutex);
++    for (source = vblank_sources; source; source = source->next)
++        if (source->display_id == display_id) break;
++
++    if (!source && (source = calloc(1, sizeof(*source))))
++    {
++        CVTime period;
++
++        if (!vblank_queue)
++        {
++            mach_timebase_info(&vblank_timebase);
++            vblank_queue = dispatch_queue_create("org.winehq.wine.wine-mac-vblank", NULL);
++        }
++        if (is_translated())
++        {
++            source->display_id = display_id;
++            pthread_mutex_init(&source->mutex, NULL);
++            pthread_cond_init(&source->cond, NULL);
++            source->period = display_mode_period(display_id);
++            source->stamp = source->grid = mach_absolute_time();
++            source->next = vblank_sources;
++            vblank_sources = source;
++        }
++        else if (CVDisplayLinkCreateWithCGDisplay(display_id, &source->link) != kCVReturnSuccess || !source->link ||
++            CVDisplayLinkSetOutputCallback(source->link, vblank_callback, source) != kCVReturnSuccess)
++        {
++            if (source->link) CVDisplayLinkRelease(source->link);
++            free(source);
++            source = NULL;
++        }
++        else
++        {
++            source->display_id = display_id;
++            pthread_mutex_init(&source->mutex, NULL);
++            pthread_cond_init(&source->cond, NULL);
++            period = CVDisplayLinkGetNominalOutputVideoRefreshPeriod(source->link);
++            if (!(period.flags & kCVTimeIsIndefinite) && period.timeValue > 0 && period.timeScale > 0)
++                source->period = cvtime_to_host_time(period.timeValue, period.timeScale);
++            else
++                source->period = ns_to_host_time(1000000000 / 60);
++            source->next = vblank_sources;
++            vblank_sources = source;
++        }
++    }
++    pthread_mutex_unlock(&vblank_sources_mutex);
++    return source;
++}
++
++/* sleep until a mach_absolute_time(): a critical kqueue timer fires within some microseconds, where
++ * nanosleep() may add 1/8 of the interval */
++static void wait_until(uint64_t deadline)
++{
++    struct kevent ev;
++    int kq;
++
++    if ((kq = kqueue()) != -1)
++    {
++        EV_SET(&ev, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_ABSOLUTE | NOTE_MACHTIME | NOTE_CRITICAL, deadline, NULL);
++        while (kevent(kq, &ev, 1, &ev, 1, NULL) == -1 && errno == EINTR && mach_absolute_time() < deadline)
++            ;
++        close(kq);
++    }
++    while (mach_absolute_time() < deadline)
++    {
++        uint64_t ns = host_time_to_ns(deadline - mach_absolute_time());
++        struct timespec ts = { ns / 1000000000, ns % 1000000000 };
++        nanosleep(&ts, NULL);
++    }
++}
++
++/***********************************************************************
++ *              macdrv_get_vertical_blank
++ *
++ * Returns how long ago the display's last vertical blank was and its refresh period, after
++ * waiting for the next one if wait is set. If the display link doesn't run (the display sleeps),
++ * goes on from the last vertical blank it reported, or from the nominal period. Under Rosetta it is
++ * the mode's period at an arbitrary phase.
++ */
++int macdrv_get_vertical_blank(CGDirectDisplayID display_id, int wait, uint64_t* elapsed_ns, uint64_t* period_ns)
++{
++    struct vblank_source* source;
++    uint64_t now, count, grid, period, last;
++    int running;
++
++    if (!(source = get_vblank_source(display_id))) return 0;
++
++    if (!source->link)
++    {
++        /* the mode's rate, looked up again each second for a mode change */
++        now = mach_absolute_time();
++        pthread_mutex_lock(&source->mutex);
++        running = now - source->stamp < ns_to_host_time(1000000000);
++        if (!running) source->stamp = now;
++        pthread_mutex_unlock(&source->mutex);
++        if (!running)
++        {
++            period = display_mode_period(display_id);
++            pthread_mutex_lock(&source->mutex);
++            source->period = period;
++            pthread_mutex_unlock(&source->mutex);
++        }
++        running = 1;
++    }
++    else
++    {
++        pthread_mutex_lock(&source->mutex);
++        source->used = mach_absolute_time();
++        running = source->count && source->used - source->stamp < 4 * source->period;
++        pthread_mutex_unlock(&source->mutex);
++    }
++
++    if (!running)
++    {
++        struct timespec timeout = { 0, 100000000 };
++
++        dispatch_sync(vblank_queue, ^{
++            if (!CVDisplayLinkIsRunning(source->link)) CVDisplayLinkStart(source->link);
++        });
++        pthread_mutex_lock(&source->mutex);
++        count = source->count;
++        while (source->count == count)
++            if (pthread_cond_timedwait_relative_np(&source->cond, &source->mutex, &timeout)) break;
++        pthread_mutex_unlock(&source->mutex);
++    }
++
++    pthread_mutex_lock(&source->mutex);
++    grid = source->grid;
++    period = source->period;
++    pthread_mutex_unlock(&source->mutex);
++
++    /* the last grid point not after now; the reported one may be ahead */
++    now = mach_absolute_time();
++    if (now >= grid) last = now - (now - grid) % period;
++    else last = grid - (grid - now + period - 1) / period * period;
++    if (wait)
++    {
++        last += period;
++        wait_until(last);
++        now = mach_absolute_time();
++    }
++    *elapsed_ns = host_time_to_ns((now - last) % period);
++    *period_ns = host_time_to_ns(period);
++    return 1;
++}
+diff --git a/dlls/winemac.drv/display.c b/dlls/winemac.drv/display.c
+index 192b6f1b662..fbddea7e896 100644
+--- a/dlls/winemac.drv/display.c
++++ b/dlls/winemac.drv/display.c
+@@ -1346,6 +1346,26 @@ void macdrv_displays_changed(const macdrv_event *event)
+         NtUserCallNoParam(NtUserCallNoParam_DisplayModeChanged);
+ }
+ 
++/***********************************************************************
++ *              GetVerticalBlank  (MACDRV.@)
++ *
++ * The sources are named after their CGDirectDisplayID.
++ */
++BOOL macdrv_GetVerticalBlank(const char *source, BOOL wait, UINT64 *elapsed, UINT64 *period)
++{
++    CGDirectDisplayID display_id;
++    uint64_t elapsed_ns, period_ns;
++    char *end;
++
++    display_id = strtoul(source, &end, 16);
++    if (*end || !macdrv_get_vertical_blank(display_id, wait, &elapsed_ns, &period_ns)) return FALSE;
++    *elapsed = elapsed_ns / 100;
++    *period = period_ns / 100;
++    TRACE("%s wait %d: %llu ns into a period of %llu ns\n", debugstr_a(source), wait,
++          (unsigned long long)elapsed_ns, (unsigned long long)period_ns);
++    return TRUE;
++}
++
+ UINT macdrv_UpdateDisplayDevices(const struct gdi_device_manager *device_manager, void *param)
+ {
+     struct macdrv_adapter *adapters, *adapter;
+diff --git a/dlls/winemac.drv/gdi.c b/dlls/winemac.drv/gdi.c
+index 1bd2fc798ea..7b25b20de63 100644
+--- a/dlls/winemac.drv/gdi.c
++++ b/dlls/winemac.drv/gdi.c
+@@ -238,6 +238,7 @@ static const struct user_driver_funcs macdrv_funcs =
+     .pDestroyCursorIcon = macdrv_DestroyCursorIcon,
+     .pDestroyWindow = macdrv_DestroyWindow,
+     .pUpdateDisplayDevices = macdrv_UpdateDisplayDevices,
++    .pGetVerticalBlank = macdrv_GetVerticalBlank,
+     .pGetCursorPos = macdrv_GetCursorPos,
+     .pGetKeyboardLayoutList = macdrv_GetKeyboardLayoutList,
+     .pGetKeyNameText = macdrv_GetKeyNameText,
+diff --git a/dlls/winemac.drv/macdrv.h b/dlls/winemac.drv/macdrv.h
+index 6b98d4a18de..6898cb79f0c 100644
+--- a/dlls/winemac.drv/macdrv.h
++++ b/dlls/winemac.drv/macdrv.h
+@@ -183,6 +183,7 @@ extern void macdrv_Beep(void);
+ extern LONG macdrv_ChangeDisplaySettings(LPDEVMODEW displays, LPCWSTR primary_name, HWND hwnd, DWORD flags, LPVOID lpvoid);
+ extern LRESULT macdrv_ClipboardWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+ extern UINT macdrv_UpdateDisplayDevices(const struct gdi_device_manager *device_manager, void *param);
++extern BOOL macdrv_GetVerticalBlank(const char *source, BOOL wait, UINT64 *elapsed, UINT64 *period);
+ extern UINT macdrv_GetDeviceGammaRamp(PHYSDEV dev, LPVOID ramp);
+ extern UINT macdrv_SetDeviceGammaRamp(PHYSDEV dev, LPVOID ramp);
+ extern BOOL macdrv_ClipCursor(const RECT *clip, BOOL reset);
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index 5a29b3592d6..489288482b4 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -311,6 +311,7 @@ extern double macdrv_display_notch_strip(CGDirectDisplayID display_id);
+ extern CGDisplayModeRef macdrv_find_notch_twin(CFArrayRef modes, CGDisplayModeRef mode, double min_strip,
+                                                double max_strip);
+ extern void macdrv_notch_displays_changed(void);
++extern int macdrv_get_vertical_blank(CGDirectDisplayID display_id, int wait, uint64_t* elapsed_ns, uint64_t* period_ns);
+ 
+ 
+ /* event */

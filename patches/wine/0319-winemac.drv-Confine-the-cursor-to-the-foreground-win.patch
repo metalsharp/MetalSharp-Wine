@@ -1,0 +1,170 @@
+From fc86e8764210bcbf945e4e5dcd57c7e9fc682cff Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 18:03:10 -0700
+Subject: [PATCH 319/319] winemac.drv: Confine the cursor to the foreground window.
+
+A confinement rect belongs to a window and works only while that window
+is key or a child of the key window. The handler attached it to the
+front-most Wine window, which can be a topmost overlay, a tooltip or a
+splash rather than the game. The clip was then intersected with the
+wrong window or didn't take, and Win32 believed the cursor unclipped
+until the next activation or window move.
+
+Pass the foreground window's Cocoa window down with the clip, and fall
+back to the key window, then the front Wine window. The window passed
+from the Wine thread is used only if it is still one of the app's
+windows.
+---
+ dlls/winemac.drv/cocoa_app.m            | 13 +++++++++----
+ dlls/winemac.drv/cocoa_cursorclipping.h |  6 ++++++
+ dlls/winemac.drv/cocoa_cursorclipping.m | 20 +++++++++++++++++++-
+ dlls/winemac.drv/macdrv_cocoa.h         |  2 +-
+ dlls/winemac.drv/mouse.c                |  8 +++++++-
+ 5 files changed, 42 insertions(+), 7 deletions(-)
+
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index e255a99ecb2..b8dfe1d0a79 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -1577,7 +1577,7 @@ - (void) updateWindowsForCursorClipping
+         }
+     }
+ 
+-    - (BOOL) startClippingCursor:(CGRect)rect
++    - (BOOL) startClippingCursor:(CGRect)rect owner:(WineWindow*)owner
+     {
+         CGPoint location;
+ 
+@@ -1595,7 +1595,12 @@ - (BOOL) startClippingCursor:(CGRect)rect
+             return TRUE;
+         }
+ 
+-        if (![clipCursorHandler startClippingCursor:rect])
++        if ([clipCursorHandler respondsToSelector:@selector(startClippingCursor:owner:)])
++        {
++            if (![clipCursorHandler startClippingCursor:rect owner:owner])
++                return FALSE;
++        }
++        else if (![clipCursorHandler startClippingCursor:rect])
+             return FALSE;
+ 
+         /* Move the cursor into the new rect.  A warp discards the moves not
+@@ -3099,7 +3104,7 @@ int macdrv_set_cursor_position(CGPoint pos)
+  * full-monitor confinement. Older systems use Wine's desktop containment rule.
+  * Returns zero on failure, non-zero on success.
+  */
+-int macdrv_clip_cursor(CGRect r)
++int macdrv_clip_cursor(CGRect r, WineWindow *owner)
+ {
+     __block int ret;
+ 
+@@ -3136,7 +3141,7 @@ int macdrv_clip_cursor(CGRect r)
+         }
+ 
+         if (clipping)
+-            ret = [controller startClippingCursor:rect];
++            ret = [controller startClippingCursor:rect owner:owner];
+         else
+             ret = [controller stopClippingCursor];
+     });
+diff --git a/dlls/winemac.drv/cocoa_cursorclipping.h b/dlls/winemac.drv/cocoa_cursorclipping.h
+index 5107744a014..bdb7e1b8c2d 100644
+--- a/dlls/winemac.drv/cocoa_cursorclipping.h
++++ b/dlls/winemac.drv/cocoa_cursorclipping.h
+@@ -22,6 +22,8 @@
+ 
+ #import <AppKit/AppKit.h>
+ 
++@class WineWindow;
++
+ /* WineForge-Internal: fullscreen/native-window-v1. */
+ 
+ @protocol WineClipCursorHandler <NSObject>
+@@ -35,6 +37,10 @@
+     - (void) clipCursorLocation:(CGPoint*)location;
+ 
+     @optional
++    /* As -startClippingCursor:, for a clip that belongs to the given window,
++       if it isn't nil. */
++    - (BOOL) startClippingCursor:(CGRect)rect owner:(WineWindow*)owner;
++
+     /* Reapply an existing clip without releasing or repositioning the cursor. */
+     - (BOOL) refreshClippingCursor;
+ 
+diff --git a/dlls/winemac.drv/cocoa_cursorclipping.m b/dlls/winemac.drv/cocoa_cursorclipping.m
+index 15f127cadf6..23b545b43ac 100644
+--- a/dlls/winemac.drv/cocoa_cursorclipping.m
++++ b/dlls/winemac.drv/cocoa_cursorclipping.m
+@@ -490,11 +490,29 @@ + (NSRect) rectForScreenRect:(CGRect)rect inWindow:(NSWindow*)window
+     }
+ 
+     - (BOOL) startClippingCursor:(CGRect)rect
++    {
++        return [self startClippingCursor:rect owner:nil];
++    }
++
++    - (BOOL) startClippingCursor:(CGRect)rect owner:(WineWindow*)owner
+     {
+         if (clippingCursor && ![self stopClippingCursor])
+             return FALSE;
+ 
+-        WineWindow *ownerWindow = [[WineApplicationController sharedController] frontWineWindow];
++        /* The window the clip belongs to (the foreground one), else the key
++           window: a confinement rect works only for the key window and its
++           children.  The front Wine window may be a topmost overlay, tooltip
++           or splash.  The owner given may be a window that has just been
++           destroyed; only use it if it's still one of ours. */
++        WineWindow *ownerWindow = nil;
++        NSWindow *keyWindow = [NSApp keyWindow];
++        if (owner && [[NSApp windows] indexOfObjectIdenticalTo:owner] != NSNotFound &&
++            [owner isVisible] && [owner screen])
++            ownerWindow = owner;
++        else if ([keyWindow isKindOfClass:[WineWindow class]] && [keyWindow screen])
++            ownerWindow = (WineWindow*)keyWindow;
++        else
++            ownerWindow = [[WineApplicationController sharedController] frontWineWindow];
+         if (!ownerWindow)
+         {
+             /* There's nothing we can do here in this case, since confinement
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index 49c99f1b399..7f5b09fa3cb 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -249,7 +249,7 @@ extern void macdrv_set_cocoa_retina_mode(bool new_mode);
+ extern void macdrv_set_cursor(CFStringRef name, CFArrayRef frames);
+ extern int macdrv_get_cursor_position(CGPoint *pos);
+ extern int macdrv_set_cursor_position(CGPoint pos);
+-extern int macdrv_clip_cursor(CGRect rect);
++extern int macdrv_clip_cursor(CGRect rect, WineWindow *owner);
+ 
+ 
+ /* display */
+diff --git a/dlls/winemac.drv/mouse.c b/dlls/winemac.drv/mouse.c
+index e8a5f4cb4c1..e6ea187018e 100644
+--- a/dlls/winemac.drv/mouse.c
++++ b/dlls/winemac.drv/mouse.c
+@@ -666,6 +666,7 @@ void macdrv_DestroyCursorIcon(HCURSOR cursor)
+  */
+ BOOL macdrv_ClipCursor(const RECT *clip, BOOL reset)
+ {
++    WineWindow *owner = NULL;
+     CGRect rect;
+ 
+     TRACE("%s %u\n", wine_dbgstr_rect(clip), reset);
+@@ -678,10 +679,15 @@ BOOL macdrv_ClipCursor(const RECT *clip, BOOL reset)
+     else
+         rect = CGRectInfinite;
+ 
++    /* The clip is the foreground window's. A confinement rect belongs to a window, which must be the key window
++       (or its child) for it to work; the front Wine window may be a topmost overlay or splash instead. */
++    if (!CGRectIsInfinite(rect))
++        owner = macdrv_get_cocoa_window(NtUserGetAncestor(NtUserGetForegroundWindow(), GA_ROOT), TRUE);
++
+     /* FIXME: This needs to be done not just in this process but in all of the
+        ones for this WINEPREFIX.  Broadcast a message to do that. */
+ 
+-    return macdrv_clip_cursor(rect);
++    return macdrv_clip_cursor(rect, owner);
+ }
+ 
+ 

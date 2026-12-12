@@ -1,0 +1,45 @@
+From a55daf8e0939c18f5e3958296599b5d70fa76917 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 19:52:21 -0700
+Subject: [PATCH 344/344] ntdll: Keep untimed msync semaphore and mutex waits in
+ process for 250 ms.
+
+They handed over to the server after 10 ms, so a thread that waits longer
+than that a frame was woken through the server: 58 us from signal to wake
+instead of 34 us on aarch64 (64 and 39 us on i386). WaitAny keeps 10 ms;
+in process it registers with the server and is woken through it anyway,
+and it measured no faster there.
+
+The handover hid waits failing on a handle closed meanwhile, which the
+previous commit fixed.
+---
+ dlls/ntdll/unix/msync.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/ntdll/unix/msync.c b/dlls/ntdll/unix/msync.c
+index 564bd3ee146..d9b772547c8 100644
+--- a/dlls/ntdll/unix/msync.c
++++ b/dlls/ntdll/unix/msync.c
+@@ -65,7 +65,12 @@ extern sigset_t server_block_set;
+ #define MSYNC_CACHE_ENTRIES     128
+ #define MSYNC_TICKS_PER_SEC     10000000LL
+ #define MSYNC_SPIN_LIMIT        128
+-#define MSYNC_BLOCKING_FALLBACK_NS 10000000ULL
++/* Untimed semaphore and mutex waits hand over to the server after sleeping this long in process;
++ * every signal of their object then goes through the server too. Keep it well above a frame, so a
++ * thread waiting 10-50 ms a frame stays in process. A WaitAny in process registers with the server
++ * and is woken through it anyway, so it hands over sooner. */
++#define MSYNC_BLOCKING_FALLBACK_NS 250000000ULL
++#define MSYNC_MULTI_FALLBACK_NS     10000000ULL
+ 
+ #define MSYNC_KIND_UNKNOWN      0
+ #define MSYNC_KIND_EVENT        1
+@@ -2921,7 +2926,7 @@ NTSTATUS msync_wait_multiple( DWORD count, const HANDLE *handles, WAIT_TYPE type
+         }
+         else
+         {
+-            ns_to_timespec( MSYNC_BLOCKING_FALLBACK_NS, &wait_timeout );
++            ns_to_timespec( MSYNC_MULTI_FALLBACK_NS, &wait_timeout );
+             wait_timeout_ptr = &wait_timeout;
+         }
+         ret = msync_wait_address( &msync_wait_slot->low, 1, wait_timeout_ptr );

@@ -1,0 +1,56 @@
+From 4fe6236b13748e57ca459e9150bf5f9d8845febb Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 18:01:23 -0700
+Subject: [PATCH 141/141] winemac.drv: Leave Cmd+click to the app when that Command key
+ is Ctrl.
+
+MetalSharp's Cmd+left click toggles the cursor confinement of a window
+and is not passed on, nor is its button up. With LeftCommandIsCtrl or
+RightCommandIsCtrl set, that is the user's Ctrl+click, which was eaten:
+RTS add-to-selection, inventory stack splitting, Ctrl+click in
+launchers.
+
+Toggle only when a Command key that isn't mapped to Ctrl is held,
+taking an event without left/right flags as the left key, as the
+keyboard code does.
+---
+ dlls/winemac.drv/cocoa_app.m | 18 ++++++++++++++++--
+ 1 file changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index cca78455e44..ddf76e2f05a 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -1905,6 +1905,19 @@ - (void) handleMouseMove:(NSEvent*)anEvent
+         [self updateCursor:FALSE];
+     }
+ 
++    static BOOL command_click_toggles_confinement(NSEvent* event)
++    {
++        NSUInteger flags = [event modifierFlags];
++
++        if (![event wine_commandKeyDown])
++            return FALSE;
++        /* Some event sources set no left/right flags; the keyboard code takes those as the left key. */
++        if (!(flags & (NX_DEVICELCMDKEYMASK | NX_DEVICERCMDKEYMASK)))
++            flags |= NX_DEVICELCMDKEYMASK;
++        return ((flags & NX_DEVICELCMDKEYMASK) && !left_command_is_ctrl) ||
++               ((flags & NX_DEVICERCMDKEYMASK) && !right_command_is_ctrl);
++    }
++
+     - (void) handleMouseButton:(NSEvent*)theEvent
+     {
+         WineWindow* window = (WineWindow*)[theEvent window];
+@@ -1999,9 +2012,10 @@ - (void) handleMouseButton:(NSEvent*)theEvent
+                     }
+                 }
+                 /* MetalSharp: Cmd+left click toggles the cursor confinement of the window; its button up
+-                   isn't sent either */
++                   isn't sent either.  Not when that Command key is Ctrl (LeftCommandIsCtrl,
++                   RightCommandIsCtrl): then it's a Ctrl+click. */
+                 if (process && type == NSEventTypeLeftMouseDown && !mouseCaptureWindow &&
+-                    [theEvent wine_commandKeyDown])
++                    command_click_toggles_confinement(theEvent))
+                     toggleConfine = TRUE;
+                 else if (process)
+                     unmatchedMouseDowns |= buttonMask;

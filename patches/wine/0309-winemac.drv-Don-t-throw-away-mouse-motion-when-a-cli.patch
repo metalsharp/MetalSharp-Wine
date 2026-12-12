@@ -1,0 +1,69 @@
+From 5a123443c9fd8e343afffb938a7e9f59a9bb9fd7 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 17:55:24 -0700
+Subject: [PATCH 309/309] winemac.drv: Don't throw away mouse motion when a clip starts
+ or ends.
+
+Starting a clip warped the cursor to where it already was, and stopping
+one set lastSetCursorPositionTime without any warp. Either way the
+mouse moves still queued for Wine were discarded, and so were the ones
+AppKit had queued with earlier timestamps. Games that call
+ClipCursor(NULL) and ClipCursor(rect) every frame, and windows that
+MetalSharp's fullscreen confinement clips again on every move or
+resize, lost that motion each time and stuttered.
+
+With confinement rects, warp only a cursor that is outside the new
+rect, and skip the queued moves on release only for the event tap
+handler, which reassociates mouse and cursor then and needs the warp to
+set up its synthesized location. A release still makes the next move
+absolute, since a pinned cursor may have left the Win32 cursor past it.
+---
+ dlls/winemac.drv/cocoa_app.m | 21 +++++++++++++++++++--
+ 1 file changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index 690a62f0e64..70b01b5a53a 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -1462,6 +1462,8 @@ - (void) updateWindowsForCursorClipping
+ 
+     - (BOOL) startClippingCursor:(CGRect)rect
+     {
++        CGPoint location;
++
+         if (!clipCursorHandler) {
+             if (use_confinement_cursor_clipping && [WineConfinementClipCursorHandler isAvailable])
+                 clipCursorHandler = [[WineConfinementClipCursorHandler alloc] init];
+@@ -1479,7 +1481,15 @@ - (BOOL) startClippingCursor:(CGRect)rect
+         if (![clipCursorHandler startClippingCursor:rect])
+             return FALSE;
+ 
+-        [self setCursorPosition:NSPointToCGPoint([self flippedMouseLocation:[NSEvent mouseLocation]])];
++        /* Move the cursor into the new rect.  A warp discards the moves not
++           yet delivered and those AppKit has queued, so don't warp a cursor
++           that is already inside: games that clip again every frame or on
++           every window move would lose that motion each time.  The event tap
++           handler needs the warp to set up its synthesized location. */
++        location = NSPointToCGPoint([self flippedMouseLocation:[NSEvent mouseLocation]]);
++        if ([clipCursorHandler isKindOfClass:[WineEventTapClipCursorHandler class]] ||
++            !CGRectContainsPoint([self effectiveCursorClipRect], location))
++            [self setCursorPosition:location];
+ 
+         [self updateWindowsForCursorClipping];
+ 
+@@ -1494,7 +1504,14 @@ - (BOOL) stopClippingCursor
+         if (![clipCursorHandler stopClippingCursor])
+             return FALSE;
+ 
+-        lastSetCursorPositionTime = [[NSProcessInfo processInfo] systemUptime];
++        /* The event tap handler reassociates the mouse and the cursor, so the
++           moves AppKit has queued can carry its synthesized locations; skip
++           them.  Releasing a confinement rect moves nothing, but the Win32
++           cursor may have been left past a pinned cursor; the next move puts
++           it back where the cursor is. */
++        if ([clipCursorHandler isKindOfClass:[WineEventTapClipCursorHandler class]])
++            lastSetCursorPositionTime = [[NSProcessInfo processInfo] systemUptime];
++        forceNextMouseMoveAbsolute = TRUE;
+ 
+         [self updateWindowsForCursorClipping];
+ 

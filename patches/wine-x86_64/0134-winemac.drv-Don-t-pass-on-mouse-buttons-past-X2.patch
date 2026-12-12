@@ -1,0 +1,36 @@
+From 01f3fe94780d8b4851af7086ba01806ea53144bc Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 17:54:51 -0700
+Subject: [PATCH 134/134] winemac.drv: Don't pass on mouse buttons past X2.
+
+Other-mouse buttons 5 and up (a gaming mouse's sixth and later buttons
+without vendor software) were sent as XBUTTON input with mouseData
+1 << (button - 3): 4, 8, 16 and so on. The server sent WM_XBUTTONDOWN
+with that HIWORD but updated no VK_XBUTTON state and made no raw button
+flag, and DirectInput's hook indexed rgbButtons[2 + HIWORD], past
+DIMOUSESTATE2's eight buttons, and queued events for objects that don't
+exist.
+
+Windows has no such buttons without a vendor driver either. Drop them,
+still matching their downs and ups.
+---
+ dlls/winemac.drv/cocoa_app.m | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index dd598963d86..1ccb1a9dc4e 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -1845,6 +1845,12 @@ - (void) handleMouseButton:(NSEvent*)theEvent
+                 unmatchedMouseDowns &= ~buttonMask;
+             }
+ 
++            /* Windows has no mouse buttons past X2 without a vendor driver.
++               Sent on, they would become XBUTTON messages with an invalid
++               button and DirectInput state past its button array. */
++            if (buttonNumber > 4)
++                process = FALSE;
++
+             if (process)
+             {
+                 macdrv_event* event;

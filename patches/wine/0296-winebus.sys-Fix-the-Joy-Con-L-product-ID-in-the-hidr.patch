@@ -1,0 +1,28 @@
+From 30acbe09e8406f99df4bbaade6f238f3ea110bad Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 16:39:37 -0700
+Subject: [PATCH 296/296] winebus.sys: Fix the Joy-Con (L) product ID in the hidraw
+ list.
+
+The entry compared the product ID with 0x057e, Nintendo's vendor ID,
+instead of 0x2006, so it never matched. The left Joy-Con went through
+SDL and became an XInput gamepad while the right one, matched by its
+real ID, was only exposed as a raw HID device, and the two halves of a
+pair ended up on different paths.
+---
+ dlls/winebus.sys/main.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/dlls/winebus.sys/main.c b/dlls/winebus.sys/main.c
+index af5e7966b3e..824c6ac3018 100644
+--- a/dlls/winebus.sys/main.c
++++ b/dlls/winebus.sys/main.c
+@@ -573,7 +573,7 @@ static BOOL is_hidraw_enabled(WORD vid, WORD pid, const USAGE_AND_PAGE *usages,
+         if (pid == 0xbef0) prefer_hidraw = TRUE; /* Winwing Orion Combat Rudder Pedals */
+         break;
+     case 0x057e:
+-        if (pid == 0x057e) prefer_hidraw = TRUE; /* Joy-Con L */
++        if (pid == 0x2006) prefer_hidraw = TRUE; /* Joy-Con L */
+         if (pid == 0x2007) prefer_hidraw = TRUE; /* Joy-Con R */
+         if (pid == 0x2009) prefer_hidraw = TRUE; /* Pro Controller */
+         break;

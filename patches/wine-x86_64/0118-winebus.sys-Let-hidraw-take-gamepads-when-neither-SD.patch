@@ -1,0 +1,52 @@
+From a9f0e4c167e453c611fe64c56152e4fbb08891d7 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 16:38:23 -0700
+Subject: [PATCH 118/118] winebus.sys: Let hidraw take gamepads when neither SDL nor
+ evdev runs.
+
+is_hidraw_enabled() drops hidraw gamepads and joysticks, except for a
+list of devices, unless both disable_sdl and disable_input are set,
+leaving them to the SDL or the evdev input bus. Both flags only came
+from the registry: a failed SDL init (libSDL2 missing or failing to
+load, SDL_Init failing) did not set disable_sdl, and a udev bus that
+doesn't exist did not set disable_input.
+
+On macOS there is no udev bus, so with "Enable SDL" set to 0, or with
+an SDL that doesn't load, every IOHID gamepad other than the Sony and
+Switch pads and the listed flight-sim gear was ignored, and no bus
+provided the device at all: no controller in any API.
+
+Set disable_sdl when the SDL bus fails to start, freeing its mappings
+since nothing will use them, and disable_input when the udev bus fails
+to start, before the IOHID bus starts creating devices. On Linux this
+changes nothing while udev runs; when neither bus runs, hidraw now
+takes the devices there too.
+---
+ dlls/winebus.sys/main.c | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/winebus.sys/main.c b/dlls/winebus.sys/main.c
+index 868768d0258..e5c4b6ddab1 100644
+--- a/dlls/winebus.sys/main.c
++++ b/dlls/winebus.sys/main.c
+@@ -1333,8 +1333,19 @@ static NTSTATUS fdo_pnp_dispatch(DEVICE_OBJECT *device, IRP *irp)
+         mouse_device_create();
+         keyboard_device_create();
+ 
++        /* is_hidraw_enabled() leaves gamepads to the SDL or evdev input buses,
++         * so record which of them actually run: when SDL is disabled or fails
++         * to load, and there is no udev bus (macOS), hidraw must take them. */
+         if (!sdl_driver_init()) options.disable_input = TRUE;
+-        udev_driver_init();
++        else if (!options.disable_sdl)
++        {
++            WARN("SDL bus failed to start, gamepads will use the other buses\n");
++            sdl_bus_free_mappings(&options);
++            options.mappings_count = 0;
++            options.mappings = NULL;
++            options.disable_sdl = TRUE;
++        }
++        if (udev_driver_init()) options.disable_input = TRUE;
+         iohid_driver_init();
+ 
+         irp->IoStatus.Status = STATUS_SUCCESS;

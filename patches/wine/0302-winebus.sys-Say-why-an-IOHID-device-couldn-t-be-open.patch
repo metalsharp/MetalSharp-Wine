@@ -1,0 +1,44 @@
+From 42d20c61cb50efdec60f10faf6609d4d5fb92780 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 16:46:04 -0700
+Subject: [PATCH 302/302] winebus.sys: Say why an IOHID device couldn't be opened.
+
+When IOHIDDeviceOpen() fails, the pad is missing from every API and the
+log only said that it failed. The two causes seen on macOS are another
+program having seized the device (Steam with Steam Input, Joystick
+Mapper, Enjoyable) and a device with a keyboard collection, which needs
+the Input Monitoring permission for the app that started Wine. Print
+the IOReturn code and name these cases.
+---
+ dlls/winebus.sys/bus_iohid.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/winebus.sys/bus_iohid.c b/dlls/winebus.sys/bus_iohid.c
+index ff1203bc31d..1f43a0abcd8 100644
+--- a/dlls/winebus.sys/bus_iohid.c
++++ b/dlls/winebus.sys/bus_iohid.c
+@@ -423,6 +423,7 @@ static void handle_DeviceMatchingCallback(void *context, IOReturn result, void *
+     struct iohid_device *impl;
+     USAGE_AND_PAGE usages;
+     CFStringRef str;
++    IOReturn ret;
+ 
+     usages.UsagePage = CFNumberToDWORD(IOHIDDeviceGetProperty(IOHIDDevice, CFSTR(kIOHIDPrimaryUsagePageKey)));
+     usages.Usage = CFNumberToDWORD(IOHIDDeviceGetProperty(IOHIDDevice, CFSTR(kIOHIDPrimaryUsageKey)));
+@@ -457,9 +458,14 @@ static void handle_DeviceMatchingCallback(void *context, IOReturn result, void *
+ 
+     if (desc.bus_type == BUS_TYPE_USB) get_usb_device_info(IOHIDDeviceGetService(IOHIDDevice), &desc);
+ 
+-    if (IOHIDDeviceOpen(IOHIDDevice, 0) != kIOReturnSuccess)
++    if ((ret = IOHIDDeviceOpen(IOHIDDevice, 0)) != kIOReturnSuccess)
+     {
+-        ERR("Failed to open HID device %p (vid %04x, pid %04x)\n", IOHIDDevice, desc.vid, desc.pid);
++        const char *reason = "";
++        if (ret == kIOReturnExclusiveAccess) reason = ", another program has seized it";
++        else if (ret == kIOReturnNotPermitted || ret == kIOReturnNotPrivileged)
++            reason = ", it needs the Input Monitoring permission";
++        ERR("Failed to open HID device %p (vid %04x, pid %04x), error %#x%s\n", IOHIDDevice,
++            desc.vid, desc.pid, ret, reason);
+         return;
+     }
+     IOHIDDeviceScheduleWithRunLoop(IOHIDDevice, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);

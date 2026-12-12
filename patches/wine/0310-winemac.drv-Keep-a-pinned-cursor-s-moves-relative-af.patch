@@ -1,0 +1,51 @@
+From 5307792de86206194534a32636f06e44914c9f76 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 17:55:37 -0700
+Subject: [PATCH 310/310] winemac.drv: Keep a pinned cursor's moves relative after a
+ click while clipped.
+
+Every click and scroll made the next mouse move absolute. With the
+cursor clipped and pinned (mouselook with a small or edge clip), that
+move went to the pinned point and its motion was lost, once per click
+or wheel notch. That shows without GCMouse raw input, for instance on a
+trackpad.
+
+A click or scroll passed on while clipping is at the cursor's clipped
+position, which is where the Win32 cursor goes, so the next move can be
+relative to it. Keep forcing an absolute move for clicks not passed on
+(title bar controls can run their own event loop and eat the drags) and
+while not clipping.
+---
+ dlls/winemac.drv/cocoa_app.m | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index 70b01b5a53a..34651ae6dc9 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -1921,7 +1921,11 @@ - (void) handleMouseButton:(NSEvent*)theEvent
+         // wouldn't exit until a mouse up.  In that case, we'd miss any mouse
+         // dragged events and, after that, any notion of the cursor position
+         // computed from accumulating deltas would be wrong.
+-        forceNextMouseMoveAbsolute = TRUE;
++        // A click passed on while the cursor is clipped is where the cursor
++        // is, though, and a pinned cursor's next move must stay relative or
++        // mouselook loses that move's motion.
++        if (!process || !self.clippingCursor)
++            forceNextMouseMoveAbsolute = TRUE;
+     }
+ 
+     - (void) handleScrollWheel:(NSEvent*)theEvent
+@@ -2072,8 +2076,10 @@ - (void) handleScrollWheel:(NSEvent*)theEvent
+ 
+                 // Since scroll wheel events deliver absolute cursor position, the
+                 // accumulating delta from move events is invalidated.  Make sure next
+-                // mouse move event starts over from an absolute baseline.
+-                forceNextMouseMoveAbsolute = TRUE;
++                // mouse move event starts over from an absolute baseline.  Not while
++                // clipping: see -handleMouseButton:.
++                if (!self.clippingCursor)
++                    forceNextMouseMoveAbsolute = TRUE;
+             }
+         }
+     }

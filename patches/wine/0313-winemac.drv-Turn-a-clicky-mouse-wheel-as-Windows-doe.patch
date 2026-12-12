@@ -1,0 +1,286 @@
+From ec34a3259df9f8565e3d34408d641e3cc4afed13 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 18:00:35 -0700
+Subject: [PATCH 313/313] winemac.drv: Turn a clicky mouse wheel as Windows does.
+
+Events from a non-continuous wheel carry macOS's scroll acceleration,
+and Wine sent 60 times their line delta, raised to at least WHEEL_DELTA.
+A fast spin gave 300 to over 3000 per event, never a multiple of 120:
+games that divide by WHEEL_DELTA acted several times per notch, and
+hotbar and weapon cycling skipped slots. With Shift held, macOS makes a
+vertical wheel horizontal, so Shift+wheel bindings got WM_MOUSEHWHEEL
+instead. And with natural scrolling, macOS's default, the wheel's
+direction was reversed compared with Windows, so zooming and weapon
+cycling went the wrong way.
+
+Each such event is one notch: send one WHEEL_DELTA in the direction the
+wheel turned, put Shift+wheel back on the vertical axis (Windows apps
+that scroll sideways on Shift+wheel do it themselves), and undo the
+natural scrolling inversion. Continuous devices (trackpads, Magic
+Mouse) keep their precise deltas and direction, as Windows precision
+touchpads have.
+
+A new Mac Driver option, MacStyleScrollWheel=y, keeps macOS's handling.
+---
+ dlls/winemac.drv/cocoa_app.m    | 196 +++++++++++++++++++-------------
+ dlls/winemac.drv/macdrv_cocoa.h |   1 +
+ dlls/winemac.drv/macdrv_main.c  |   4 +
+ 3 files changed, 119 insertions(+), 82 deletions(-)
+
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index baaea9a7c92..8e14abb03a2 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -2119,104 +2119,136 @@ - (void) handleScrollWheel:(NSEvent*)theEvent
+                 event->mouse_scroll.y = floor(pt.y);
+                 event->mouse_scroll.time_ms = [self ticksForEventTime:[theEvent timestamp]];
+ 
+-                if (CGEventGetIntegerValueField(cgevent, kCGScrollWheelEventIsContinuous))
++                if (!CGEventGetIntegerValueField(cgevent, kCGScrollWheelEventIsContinuous) &&
++                    !mac_style_scroll_wheel)
+                 {
+-                    continuous = TRUE;
+-
+-                    /* Continuous scroll wheel events come from high-precision scrolling
+-                       hardware like Apple's Magic Mouse, Mighty Mouse, and trackpads.
+-                       For these, we can get more precise data from the CGEvent API. */
+-                    /* Axis 1 is vertical, axis 2 is horizontal. */
+-                    x = CGEventGetDoubleValueField(cgevent, kCGScrollWheelEventPointDeltaAxis2);
+-                    y = CGEventGetDoubleValueField(cgevent, kCGScrollWheelEventPointDeltaAxis1);
++                    /* MetalSharp: a clicky wheel turns as it does on Windows: one
++                       WHEEL_DELTA per notch (each event is one), in the direction the
++                       wheel turned.  macOS's scroll acceleration made a fast spin
++                       several notches per event, and not a multiple of WHEEL_DELTA;
++                       with Shift held, macOS makes the wheel horizontal, where Windows
++                       apps see Shift+wheel and scroll sideways themselves; and natural
++                       scrolling (the default) reverses it, so zooming and weapon
++                       cycling went the wrong way.  "MacStyleScrollWheel" keeps macOS's
++                       handling. */
++                    double dx = [theEvent deltaX], dy = [theEvent deltaY];
++
++                    if (([theEvent modifierFlags] & NSEventModifierFlagShift) && !dy && dx)
++                    {
++                        dy = dx;
++                        dx = 0;
++                    }
++                    if ([theEvent isDirectionInvertedFromDevice])
++                    {
++                        dx = -dx;
++                        dy = -dy;
++                    }
++
++                    /* Mac: positive is left or up.  Win32: positive is right or up. */
++                    event->mouse_scroll.x_scroll = dx > 0 ? -WHEEL_DELTA : dx < 0 ? WHEEL_DELTA : 0;
++                    event->mouse_scroll.y_scroll = dy > 0 ? WHEEL_DELTA : dy < 0 ? -WHEEL_DELTA : 0;
+                 }
+                 else
+                 {
+-                    double pixelsPerLine = 10;
+-                    CGEventSourceRef source;
+-
+-                    /* The non-continuous values are in units of "lines", not pixels. */
+-                    if ((source = CGEventCreateSourceFromEvent(cgevent)))
++                    if (CGEventGetIntegerValueField(cgevent, kCGScrollWheelEventIsContinuous))
+                     {
+-                        pixelsPerLine = CGEventSourceGetPixelsPerLine(source);
+-                        CFRelease(source);
++                        continuous = TRUE;
++
++                        /* Continuous scroll wheel events come from high-precision scrolling
++                           hardware like Apple's Magic Mouse, Mighty Mouse, and trackpads.
++                           For these, we can get more precise data from the CGEvent API. */
++                        /* Axis 1 is vertical, axis 2 is horizontal. */
++                        x = CGEventGetDoubleValueField(cgevent, kCGScrollWheelEventPointDeltaAxis2);
++                        y = CGEventGetDoubleValueField(cgevent, kCGScrollWheelEventPointDeltaAxis1);
+                     }
++                    else
++                    {
++                        double pixelsPerLine = 10;
++                        CGEventSourceRef source;
+ 
+-                    x = pixelsPerLine * [theEvent deltaX];
+-                    y = pixelsPerLine * [theEvent deltaY];
+-                }
++                        /* The non-continuous values are in units of "lines", not pixels. */
++                        if ((source = CGEventCreateSourceFromEvent(cgevent)))
++                        {
++                            pixelsPerLine = CGEventSourceGetPixelsPerLine(source);
++                            CFRelease(source);
++                        }
+ 
+-                /* Mac: negative is right or down, positive is left or up.
+-                   Win32: negative is left or down, positive is right or up.
+-                   So, negate the X scroll value to translate. */
+-                x = -x;
++                        x = pixelsPerLine * [theEvent deltaX];
++                        y = pixelsPerLine * [theEvent deltaY];
++                    }
+ 
+-                /* The x,y values so far are in pixels.  Win32 expects to receive some
+-                   fraction of WHEEL_DELTA == 120.  By my estimation, that's roughly
+-                   6 times the pixel value. */
+-                x *= 6;
+-                y *= 6;
++                    /* Mac: negative is right or down, positive is left or up.
++                       Win32: negative is left or down, positive is right or up.
++                       So, negate the X scroll value to translate. */
++                    x = -x;
+ 
+-                if (use_precise_scrolling)
+-                {
+-                    event->mouse_scroll.x_scroll = x;
+-                    event->mouse_scroll.y_scroll = y;
++                    /* The x,y values so far are in pixels.  Win32 expects to receive some
++                       fraction of WHEEL_DELTA == 120.  By my estimation, that's roughly
++                       6 times the pixel value. */
++                    x *= 6;
++                    y *= 6;
+ 
+-                    if (!continuous)
++                    if (use_precise_scrolling)
+                     {
+-                        /* For non-continuous "clicky" wheels, if there was any motion, make
+-                           sure there was at least WHEEL_DELTA motion.  This is so, at slow
+-                           speeds where the system's acceleration curve is actually reducing the
+-                           scroll distance, the user is sure to get some action out of each click.
+-                           For example, this is important for rotating though weapons in a
+-                           first-person shooter. */
+-                        if (0 < event->mouse_scroll.x_scroll && event->mouse_scroll.x_scroll < 120)
+-                            event->mouse_scroll.x_scroll = 120;
+-                        else if (-120 < event->mouse_scroll.x_scroll && event->mouse_scroll.x_scroll < 0)
+-                            event->mouse_scroll.x_scroll = -120;
+-
+-                        if (0 < event->mouse_scroll.y_scroll && event->mouse_scroll.y_scroll < 120)
+-                            event->mouse_scroll.y_scroll = 120;
+-                        else if (-120 < event->mouse_scroll.y_scroll && event->mouse_scroll.y_scroll < 0)
+-                            event->mouse_scroll.y_scroll = -120;
++                        event->mouse_scroll.x_scroll = x;
++                        event->mouse_scroll.y_scroll = y;
++
++                        if (!continuous)
++                        {
++                            /* For non-continuous "clicky" wheels, if there was any motion, make
++                               sure there was at least WHEEL_DELTA motion.  This is so, at slow
++                               speeds where the system's acceleration curve is actually reducing the
++                               scroll distance, the user is sure to get some action out of each click.
++                               For example, this is important for rotating though weapons in a
++                               first-person shooter. */
++                            if (0 < event->mouse_scroll.x_scroll && event->mouse_scroll.x_scroll < 120)
++                                event->mouse_scroll.x_scroll = 120;
++                            else if (-120 < event->mouse_scroll.x_scroll && event->mouse_scroll.x_scroll < 0)
++                                event->mouse_scroll.x_scroll = -120;
++
++                            if (0 < event->mouse_scroll.y_scroll && event->mouse_scroll.y_scroll < 120)
++                                event->mouse_scroll.y_scroll = 120;
++                            else if (-120 < event->mouse_scroll.y_scroll && event->mouse_scroll.y_scroll < 0)
++                                event->mouse_scroll.y_scroll = -120;
++                        }
+                     }
+-                }
+-                else
+-                {
+-                    /* If it's been a while since the last scroll event or if the scrolling has
+-                       reversed direction, reset the accumulated scroll value. */
+-                    if ([theEvent timestamp] - lastScrollTime > 1)
+-                        accumScrollX = accumScrollY = 0;
+                     else
+                     {
+-                        /* The accumulated scroll value is in the opposite direction/sign of the last
+-                           scroll.  That's because it's the "debt" resulting from over-scrolling in
+-                           that direction.  We accumulate by adding in the scroll amount and then, if
+-                           it has the same sign as the scroll value, we subtract any whole or partial
+-                           WHEEL_DELTAs, leaving it 0 or the opposite sign.  So, the user switched
+-                           scroll direction if the accumulated debt and the new scroll value have the
+-                           same sign. */
+-                        if ((accumScrollX < 0 && x < 0) || (accumScrollX > 0 && x > 0))
+-                            accumScrollX = 0;
+-                        if ((accumScrollY < 0 && y < 0) || (accumScrollY > 0 && y > 0))
+-                            accumScrollY = 0;
++                        /* If it's been a while since the last scroll event or if the scrolling has
++                           reversed direction, reset the accumulated scroll value. */
++                        if ([theEvent timestamp] - lastScrollTime > 1)
++                            accumScrollX = accumScrollY = 0;
++                        else
++                        {
++                            /* The accumulated scroll value is in the opposite direction/sign of the last
++                               scroll.  That's because it's the "debt" resulting from over-scrolling in
++                               that direction.  We accumulate by adding in the scroll amount and then, if
++                               it has the same sign as the scroll value, we subtract any whole or partial
++                               WHEEL_DELTAs, leaving it 0 or the opposite sign.  So, the user switched
++                               scroll direction if the accumulated debt and the new scroll value have the
++                               same sign. */
++                            if ((accumScrollX < 0 && x < 0) || (accumScrollX > 0 && x > 0))
++                                accumScrollX = 0;
++                            if ((accumScrollY < 0 && y < 0) || (accumScrollY > 0 && y > 0))
++                                accumScrollY = 0;
++                        }
++                        lastScrollTime = [theEvent timestamp];
++
++                        accumScrollX += x;
++                        accumScrollY += y;
++
++                        if (accumScrollX > 0 && x > 0)
++                            event->mouse_scroll.x_scroll = 120 * ceil(accumScrollX / 120);
++                        if (accumScrollX < 0 && x < 0)
++                            event->mouse_scroll.x_scroll = 120 * -ceil(-accumScrollX / 120);
++                        if (accumScrollY > 0 && y > 0)
++                            event->mouse_scroll.y_scroll = 120 * ceil(accumScrollY / 120);
++                        if (accumScrollY < 0 && y < 0)
++                            event->mouse_scroll.y_scroll = 120 * -ceil(-accumScrollY / 120);
++
++                        accumScrollX -= event->mouse_scroll.x_scroll;
++                        accumScrollY -= event->mouse_scroll.y_scroll;
+                     }
+-                    lastScrollTime = [theEvent timestamp];
+-
+-                    accumScrollX += x;
+-                    accumScrollY += y;
+-
+-                    if (accumScrollX > 0 && x > 0)
+-                        event->mouse_scroll.x_scroll = 120 * ceil(accumScrollX / 120);
+-                    if (accumScrollX < 0 && x < 0)
+-                        event->mouse_scroll.x_scroll = 120 * -ceil(-accumScrollX / 120);
+-                    if (accumScrollY > 0 && y > 0)
+-                        event->mouse_scroll.y_scroll = 120 * ceil(accumScrollY / 120);
+-                    if (accumScrollY < 0 && y < 0)
+-                        event->mouse_scroll.y_scroll = 120 * -ceil(-accumScrollY / 120);
+-
+-                    accumScrollX -= event->mouse_scroll.x_scroll;
+-                    accumScrollY -= event->mouse_scroll.y_scroll;
+                 }
+ 
+                 if (event->mouse_scroll.x_scroll || event->mouse_scroll.y_scroll)
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index 55ad0bf3772..a876fad7d38 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -115,6 +115,7 @@ extern bool allow_immovable_windows;
+ extern bool use_confinement_cursor_clipping;
+ extern bool cursor_clipping_locks_windows;
+ extern bool use_precise_scrolling;
++extern bool mac_style_scroll_wheel;  /* MetalSharp: "MacStyleScrollWheel" Mac Driver option */
+ extern bool native_fullscreen;  /* MetalSharp: "NativeFullscreen" Mac Driver option */
+ extern bool use_gcmouse;
+ extern bool disable_controller_gestures;  /* MetalSharp: "DisableControllerGestures" Mac Driver option */
+diff --git a/dlls/winemac.drv/macdrv_main.c b/dlls/winemac.drv/macdrv_main.c
+index 4533a13739c..a967e95bd80 100644
+--- a/dlls/winemac.drv/macdrv_main.c
++++ b/dlls/winemac.drv/macdrv_main.c
+@@ -50,6 +50,7 @@ bool allow_immovable_windows = true;
+ bool use_confinement_cursor_clipping = true;
+ bool cursor_clipping_locks_windows = true;
+ bool use_precise_scrolling = true;
++bool mac_style_scroll_wheel = false;
+ bool native_fullscreen = true;
+ bool use_gcmouse = true;
+ bool disable_controller_gestures = true;
+@@ -349,6 +350,9 @@ static void setup_options(void)
+     if (!get_config_key(hkey, appkey, "UsePreciseScrolling", buffer, sizeof(buffer)))
+         use_precise_scrolling = IS_OPTION_TRUE(buffer[0]);
+ 
++    if (!get_config_key(hkey, appkey, "MacStyleScrollWheel", buffer, sizeof(buffer)))
++        mac_style_scroll_wheel = IS_OPTION_TRUE(buffer[0]);
++
+     /* MetalSharp hack: ELDEN RING can't change its resolution or screen mode
+      * in native macOS fullscreen, which keeps resizing its window back to the
+      * screen, so it reverts every change. Steam starts it as

@@ -1,0 +1,55 @@
+From 7292b2631b559e09ff2261ba4c733e0f1aa060c6 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 18:04:16 -0700
+Subject: [PATCH 321/321] dinput: Warp a clipped mouse back to the center when it
+ reaches the clip edge.
+
+Before DirectInput 8's raw input, the mouse device works from a
+low-level hook and computes motion as the hook's point minus the
+cursor position. In exclusive mode it clips the cursor to the window
+and, while that clip holds, never warps. A cursor that reached the clip
+edge then gave no more motion in that direction: old DirectX 7 games
+stopped turning at the border.
+
+While clipped, warp to the center as without a clip, as soon as the
+cursor is at an edge of the clip rect.
+---
+ dlls/dinput/mouse.c | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/dinput/mouse.c b/dlls/dinput/mouse.c
+index 5c0bdbcf768..ca240c0926e 100644
+--- a/dlls/dinput/mouse.c
++++ b/dlls/dinput/mouse.c
+@@ -299,10 +299,21 @@ int dinput_mouse_hook( IDirectInputDevice8W *iface, WPARAM wparam, LPARAM lparam
+     return ret;
+ }
+ 
++/* The hook's motion is the cursor's, which stops at the clip edge */
++static BOOL cursor_at_clip_edge(void)
++{
++    POINT pos;
++    RECT clip;
++
++    if (!GetCursorPos( &pos ) || !GetClipCursor( &clip )) return FALSE;
++    return pos.x <= clip.left || pos.x >= clip.right - 1 || pos.y <= clip.top || pos.y >= clip.bottom - 1;
++}
++
+ static void warp_check( struct mouse *impl, BOOL force )
+ {
+     DWORD now = GetCurrentTime();
+-    const DWORD interval = impl->clipped ? 500 : 10;
++    BOOL at_edge = impl->clipped && impl->need_warp && cursor_at_clip_edge();
++    const DWORD interval = impl->clipped && !at_edge ? 500 : 10;
+ 
+     if (force || (impl->need_warp && (now - impl->last_warped > interval)))
+     {
+@@ -323,7 +334,7 @@ static void warp_check( struct mouse *impl, BOOL force )
+             TRACE("Clipping mouse to %s\n", wine_dbgstr_rect( &rect ));
+             impl->clipped = ClipCursor( &rect );
+         }
+-        if (!impl->clipped)
++        if (!impl->clipped || at_edge)
+         {
+             mapped_center.x = (rect.left + rect.right) / 2;
+             mapped_center.y = (rect.top + rect.bottom) / 2;

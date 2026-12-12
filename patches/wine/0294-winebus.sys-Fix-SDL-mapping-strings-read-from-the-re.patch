@@ -1,0 +1,66 @@
+From 1179caa8b25bbfddf46d787c1789d5eeb4d66fd2 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 16:38:47 -0700
+Subject: [PATCH 294/294] winebus.sys: Fix SDL mapping strings read from the registry.
+
+sdl_bus_load_mappings() incremented count before converting the value,
+so RtlUnicodeToMultiByteN() wrote through mappings[count], the next and
+uninitialized slot of the pointer array, and "mappings[len] = 0" then
+cleared a pointer in the array, indexed by the string length. The
+string actually stored was left uninitialized. Any value under
+HKLM\System\CurrentControlSet\Services\winebus\map made winedevice.exe
+crash or corrupt its heap, taking every HID device with it, and SDL
+got garbage instead of the mapping.
+
+Grow the array before storing, convert into the slot just allocated,
+NUL-terminate it at the converted length and only then count it. Also
+keep the old array when growing it fails, so it is still freed, and
+use the value's DataLength rather than the end of the returned buffer.
+---
+ dlls/winebus.sys/main.c | 20 +++++++++++---------
+ 1 file changed, 11 insertions(+), 9 deletions(-)
+
+diff --git a/dlls/winebus.sys/main.c b/dlls/winebus.sys/main.c
+index 9e547ed588e..af5e7966b3e 100644
+--- a/dlls/winebus.sys/main.c
++++ b/dlls/winebus.sys/main.c
+@@ -1096,7 +1096,8 @@ static void sdl_bus_load_mappings(struct bus_options *options)
+     UNICODE_STRING path = RTL_CONSTANT_STRING(L"map");
+     KEY_VALUE_FULL_INFORMATION *info;
+     OBJECT_ATTRIBUTES attr = {0};
+-    char **mappings = NULL;
++    char **mappings = NULL, **tmp;
++    WCHAR *data;
+     NTSTATUS status;
+     HANDLE key;
+ 
+@@ -1133,20 +1134,21 @@ static void sdl_bus_load_mappings(struct bus_options *options)
+         if (status) break;
+         if (info->Type != REG_SZ) continue;
+ 
+-        RtlUnicodeToMultiByteSize(&len, (WCHAR *)((char *)info + info->DataOffset), info_size - info->DataOffset);
++        data = (WCHAR *)((char *)info + info->DataOffset);
++        RtlUnicodeToMultiByteSize(&len, data, info->DataLength);
+         if (!len) continue;
+ 
+-        if (!(mappings[count++] = RtlAllocateHeap(GetProcessHeap(), 0, len + 1))) break;
+-        if (count > capacity)
++        if (count == capacity)
+         {
+             capacity = capacity * 3 / 2;
+-            if (!(mappings = RtlReAllocateHeap(GetProcessHeap(), 0, mappings, capacity * sizeof(*mappings))))
+-                break;
++            if (!(tmp = RtlReAllocateHeap(GetProcessHeap(), 0, mappings, capacity * sizeof(*mappings)))) break;
++            mappings = tmp;
+         }
+ 
+-        RtlUnicodeToMultiByteN(mappings[count], len, NULL, (WCHAR *)((char *)info + info->DataOffset),
+-                               info_size - info->DataOffset);
+-        if (mappings[len - 1]) mappings[len] = 0;
++        if (!(mappings[count] = RtlAllocateHeap(GetProcessHeap(), 0, len + 1))) break;
++        RtlUnicodeToMultiByteN(mappings[count], len, &len, data, info->DataLength);
++        mappings[count][len] = 0;
++        count++;
+     }
+ 
+     if (mappings) while (count) RtlFreeHeap(GetProcessHeap(), 0, mappings[--count]);

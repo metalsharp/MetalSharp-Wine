@@ -1,0 +1,221 @@
+From a80a588c1011692671f6e12c7bacc988969cdbfd Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 17:16:29 -0700
+Subject: [PATCH 151/151] winemac.drv: Set the mode of every display, not only the main
+ one.
+
+ChangeDisplaySettings only knew the main display's modes. A mode for another
+display was skipped with a FIXME while the call returned success, and win32u
+then recorded the requested mode as that display's and broadcast
+WM_DISPLAYCHANGE: a game set to "Display 2, 1280x720" drew a 1280x720 window in
+the corner of a display still at 1920x1080, with its mouse mapping right only
+inside that box. Detaching a display also returned success without doing it.
+
+Each display's device name is matched to its CGDirectDisplayID the way win32u
+numbers the sources macdrv_UpdateDisplayDevices adds, and its mode is looked up
+in that display's own mode list and set on it (setMode:forDisplay: already
+handles each display). A display left in a mode that is not listed for setting
+stays as it is; a mode that is not found returns DISP_CHANGE_BADMODE, and
+detaching returns DISP_CHANGE_FAILED.
+---
+ dlls/winemac.drv/display.c | 142 +++++++++++++++++++++++++++----------
+ 1 file changed, 104 insertions(+), 38 deletions(-)
+
+diff --git a/dlls/winemac.drv/display.c b/dlls/winemac.drv/display.c
+index c475683d3a0..27fc60fe246 100644
+--- a/dlls/winemac.drv/display.c
++++ b/dlls/winemac.drv/display.c
+@@ -805,6 +805,71 @@ static CGDisplayModeRef find_best_display_mode(CGDirectDisplayID display_id, DEV
+     return best_display_mode;
+ }
+ 
++/***********************************************************************
++ *              display_get_mode
++ *
++ * A display's current mode as win32u is told it, without its position.
++ */
++static void display_get_mode(CGDirectDisplayID display_id, DEVMODEW *devmode)
++{
++    CGDisplayModeRef display_mode = CGDisplayCopyDisplayMode(display_id);
++
++    if (!display_mode) return;
++    display_mode_to_devmode_fields(display_id, display_mode, devmode);
++    if (retina_enabled)
++    {
++        struct display_mode_descriptor *desc = create_original_display_mode_descriptor(display_id);
++        if (display_mode_matches_descriptor(display_mode, desc))
++        {
++            devmode->dmPelsWidth *= 2;
++            devmode->dmPelsHeight *= 2;
++        }
++        free_display_mode_descriptor(desc);
++    }
++    CFRelease(display_mode);
++}
++
++/***********************************************************************
++ *              display_id_from_device_name
++ *
++ * MetalSharp: the display a win32u device name (\\.\DISPLAYn) is. win32u numbers the sources in the order
++ * macdrv_UpdateDisplayDevices adds them, the primary one first: the same is done here.
++ */
++static CGDirectDisplayID display_id_from_device_name(const WCHAR *name)
++{
++    struct macdrv_gpu *gpus;
++    struct macdrv_adapter *adapters;
++    int gpu_count, adapter_count, g, a;
++    UINT count = 0;
++    BOOL has_primary = FALSE;
++    CGDirectDisplayID ret = kCGNullDirectDisplay;
++
++    if (macdrv_get_gpus(&gpus, &gpu_count)) return kCGNullDirectDisplay;
++    for (g = 0; g < gpu_count && !ret; g++)
++    {
++        if (macdrv_get_adapters(gpus[g].id, &adapters, &adapter_count)) break;
++        for (a = 0; a < adapter_count && !ret; a++)
++        {
++            UINT id = count + (has_primary ? 0 : 1);
++            char buffer[CCHDEVICENAME];
++            WCHAR nameW[CCHDEVICENAME];
++
++            if (adapters[a].state_flags & DISPLAY_DEVICE_PRIMARY_DEVICE)
++            {
++                id = 0;
++                has_primary = TRUE;
++            }
++            count++;
++            snprintf(buffer, sizeof(buffer), "\\\\.\\DISPLAY%u", id + 1);
++            asciiz_to_unicode(nameW, buffer);
++            if (!wcsicmp(nameW, name)) ret = adapters[a].id;
++        }
++        macdrv_free_adapters(adapters);
++    }
++    macdrv_free_gpus(gpus);
++    return ret;
++}
++
+ /***********************************************************************
+  *              ChangeDisplaySettings  (MACDRV.@)
+  *
+@@ -822,52 +887,71 @@ LONG macdrv_ChangeDisplaySettings(LPDEVMODEW displays, LPCWSTR primary_name, HWN
+ 
+     init_original_display_mode();
+ 
+-    /* TODO: support displays other than the main one */
+-    display_modes = copy_display_modes(CGMainDisplayID(), FALSE);
+-    if (!display_modes)
+-        return DISP_CHANGE_FAILED;
+-
+     bpp = get_default_bpp();
+ 
+-    desc = create_original_display_mode_descriptor(CGMainDisplayID());
+-
+     for (mode = displays; mode->dmSize && !ret; mode = NEXT_DEVMODEW(mode))
+     {
+-        if (wcsicmp(primary_name, mode->dmDeviceName))
++        DEVMODEW current = { .dmSize = sizeof(current) };
++        CGDirectDisplayID display_id;
++
++        /* MetalSharp: each display's mode is set, not only the main one's. A mode for another display used to be
++           skipped while the call succeeded, so a game told it had set "Display 2" to 1280x720 drew a 1280x720 box
++           in the corner of a display still at its own size. */
++        if (!wcsicmp(primary_name, mode->dmDeviceName)) display_id = CGMainDisplayID();
++        else if (!(display_id = display_id_from_device_name(mode->dmDeviceName)))
+         {
+-            FIXME("Changing non-primary adapter settings is currently unsupported.\n");
+-            continue;
++            WARN("no display for %s\n", debugstr_w(mode->dmDeviceName));
++            ret = DISP_CHANGE_BADPARAM;
++            break;
+         }
+         if (is_detached_mode(mode))
+         {
+             FIXME("Detaching adapters is currently unsupported.\n");
+-            continue;
++            ret = DISP_CHANGE_FAILED;
++            break;
+         }
+ 
+         if (mode->dmBitsPerPel != bpp)
+             TRACE("using default %d bpp instead of caller's request %d bpp\n", bpp, mode->dmBitsPerPel);
+ 
+-        TRACE("looking for %dx%dx%dbpp @%d Hz", mode->dmPelsWidth, mode->dmPelsHeight,
++        TRACE("display %#x: looking for %dx%dx%dbpp @%d Hz", display_id, mode->dmPelsWidth, mode->dmPelsHeight,
+               bpp, mode->dmDisplayFrequency);
+         TRACE(" %sstretched", mode->dmDisplayFixedOutput == DMDFO_STRETCH ? "" : "un");
+         TRACE(" %sinterlaced", mode->dmDisplayFlags & DM_INTERLACED ? "" : "non-");
+         TRACE("\n");
+ 
+-        if (!(best_display_mode = find_best_display_mode(CGMainDisplayID(), mode, display_modes, bpp, desc)))
++        if (!(display_modes = copy_display_modes(display_id, FALSE)))
+         {
+-            ERR("No matching mode found %ux%ux%d @%u!\n", mode->dmPelsWidth, mode->dmPelsHeight,
+-                bpp, mode->dmDisplayFrequency);
+-            ret = DISP_CHANGE_BADMODE;
++            ret = DISP_CHANGE_FAILED;
++            break;
+         }
+-        else if (!macdrv_set_display_mode(CGMainDisplayID(), best_display_mode))
++        desc = create_original_display_mode_descriptor(display_id);
++
++        if (!(best_display_mode = find_best_display_mode(display_id, mode, display_modes, bpp, desc)))
++        {
++            /* win32u passes every display's mode: one left as it is may be in a mode that isn't listed for
++               setting (an unsafe one) */
++            display_get_mode(display_id, &current);
++            if (mode->dmPelsWidth == current.dmPelsWidth && mode->dmPelsHeight == current.dmPelsHeight &&
++                mode->dmDisplayFrequency == current.dmDisplayFrequency)
++                TRACE("display %#x stays in its current mode\n", display_id);
++            else
++            {
++                ERR("No matching mode found %ux%ux%d @%u!\n", mode->dmPelsWidth, mode->dmPelsHeight,
++                    bpp, mode->dmDisplayFrequency);
++                ret = DISP_CHANGE_BADMODE;
++            }
++        }
++        else if (!macdrv_set_display_mode(display_id, best_display_mode))
+         {
+             WARN("Failed to set display mode\n");
+             ret = DISP_CHANGE_FAILED;
+         }
++
++        free_display_mode_descriptor(desc);
++        CFRelease(display_modes);
+     }
+ 
+-    free_display_mode_descriptor(desc);
+-    CFRelease(display_modes);
+     macdrv_reset_device_metrics();
+ 
+     return ret;
+@@ -971,29 +1055,11 @@ static DEVMODEW *display_get_modes(CGDirectDisplayID display_id, int *modes_coun
+ 
+ static void display_get_current_mode(struct macdrv_monitor *monitor, DEVMODEW *devmode)
+ {
+-    CGDisplayModeRef display_mode;
+-    CGDirectDisplayID display_id;
+-
+-    display_id = monitor->id;
+-    display_mode = CGDisplayCopyDisplayMode(display_id);
+-
+     devmode->dmPosition.x = CGRectGetMinX(monitor->rc_monitor);
+     devmode->dmPosition.y = CGRectGetMinY(monitor->rc_monitor);
+     devmode->dmFields |= DM_POSITION;
+ 
+-    display_mode_to_devmode_fields(display_id, display_mode, devmode);
+-    if (retina_enabled)
+-    {
+-        struct display_mode_descriptor *desc = create_original_display_mode_descriptor(display_id);
+-        if (display_mode_matches_descriptor(display_mode, desc))
+-        {
+-            devmode->dmPelsWidth *= 2;
+-            devmode->dmPelsHeight *= 2;
+-        }
+-        free_display_mode_descriptor(desc);
+-    }
+-
+-    CFRelease(display_mode);
++    display_get_mode(monitor->id, devmode);
+ }
+ 
+ /***********************************************************************

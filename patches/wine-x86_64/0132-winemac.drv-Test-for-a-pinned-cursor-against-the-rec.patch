@@ -1,0 +1,134 @@
+From 64cf73ea4fadf83ad674cf2a799f6a8b39edbfcb Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 17:54:23 -0700
+Subject: [PATCH 132/132] winemac.drv: Test for a pinned cursor against the rect it is
+ confined to.
+
+A mouse move is sent as relative motion when the cursor is pinned: when
+one more point in the direction of motion would leave the clip rect or
+the desktop. The test used the clip rect Wine was given, but a
+confinement rect can be smaller: it is cut to its window, and for a
+full-monitor clip in macOS 27 native fullscreen it is kept 2 points off
+the screen's edges. A cursor held there looked free, its moves were
+sent as absolute positions 2 points (4 pixels in Retina mode) inside,
+and the Win32 cursor never reached the first or last row or column.
+RTS edge panning, auto-hiding top bars and in-game hot corners never
+triggered.
+
+Keep the confinement rect in the handler and test against it converted
+back to screen coordinates. Moves past its edge are now relative, and
+the server takes the Win32 cursor to the real clip edge.
+---
+ dlls/winemac.drv/cocoa_app.m            | 13 +++++++++++--
+ dlls/winemac.drv/cocoa_cursorclipping.h |  9 +++++++++
+ dlls/winemac.drv/cocoa_cursorclipping.m | 20 +++++++++++++++++++-
+ 3 files changed, 39 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index d37b2e3bdcd..16bfbc1eb9d 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -1505,6 +1505,13 @@ - (BOOL) clippingCursor
+         return clipCursorHandler.clippingCursor;
+     }
+ 
++    - (CGRect) effectiveCursorClipRect
++    {
++        if ([clipCursorHandler respondsToSelector:@selector(effectiveCursorClipRect)])
++            return [clipCursorHandler effectiveCursorClipRect];
++        return clipCursorHandler.cursorClipRect;
++    }
++
+     - (BOOL) isKeyPressed:(uint16_t)keyCode
+     {
+         int bits = sizeof(pressedKeyCodes[0]) * 8;
+@@ -1656,9 +1663,11 @@ - (void) handleMouseMove:(NSEvent*)anEvent
+                 else if (deltaY < -0.001)
+                     computedPoint.y--;
+ 
+-                // Assume cursor is pinned for now
++                // Assume cursor is pinned for now.  Test against the part of the
++                // clipping rect the cursor can reach: a confinement rect can be
++                // smaller, and a cursor held at its edge is pinned too.
+                 absolute = FALSE;
+-                if (!self.clippingCursor || CGRectContainsPoint(clipCursorHandler.cursorClipRect, computedPoint))
++                if (!self.clippingCursor || CGRectContainsPoint([self effectiveCursorClipRect], computedPoint))
+                 {
+                     const CGRect* rects;
+                     NSUInteger count, i;
+diff --git a/dlls/winemac.drv/cocoa_cursorclipping.h b/dlls/winemac.drv/cocoa_cursorclipping.h
+index 7b378cb85a1..05b9404f194 100644
+--- a/dlls/winemac.drv/cocoa_cursorclipping.h
++++ b/dlls/winemac.drv/cocoa_cursorclipping.h
+@@ -46,6 +46,13 @@
+      */
+     - (BOOL) setCursorPosition:(CGPoint)pos;
+ 
++    /* The part of cursorClipRect the cursor can actually reach, in the same
++     * coordinates, if that can be smaller (a confinement rect is cut to its
++     * window and kept off the edges of a fullscreen screen). A cursor at its
++     * edge is pinned, and moves past it are sent as relative motion.
++     */
++    - (CGRect) effectiveCursorClipRect;
++
+ @end
+ 
+ 
+@@ -72,6 +79,8 @@
+     NSInteger clippingWindowNumber;
+     /* Native fullscreen can recreate the window device. Do not retain its owner. */
+     NSHashTable* clippingWindow;
++    /* The confinement rect set on the owner, in its window coordinates. */
++    NSRect confinementRect;
+ }
+ 
+     /* Returns true if the API in use by this handler is available. */
+diff --git a/dlls/winemac.drv/cocoa_cursorclipping.m b/dlls/winemac.drv/cocoa_cursorclipping.m
+index dea3d65113d..44b88313e6c 100644
+--- a/dlls/winemac.drv/cocoa_cursorclipping.m
++++ b/dlls/winemac.drv/cocoa_cursorclipping.m
+@@ -469,7 +469,8 @@ - (BOOL) refreshClippingCursor
+         NSRect rect = [[self class] rectForScreenRect:cursorClipRect inWindow:window];
+         if (NSIsEmptyRect(rect)) return FALSE;
+ 
+-        [window setMouseConfinementRect:macdrv_cocoa_fullscreen_confinement(window, rect)];
++        confinementRect = macdrv_cocoa_fullscreen_confinement(window, rect);
++        [window setMouseConfinementRect:confinementRect];
+         return TRUE;
+     }
+ 
+@@ -528,6 +529,7 @@ - (BOOL) startClippingCursor:(CGRect)rect
+ 
+         clipRectInWindowCoords = macdrv_cocoa_fullscreen_confinement(ownerWindow, clipRectInWindowCoords);
+         [ownerWindow setMouseConfinementRect:clipRectInWindowCoords];
++        confinementRect = clipRectInWindowCoords;
+ 
+         clippingWindowNumber = ownerWindow.windowNumber;
+         [clippingWindow removeAllObjects];
+@@ -546,10 +548,26 @@ - (BOOL) stopClippingCursor
+ 
+         clippingCursor = FALSE;
+         [clippingWindow removeAllObjects];
++        confinementRect = NSZeroRect;
+ 
+         return TRUE;
+     }
+ 
++    - (CGRect) effectiveCursorClipRect
++    {
++        NSWindow *ownerWindow = clippingWindow ? [clippingWindow anyObject] :
++                                               [NSApp windowWithWindowNumber:clippingWindowNumber];
++        NSRect rect;
++
++        if (!clippingCursor || !ownerWindow || NSIsEmptyRect(confinementRect))
++            return cursorClipRect;
++
++        rect = [ownerWindow convertRectToScreen:confinementRect];
++        [[WineApplicationController sharedController] flipRect:&rect];
++        rect = NSIntersectionRect(rect, NSRectFromCGRect(cursorClipRect));
++        return NSIsEmptyRect(rect) ? cursorClipRect : NSRectToCGRect(rect);
++    }
++
+     - (void) clipCursorLocation:(CGPoint*)location
+     {
+         clip_cursor_location(cursorClipRect, location);

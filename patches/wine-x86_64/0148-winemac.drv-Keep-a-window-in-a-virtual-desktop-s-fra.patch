@@ -1,0 +1,77 @@
+From 24c90941ce5d2cf4cf22dfaafffc6ba677f9e9ea Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 17:14:24 -0700
+Subject: [PATCH 148/148] winemac.drv: Keep a window in a virtual desktop's frame out
+ of native fullscreen.
+
+A borderless window that covers its monitor asks for native fullscreen, and in
+a virtual desktop the monitor is the desktop, so a game filling a letterboxed
+desktop (WINEMAC_DESKTOP_FRAME=fullscreen, as MetalSharp starts a game held to
+an aspect ratio) or a windowed desktop's frame was taken to a Space of its own
+at the screen's size. Its native frame then came back through the desktop's
+offset as a Win32 rectangle outside the desktop: the letterbox was gone and the
+game's window no longer matched its monitor.
+
+While the process shows a desktop frame, native fullscreen is not entered, and
+a window already in it leaves it when the frame appears. Wine's own fullscreen
+keeps the window in the frame.
+---
+ dlls/winemac.drv/cocoa_app.m        | 8 ++++++++
+ dlls/winemac.drv/cocoa_fullscreen.h | 1 +
+ dlls/winemac.drv/cocoa_fullscreen.m | 5 ++++-
+ 3 files changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index ea6e983e450..3c76a82b08a 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -234,6 +234,12 @@ - (void) windowDidMove:(NSNotification *)notification
+ 
+ static WineDesktopFrame* desktop_frame;
+ 
++/* whether this process shows a virtual desktop's frame (main thread) */
++BOOL macdrv_desktop_frame_shown(void)
++{
++    return desktop_frame != nil;
++}
++
+ /***********************************************************************
+  *              macdrv_show_desktop_frame
+  *
+@@ -295,6 +301,8 @@ void macdrv_show_desktop_frame(CGSize size)
+             if (![window isKindOfClass:[WineWindow class]] || [window parentWindow]) continue;
+             [window setFrameOrigin:NSMakePoint(NSMinX([window frame]) + macdrv_desktop_offset.x,
+                                                NSMinY([window frame]) - macdrv_desktop_offset.y)];
++            /* one already in native fullscreen comes back into the desktop */
++            macdrv_cocoa_fullscreen_reconcile(window);
+         }
+     });
+ }
+diff --git a/dlls/winemac.drv/cocoa_fullscreen.h b/dlls/winemac.drv/cocoa_fullscreen.h
+index c1a8677f25c..c3223b82697 100644
+--- a/dlls/winemac.drv/cocoa_fullscreen.h
++++ b/dlls/winemac.drv/cocoa_fullscreen.h
+@@ -29,6 +29,7 @@ BOOL macdrv_cocoa_fullscreen_managed(NSWindow *window);
+ NSRect macdrv_cocoa_fullscreen_confinement(NSWindow *window, NSRect requested);
+ NSUInteger macdrv_cocoa_fullscreen_style(NSWindow *window, NSUInteger style);
+ void macdrv_cocoa_fullscreen_reconcile(NSWindow *window);
++BOOL macdrv_desktop_frame_shown(void);  /* cocoa_app.m */
+ void macdrv_cocoa_fullscreen_will_hide(NSWindow *window);
+ void macdrv_cocoa_fullscreen_close(NSWindow *window);
+ void macdrv_cocoa_fullscreen_transition(NSWindow *window, BOOL entering, BOOL complete, BOOL failed);
+diff --git a/dlls/winemac.drv/cocoa_fullscreen.m b/dlls/winemac.drv/cocoa_fullscreen.m
+index f4afbd537e6..f033bb93449 100644
+--- a/dlls/winemac.drv/cocoa_fullscreen.m
++++ b/dlls/winemac.drv/cocoa_fullscreen.m
+@@ -274,7 +274,10 @@ void macdrv_cocoa_fullscreen_reconcile(NSWindow *window)
+     BOOL native = !!(window.styleMask & NSWindowStyleMaskFullScreen);
+     if (!state || state->transitioning || state->failed) return;
+ 
+-    if (!state->requested)
++    /* MetalSharp: a window in a virtual desktop's frame stays in the desktop. Native fullscreen would take it to a
++     * Space of its own at the screen's size, out of the frame and the letterbox (WINEMAC_DESKTOP_FRAME=fullscreen),
++     * at a Win32 position outside the desktop. Wine's own fullscreen keeps it in the frame. */
++    if (!state->requested || macdrv_desktop_frame_shown())
+     {
+         if (native && state->managed)
+         {

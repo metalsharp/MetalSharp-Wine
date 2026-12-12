@@ -1,0 +1,270 @@
+From 4bbd96cefb508a5956b3a90a6c18834d99704a01 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 17:57:02 -0700
+Subject: [PATCH 137/137] winemac.drv: Send raw motion in points with cursor moves.
+
+Without GCMouse (UseGCMouse=n, before macOS 14, or a pointer GCMouse
+doesn't report), WM_INPUT and DirectInput 8 motion was what the server
+derived from the Win32 cursor: doubled when RetinaMode is on, so turning
+it on doubled aim sensitivity, and zero at a clip edge, where the cursor
+stops, unless the move took the pinned path.
+
+Work the raw motion out on the main thread instead, from the cursor
+location each move is sent with (or, for a pinned cursor, from the
+event's deltas), in points with the remainder carried, and send it with
+the move as its raw frame. Retina mode no longer changes it, and it goes
+on past a pinned cursor. It's measured from the last location sent or
+warped to; after the pointer was over no Wine window, after activation
+and after a display change there is none to measure from, so the first
+move carries no raw motion rather than the jump. Moves that the queue
+coalesces sum their raw motion.
+
+It is still the cursor's motion, with macOS's acceleration, not device
+counts; that needs GCMouse or reading the HID device.
+---
+ dlls/winemac.drv/cocoa_app.h    |  3 +++
+ dlls/winemac.drv/cocoa_app.m    | 36 +++++++++++++++++++++++++
+ dlls/winemac.drv/cocoa_event.m  |  2 ++
+ dlls/winemac.drv/macdrv_cocoa.h |  2 ++
+ dlls/winemac.drv/mouse.c        | 47 ++++++++++++++++-----------------
+ 5 files changed, 66 insertions(+), 24 deletions(-)
+
+diff --git a/dlls/winemac.drv/cocoa_app.h b/dlls/winemac.drv/cocoa_app.h
+index c92e5527090..f05e64c3a5c 100644
+--- a/dlls/winemac.drv/cocoa_app.h
++++ b/dlls/winemac.drv/cocoa_app.h
+@@ -68,6 +68,9 @@ enum {
+     WineWindow* mouseCaptureWindow;
+     BOOL forceNextMouseMoveAbsolute;
+     double mouseMoveDeltaX, mouseMoveDeltaY;
++    CGPoint postedMouseLocation;
++    BOOL postedMouseLocationValid;
++    double rawMoveDeltaX, rawMoveDeltaY;
+     NSUInteger unmatchedMouseDowns;
+ 
+     NSTimeInterval lastScrollTime;
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index b2bef68d03e..b26c16f946a 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -1430,6 +1430,12 @@ - (BOOL) setCursorPosition:(CGPoint)pos
+             }
+         }
+ 
++        /* Motion after a warp is measured from where it put the cursor.  The
++           event tap handler moves it somewhere of its own. */
++        postedMouseLocation = pos;
++        postedMouseLocationValid = ret && !(self.clippingCursor &&
++                                            [clipCursorHandler respondsToSelector:@selector(setCursorPosition:)]);
++
+         if (ret)
+         {
+             WineEventQueue* queue;
+@@ -1710,6 +1716,18 @@ - (void) handleMouseMove:(NSEvent*)anEvent
+             {
+                 if (self.clippingCursor)
+                     [clipCursorHandler clipCursorLocation:&point];
++
++                /* Raw motion is the cursor's, in points: what the Win32 cursor
++                   moves by, but not doubled in Retina mode.  Without a position
++                   it was last sent to, there's none. */
++                if (postedMouseLocationValid)
++                {
++                    rawMoveDeltaX += point.x - postedMouseLocation.x;
++                    rawMoveDeltaY += point.y - postedMouseLocation.y;
++                }
++                postedMouseLocation = point;
++                postedMouseLocationValid = TRUE;
++
+                 point = cgpoint_win_from_mac_screen(point);
+ 
+                 event = macdrv_create_event(MOUSE_MOVED_ABSOLUTE, targetWindow);
+@@ -1723,6 +1741,13 @@ - (void) handleMouseMove:(NSEvent*)anEvent
+             {
+                 double scale = retina_on ? 2 : 1;
+ 
++                /* A pinned cursor stays put; its raw motion is the event's,
++                   which the server doesn't stop at the clip edge. */
++                rawMoveDeltaX += [anEvent deltaX];
++                rawMoveDeltaY += [anEvent deltaY];
++                postedMouseLocation = point;
++                postedMouseLocationValid = TRUE;
++
+                 /* Add event delta to accumulated delta error */
+                 /* deltaY is already flipped */
+                 mouseMoveDeltaX += [anEvent deltaX];
+@@ -1739,6 +1764,12 @@ - (void) handleMouseMove:(NSEvent*)anEvent
+ 
+             if (event->type == MOUSE_MOVED_ABSOLUTE || event->mouse_moved.x || event->mouse_moved.y)
+             {
++                /* Keep the remainder after integer truncation. */
++                event->mouse_moved.raw_x = rawMoveDeltaX;
++                event->mouse_moved.raw_y = rawMoveDeltaY;
++                rawMoveDeltaX -= event->mouse_moved.raw_x;
++                rawMoveDeltaY -= event->mouse_moved.raw_y;
++
+                 event->mouse_moved.time_ms = [self ticksForEventTime:[anEvent timestamp]];
+                 event->mouse_moved.drag = drag;
+ 
+@@ -1750,7 +1781,10 @@ - (void) handleMouseMove:(NSEvent*)anEvent
+             lastTargetWindow = targetWindow;
+         }
+         else
++        {
+             lastTargetWindow = nil;
++            postedMouseLocationValid = FALSE;
++        }
+ 
+         [self updateCursor:FALSE];
+     }
+@@ -2503,6 +2537,7 @@ - (void)cgDisplay:(CGDirectDisplayID)display wasReconfiguredWithFlags:(CGDisplay
+            Accumulated mouse movement deltas are invalidated.  Make sure the
+            next mouse move event starts over from an absolute baseline. */
+         forceNextMouseMoveAbsolute = TRUE;
++        postedMouseLocationValid = FALSE;
+ 
+         userInfo = @{
+             WineDisplayConfigurationNotificationDisplayIDKey: @(display),
+@@ -2573,6 +2608,7 @@ - (void)applicationDidBecomeActive:(NSNotification *)notification
+         // movement deltas are invalidated.  Make sure the next mouse move event
+         // starts over from an absolute baseline.
+         forceNextMouseMoveAbsolute = TRUE;
++        postedMouseLocationValid = FALSE;
+ 
+         macdrv_gcmouse_update_target(false);
+     }
+diff --git a/dlls/winemac.drv/cocoa_event.m b/dlls/winemac.drv/cocoa_event.m
+index d7fca002a38..86c2ce522be 100644
+--- a/dlls/winemac.drv/cocoa_event.m
++++ b/dlls/winemac.drv/cocoa_event.m
+@@ -218,6 +218,8 @@ - (void) postEventObject:(MacDrvEvent*)event
+             lastEvent->event->window == event->event->window &&
+             lastEvent->event->mouse_moved.drag == event->event->mouse_moved.drag)
+         {
++            lastEvent->event->mouse_moved.raw_x += event->event->mouse_moved.raw_x;
++            lastEvent->event->mouse_moved.raw_y += event->event->mouse_moved.raw_y;
+             if (event->event->type == MOUSE_MOVED_RELATIVE)
+             {
+                 lastEvent->event->mouse_moved.x += event->event->mouse_moved.x;
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index 4013bcd3bb3..bac2525cb55 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -390,6 +390,8 @@ typedef struct macdrv_event {
+         struct {
+             int             x;
+             int             y;
++            int             raw_x;  /* MOUSE_MOVED_ABSOLUTE/RELATIVE: the motion in points, for raw input */
++            int             raw_y;
+             bool            drag;
+             unsigned long   time_ms;
+         }                                           mouse_moved;
+diff --git a/dlls/winemac.drv/mouse.c b/dlls/winemac.drv/mouse.c
+index dd7049973f1..7358cf84218 100644
+--- a/dlls/winemac.drv/mouse.c
++++ b/dlls/winemac.drv/mouse.c
+@@ -127,14 +127,12 @@ static const CFStringRef cocoa_cursor_names[] =
+  *
+  * Update the various window states on a mouse event.
+  *
+- * GCMouse sends WM_INPUT motion for its own movement (MOUSE_MOVED_RAW). The cursor events for that movement are
+- * sent with SEND_HWMSG_RAWINPUT and no raw frames, so the server doesn't derive raw motion from them too. That is
+- * decided per move: pointers GameController doesn't report (tablets, Universal Control, Screen Sharing, Mouse
+- * Keys, possibly trackpads) keep their raw motion, which is all the motion a raw input game sees from them.
+- * Buttons and wheels carry no motion of their own; they are always sent that way while a GCMouse is connected.
++ * Moves come with their raw motion (raw), which the server then uses instead of deriving it from the cursor.
++ * Buttons and wheels come without (raw is NULL); while a GCMouse is connected they are sent with
++ * SEND_HWMSG_RAWINPUT and no raw frames, since they carry no motion of their own.
+  */
+ static void send_mouse_input(HWND hwnd, WineWindow *cocoa_window, UINT flags, int x, int y,
+-                             DWORD mouse_data, BOOL drag, unsigned long time)
++                             DWORD mouse_data, BOOL drag, unsigned long time, const struct raw_mouse *raw)
+ {
+     UINT hw_flags = 0;
+     INPUT input;
+@@ -147,17 +145,9 @@ static void send_mouse_input(HWND hwnd, WineWindow *cocoa_window, UINT flags, in
+     input.mi.time           = time;
+     input.mi.dwExtraInfo    = 0;
+ 
+-    if (macdrv_gcmouse_input_active())
+-    {
+-        if (flags & (MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_LEFTUP | MOUSEEVENTF_RIGHTDOWN | MOUSEEVENTF_RIGHTUP |
+-                     MOUSEEVENTF_MIDDLEDOWN | MOUSEEVENTF_MIDDLEUP | MOUSEEVENTF_XDOWN | MOUSEEVENTF_XUP |
+-                     MOUSEEVENTF_WHEEL | MOUSEEVENTF_HWHEEL))
+-            hw_flags = SEND_HWMSG_RAWINPUT;
+-        else if (macdrv_gcmouse_moved_since(time - GCMOUSE_MOTION_WINDOW))
+-            hw_flags = SEND_HWMSG_RAWINPUT;
+-    }
++    if (raw || macdrv_gcmouse_input_active()) hw_flags = SEND_HWMSG_RAWINPUT;
+ 
+-    NtUserSendHardwareInput(hwnd, hw_flags, &input, 0);
++    NtUserSendHardwareInput(hwnd, hw_flags, &input, (LPARAM)raw);
+ }
+ 
+ 
+@@ -957,7 +947,7 @@ void macdrv_mouse_button(HWND hwnd, const macdrv_event *event)
+ 
+     send_mouse_input(hwnd, event->window, flags | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE,
+                      event->mouse_button.x, event->mouse_button.y,
+-                     data, FALSE, event->mouse_button.time_ms);
++                     data, FALSE, event->mouse_button.time_ms, NULL);
+ }
+ 
+ 
+@@ -968,11 +958,11 @@ void macdrv_mouse_button(HWND hwnd, const macdrv_event *event)
+  */
+ void macdrv_mouse_moved(HWND hwnd, const macdrv_event *event)
+ {
++    struct raw_mouse raw = { .count = 1 };
+     UINT flags = MOUSEEVENTF_MOVE;
+ 
+     if (event->type == MOUSE_MOVED_RAW)
+     {
+-        struct raw_mouse raw = { .count = 1 };
+         INPUT input = { .type = INPUT_MOUSE };
+ 
+         raw.data[0].x = event->mouse_moved.x;
+@@ -988,16 +978,25 @@ void macdrv_mouse_moved(HWND hwnd, const macdrv_event *event)
+         return;
+     }
+ 
+-    TRACE("win %p/%p %s (%d,%d) drag %d time %lu (%lu ticks ago)\n", hwnd, event->window,
++    TRACE("win %p/%p %s (%d,%d) raw (%d,%d) drag %d time %lu (%lu ticks ago)\n", hwnd, event->window,
+           (event->type == MOUSE_MOVED_RELATIVE) ? "relative" : "absolute",
+-          event->mouse_moved.x, event->mouse_moved.y, event->mouse_moved.drag,
+-          event->mouse_moved.time_ms, (NtGetTickCount() - event->mouse_moved.time_ms));
++          event->mouse_moved.x, event->mouse_moved.y, event->mouse_moved.raw_x, event->mouse_moved.raw_y,
++          event->mouse_moved.drag, event->mouse_moved.time_ms, (NtGetTickCount() - event->mouse_moved.time_ms));
+ 
+     if (event->type == MOUSE_MOVED_ABSOLUTE)
+         flags |= MOUSEEVENTF_ABSOLUTE;
+ 
++    /* Raw motion for a move is the cursor's motion in points (so Retina mode doesn't double it), which also goes on
++       at a clip edge, where the cursor stops. When a GCMouse made the move, it sends the raw motion itself
++       (MOUSE_MOVED_RAW), so the move has none: pointers GameController doesn't report (tablets, Universal
++       Control, Screen Sharing, Mouse Keys, possibly trackpads) keep theirs. A GCMouse report shortly before the
++       move marks it as the GCMouse's. */
++    raw.data[0].x = event->mouse_moved.raw_x;
++    raw.data[0].y = event->mouse_moved.raw_y;
++    if (macdrv_gcmouse_moved_since(event->mouse_moved.time_ms - GCMOUSE_MOTION_WINDOW)) raw.count = 0;
++
+     send_mouse_input(hwnd, event->window, flags, event->mouse_moved.x, event->mouse_moved.y,
+-                     0, event->mouse_moved.drag, event->mouse_moved.time_ms);
++                     0, event->mouse_moved.drag, event->mouse_moved.time_ms, &raw);
+ }
+ 
+ 
+@@ -1016,11 +1015,11 @@ void macdrv_mouse_scroll(HWND hwnd, const macdrv_event *event)
+     if (event->mouse_scroll.y_scroll)
+         send_mouse_input(hwnd, event->window, MOUSEEVENTF_WHEEL | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE,
+                          event->mouse_scroll.x, event->mouse_scroll.y,
+-                         event->mouse_scroll.y_scroll, FALSE, event->mouse_scroll.time_ms);
++                         event->mouse_scroll.y_scroll, FALSE, event->mouse_scroll.time_ms, NULL);
+     if (event->mouse_scroll.x_scroll)
+         send_mouse_input(hwnd, event->window, MOUSEEVENTF_HWHEEL | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE,
+                          event->mouse_scroll.x, event->mouse_scroll.y,
+-                         event->mouse_scroll.x_scroll, FALSE, event->mouse_scroll.time_ms);
++                         event->mouse_scroll.x_scroll, FALSE, event->mouse_scroll.time_ms, NULL);
+ }
+ 
+ 

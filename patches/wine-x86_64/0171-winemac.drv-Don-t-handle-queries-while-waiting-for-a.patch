@@ -1,0 +1,43 @@
+From 02737ae36b0496f71439cacdaafdddf90011696e Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 21:37:12 -0700
+Subject: [PATCH 171/171] winemac.drv: Don't handle queries while waiting for a display
+ mode change.
+
+win32u holds its display lock while the driver sets a mode, and
+macdrv_set_display_mode() waited for the main thread with OnMainThread(),
+which handles the main thread's queries meanwhile. A query for one of the
+thread's windows, such as the size limits AppKit asks for when a
+full-screen window goes into native fullscreen as the mode changes, sends
+WM_GETMINMAXINFO, which gets the monitor's info and takes the display lock
+again: the thread hung for good, its window full screen, while the mode
+change itself went through. Wait for the main thread without handling
+queries; they time out instead.
+---
+ dlls/winemac.drv/cocoa_app.m | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index 9718a637057..5475e28afd5 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -3159,10 +3159,18 @@ void macdrv_beep(void)
+ int macdrv_set_display_mode(CGDirectDisplayID displayID, CGDisplayModeRef display_mode)
+ {
+     __block int ret;
++    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+ 
+-    OnMainThread(^{
++    /* MetalSharp: win32u holds its display lock while the driver sets a mode, so this thread must not handle the
++       main thread's queries while it waits, as OnMainThread() does: a query for the size limits of one of its
++       windows (a window going native fullscreen, a resize) gets the monitor's info, which takes that lock again,
++       and the thread hangs for good. The main thread's queries time out instead. */
++    OnMainThreadAsync(^{
+         ret = [[WineApplicationController sharedController] setMode:display_mode forDisplay:displayID];
++        dispatch_semaphore_signal(done);
+     });
++    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
++    dispatch_release(done);
+ 
+     return ret;
+ }

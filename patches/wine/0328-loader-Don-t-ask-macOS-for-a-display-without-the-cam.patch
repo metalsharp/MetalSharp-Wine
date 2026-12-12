@@ -1,0 +1,28 @@
+From 7e5ffa28ba3301e066689083c853d3ef91727c6f Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 17:35:44 -0700
+Subject: [PATCH 328/328] loader: Don't ask macOS for a display without the camera
+ housing.
+
+NSPrefersDisplaySafeAreaCompatibilityMode has macOS switch the built-in
+panel to its mode below the housing's strip while Wine is in front and
+back when it isn't, so a game sees the display change size as it gains
+and loses the front, and NSScreen.safeAreaInsets no longer shows the
+housing. winemac.drv now shows Windows the area below the strip itself,
+in every mode and whether or not the program is in front.
+---
+ loader/wine_info.plist.in | 2 --
+ 1 file changed, 2 deletions(-)
+
+diff --git a/loader/wine_info.plist.in b/loader/wine_info.plist.in
+index deab25d54d8..d1fafe04345 100644
+--- a/loader/wine_info.plist.in
++++ b/loader/wine_info.plist.in
+@@ -28,7 +28,5 @@
+     <string>public.app-category.games</string>
+     <key>LSUIElement</key>
+     <string>1</string>
+-    <key>NSPrefersDisplaySafeAreaCompatibilityMode</key>
+-    <true/>
+ </dict>
+ </plist>
