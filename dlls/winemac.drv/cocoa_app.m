@@ -1430,6 +1430,12 @@ static void fkeys_apply(void)
             }
         }
 
+        /* Motion after a warp is measured from where it put the cursor.  The
+           event tap handler moves it somewhere of its own. */
+        postedMouseLocation = pos;
+        postedMouseLocationValid = ret && !(self.clippingCursor &&
+                                            [clipCursorHandler respondsToSelector:@selector(setCursorPosition:)]);
+
         if (ret)
         {
             WineEventQueue* queue;
@@ -1710,6 +1716,18 @@ static void fkeys_apply(void)
             {
                 if (self.clippingCursor)
                     [clipCursorHandler clipCursorLocation:&point];
+
+                /* Raw motion is the cursor's, in points: what the Win32 cursor
+                   moves by, but not doubled in Retina mode.  Without a position
+                   it was last sent to, there's none. */
+                if (postedMouseLocationValid)
+                {
+                    rawMoveDeltaX += point.x - postedMouseLocation.x;
+                    rawMoveDeltaY += point.y - postedMouseLocation.y;
+                }
+                postedMouseLocation = point;
+                postedMouseLocationValid = TRUE;
+
                 point = cgpoint_win_from_mac_screen(point);
 
                 event = macdrv_create_event(MOUSE_MOVED_ABSOLUTE, targetWindow);
@@ -1722,6 +1740,13 @@ static void fkeys_apply(void)
             else
             {
                 double scale = retina_on ? 2 : 1;
+
+                /* A pinned cursor stays put; its raw motion is the event's,
+                   which the server doesn't stop at the clip edge. */
+                rawMoveDeltaX += [anEvent deltaX];
+                rawMoveDeltaY += [anEvent deltaY];
+                postedMouseLocation = point;
+                postedMouseLocationValid = TRUE;
 
                 /* Add event delta to accumulated delta error */
                 /* deltaY is already flipped */
@@ -1739,6 +1764,12 @@ static void fkeys_apply(void)
 
             if (event->type == MOUSE_MOVED_ABSOLUTE || event->mouse_moved.x || event->mouse_moved.y)
             {
+                /* Keep the remainder after integer truncation. */
+                event->mouse_moved.raw_x = rawMoveDeltaX;
+                event->mouse_moved.raw_y = rawMoveDeltaY;
+                rawMoveDeltaX -= event->mouse_moved.raw_x;
+                rawMoveDeltaY -= event->mouse_moved.raw_y;
+
                 event->mouse_moved.time_ms = [self ticksForEventTime:[anEvent timestamp]];
                 event->mouse_moved.drag = drag;
 
@@ -1750,7 +1781,10 @@ static void fkeys_apply(void)
             lastTargetWindow = targetWindow;
         }
         else
+        {
             lastTargetWindow = nil;
+            postedMouseLocationValid = FALSE;
+        }
 
         [self updateCursor:FALSE];
     }
@@ -2503,6 +2537,7 @@ static void fkeys_apply(void)
            Accumulated mouse movement deltas are invalidated.  Make sure the
            next mouse move event starts over from an absolute baseline. */
         forceNextMouseMoveAbsolute = TRUE;
+        postedMouseLocationValid = FALSE;
 
         userInfo = @{
             WineDisplayConfigurationNotificationDisplayIDKey: @(display),
@@ -2573,6 +2608,7 @@ static void fkeys_apply(void)
         // movement deltas are invalidated.  Make sure the next mouse move event
         // starts over from an absolute baseline.
         forceNextMouseMoveAbsolute = TRUE;
+        postedMouseLocationValid = FALSE;
 
         macdrv_gcmouse_update_target(false);
     }
