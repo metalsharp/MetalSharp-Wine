@@ -594,10 +594,16 @@ bool CommandStream::allocateVisibilitySlot(__strong id<MTLBuffer>& buffer, NSUIn
 }
 
 void CommandStream::present(id<CAMetalDrawable> drawable, double minimumDuration) {
+#if TARGET_OS_SIMULATOR
+    /* the simulator has no presentDrawable:afterMinimumDuration: */
+    (void)minimumDuration;
+    [commandBuffer() presentDrawable:drawable];
+#else
     if (minimumDuration > 0.0)
         [commandBuffer() presentDrawable:drawable afterMinimumDuration:minimumDuration];
     else
         [commandBuffer() presentDrawable:drawable];
+#endif
     indirectWaited_ = false;
 }
 
