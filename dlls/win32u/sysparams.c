@@ -166,7 +166,11 @@ static INT64 last_query_display_time;
 static UINT64 monitor_update_serial;
 static pthread_mutex_t display_lock = PTHREAD_MUTEX_INITIALIZER;
 
-BOOL emulate_modeset = FALSE;
+/* MetalSharp: on by default. A real mode change on macOS switches the display under every app,
+ * captures all displays, turns Retina off for the session, and on 5K and other HiDPI displays offers
+ * modes at one pixel per point that shrink everything. Emulated modes keep the display as it is and
+ * scale the game's resolution to it, aspect kept. EmulateModeset=N switches real modes again. */
+BOOL emulate_modeset = TRUE;
 BOOL decorated_mode = TRUE;
 BOOL use_egl = TRUE;
 UINT64 thunk_lock_callback = 0;
