@@ -1784,6 +1784,12 @@ static void fkeys_apply(void)
                             type == NSEventTypeRightMouseDown ||
                             type == NSEventTypeOtherMouseDown);
             CGPoint pt = CGEventGetLocation([theEvent CGEvent]);
+            /* Downs are matched with ups per button: every button past the
+               right one is an "other" mouse event, so matching by event type
+               let a middle button's up eat an X button's. */
+            NSInteger buttonNumber = [theEvent buttonNumber];
+            NSUInteger buttonMask = (buttonNumber >= 0 && buttonNumber < sizeof(NSUInteger) * 8) ?
+                                    (NSUInteger)1 << buttonNumber : 0;
 
             if (self.clippingCursor)
                 [clipCursorHandler clipCursorLocation:&pt];
@@ -1832,14 +1838,12 @@ static void fkeys_apply(void)
                     [theEvent wine_commandKeyDown])
                     toggleConfine = TRUE;
                 else if (process)
-                    unmatchedMouseDowns |= NSEventMaskFromType(type);
+                    unmatchedMouseDowns |= buttonMask;
             }
             else
             {
-                NSEventType downType = type - 1;
-                NSUInteger downMask = NSEventMaskFromType(downType);
-                process = (unmatchedMouseDowns & downMask) != 0;
-                unmatchedMouseDowns &= ~downMask;
+                process = (unmatchedMouseDowns & buttonMask) != 0;
+                unmatchedMouseDowns &= ~buttonMask;
             }
 
             if (process)
