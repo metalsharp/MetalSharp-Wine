@@ -259,7 +259,6 @@ done
 # SDL2 for winebus (controllers), as setup links it: the universal SDL2 from the shims. winebus.so dlopens it by name
 # from lib/wine/x86_64-unix (its only rpath is @loader_path/), as it does FreeType and GnuTLS there: without the link
 # there, SDL loads only when the launcher's DYLD_FALLBACK_LIBRARY_PATH has lib/, and pads have no XInput
-need "$M/runtime/shims/libSDL2-2.0.0.dylib"
 ln -sf ../share/metalsharp/runtime/shims/libSDL2-2.0.0.dylib "$C/lib/libSDL2-2.0.0.dylib"
 ln -sf ../../libSDL2-2.0.0.dylib "$C/lib/wine/x86_64-unix/libSDL2-2.0.0.dylib"
 
@@ -285,6 +284,7 @@ for f in d3d11.dll wfdxbackend-d3d11.dll wfdx-launchers-v1.dll; do
   cp -p "$WFDXCOMPAT_X86_64/$f" "$R/wfdxcompat/x86_64-windows/$f"
 done
 for d in mono-x86 mono-arm64 dxvk-1.10.3 goldberg shims fnalibs fna-kickstart faudio; do cp -Rp "$AS/$d" "$R/$d"; done
+need "$R/shims/libSDL2-2.0.0.dylib"   # winebus's, linked above
 # fnalibs' SDL2-linked FNA3D, FAudio, theorafile and FMOD (the fnalibs bundle) over the asset bundle's
 cp -Rp "$WORK/fnalibs/fnalibs/." "$R/fnalibs/"
 mkdir -p "$R/steam-bridge"
