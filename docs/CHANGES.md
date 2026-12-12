@@ -2,7 +2,7 @@
 
 The [release notes](https://github.com/metalsharp/MetalSharp-Wine/releases) have the full list for each release.
 
-## Unreleased
+## 15.0
 
 Both builds:
 
@@ -55,6 +55,8 @@ Both builds:
   - The image no longer goes soft and sharpens again when a game's textures change size and its picture doesn't, as Unreal's do. The temporal scaler and the frame interpolator go on with the frames they have, instead of starting over.
   - The picture no longer shrinks into the top left while a temporal scaler is made ready: only the picture is scaled then, not the whole texture it is in.
 - **Games show their own details on Discord** (#247 for arm64, patch 0354; #248 for x86_64, patch 0178). A game with Discord support connects to `\\.\pipe\discord-ipc-0`, which only Discord for Windows makes. `mountmgr.sys` now makes it and passes each connection on to the Discord app on the Mac, with nothing to install in the prefix. MetalSharp's own display of the game being played (metalsharp/MetalSharp#890) steps aside meanwhile. Games on the Linux engine (`wine -linuxhost`) don't have it.
+- **The x86_64 app carries KosmicKrisp and Zink**, as the FEX build does: `SharpVK_Switch=1` and `SharpGL_Switch=1` work on it. Its earlier releases were packaged without them.
+- **The version reads "MetalSharp Wine 15.0"** (#250, #251; patches 0355 and 0179).
 
 ## 14.0
 
