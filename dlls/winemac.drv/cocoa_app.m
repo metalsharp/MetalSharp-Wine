@@ -1461,6 +1461,8 @@ static void fkeys_apply(void)
 
     - (BOOL) startClippingCursor:(CGRect)rect
     {
+        CGPoint location;
+
         if (!clipCursorHandler) {
             if (use_confinement_cursor_clipping && [WineConfinementClipCursorHandler isAvailable])
                 clipCursorHandler = [[WineConfinementClipCursorHandler alloc] init];
@@ -1478,7 +1480,15 @@ static void fkeys_apply(void)
         if (![clipCursorHandler startClippingCursor:rect])
             return FALSE;
 
-        [self setCursorPosition:NSPointToCGPoint([self flippedMouseLocation:[NSEvent mouseLocation]])];
+        /* Move the cursor into the new rect.  A warp discards the moves not
+           yet delivered and those AppKit has queued, so don't warp a cursor
+           that is already inside: games that clip again every frame or on
+           every window move would lose that motion each time.  The event tap
+           handler needs the warp to set up its synthesized location. */
+        location = NSPointToCGPoint([self flippedMouseLocation:[NSEvent mouseLocation]]);
+        if ([clipCursorHandler isKindOfClass:[WineEventTapClipCursorHandler class]] ||
+            !CGRectContainsPoint([self effectiveCursorClipRect], location))
+            [self setCursorPosition:location];
 
         [self updateWindowsForCursorClipping];
 
@@ -1493,7 +1503,14 @@ static void fkeys_apply(void)
         if (![clipCursorHandler stopClippingCursor])
             return FALSE;
 
-        lastSetCursorPositionTime = [[NSProcessInfo processInfo] systemUptime];
+        /* The event tap handler reassociates the mouse and the cursor, so the
+           moves AppKit has queued can carry its synthesized locations; skip
+           them.  Releasing a confinement rect moves nothing, but the Win32
+           cursor may have been left past a pinned cursor; the next move puts
+           it back where the cursor is. */
+        if ([clipCursorHandler isKindOfClass:[WineEventTapClipCursorHandler class]])
+            lastSetCursorPositionTime = [[NSProcessInfo processInfo] systemUptime];
+        forceNextMouseMoveAbsolute = TRUE;
 
         [self updateWindowsForCursorClipping];
 
