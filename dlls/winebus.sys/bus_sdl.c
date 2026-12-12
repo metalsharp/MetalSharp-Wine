@@ -123,6 +123,8 @@ static Uint16 (*pSDL_JoystickGetProductVersion)(SDL_Joystick * joystick);
 static Uint16 (*pSDL_JoystickGetVendor)(SDL_Joystick * joystick);
 static SDL_JoystickType (*pSDL_JoystickGetType)(SDL_Joystick * joystick);
 static const char *(*pSDL_JoystickGetSerial)(SDL_Joystick * joystick);
+static SDL_RWops *(*pSDL_RWFromFile)(const char *file, const char *mode);
+static int (*pSDL_GameControllerAddMappingsFromRW)(SDL_RWops *rw, int freerw);
 
 /* internal bits for extended rumble support, SDL_Haptic types are 16-bits */
 #define WINE_SDL_JOYSTICK_RUMBLE  0x40000000 /* using SDL_JoystickRumble API */
@@ -1073,6 +1075,42 @@ static void process_device_event(SDL_Event *event)
     pthread_mutex_unlock(&sdl_cs);
 }
 
+/* the SDL_GameControllerDB that the package installs in Wine's data directory */
+static const char *get_controller_db_path(void)
+{
+    static const WCHAR nameW[] = {'\\','g','a','m','e','c','o','n','t','r','o','l','l','e','r','d','b','.','t','x','t',0};
+    static char *path;
+    const WCHAR *dir;
+    WCHAR *file;
+    SIZE_T len;
+
+    if (path || !(dir = ntdll_get_data_dir())) return path;
+    len = wcslen(dir);
+    if (!(file = malloc((len + ARRAY_SIZE(nameW)) * sizeof(WCHAR)))) return NULL;
+    memcpy(file, dir, len * sizeof(WCHAR));
+    memcpy(file + len, nameW, sizeof(nameW));
+    if (ntdll_get_unix_file_name(file, &path, FILE_OPEN)) path = NULL;
+    free(file);
+    return path;
+}
+
+static void add_mappings_file(const char *path)
+{
+    SDL_RWops *rw;
+    int count;
+
+    if (!path || !*path) return;
+    if (!(rw = pSDL_RWFromFile(path, "rb")))
+    {
+        WARN("Could not open mappings file %s: %s\n", debugstr_a(path), pSDL_GetError());
+        return;
+    }
+    if ((count = pSDL_GameControllerAddMappingsFromRW(rw, 1)) < 0)
+        WARN("Failed to add mappings from %s: %s\n", debugstr_a(path), pSDL_GetError());
+    else
+        TRACE("Added %d mappings from %s\n", count, debugstr_a(path));
+}
+
 NTSTATUS sdl_bus_init(void *args)
 {
     const char *mapping;
@@ -1149,6 +1187,8 @@ NTSTATUS sdl_bus_init(void *args)
     pSDL_JoystickGetVendor = dlsym(sdl_handle, "SDL_JoystickGetVendor");
     pSDL_JoystickGetType = dlsym(sdl_handle, "SDL_JoystickGetType");
     pSDL_JoystickGetSerial = dlsym(sdl_handle, "SDL_JoystickGetSerial");
+    pSDL_RWFromFile = dlsym(sdl_handle, "SDL_RWFromFile");
+    pSDL_GameControllerAddMappingsFromRW = dlsym(sdl_handle, "SDL_GameControllerAddMappingsFromRW");
 
     /* SDL_QUIT does not stop winedevice; keep the existing signal handlers. */
     pSDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
@@ -1167,8 +1207,15 @@ NTSTATUS sdl_bus_init(void *args)
     pSDL_JoystickEventState(SDL_ENABLE);
     pSDL_GameControllerEventState(SDL_ENABLE);
 
-    /* Process mappings: the registry ones, then the environment, which wins
-     * for a device that both map. */
+    /* Process mappings: the community database in Wine's data directory,
+     * then the registry ones, then the environment, each winning for a
+     * device that an earlier one maps too. */
+    if (pSDL_RWFromFile && pSDL_GameControllerAddMappingsFromRW)
+    {
+        add_mappings_file(get_controller_db_path());
+        /* SDL read this one at init, before the database */
+        add_mappings_file(getenv("SDL_GAMECONTROLLERCONFIG_FILE"));
+    }
     if (pSDL_GameControllerAddMapping)
     {
         for (i = 0; i < options->mappings_count; ++i)
