@@ -4490,6 +4490,7 @@ void virtual_init_user_shared_data(void)
     data->NXSupportPolicy       = NX_SUPPORT_POLICY_OPTIN;
     data->ActiveProcessorCount  = cpu_count;
     data->ActiveGroupCount      = 1;
+    data->QpcFrequency          = TICKSPERSEC;
 
     switch (native_machine)
     {
