@@ -1243,6 +1243,45 @@ NTSTATUS WINAPI NtGdiDdDDICheckOcclusion( const D3DKMT_CHECKOCCLUSION *desc )
 }
 
 /******************************************************************************
+ *           NtGdiDdDDIWaitForVerticalBlankEvent    (win32u.@)
+ */
+NTSTATUS WINAPI NtGdiDdDDIWaitForVerticalBlankEvent( const D3DKMT_WAITFORVERTICALBLANKEVENT *desc )
+{
+    UINT64 elapsed, period;
+    UINT height;
+
+    TRACE( "(%p)\n", desc );
+
+    if (!desc || !get_d3dkmt_adapter( desc->hAdapter )) return STATUS_INVALID_PARAMETER;
+    return get_source_vertical_blank( desc->VidPnSourceId, TRUE, &elapsed, &period, &height );
+}
+
+/******************************************************************************
+ *           NtGdiDdDDIGetScanLine    (win32u.@)
+ */
+NTSTATUS WINAPI NtGdiDdDDIGetScanLine( D3DKMT_GETSCANLINE *desc )
+{
+    UINT64 elapsed, period, line;
+    UINT height, blank;
+    NTSTATUS status;
+
+    TRACE( "(%p)\n", desc );
+
+    if (!desc || !get_d3dkmt_adapter( desc->hAdapter )) return STATUS_INVALID_PARAMETER;
+    if ((status = get_source_vertical_blank( desc->VidPnSourceId, FALSE, &elapsed, &period, &height )))
+        return status;
+
+    /* A frame starts with the vertical blank, which takes about 1/25 of the lines (45 of 1125 at
+     * 1080p), and the scan line counts on through it after the visible ones. */
+    if (!height) height = 1;
+    blank = max( height / 24, 1 );
+    line = min( elapsed, period - 1 ) * (height + blank) / period;
+    desc->InVerticalBlank = line < blank;
+    desc->ScanLine = line < blank ? height + line : line - blank;
+    return STATUS_SUCCESS;
+}
+
+/******************************************************************************
  *           NtGdiDdDDICheckVidPnExclusiveOwnership    (win32u.@)
  */
 NTSTATUS WINAPI NtGdiDdDDICheckVidPnExclusiveOwnership( const D3DKMT_CHECKVIDPNEXCLUSIVEOWNERSHIP *desc )
