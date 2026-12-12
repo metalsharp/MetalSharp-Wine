@@ -720,13 +720,233 @@ void msync_cache_inproc_sync( HANDLE handle, int type, unsigned int access, unsi
     unlock_msync_cache();
 }
 
+/* A parked msync wait holds no reference to its objects, and its handles are looked up again when it
+ * falls back to the server. On Windows a wait keeps its objects, so closing a handle it waits on
+ * changes nothing for it. NtWaitFor*Object(s) describe themselves with a msync_wait_ref; once their
+ * msync wait parks, the ref is on this list, and closing one of its handles duplicates the handle
+ * for it first (the server still has it then). The wait goes on with the duplicate and closes it
+ * when it ends. Under msync_cache_lock. */
+static __thread struct msync_wait_ref *msync_current_wait;
+static struct msync_wait_ref *msync_parked_waits;
+static HANDLE msync_orphaned_keeps[64];  /* of threads that died parked, closed by the next wait */
+static unsigned int msync_orphaned_count;
+
+void msync_wait_begin( struct msync_wait_ref *ref, DWORD count, const HANDLE *handles )
+{
+    ref->handles = handles;
+    ref->count = count;
+    ref->parked = FALSE;
+    ref->kept = 0;
+    ref->outer = msync_current_wait;
+    msync_current_wait = ref;
+}
+
+/* The handles to wait on now: the caller's, or duplicates of the ones closed since the wait parked. */
+const HANDLE *msync_wait_handles( struct msync_wait_ref *ref, HANDLE *buffer )
+{
+    DWORD i;
+
+    if (!ref->parked || !__atomic_load_n( &ref->kept, __ATOMIC_ACQUIRE )) return ref->handles;
+    for (i = 0; i < ref->count; i++)
+    {
+        HANDLE keep = __atomic_load_n( &ref->keep[i], __ATOMIC_ACQUIRE );
+        buffer[i] = keep ? keep : ref->parked_handles[i];
+    }
+    return buffer;
+}
+
+LONG msync_wait_kept( struct msync_wait_ref *ref )
+{
+    return ref->parked ? __atomic_load_n( &ref->kept, __ATOMIC_ACQUIRE ) : 0;
+}
+
+void msync_wait_end( struct msync_wait_ref *ref )
+{
+    HANDLE close[ARRAY_SIZE(ref->keep) + ARRAY_SIZE(msync_orphaned_keeps)];
+    unsigned int i, count = 0;
+
+    if (ref->parked)
+    {
+        struct msync_wait_ref **ptr;
+
+        lock_msync_cache();
+        for (ptr = &msync_parked_waits; *ptr; ptr = &(*ptr)->next)
+        {
+            if (*ptr != ref) continue;
+            *ptr = ref->next;
+            break;
+        }
+        ref->parked = FALSE;
+        if (ref->kept)
+            for (i = 0; i < ref->count; i++) if (ref->keep[i]) close[count++] = ref->keep[i];
+        while (msync_orphaned_count) close[count++] = msync_orphaned_keeps[--msync_orphaned_count];
+        unlock_msync_cache();
+        for (i = 0; i < count; i++) NtClose( close[i] );
+    }
+    msync_current_wait = ref->outer;
+}
+
+/* Called before a wait first sleeps. Fails if one of its handles was closed since it was looked up. */
+static BOOL msync_park( DWORD count, const HANDLE *handles, struct msync_shared_state **states )
+{
+    struct msync_wait_ref *ref = msync_current_wait;
+    struct msync_cache_entry *entry;
+    BOOL ret = TRUE;
+    DWORD i;
+
+    if (!ref || ref->parked) return TRUE;
+    /* not the handles of the NtWaitFor* call (a copy of a caller's array that changed meanwhile) */
+    if (ref->count != count) return TRUE;
+    for (i = 0; i < count; i++) if (ref->handles[i] != handles[i]) return TRUE;
+
+    lock_msync_cache();
+    for (i = 0; i < count; i++)
+    {
+        if (get_msync_cache_entry( handles[i], &entry ) && entry->valid && entry->handle == handles[i] &&
+            entry->state.ptr == states[i]) continue;
+        TRACE( "fallback handle %p closed before the wait parked\n", handles[i] );
+        ret = FALSE;
+        break;
+    }
+    if (ret)
+    {
+        memcpy( ref->parked_handles, handles, count * sizeof(*handles) );
+        memset( ref->keep, 0, count * sizeof(*ref->keep) );
+        ref->owner = pthread_self();
+        ref->next = msync_parked_waits;
+        msync_parked_waits = ref;
+        ref->parked = TRUE;
+    }
+    unlock_msync_cache();
+    return ret;
+}
+
+static BOOL msync_parked_on_locked( HANDLE handle )
+{
+    struct msync_wait_ref *ref;
+    DWORD i;
+
+    for (ref = msync_parked_waits; ref; ref = ref->next)
+        for (i = 0; i < ref->count; i++)
+            if (ref->parked_handles[i] == handle && !ref->keep[i]) return TRUE;
+    return FALSE;
+}
+
+static void msync_mark_local_locked( HANDLE handle, unsigned char kind )
+{
+    struct msync_cache_entry *entry;
+
+    if (!get_msync_cache_entry( handle, &entry )) return;
+    if (entry->handle && entry->handle != handle) memset( entry, 0, sizeof(*entry) );
+    entry->handle = handle;
+    if (kind == MSYNC_KIND_EVENT) entry->local_event = 1;
+    else if (kind == MSYNC_KIND_MUTEX) entry->local_mutex = 1;
+    else if (kind == MSYNC_KIND_SEMAPHORE) entry->local_semaphore = 1;
+    msync_set_handle_kind( handle, kind );
+}
+
+/* Called while closing "handle" (under fd_cache_mutex, before the server closes it): give each
+ * parked wait on it a duplicate. Waits can't park on it any more, its cache entry is gone. */
+static void msync_keep_parked_objects( HANDLE handle, unsigned char kind )
+{
+    struct msync_wait_ref *ref;
+    BOOL more = TRUE;
+    DWORD i;
+
+    while (more)
+    {
+        HANDLE keep = 0;
+        NTSTATUS status;
+
+        SERVER_START_REQ( dup_handle )
+        {
+            req->src_process = wine_server_obj_handle( NtCurrentProcess() );
+            req->src_handle  = wine_server_obj_handle( handle );
+            req->dst_process = wine_server_obj_handle( NtCurrentProcess() );
+            req->access      = 0;
+            req->attributes  = 0;
+            req->options     = DUPLICATE_SAME_ACCESS;
+            if (!(status = wine_server_call( req ))) keep = wine_server_ptr_handle( reply->handle );
+        }
+        SERVER_END_REQ;
+        if (status)
+        {
+            WARN( "handle %p closed during a wait, can't keep it: %#x\n", handle, (int)status );
+            return;
+        }
+        TRACE( "handle %p closed during a wait, which goes on with %p\n", handle, keep );
+
+        more = FALSE;
+        lock_msync_cache();
+        for (ref = msync_parked_waits; ref; ref = ref->next)
+        {
+            for (i = 0; i < ref->count; i++)
+            {
+                if (ref->parked_handles[i] != handle || ref->keep[i]) continue;
+                if (!keep)
+                {
+                    more = TRUE;
+                    continue;
+                }
+                msync_mark_local_locked( keep, kind );
+                __atomic_store_n( &ref->keep[i], keep, __ATOMIC_RELEASE );
+                __atomic_fetch_add( &ref->kept, 1, __ATOMIC_RELEASE );
+                keep = 0;
+            }
+        }
+        unlock_msync_cache();
+
+        if (keep)  /* the wait ended meanwhile; nobody else knows this handle */
+        {
+            SERVER_START_REQ( close_handle )
+            {
+                req->handle = wine_server_obj_handle( keep );
+                wine_server_call( req );
+            }
+            SERVER_END_REQ;
+        }
+    }
+}
+
+/* A dying thread's parked waits: its stack goes away. */
+void msync_thread_exit(void)
+{
+    struct msync_wait_ref **ptr;
+    pthread_t self = pthread_self();
+    DWORD i;
+
+    msync_current_wait = NULL;
+    if (!__atomic_load_n( &msync_parked_waits, __ATOMIC_RELAXED )) return;
+
+    lock_msync_cache();
+    for (ptr = &msync_parked_waits; *ptr;)
+    {
+        struct msync_wait_ref *ref = *ptr;
+
+        if (!pthread_equal( ref->owner, self ))
+        {
+            ptr = &ref->next;
+            continue;
+        }
+        *ptr = ref->next;
+        ref->parked = FALSE;
+        for (i = 0; i < ref->count; i++)
+            if (ref->keep[i] && msync_orphaned_count < ARRAY_SIZE(msync_orphaned_keeps))
+                msync_orphaned_keeps[msync_orphaned_count++] = ref->keep[i];
+    }
+    unlock_msync_cache();
+}
+
 void msync_drop_handle( HANDLE handle )
 {
     unsigned int entry, idx;
+    unsigned char kind;
+    BOOL parked;
 
     if (!do_msync()) return;
     if (!msync_handle_to_index( handle, &entry, &idx )) return;
 
+    kind = msync_get_handle_kind( handle );
     msync_set_handle_kind( handle, MSYNC_KIND_UNKNOWN );
 
     lock_msync_cache();
@@ -734,7 +954,10 @@ void msync_drop_handle( HANDLE handle )
     {
         memset( &msync_cache[entry][idx], 0, sizeof(msync_cache[entry][idx]) );
     }
+    parked = msync_parked_on_locked( handle );
     unlock_msync_cache();
+
+    if (parked) msync_keep_parked_objects( handle, kind );
 }
 
 void msync_note_fallback( HANDLE handle, NTSTATUS status )
@@ -1854,6 +2077,7 @@ NTSTATUS msync_wait_event( HANDLE handle, BOOLEAN alertable, const LARGE_INTEGER
         return STATUS_NOT_IMPLEMENTED;
     if (timeout) get_relative_timeout_abs( timeout, &deadline );
     if ((ret = get_direct_event_wait_slot())) return ret;
+    if (!msync_park( 1, &handle, &state )) return STATUS_NOT_IMPLEMENTED;
     if ((ret = msync_register_direct_event( state, event_idx, generation )) != STATUS_PENDING) return ret;
     /* Registration checked the level under the Event lock before publishing
      * this generation-tagged word. A completion before the kernel call changes
@@ -1997,6 +2221,7 @@ NTSTATUS msync_wait_mutex( HANDLE handle, BOOLEAN alertable, const LARGE_INTEGER
             wait_timeout_ptr = &wait_timeout;
         }
 
+        if (!msync_park( 1, &handle, &state )) return STATUS_NOT_IMPLEMENTED;
         ret = msync_wait_address( &state->low, owner, wait_timeout_ptr );
         if (ret == STATUS_TIMEOUT)
         {
@@ -2122,6 +2347,7 @@ NTSTATUS msync_wait_semaphore( HANDLE handle, BOOLEAN alertable, const LARGE_INT
             ns_to_timespec( MSYNC_BLOCKING_FALLBACK_NS, &wait_timeout );
             wait_timeout_ptr = &wait_timeout;
         }
+        if (!msync_park( 1, &handle, &state )) return STATUS_NOT_IMPLEMENTED;
         ret = msync_wait_address( &state->low, 0, wait_timeout_ptr );
         if (ret == STATUS_TIMEOUT)
         {
@@ -2588,6 +2814,7 @@ NTSTATUS msync_wait_multiple( DWORD count, const HANDLE *handles, WAIT_TYPE type
         }
         if ((ret = get_msync_wait_slot()))
             return ret == STATUS_NOT_IMPLEMENTED ? STATUS_NOT_IMPLEMENTED : ret;
+        if (!msync_park( count, local_handles, states )) return STATUS_NOT_IMPLEMENTED;
         if (timeout) get_relative_timeout_abs( timeout, &deadline );
 
         for (;;)
@@ -2658,6 +2885,7 @@ NTSTATUS msync_wait_multiple( DWORD count, const HANDLE *handles, WAIT_TYPE type
     }
     if ((ret = get_msync_wait_slot()))
         return ret == STATUS_NOT_IMPLEMENTED ? STATUS_NOT_IMPLEMENTED : ret;
+    if (!msync_park( count, local_handles, states )) return STATUS_NOT_IMPLEMENTED;
     if (timeout) get_relative_timeout_abs( timeout, &deadline );
 
     for (;;)
