@@ -17,6 +17,7 @@
 #include "core/proc_table.h"
 #include "core/stats.h"
 #include "core/surface.h"
+#include "core/texture_storage.h"
 #include "core/util/crash.h"
 #include "core/util/log.h"
 #include "core/util/thread_qos.h"
@@ -516,4 +517,23 @@ WMGL_EXPORT int wmgl_log_level(const char* category) {
 WMGL_EXPORT void wmgl_log_write(int level, const char* category, const char* text) {
     if (level < 0) return;
     logText(static_cast<LogLevel>(level > 3 ? 3 : level), moduleCategory(category), text);
+}
+
+WMGL_EXPORT unsigned int wmgl_export_texture_iosurface(unsigned int texture, unsigned int internalformat, int width,
+                                                       int height) {
+    CallPool pool;
+    Context* ctx = currentContext();
+    if (!ctx) return 0;
+    return allocateIOSurfaceTexture(*ctx, texture, internalformat, width, height);
+}
+
+WMGL_EXPORT unsigned long long wmgl_mark_frame(void) {
+    CallPool pool;
+    Context* ctx = currentContext();
+    if (!ctx) return 0;
+    return ctx->stream().markAndFlush();
+}
+
+WMGL_EXPORT int wmgl_wait_frame_mark(unsigned long long mark, unsigned int timeout_ms) {
+    return CommandStream::waitFrameMark(mark, timeout_ms) ? 1 : 0;
 }

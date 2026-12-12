@@ -1048,13 +1048,40 @@ NTSTATUS wmgl_unix_extensions_string( void *args )
     char *buffer = (char *)(ULONG_PTR)params->buffer;
 
     const char *es = es_max_version( NULL, NULL ) ? wgl_es_extensions : "";
-    size_t length = strlen( wgl_extensions ), es_length = strlen( es );
+    const char *interop = (wmgl.export_texture_iosurface && wmgl.mark_frame && wmgl.wait_frame_mark)
+                              ? " WGL_WMGL_metalvr_interop" : "";
+    size_t length = strlen( wgl_extensions ), es_length = strlen( es ), interop_length = strlen( interop );
 
-    params->needed = length + es_length + 1;
+    params->needed = length + es_length + interop_length + 1;
     if (buffer && params->size >= params->needed)
     {
         memcpy( buffer, wgl_extensions, length );
-        memcpy( buffer + length, es, es_length + 1 );
+        memcpy( buffer + length, es, es_length );
+        memcpy( buffer + length + es_length, interop, interop_length + 1 );
     }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS wmgl_unix_export_iosurface( void *args )
+{
+    struct wmgl_export_iosurface_params *params = args;
+    params->iosurface_id = wmgl.export_texture_iosurface
+                               ? wmgl.export_texture_iosurface( params->texture, params->internalformat,
+                                                                params->width, params->height )
+                               : 0;
+    return wmgl_after_call();
+}
+
+NTSTATUS wmgl_unix_mark_frame( void *args )
+{
+    struct wmgl_mark_frame_params *params = args;
+    params->mark = wmgl.mark_frame ? wmgl.mark_frame() : 0;
+    return wmgl_after_call();
+}
+
+NTSTATUS wmgl_unix_wait_frame_mark( void *args )
+{
+    struct wmgl_wait_frame_mark_params *params = args;
+    params->completed = wmgl.wait_frame_mark ? wmgl.wait_frame_mark( params->mark, params->timeout_ms ) : 1;
     return STATUS_SUCCESS;
 }

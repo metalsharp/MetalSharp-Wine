@@ -323,6 +323,7 @@ public:
     GLsizei mtlLevels = 0;          // levels allocated (from level 0)
     GLsizei mtlWidth = 0, mtlHeight = 0, mtlDepth = 0, mtlSamples = 0;
     bool storageDirty = true;       // images changed shape; storage must be rebuilt
+    uint32_t iosurfaceId = 0;       // the IOSurface mtl is in (allocateIOSurfaceTexture), or 0
     // Without BC on the GPU, S3TC is kept as ASTC (pixel_format.h). A texture
     // given blocks ASTC cannot hold (RGB-format BC1 of three colours with
     // black texels; BC2 or BC3 further off than DeviceCaps::bcAstcDifference)

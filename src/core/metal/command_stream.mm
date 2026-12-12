@@ -5,9 +5,12 @@
 #import <QuartzCore/CAMetalLayer.h>
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <set>
 #include <time.h>
 #include <unordered_map>
 
@@ -51,6 +54,45 @@ bool sliceRangesOverlap(uint32_t sliceA, uint32_t layersA, uint32_t sliceB, uint
     return sliceA < endB && sliceB < endA;
 }
 
+// The marks of markAndFlush whose work still runs. A mark is waited for on
+// threads without a context, so they belong to no context or queue.
+class FrameMarkTracker {
+public:
+    static FrameMarkTracker& get() {
+        static FrameMarkTracker* tracker = new FrameMarkTracker();  // never destroyed: handlers may run at exit
+        return *tracker;
+    }
+
+    uint64_t reserve() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const uint64_t mark = next_++;
+        inflight_.insert(mark);
+        return mark;
+    }
+
+    void complete(uint64_t mark) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        inflight_.erase(mark);
+        cv_.notify_all();
+    }
+
+    bool wait(uint64_t mark, uint32_t timeoutMs) {
+        if (!mark) return true;
+        std::unique_lock<std::mutex> lock(mutex_);
+        auto done = [&] { return !inflight_.count(mark); };
+        if (timeoutMs == UINT32_MAX) {
+            cv_.wait(lock, done);
+            return true;
+        }
+        return cv_.wait_for(lock, std::chrono::milliseconds(timeoutMs), done);
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    uint64_t next_ = 1;
+    std::set<uint64_t> inflight_;
+};
 }  // namespace
 
 bool RenderTargetDesc::operator==(const RenderTargetDesc& o) const {
@@ -971,14 +1013,21 @@ void CommandStream::waitForPrelude() {
     lastPrelude_ = nil;
 }
 
-uint64_t CommandStream::flush(bool keepPendingClear) {
+uint64_t CommandStream::flush(bool keepPendingClear, uint64_t* mark) {
     flushDeferred_ = false;
     if (!keepPendingClear && __builtin_expect(surfaceBlit_ != nullptr, 0)) flushSurfaceBlit();
     if (__builtin_expect(deferred_ != nullptr, 0)) runDeferred();
     if (!keepPendingClear) resolvePendingClear();
     endEncoder(PassEnd::Commit);
     commitPrelude();
+    // Nothing recorded here, but work of the share group still runs: an empty
+    // command buffer completes after it (one queue, in order).
+    if (mark && !buffer_ && !queue_.idle()) commandBuffer();
     if (!buffer_) return lastCommitted_;
+    if (mark) {
+        const uint64_t reserved = *mark = FrameMarkTracker::get().reserve();
+        [buffer_ addCompletedHandler:^(id<MTLCommandBuffer>) { FrameMarkTracker::get().complete(reserved); }];
+    }
     stats::count(&stats::Frame::commits);
     lastCommitNanos_ = stats::nowNanos();
     drawsSinceCommit_ = 0;
@@ -1011,6 +1060,16 @@ void CommandStream::waitFor(uint64_t serial) {
     stats::count(&stats::Frame::waits);
     stats::Timer timer(&stats::Frame::waitNanos);
     queue_.wait(serial);
+}
+
+uint64_t CommandStream::markAndFlush() {
+    uint64_t mark = 0;
+    flush(false, &mark);
+    return mark;
+}
+
+bool CommandStream::waitFrameMark(uint64_t mark, uint32_t timeoutMs) {
+    return FrameMarkTracker::get().wait(mark, timeoutMs);
 }
 
 void CommandStream::memoryBarrier(bool attachments, bool commands) {

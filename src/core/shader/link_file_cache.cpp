@@ -3,6 +3,7 @@
 #include "core/limits.h"
 
 #include <dirent.h>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <pwd.h>
@@ -10,11 +11,12 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
-#include <algorithm>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 
 namespace wmgl::shader {
@@ -335,33 +337,37 @@ void trimDirectory() {
     static std::once_flag once;
     std::call_once(once, [] {
         const std::string& dir = cacheDirectory();
-        DIR* d = ::opendir(dir.c_str());
-        if (!d) return;
-        struct File {
-            std::string path;
-            uint64_t bytes;
-            time_t time;
-        };
-        std::vector<File> files;
-        uint64_t total = 0;
-        while (dirent* e = ::readdir(d)) {
-            const size_t n = std::strlen(e->d_name);
-            if (n < 5 || std::strcmp(e->d_name + n - 5, ".link") != 0) continue;
-            File file{dir + "/" + e->d_name, 0, 0};
-            struct stat st;
-            if (::stat(file.path.c_str(), &st) != 0) continue;
-            file.bytes = static_cast<uint64_t>(st.st_size);
-            file.time = st.st_mtimespec.tv_sec;
-            total += file.bytes;
-            files.push_back(std::move(file));
-        }
-        ::closedir(d);
-        if (total <= kMaxBytes) return;
-        std::sort(files.begin(), files.end(), [](const File& a, const File& b) { return a.time < b.time; });
-        for (const File& file : files) {
-            if (total <= kKeepBytes) break;
-            if (::unlink(file.path.c_str()) == 0) total -= file.bytes;
-        }
+        if (dir.empty()) return;
+        dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), new std::string(dir), [](void* ctx) {
+            std::unique_ptr<std::string> dirPtr(static_cast<std::string*>(ctx));
+            DIR* d = ::opendir(dirPtr->c_str());
+            if (!d) return;
+            struct File {
+                std::string path;
+                uint64_t bytes;
+                time_t time;
+            };
+            std::vector<File> files;
+            uint64_t total = 0;
+            while (dirent* e = ::readdir(d)) {
+                const size_t n = std::strlen(e->d_name);
+                if (n < 5 || std::strcmp(e->d_name + n - 5, ".link") != 0) continue;
+                File file{*dirPtr + "/" + e->d_name, 0, 0};
+                struct stat st;
+                if (::stat(file.path.c_str(), &st) != 0) continue;
+                file.bytes = static_cast<uint64_t>(st.st_size);
+                file.time = st.st_mtimespec.tv_sec;
+                total += file.bytes;
+                files.push_back(std::move(file));
+            }
+            ::closedir(d);
+            if (total <= kMaxBytes) return;
+            std::sort(files.begin(), files.end(), [](const File& a, const File& b) { return a.time < b.time; });
+            for (const File& file : files) {
+                if (total <= kKeepBytes) break;
+                if (::unlink(file.path.c_str()) == 0) total -= file.bytes;
+            }
+        });
     });
 }
 
