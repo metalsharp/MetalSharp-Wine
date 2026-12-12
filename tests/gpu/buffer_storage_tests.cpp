@@ -186,3 +186,78 @@ GPU_TEST(gpu_buffer_subdata_streaming_pool) {
     glDeleteProgram(p);
     CHECK_GL();
 }
+
+// glCopyBufferSubData between idle/untouched buffers while a render pass is
+// open copies on the CPU (or hoists to the prelude upload buffer) without
+// splitting the open render pass.
+GPU_TEST(gpu_copy_buffer_subdata_keeps_open_pass) {
+    static const char* vs = R"(#version 330 core
+layout(location = 0) in vec2 pos;
+layout(location = 1) in vec4 col;
+out vec4 vCol;
+void main() {
+    gl_Position = vec4(pos, 0.0, 1.0);
+    vCol = col;
+})";
+    static const char* fs = R"(#version 330 core
+in vec4 vCol;
+out vec4 o;
+void main() { o = vCol; })";
+
+    GLuint p = gpu::program(vs, fs);
+    const float redQuad[4][6] = {
+        {-1, -1, 1, 0, 0, 1}, {1, -1, 1, 0, 0, 1},
+        {-1,  1, 1, 0, 0, 1}, {1,  1, 1, 0, 0, 1},
+    };
+    const float greenQuad[4][6] = {
+        {-1, -1, 0, 1, 0, 1}, {1, -1, 0, 1, 0, 1},
+        {-1,  1, 0, 1, 0, 1}, {1,  1, 0, 1, 0, 1},
+    };
+
+    GLuint vao = 0, src = 0, vboA = 0, vboB = 0;
+    glGenVertexArrays(1, &vao);
+    glGenBuffers(1, &src);
+    glGenBuffers(1, &vboA);
+    glGenBuffers(1, &vboB);
+    glBindBuffer(GL_COPY_READ_BUFFER, src);
+    glBufferData(GL_COPY_READ_BUFFER, sizeof(greenQuad), greenQuad, GL_STATIC_DRAW);
+    glBindBuffer(GL_ARRAY_BUFFER, vboA);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(redQuad), redQuad, GL_STATIC_DRAW);
+    glBindBuffer(GL_ARRAY_BUFFER, vboB);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(greenQuad), nullptr, GL_DYNAMIC_DRAW);
+    glBindVertexArray(vao);
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glUseProgram(p);
+    glViewport(0, 0, 64, 64);
+    glFinish();
+
+    gpu::Counters counters;
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glBindBuffer(GL_ARRAY_BUFFER, vboA);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 6 * sizeof(float), nullptr);
+    glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 6 * sizeof(float), reinterpret_cast<void*>(2 * sizeof(float)));
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+    // Mid-pass CopyBufferSubData into idle vboB must not split the open pass.
+    glBindBuffer(GL_COPY_READ_BUFFER, src);
+    glBindBuffer(GL_COPY_WRITE_BUFFER, vboB);
+    glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, sizeof(greenQuad));
+
+    glBindBuffer(GL_ARRAY_BUFFER, vboB);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 6 * sizeof(float), nullptr);
+    glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 6 * sizeof(float), reinterpret_cast<void*>(2 * sizeof(float)));
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+    CHECK_EQ(counters["passes"], 1ull);
+    const uint8_t green[4] = {0, 255, 0, 255};
+    CHECK(gpu::near(gpu::readRGBA8(32, 32, 1, 1).data(), green));
+
+    glDeleteBuffers(1, &vboB);
+    glDeleteBuffers(1, &vboA);
+    glDeleteBuffers(1, &src);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(p);
+    CHECK_GL();
+}
