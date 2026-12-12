@@ -245,6 +245,7 @@ static inline CGPoint cgpoint_win_from_mac_screen(CGPoint point)
 
 /* MetalSharp: shows the virtual desktop's frame window, `size` in Win32 pixels (once per process) */
 extern void macdrv_show_desktop_frame(CGSize size);
+extern void macdrv_resize_desktop_frame(CGSize size);
 
 extern bool macdrv_start_cocoa_app(unsigned long long tickcount);
 extern void macdrv_beep(void);

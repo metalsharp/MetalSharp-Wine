@@ -180,6 +180,44 @@ CGPoint macdrv_desktop_offset;
         macdrv_desktop_offset = CGPointMake(NSMinX(content), NSMinY(content));
     }
 
+    /* the desktop's top-left moved from `old` (in the driver's coordinates): its windows go with it, so their Win32
+       positions stay as they were */
+    - (void) moveDesktopWindowsFromOffset:(CGPoint)old
+    {
+        CGFloat dx = macdrv_desktop_offset.x - old.x, dy = macdrv_desktop_offset.y - old.y;
+
+        if (!dx && !dy) return;
+        for (NSWindow* window in [NSApp windows])
+        {
+            if (![window isKindOfClass:[WineWindow class]] || [window parentWindow] || ![window isVisible]) continue;
+            if ([window styleMask] & NSWindowStyleMaskFullScreen) continue;
+            [window setFrameOrigin:NSMakePoint(NSMinX([window frame]) + dx, NSMinY([window frame]) - dy)];
+        }
+    }
+
+    /* the program changed the virtual desktop's size: the frame's content, or the box in the middle of the screen,
+       takes the new size; a frame keeps its top-left where it was */
+    - (void) setDesktopSize:(NSSize)size
+    {
+        CGPoint old = macdrv_desktop_offset;
+
+        if (coversScreen)
+        {
+            if (NSEqualSizes(size, desktopSize)) return;
+            desktopSize = size;
+        }
+        else
+        {
+            NSRect content = [self contentRectForFrameRect:[self frame]];
+            if (NSEqualSizes(size, content.size)) return;
+            content.origin.y = NSMaxY(content) - size.height;
+            content.size = size;
+            [self setFrame:[self frameRectForContentRect:content] display:YES];
+        }
+        [self updateDesktopOffset];
+        [self moveDesktopWindowsFromOffset:old];
+    }
+
     /* the screen's size or arrangement changed: the frame covers it again, and the desktop's windows go with the
        desktop's new place */
     - (void) screenParametersChanged:(NSNotification *)notification
@@ -216,17 +254,11 @@ CGPoint macdrv_desktop_offset;
     - (void) windowDidMove:(NSNotification *)notification
     {
         NSRect frame = coversScreen ? [self desktopRect] : [self frame];
-        CGFloat dx = NSMinX(frame) - NSMinX(lastFrame), dy = NSMinY(frame) - NSMinY(lastFrame);
-        NSWindow* window;
+        CGPoint old = macdrv_desktop_offset;
 
-        if (!dx && !dy) return;
+        if (NSEqualRects(frame, lastFrame)) return;
         [self updateDesktopOffset];
-        for (window in [NSApp windows])
-        {
-            if (![window isKindOfClass:[WineWindow class]] || [window parentWindow] || ![window isVisible]) continue;
-            if ([window styleMask] & NSWindowStyleMaskFullScreen) continue;
-            [window setFrameOrigin:NSMakePoint(NSMinX([window frame]) + dx, NSMinY([window frame]) + dy)];
-        }
+        [self moveDesktopWindowsFromOffset:old];
     }
 
 @end
@@ -398,6 +430,18 @@ void macdrv_show_desktop_frame(CGSize size)
             /* one already in native fullscreen comes back into the desktop */
             macdrv_cocoa_fullscreen_reconcile(window);
         }
+    });
+}
+
+/***********************************************************************
+ *              macdrv_resize_desktop_frame
+ *
+ * The virtual desktop shown in a frame is now `size` Win32 pixels.
+ */
+void macdrv_resize_desktop_frame(CGSize size)
+{
+    OnMainThread(^{
+        if (desktop_frame) [desktop_frame setDesktopSize:NSSizeFromCGSize(cgsize_mac_from_win(size))];
     });
 }
 
