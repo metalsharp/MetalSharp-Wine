@@ -386,6 +386,23 @@ struct qpc_arm64_info DECLSPEC_ALIGN(64) __wine_qpc_arm64_info = { 0 };
  */
 BOOL WINAPI DECLSPEC_HOTPATCH RtlQueryPerformanceCounter( LARGE_INTEGER *counter )
 {
+#ifdef __arm64ec__
+    /* what x86 code gets from the emulator, without a syscall */
+    const struct qpc_arm64_info *info = &__wine_qpc_arm64_info;
+    ULONGLONG cnt;
+
+    if (__atomic_load_n( &info->state, __ATOMIC_ACQUIRE ) == QPC_ARM64_READY)
+    {
+        __asm__ __volatile__( "isb\n\tmrs %0, CNTVCT_EL0" : "=r" (cnt) :: "memory" );
+        if (cnt >= info->base_cnt)
+        {
+            cnt -= info->base_cnt;
+            cnt = ((unsigned __int128)cnt * info->mult) >> (info->shift64 ? 64 : 32);
+            counter->QuadPart = __atomic_load_n( &info->base_qpc, __ATOMIC_RELAXED ) + cnt;
+            return TRUE;
+        }
+    }
+#endif
     NtQueryPerformanceCounter( counter, NULL );
     return TRUE;
 }
