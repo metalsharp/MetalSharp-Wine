@@ -94,12 +94,17 @@ extern kern_return_t bootstrap_register2( mach_port_t bp, name_t service_name, m
 /* initialize the process control mechanism */
 void init_tracing_mechanism(void)
 {
+    mach_port_limits_t limits = { .mpl_qlimit = MACH_PORT_QLIMIT_MAX };
     mach_port_t bp;
 
     if (task_get_bootstrap_port( mach_task_self(), &bp ) != KERN_SUCCESS)
         fatal_error( "Can't find bootstrap port\n" );
     if (mach_port_allocate( mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &server_mach_port ) != KERN_SUCCESS)
         fatal_error( "Can't allocate port\n" );
+    /* Starting processes send two messages each before the request that receives them. With the default limit of 5
+     * queued messages, processes that start together can fill the queue with their first ones and all block. */
+    mach_port_set_attributes( mach_task_self(), server_mach_port, MACH_PORT_LIMITS_INFO,
+                              (mach_port_info_t)&limits, MACH_PORT_LIMITS_INFO_COUNT );
     if  (mach_port_insert_right( mach_task_self(),
                                  server_mach_port,
                                  server_mach_port,
