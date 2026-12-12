@@ -3097,8 +3097,11 @@ int macdrv_clip_cursor(CGRect r)
         BOOL clipping = FALSE;
         CGRect rect = r;
 
+        /* Round out to whole points: in Retina mode a 1x1 pixel clip (SDL's
+           relative mode, many shooters) is half a point, which a confinement
+           rect may round to nothing, leaving the cursor free. */
         if (!CGRectIsInfinite(rect))
-            rect = cgrect_mac_from_win_screen(rect);
+            rect = CGRectIntegral(cgrect_mac_from_win_screen(rect));
 
         if (!CGRectIsInfinite(rect))
         {
