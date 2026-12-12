@@ -682,6 +682,7 @@ NTSTATUS wmgl_unix_swap_buffers( void *args )
     struct wmgl_swap_buffers_params *params = args;
     struct window *window;
     void *surface;
+    double period;
 
     params->ret = FALSE;
     pthread_mutex_lock( &wgl_lock );
@@ -700,7 +701,10 @@ NTSTATUS wmgl_unix_swap_buffers( void *args )
     window_surface( &params->window );  /* follows the window */
     window_resize( &params->window );
     surface = window->surface;  /* until the window is destroyed (wmgl_unix_forget_window) */
+    period = wmgl_window_refresh_period( window->host );
     pthread_mutex_unlock( &wgl_lock );
+    /* The screen's refresh paces swap intervals above 1 and frame rate limits. */
+    if (wmgl.surface_set_refresh) wmgl.surface_set_refresh( surface, period );
     /* A frame the core could not present (no drawable) is dropped, as a
      * compositor would; SwapBuffers itself succeeds. Presenting may wait for
      * a drawable: not under the lock. */
