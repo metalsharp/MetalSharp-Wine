@@ -1920,7 +1920,11 @@ static void fkeys_apply(void)
         // wouldn't exit until a mouse up.  In that case, we'd miss any mouse
         // dragged events and, after that, any notion of the cursor position
         // computed from accumulating deltas would be wrong.
-        forceNextMouseMoveAbsolute = TRUE;
+        // A click passed on while the cursor is clipped is where the cursor
+        // is, though, and a pinned cursor's next move must stay relative or
+        // mouselook loses that move's motion.
+        if (!process || !self.clippingCursor)
+            forceNextMouseMoveAbsolute = TRUE;
     }
 
     - (void) handleScrollWheel:(NSEvent*)theEvent
@@ -2071,8 +2075,10 @@ static void fkeys_apply(void)
 
                 // Since scroll wheel events deliver absolute cursor position, the
                 // accumulating delta from move events is invalidated.  Make sure next
-                // mouse move event starts over from an absolute baseline.
-                forceNextMouseMoveAbsolute = TRUE;
+                // mouse move event starts over from an absolute baseline.  Not while
+                // clipping: see -handleMouseButton:.
+                if (!self.clippingCursor)
+                    forceNextMouseMoveAbsolute = TRUE;
             }
         }
     }
