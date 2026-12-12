@@ -238,6 +238,7 @@ static const struct user_driver_funcs macdrv_funcs =
     .pDestroyCursorIcon = macdrv_DestroyCursorIcon,
     .pDestroyWindow = macdrv_DestroyWindow,
     .pUpdateDisplayDevices = macdrv_UpdateDisplayDevices,
+    .pGetVerticalBlank = macdrv_GetVerticalBlank,
     .pGetCursorPos = macdrv_GetCursorPos,
     .pGetKeyboardLayoutList = macdrv_GetKeyboardLayoutList,
     .pGetKeyNameText = macdrv_GetKeyNameText,

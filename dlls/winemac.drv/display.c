@@ -1346,6 +1346,26 @@ void macdrv_displays_changed(const macdrv_event *event)
         NtUserCallNoParam(NtUserCallNoParam_DisplayModeChanged);
 }
 
+/***********************************************************************
+ *              GetVerticalBlank  (MACDRV.@)
+ *
+ * The sources are named after their CGDirectDisplayID.
+ */
+BOOL macdrv_GetVerticalBlank(const char *source, BOOL wait, UINT64 *elapsed, UINT64 *period)
+{
+    CGDirectDisplayID display_id;
+    uint64_t elapsed_ns, period_ns;
+    char *end;
+
+    display_id = strtoul(source, &end, 16);
+    if (*end || !macdrv_get_vertical_blank(display_id, wait, &elapsed_ns, &period_ns)) return FALSE;
+    *elapsed = elapsed_ns / 100;
+    *period = period_ns / 100;
+    TRACE("%s wait %d: %llu ns into a period of %llu ns\n", debugstr_a(source), wait,
+          (unsigned long long)elapsed_ns, (unsigned long long)period_ns);
+    return TRUE;
+}
+
 UINT macdrv_UpdateDisplayDevices(const struct gdi_device_manager *device_manager, void *param)
 {
     struct macdrv_adapter *adapters, *adapter;

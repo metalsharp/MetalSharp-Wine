@@ -26,8 +26,12 @@
 #define NO_CFPLUGIN
 #import <IOKit/graphics/IOGraphicsLib.h>
 #import <Metal/Metal.h>
+#import <CoreVideo/CoreVideo.h>
 #include <dlfcn.h>
 #include <os/lock.h>
+#include <mach/mach_time.h>
+#include <pthread.h>
+#include <sys/event.h>
 
 #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
 
@@ -1209,4 +1213,197 @@ CFDataRef macdrv_copy_display_edid(CGDirectDisplayID display_id)
     if ((edid = get_edid_from_dcpav_service_proxy(vendor, model, serial))) return edid;
     if ((edid = get_edid_from_io_display_edid(vendor, model, serial))) return edid;
     return generate_edid(display_id, vendor, model, serial);
+}
+
+
+/* A display's vertical blanks, as its CVDisplayLink reports them. The callback itself runs up to
+ * 1/8 of a period early or late, but the output times it is given lie on the display's refresh grid
+ * (to within a microsecond), so waits sleep until the next grid point instead of waiting for the
+ * callback. The link only runs while someone asks: it stops itself when nobody has for two seconds.
+ * (CVDisplayLink is deprecated, but its replacement, CADisplayLink, needs a run loop to fire on.) */
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+
+struct vblank_source
+{
+    struct vblank_source* next;
+    CGDirectDisplayID display_id;
+    CVDisplayLinkRef link;
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    uint64_t count;         /* callbacks seen */
+    uint64_t stamp;         /* when the last one ran */
+    uint64_t grid;          /* a vertical blank it reported */
+    uint64_t period;        /* refresh period */
+    uint64_t used;          /* when someone last asked; all in mach_absolute_time() units */
+    int stopping;
+};
+
+static struct vblank_source* vblank_sources;
+static pthread_mutex_t vblank_sources_mutex = PTHREAD_MUTEX_INITIALIZER;
+static dispatch_queue_t vblank_queue;
+static mach_timebase_info_data_t vblank_timebase;
+
+static uint64_t host_time_to_ns(uint64_t host_time)
+{
+    return (unsigned __int128)host_time * vblank_timebase.numer / vblank_timebase.denom;
+}
+
+static uint64_t ns_to_host_time(uint64_t ns)
+{
+    return (unsigned __int128)ns * vblank_timebase.denom / vblank_timebase.numer;
+}
+
+static uint64_t cvtime_to_host_time(int64_t value, int32_t scale)
+{
+    return ns_to_host_time((unsigned __int128)value * 1000000000 / scale);
+}
+
+static CVReturn vblank_callback(CVDisplayLinkRef link, const CVTimeStamp* now, const CVTimeStamp* output_time,
+                                CVOptionFlags flags_in, CVOptionFlags* flags_out, void* context)
+{
+    struct vblank_source* source = context;
+    int stop = 0;
+
+    pthread_mutex_lock(&source->mutex);
+    source->stamp = mach_absolute_time();
+    if (output_time->flags & kCVTimeStampHostTimeValid)
+        source->grid = output_time->hostTime;
+    if ((output_time->flags & kCVTimeStampVideoRefreshPeriodValid) && output_time->videoRefreshPeriod &&
+        output_time->videoTimeScale > 0)
+        source->period = cvtime_to_host_time(output_time->videoRefreshPeriod, output_time->videoTimeScale);
+    source->count++;
+    pthread_cond_broadcast(&source->cond);
+    if (!source->stopping && source->stamp - source->used > ns_to_host_time(2000000000))
+        stop = source->stopping = 1;
+    pthread_mutex_unlock(&source->mutex);
+
+    /* stop it from elsewhere: CVDisplayLinkStop() waits for the callback to return */
+    if (stop) dispatch_async(vblank_queue, ^{
+        int idle;
+
+        pthread_mutex_lock(&source->mutex);
+        idle = mach_absolute_time() - source->used > ns_to_host_time(2000000000);
+        source->stopping = 0;
+        pthread_mutex_unlock(&source->mutex);
+        if (idle) CVDisplayLinkStop(source->link);
+    });
+    return kCVReturnSuccess;
+}
+
+static struct vblank_source* get_vblank_source(CGDirectDisplayID display_id)
+{
+    struct vblank_source* source;
+
+    pthread_mutex_lock(&vblank_sources_mutex);
+    for (source = vblank_sources; source; source = source->next)
+        if (source->display_id == display_id) break;
+
+    if (!source && (source = calloc(1, sizeof(*source))))
+    {
+        CVTime period;
+
+        if (!vblank_queue)
+        {
+            mach_timebase_info(&vblank_timebase);
+            vblank_queue = dispatch_queue_create("org.winehq.wine.wine-mac-vblank", NULL);
+        }
+        if (CVDisplayLinkCreateWithCGDisplay(display_id, &source->link) != kCVReturnSuccess || !source->link ||
+            CVDisplayLinkSetOutputCallback(source->link, vblank_callback, source) != kCVReturnSuccess)
+        {
+            if (source->link) CVDisplayLinkRelease(source->link);
+            free(source);
+            source = NULL;
+        }
+        else
+        {
+            source->display_id = display_id;
+            pthread_mutex_init(&source->mutex, NULL);
+            pthread_cond_init(&source->cond, NULL);
+            period = CVDisplayLinkGetNominalOutputVideoRefreshPeriod(source->link);
+            if (!(period.flags & kCVTimeIsIndefinite) && period.timeValue > 0 && period.timeScale > 0)
+                source->period = cvtime_to_host_time(period.timeValue, period.timeScale);
+            else
+                source->period = ns_to_host_time(1000000000 / 60);
+            source->next = vblank_sources;
+            vblank_sources = source;
+        }
+    }
+    pthread_mutex_unlock(&vblank_sources_mutex);
+    return source;
+}
+
+/* sleep until a mach_absolute_time(): a critical kqueue timer fires within some microseconds, where
+ * nanosleep() may add 1/8 of the interval */
+static void wait_until(uint64_t deadline)
+{
+    struct kevent ev;
+    int kq;
+
+    if ((kq = kqueue()) != -1)
+    {
+        EV_SET(&ev, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_ABSOLUTE | NOTE_MACHTIME | NOTE_CRITICAL, deadline, NULL);
+        while (kevent(kq, &ev, 1, &ev, 1, NULL) == -1 && errno == EINTR && mach_absolute_time() < deadline)
+            ;
+        close(kq);
+    }
+    while (mach_absolute_time() < deadline)
+    {
+        uint64_t ns = host_time_to_ns(deadline - mach_absolute_time());
+        struct timespec ts = { ns / 1000000000, ns % 1000000000 };
+        nanosleep(&ts, NULL);
+    }
+}
+
+/***********************************************************************
+ *              macdrv_get_vertical_blank
+ *
+ * Returns how long ago the display's last vertical blank was and its refresh period, after
+ * waiting for the next one if wait is set. If the display link doesn't run (the display sleeps),
+ * goes on from the last vertical blank it reported, or from the nominal period.
+ */
+int macdrv_get_vertical_blank(CGDirectDisplayID display_id, int wait, uint64_t* elapsed_ns, uint64_t* period_ns)
+{
+    struct vblank_source* source;
+    uint64_t now, count, grid, period, last;
+    int running;
+
+    if (!(source = get_vblank_source(display_id))) return 0;
+
+    pthread_mutex_lock(&source->mutex);
+    source->used = mach_absolute_time();
+    running = source->count && source->used - source->stamp < 4 * source->period;
+    pthread_mutex_unlock(&source->mutex);
+
+    if (!running)
+    {
+        struct timespec timeout = { 0, 100000000 };
+
+        dispatch_sync(vblank_queue, ^{
+            if (!CVDisplayLinkIsRunning(source->link)) CVDisplayLinkStart(source->link);
+        });
+        pthread_mutex_lock(&source->mutex);
+        count = source->count;
+        while (source->count == count)
+            if (pthread_cond_timedwait_relative_np(&source->cond, &source->mutex, &timeout)) break;
+        pthread_mutex_unlock(&source->mutex);
+    }
+
+    pthread_mutex_lock(&source->mutex);
+    grid = source->grid;
+    period = source->period;
+    pthread_mutex_unlock(&source->mutex);
+
+    /* the last grid point not after now; the reported one may be ahead */
+    now = mach_absolute_time();
+    if (now >= grid) last = now - (now - grid) % period;
+    else last = grid - (grid - now + period - 1) / period * period;
+    if (wait)
+    {
+        last += period;
+        wait_until(last);
+        now = mach_absolute_time();
+    }
+    *elapsed_ns = host_time_to_ns((now - last) % period);
+    *period_ns = host_time_to_ns(period);
+    return 1;
 }

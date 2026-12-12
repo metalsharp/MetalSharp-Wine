@@ -302,6 +302,7 @@ extern double macdrv_display_notch_strip(CGDirectDisplayID display_id);
 extern CGDisplayModeRef macdrv_find_notch_twin(CFArrayRef modes, CGDisplayModeRef mode, double min_strip,
                                                double max_strip);
 extern void macdrv_notch_displays_changed(void);
+extern int macdrv_get_vertical_blank(CGDirectDisplayID display_id, int wait, uint64_t* elapsed_ns, uint64_t* period_ns);
 
 
 /* event */
