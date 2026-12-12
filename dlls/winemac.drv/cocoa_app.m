@@ -3170,10 +3170,18 @@ void macdrv_beep(void)
 int macdrv_set_display_mode(CGDirectDisplayID displayID, CGDisplayModeRef display_mode)
 {
     __block int ret;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
 
-    OnMainThread(^{
+    /* MetalSharp: win32u holds its display lock while the driver sets a mode, so this thread must not handle the
+       main thread's queries while it waits, as OnMainThread() does: a query for the size limits of one of its
+       windows (a window going native fullscreen, a resize) gets the monitor's info, which takes that lock again,
+       and the thread hangs for good. The main thread's queries time out instead. */
+    OnMainThreadAsync(^{
         ret = [[WineApplicationController sharedController] setMode:display_mode forDisplay:displayID];
+        dispatch_semaphore_signal(done);
     });
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    dispatch_release(done);
 
     return ret;
 }
