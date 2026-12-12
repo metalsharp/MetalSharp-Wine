@@ -207,6 +207,7 @@ private:
         size_t indexSize = 0;
         size_t bufferSize = 0;
         bool rotated = false;
+        id<MTLBuffer> rotatedBuffers[3] = {};    // per index phase (off / indexSize) % 3
     };
     // Encodes one draw. indexData (CPU, uint32) or indexBuffer select indexed drawing.
     // minVertex/vertexSpan is the vertex range attribute conversion must cover.
@@ -218,13 +219,15 @@ private:
                GLint minVertex, GLsizei vertexSpan, bool listed = false, const IndirectSource* indirect = nullptr,
                const MultiDrawSource* multi = nullptr);
     // Returns a GPU-rotated copy of `elements` for GL_TRIANGLES with
-    // GL_LAST_VERTEX_CONVENTION covering byte range [minByte, maxByte)
-    // (triangle-aligned), dispatching the rotation compute kernel only when
-    // the source changed. Returns nil when a Metal restart index (0xffff /
-    // 0xffffffff) is present in the covered range or the buffer cannot be
-    // rotated (e.g. budget exceeded or pending unshadowed GPU write).
-    id<MTLBuffer> rotatedTriangleIndices(Buffer& elements, GLenum type, size_t minByte, size_t maxByte);
-    void markRotatedTrianglesUsed(Buffer& elements, GLenum type, size_t minByte, size_t maxByte, uint64_t serial);
+    // GL_LAST_VERTEX_CONVENTION covering byte range [minByte, maxByte) at
+    // index phase `phase` (`(offset / indexSize) % 3`), dispatching the
+    // rotation compute kernel only when the source changed. Returns nil when a
+    // Metal restart index (0xffff / 0xffffffff) is present in the covered
+    // range or the buffer cannot be rotated (e.g. budget exceeded or pending
+    // unshadowed GPU write).
+    id<MTLBuffer> rotatedTriangleIndices(Buffer& elements, GLenum type, size_t minByte, size_t maxByte, uint32_t phase = 0);
+    void markRotatedTrianglesUsed(Buffer& elements, GLenum type, size_t minByte, size_t maxByte, uint64_t serial,
+                                  uint32_t phase = 0);
     // Returns a cached UInt16 copy of a static GL_UNSIGNED_BYTE element buffer
     // for GPU indirect draws (Metal has no 8-bit index type), or nil if the
     // buffer cannot be cached (writable-mapped, pinned, GPU-writing, or over budget).
