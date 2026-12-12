@@ -69,6 +69,9 @@ enum {
     WineWindow* mouseCaptureWindow;
     BOOL forceNextMouseMoveAbsolute;
     double mouseMoveDeltaX, mouseMoveDeltaY;
+    CGPoint postedMouseLocation;
+    BOOL postedMouseLocationValid;
+    double rawMoveDeltaX, rawMoveDeltaY;
     NSUInteger unmatchedMouseDowns;
 
     NSTimeInterval lastScrollTime;

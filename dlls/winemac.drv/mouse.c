@@ -127,14 +127,12 @@ static const CFStringRef cocoa_cursor_names[] =
  *
  * Update the various window states on a mouse event.
  *
- * GCMouse sends WM_INPUT motion for its own movement (MOUSE_MOVED_RAW). The cursor events for that movement are
- * sent with SEND_HWMSG_RAWINPUT and no raw frames, so the server doesn't derive raw motion from them too. That is
- * decided per move: pointers GameController doesn't report (tablets, Universal Control, Screen Sharing, Mouse
- * Keys, possibly trackpads) keep their raw motion, which is all the motion a raw input game sees from them.
- * Buttons and wheels carry no motion of their own; they are always sent that way while a GCMouse is connected.
+ * Moves come with their raw motion (raw), which the server then uses instead of deriving it from the cursor.
+ * Buttons and wheels come without (raw is NULL); while a GCMouse is connected they are sent with
+ * SEND_HWMSG_RAWINPUT and no raw frames, since they carry no motion of their own.
  */
 static void send_mouse_input(HWND hwnd, WineWindow *cocoa_window, UINT flags, int x, int y,
-                             DWORD mouse_data, BOOL drag, unsigned long time)
+                             DWORD mouse_data, BOOL drag, unsigned long time, const struct raw_mouse *raw)
 {
     UINT hw_flags = 0;
     INPUT input;
@@ -147,17 +145,9 @@ static void send_mouse_input(HWND hwnd, WineWindow *cocoa_window, UINT flags, in
     input.mi.time           = time;
     input.mi.dwExtraInfo    = 0;
 
-    if (macdrv_gcmouse_input_active())
-    {
-        if (flags & (MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_LEFTUP | MOUSEEVENTF_RIGHTDOWN | MOUSEEVENTF_RIGHTUP |
-                     MOUSEEVENTF_MIDDLEDOWN | MOUSEEVENTF_MIDDLEUP | MOUSEEVENTF_XDOWN | MOUSEEVENTF_XUP |
-                     MOUSEEVENTF_WHEEL | MOUSEEVENTF_HWHEEL))
-            hw_flags = SEND_HWMSG_RAWINPUT;
-        else if (macdrv_gcmouse_moved_since(time - GCMOUSE_MOTION_WINDOW))
-            hw_flags = SEND_HWMSG_RAWINPUT;
-    }
+    if (raw || macdrv_gcmouse_input_active()) hw_flags = SEND_HWMSG_RAWINPUT;
 
-    NtUserSendHardwareInput(hwnd, hw_flags, &input, 0);
+    NtUserSendHardwareInput(hwnd, hw_flags, &input, (LPARAM)raw);
 }
 
 
@@ -957,7 +947,7 @@ void macdrv_mouse_button(HWND hwnd, const macdrv_event *event)
 
     send_mouse_input(hwnd, event->window, flags | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE,
                      event->mouse_button.x, event->mouse_button.y,
-                     data, FALSE, event->mouse_button.time_ms);
+                     data, FALSE, event->mouse_button.time_ms, NULL);
 }
 
 
@@ -968,11 +958,11 @@ void macdrv_mouse_button(HWND hwnd, const macdrv_event *event)
  */
 void macdrv_mouse_moved(HWND hwnd, const macdrv_event *event)
 {
+    struct raw_mouse raw = { .count = 1 };
     UINT flags = MOUSEEVENTF_MOVE;
 
     if (event->type == MOUSE_MOVED_RAW)
     {
-        struct raw_mouse raw = { .count = 1 };
         INPUT input = { .type = INPUT_MOUSE };
 
         raw.data[0].x = event->mouse_moved.x;
@@ -988,16 +978,25 @@ void macdrv_mouse_moved(HWND hwnd, const macdrv_event *event)
         return;
     }
 
-    TRACE("win %p/%p %s (%d,%d) drag %d time %lu (%lu ticks ago)\n", hwnd, event->window,
+    TRACE("win %p/%p %s (%d,%d) raw (%d,%d) drag %d time %lu (%lu ticks ago)\n", hwnd, event->window,
           (event->type == MOUSE_MOVED_RELATIVE) ? "relative" : "absolute",
-          event->mouse_moved.x, event->mouse_moved.y, event->mouse_moved.drag,
-          event->mouse_moved.time_ms, (NtGetTickCount() - event->mouse_moved.time_ms));
+          event->mouse_moved.x, event->mouse_moved.y, event->mouse_moved.raw_x, event->mouse_moved.raw_y,
+          event->mouse_moved.drag, event->mouse_moved.time_ms, (NtGetTickCount() - event->mouse_moved.time_ms));
 
     if (event->type == MOUSE_MOVED_ABSOLUTE)
         flags |= MOUSEEVENTF_ABSOLUTE;
 
+    /* Raw motion for a move is the cursor's motion in points (so Retina mode doesn't double it), which also goes on
+       at a clip edge, where the cursor stops. When a GCMouse made the move, it sends the raw motion itself
+       (MOUSE_MOVED_RAW), so the move has none: pointers GameController doesn't report (tablets, Universal
+       Control, Screen Sharing, Mouse Keys, possibly trackpads) keep theirs. A GCMouse report shortly before the
+       move marks it as the GCMouse's. */
+    raw.data[0].x = event->mouse_moved.raw_x;
+    raw.data[0].y = event->mouse_moved.raw_y;
+    if (macdrv_gcmouse_moved_since(event->mouse_moved.time_ms - GCMOUSE_MOTION_WINDOW)) raw.count = 0;
+
     send_mouse_input(hwnd, event->window, flags, event->mouse_moved.x, event->mouse_moved.y,
-                     0, event->mouse_moved.drag, event->mouse_moved.time_ms);
+                     0, event->mouse_moved.drag, event->mouse_moved.time_ms, &raw);
 }
 
 
@@ -1016,11 +1015,11 @@ void macdrv_mouse_scroll(HWND hwnd, const macdrv_event *event)
     if (event->mouse_scroll.y_scroll)
         send_mouse_input(hwnd, event->window, MOUSEEVENTF_WHEEL | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE,
                          event->mouse_scroll.x, event->mouse_scroll.y,
-                         event->mouse_scroll.y_scroll, FALSE, event->mouse_scroll.time_ms);
+                         event->mouse_scroll.y_scroll, FALSE, event->mouse_scroll.time_ms, NULL);
     if (event->mouse_scroll.x_scroll)
         send_mouse_input(hwnd, event->window, MOUSEEVENTF_HWHEEL | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE,
                          event->mouse_scroll.x, event->mouse_scroll.y,
-                         event->mouse_scroll.x_scroll, FALSE, event->mouse_scroll.time_ms);
+                         event->mouse_scroll.x_scroll, FALSE, event->mouse_scroll.time_ms, NULL);
 }
 
 
