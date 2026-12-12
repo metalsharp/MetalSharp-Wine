@@ -1,0 +1,117 @@
+From e7a9a9c29e492b170dacca834b0fc3121385bcf1 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 16:41:02 -0700
+Subject: [PATCH 55/56] wgl: let zink present with the swap interval, without
+ the frontend's sleep
+
+The swap interval only reached the driver through the d3d12 winsys
+framebuffer. For everything else the frontend slept in
+wait_swap_interval, which with its 1.75 fudge factor and whole
+millisecond sleeps alternates between no wait and a long one (about 2 ms
+and 28 ms frames at 60 Hz) and never lines up with the display.
+
+Add an optional stw_winsys::set_swap_interval that hands the interval to
+the driver presenting the back buffer and says whether the driver syncs
+to vblank for it. The wgl target implements it for zink with
+zink_kopper_set_swap_interval, which presents with FIFO for an interval
+above 0, and the frontend no longer sleeps on top of that.
+---
+ src/gallium/frontends/wgl/stw_framebuffer.c |  8 +++++++-
+ src/gallium/frontends/wgl/stw_winsys.h      | 11 +++++++++++
+ src/gallium/targets/wgl/wgl.c               | 18 ++++++++++++++++++
+ 3 files changed, 36 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/frontends/wgl/stw_framebuffer.c b/src/gallium/frontends/wgl/stw_framebuffer.c
+index e433fe1..8a6ca72 100644
+--- a/src/gallium/frontends/wgl/stw_framebuffer.c
++++ b/src/gallium/frontends/wgl/stw_framebuffer.c
+@@ -760,7 +760,13 @@ stw_framebuffer_swap_locked(HDC hdc, struct stw_framebuffer *fb)
+    }
+ 
+    int interval = fb->swap_interval == -1 ? stw_dev->swap_interval : fb->swap_interval;
+-   if (interval != 0 && !fb->winsys_framebuffer) {
++   bool driver_vsync = false;
++   if (!fb->winsys_framebuffer && ctx && stw_dev->stw_winsys->set_swap_interval) {
++      struct pipe_resource *back =
++         stw_get_framebuffer_resource(fb->drawable, ST_ATTACHMENT_BACK_LEFT);
++      driver_vsync = stw_dev->stw_winsys->set_swap_interval(ctx->st->pipe, back, interval);
++   }
++   if (interval != 0 && !fb->winsys_framebuffer && !driver_vsync) {
+       wait_swap_interval(fb, interval);
+    }
+ 
+diff --git a/src/gallium/frontends/wgl/stw_winsys.h b/src/gallium/frontends/wgl/stw_winsys.h
+index 0a268f2..48be8cc 100644
+--- a/src/gallium/frontends/wgl/stw_winsys.h
++++ b/src/gallium/frontends/wgl/stw_winsys.h
+@@ -141,6 +141,17 @@ struct stw_winsys
+     */
+    const struct driOptionDescription *
+    (*get_driconf)(unsigned *count);
++
++   /**
++    * Hand the swap interval to the driver presenting res (optional).
++    *
++    * Returns true if the driver presents with vsync for the interval
++    * itself, so the frontend mustn't wait for it as well.
++    */
++   bool
++   (*set_swap_interval)(struct pipe_context *context,
++                        struct pipe_resource *res,
++                        int interval);
+ };
+ 
+ bool
+diff --git a/src/gallium/targets/wgl/wgl.c b/src/gallium/targets/wgl/wgl.c
+index 100753a..ab66c87 100644
+--- a/src/gallium/targets/wgl/wgl.c
++++ b/src/gallium/targets/wgl/wgl.c
+@@ -43,6 +43,7 @@
+ #include "gdi/gdi_sw_winsys.h"
+ #include "pipe/p_screen.h"
+ #include "pipe/p_context.h"
++#include "pipe/p_state.h"
+ 
+ #ifdef GALLIUM_SOFTPIPE
+ #include "softpipe/sp_texture.h"
+@@ -62,6 +63,7 @@
+ 
+ #ifdef GALLIUM_ZINK
+ #include "zink/zink_public.h"
++#include "zink/zink_kopper.h"
+ #endif
+ 
+ #ifdef GALLIUM_LLVMPIPE
+@@ -237,6 +239,21 @@ wgl_create_framebuffer(struct pipe_screen *screen,
+    return NULL;
+ }
+ 
++static bool
++wgl_set_swap_interval(struct pipe_context *ctx,
++                      struct pipe_resource *res,
++                      int interval)
++{
++#ifdef GALLIUM_ZINK
++   /* zink presents with FIFO for any interval above 0 */
++   if (use_zink && ctx && res && (res->bind & PIPE_BIND_DISPLAY_TARGET)) {
++      zink_kopper_set_swap_interval(ctx, res, interval);
++      return true;
++   }
++#endif
++   return false;
++}
++
+ static const char *
+ wgl_get_name(void)
+ {
+@@ -275,6 +292,7 @@ static const struct stw_winsys stw_winsys = {
+    &wgl_create_framebuffer,
+    &wgl_get_name,
+    &wgl_get_driconf,
++   &wgl_set_swap_interval,
+ };
+ 
+ 
+-- 
+2.54.0 (Apple Git-157)
+

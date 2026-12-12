@@ -1,0 +1,51 @@
+From 6ebaa4d276fe5b443ee33d8045b0b0ec64ad0c39 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 11 Dec 2026 16:40:20 -0700
+Subject: [PATCH 54/56] zink: honor the swap interval on Windows
+
+Windows builds always presented with IMMEDIATE, so wglSwapIntervalEXT
+never reached the display and the WGL frontend's CPU sleep was all the
+vsync there was. Pick the present mode from the interval as the other
+platforms do: FIFO for an interval above 0, and IMMEDIATE or MAILBOX for
+0. A surface that offers neither (MoltenVK and KosmicKrisp offer
+IMMEDIATE and FIFO, no MAILBOX) gets FIFO rather than a mode it doesn't
+support.
+---
+ src/gallium/drivers/zink/zink_kopper.c | 9 +++------
+ 1 file changed, 3 insertions(+), 6 deletions(-)
+
+diff --git a/src/gallium/drivers/zink/zink_kopper.c b/src/gallium/drivers/zink/zink_kopper.c
+index 6920ed7..6540f05 100644
+--- a/src/gallium/drivers/zink/zink_kopper.c
++++ b/src/gallium/drivers/zink/zink_kopper.c
+@@ -33,10 +33,6 @@
+ static void
+ zink_kopper_set_present_mode_for_interval(struct kopper_displaytarget *cdt, int interval)
+ {
+-#if DETECT_OS_WINDOWS
+-    // not hooked up yet so let's not sabotage benchmarks
+-    cdt->present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+-#else
+    assert(interval >= 0); /* TODO: VK_PRESENT_MODE_FIFO_RELAXED_KHR */
+    if (interval == 0) {
+       /* Many wayland EGL applications will set SwapInterval 0, and then
+@@ -51,13 +47,14 @@ zink_kopper_set_present_mode_for_interval(struct kopper_displaytarget *cdt, int
+       if (cdt->present_modes & BITFIELD_BIT(VK_PRESENT_MODE_IMMEDIATE_KHR) &&
+           cdt->type != KOPPER_WAYLAND)
+          cdt->present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+-      else
++      else if (cdt->present_modes & BITFIELD_BIT(VK_PRESENT_MODE_MAILBOX_KHR))
+          cdt->present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
++      else
++         cdt->present_mode = VK_PRESENT_MODE_FIFO_KHR;
+    } else if (interval > 0) {
+       cdt->present_mode = VK_PRESENT_MODE_FIFO_KHR;
+    }
+    assert(cdt->present_modes & BITFIELD_BIT(cdt->present_mode));
+-#endif
+ }
+ 
+ static void
+-- 
+2.54.0 (Apple Git-157)
+
