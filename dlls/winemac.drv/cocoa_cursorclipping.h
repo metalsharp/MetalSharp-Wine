@@ -46,6 +46,13 @@
      */
     - (BOOL) setCursorPosition:(CGPoint)pos;
 
+    /* The part of cursorClipRect the cursor can actually reach, in the same
+     * coordinates, if that can be smaller (a confinement rect is cut to its
+     * window and kept off the edges of a fullscreen screen). A cursor at its
+     * edge is pinned, and moves past it are sent as relative motion.
+     */
+    - (CGRect) effectiveCursorClipRect;
+
 @end
 
 
@@ -72,6 +79,8 @@
     NSInteger clippingWindowNumber;
     /* Native fullscreen can recreate the window device. Do not retain its owner. */
     NSHashTable* clippingWindow;
+    /* The confinement rect set on the owner, in its window coordinates. */
+    NSRect confinementRect;
 }
 
     /* Returns true if the API in use by this handler is available. */

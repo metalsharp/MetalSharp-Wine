@@ -469,7 +469,8 @@ static void scale_rect_for_retina_mode(BOOL mode, CGRect *cursorClipRect)
         NSRect rect = [[self class] rectForScreenRect:cursorClipRect inWindow:window];
         if (NSIsEmptyRect(rect)) return FALSE;
 
-        [window setMouseConfinementRect:macdrv_cocoa_fullscreen_confinement(window, rect)];
+        confinementRect = macdrv_cocoa_fullscreen_confinement(window, rect);
+        [window setMouseConfinementRect:confinementRect];
         return TRUE;
     }
 
@@ -528,6 +529,7 @@ static void scale_rect_for_retina_mode(BOOL mode, CGRect *cursorClipRect)
 
         clipRectInWindowCoords = macdrv_cocoa_fullscreen_confinement(ownerWindow, clipRectInWindowCoords);
         [ownerWindow setMouseConfinementRect:clipRectInWindowCoords];
+        confinementRect = clipRectInWindowCoords;
 
         clippingWindowNumber = ownerWindow.windowNumber;
         [clippingWindow removeAllObjects];
@@ -546,8 +548,24 @@ static void scale_rect_for_retina_mode(BOOL mode, CGRect *cursorClipRect)
 
         clippingCursor = FALSE;
         [clippingWindow removeAllObjects];
+        confinementRect = NSZeroRect;
 
         return TRUE;
+    }
+
+    - (CGRect) effectiveCursorClipRect
+    {
+        NSWindow *ownerWindow = clippingWindow ? [clippingWindow anyObject] :
+                                               [NSApp windowWithWindowNumber:clippingWindowNumber];
+        NSRect rect;
+
+        if (!clippingCursor || !ownerWindow || NSIsEmptyRect(confinementRect))
+            return cursorClipRect;
+
+        rect = [ownerWindow convertRectToScreen:confinementRect];
+        [[WineApplicationController sharedController] flipRect:&rect];
+        rect = NSIntersectionRect(rect, NSRectFromCGRect(cursorClipRect));
+        return NSIsEmptyRect(rect) ? cursorClipRect : NSRectToCGRect(rect);
     }
 
     - (void) clipCursorLocation:(CGPoint*)location
