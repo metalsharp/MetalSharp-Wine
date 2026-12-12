@@ -107,9 +107,9 @@ public:
     static void start() { get(); }
 
     // Creates the render pipeline from the archive, or compiles it and adds it.
-    id<MTLRenderPipelineState> create(MTLRenderPipelineDescriptor* desc, NSError** error, bool archiveOnMiss = true) {
+    id<MTLRenderPipelineState> create(MTLRenderPipelineDescriptor* desc, NSError** error) {
         id<MTLDevice> device = Device::get().mtl();
-        if (id<MTLBinaryArchive> archive = loadedArchive(archiveOnMiss)) {
+        if (id<MTLBinaryArchive> archive = loadedArchive()) {
             desc.binaryArchives = @[ archive ];
             id<MTLRenderPipelineState> state = [device newRenderPipelineStateWithDescriptor:desc
                                                                                     options:MTLPipelineOptionFailOnBinaryArchiveMiss
@@ -122,14 +122,14 @@ public:
             desc.binaryArchives = nil;
         }
         id<MTLRenderPipelineState> state = [device newRenderPipelineStateWithDescriptor:desc error:error];
-        if (state && archiveOnMiss) add(desc);
+        if (state) add(desc);
         return state;
     }
 
     // Creates the compute pipeline from the archive, or compiles it and adds it.
-    id<MTLComputePipelineState> create(MTLComputePipelineDescriptor* desc, NSError** error, bool archiveOnMiss = true) {
+    id<MTLComputePipelineState> create(MTLComputePipelineDescriptor* desc, NSError** error) {
         id<MTLDevice> device = Device::get().mtl();
-        if (id<MTLBinaryArchive> archive = loadedArchive(archiveOnMiss)) {
+        if (id<MTLBinaryArchive> archive = loadedArchive()) {
             desc.binaryArchives = @[ archive ];
             id<MTLComputePipelineState> state = [device newComputePipelineStateWithDescriptor:desc
                                                                                       options:MTLPipelineOptionFailOnBinaryArchiveMiss
@@ -145,18 +145,19 @@ public:
                                                                                   options:MTLPipelineOptionNone
                                                                                reflection:nil
                                                                                     error:error];
-        if (state && archiveOnMiss) add(desc);
+        if (state) add(desc);
         return state;
     }
 
 private:
-    id<MTLBinaryArchive> loadedArchive(bool allowShortWait = true) {
+    id<MTLBinaryArchive> loadedArchive() {
         if (!loadedReady_.load(std::memory_order_acquire)) {
             // Still reading (a large archive takes seconds; it started when
-            // the context was made, usually long before the first draw): at
-            // most one short wait per process on a real draw, then fall back
-            // to compile without blocking subsequent draws or predictions.
-            if (allowShortWait && !waitedOnce_.exchange(true, std::memory_order_relaxed)) {
+            // the context was made, usually long before the first draw): a
+            // short wait, then a compile, which Metal's own shader cache
+            // often makes quick, rather than holding the draw. One wait in
+            // all: a game's first frames make many pipelines.
+            if (!waited_.exchange(true, std::memory_order_relaxed)) {
                 std::unique_lock<std::mutex> lock(loadMutex_);
                 loadDone_.wait_for(lock, std::chrono::milliseconds(50),
                                    [&] { return loadedReady_.load(std::memory_order_acquire); });
@@ -203,20 +204,13 @@ private:
                                                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
         enabled_ = true;
         loadedReady_.store(false, std::memory_order_relaxed);
-        waitedOnce_.store(false, std::memory_order_relaxed);
         // Read on a queue of its own (the archive queue may be saving).
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             @autoreleasepool {
                 struct stat st;
                 const bool exists = ::stat(path_.c_str(), &st) == 0 && st.st_size > 0;
-                const bool oversized = exists && st.st_size > (kMaxBytes * 2);
-                if (oversized) {
-                    WMGL_INFO(Pipeline, "pipeline cache %s oversized (%lld MB); starting a new one",
-                              path_.c_str(), static_cast<long long>(st.st_size >> 20));
-                    ::unlink(path_.c_str());
-                }
-                id<MTLBinaryArchive> loaded = (exists && !oversized) ? open(true) : nil;
-                if (exists && !oversized && !loaded) ::unlink(path_.c_str());
+                id<MTLBinaryArchive> loaded = exists ? open(true) : nil;
+                if (exists && !loaded) ::unlink(path_.c_str());
                 if (loaded) ::utimes(path_.c_str(), nullptr);  // recently used: kept by maintainDirectory
                 full_ = loaded && st.st_size > kMaxBytes;
                 WMGL_INFO(Pipeline, "pipeline cache %s (%s)", path_.c_str(), loaded ? "loaded" : "new");
@@ -314,8 +308,10 @@ private:
         if (!enabled_) return;
         {
             std::lock_guard<std::mutex> lock(loadMutex_);
-            stopping_.store(true, std::memory_order_release);
+            stopping_ = true;
         }
+        // The process does not wait for an archive still being read: nothing
+        // was added to it yet.
         loadDone_.notify_all();
         if (!loadedReady_.load(std::memory_order_acquire)) return;
         // The last chance for this session's pipelines: a few tries (see save()).
@@ -327,17 +323,15 @@ private:
     void addFunctions(BOOL (^op)(id<MTLBinaryArchive>, NSError**)) {
         if (full_ || !enabled_) return;
         dispatch_async(queue_, ^{
-            if (stopping_.load(std::memory_order_acquire)) return;
+            if (stopping_) return;
             @autoreleasepool {
                 // The copy written back: the file's contents, read here the first time.
                 if (!writing_) {
                     {
                         std::unique_lock<std::mutex> lock(loadMutex_);
-                        loadDone_.wait(lock, [&] {
-                            return stopping_.load(std::memory_order_acquire) || loadedReady_.load(std::memory_order_acquire);
-                        });
+                        loadDone_.wait(lock, [&] { return stopping_ || loadedReady_.load(std::memory_order_acquire); });
                     }
-                    if (stopping_.load(std::memory_order_acquire)) return;
+                    if (stopping_) return;
                     writing_ = loaded_ ? open(true) : nil;
                     if (!writing_) writing_ = open(false);
                     if (!writing_) return;
@@ -432,14 +426,14 @@ private:
     // Reading an archive takes about a second per 70 MB: past kMaxBytes an
     // archive takes no more pipelines; past kMaxDirectoryBytes the directory
     // drops the least recently used archives down to 75% (768 MB).
-    static constexpr off_t kMaxBytes = off_t(16) << 20;
+    static constexpr off_t kMaxBytes = off_t(256) << 20;
     static constexpr uint64_t kMaxDirectoryBytes = uint64_t(1024) << 20;
     std::string path_, dir_;
     NSURL* url_ = nil;
     bool enabled_ = false;
     id<MTLBinaryArchive> loaded_ = nil;   // read only, any thread, once loadedReady_
     std::atomic<bool> loadedReady_{true};  // false while a read is under way
-    std::atomic<bool> waitedOnce_{false};
+    std::atomic<bool> waited_{false};      // a draw has waited for that read
     std::mutex loadMutex_;
     std::condition_variable loadDone_;
     id<MTLBinaryArchive> writing_ = nil;  // queue_ only
@@ -648,7 +642,7 @@ id<MTLRenderPipelineState> PipelineCache::build(const PipelineKey& key, LinkedPr
             }
             if (!function) desc = nil;  // (no function: no error to report)
         } else
-        state = desc ? PipelineArchive::get().create(desc, &error, !predicted) : nil;
+        state = desc ? PipelineArchive::get().create(desc, &error) : nil;
         if (desc && !state && !predicted) WMGL_ERR(Pipeline, "render pipeline creation failed: %s", error.localizedDescription.UTF8String);
     }
     {

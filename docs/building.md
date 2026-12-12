@@ -86,6 +86,25 @@ Security). Removing the override (or running
 a program with `WINEDLLOVERRIDES=opengl32=b`) gives that prefix Wine's own
 OpenGL back.
 
+### MetalVR
+
+[MetalVR](https://github.com/metalsharp/MetalVR) shows OpenGL games in a
+headset through `WGL_WMGL_metalvr_interop`, an extension of WineMetalGL's own.
+The first two of its functions need a current context:
+
+- `UINT wglExportTextureIOSurfaceWMGL(UINT texture, UINT internalformat, INT width, INT height)`
+  gives a 2D texture immutable storage of one level in an IOSurface, in
+  `GL_RGBA8`, `GL_SRGB8_ALPHA8` or `GL_RGBA16F`, and returns the surface's ID,
+  by which another process finds it, or 0. Row 0 is the bottom of the image.
+- `UINT64 wglMarkFrameWMGL(void)` flushes the context and returns a mark for
+  the work its share group has flushed so far, or 0 if none is running.
+- `BOOL wglWaitFrameMarkWMGL(UINT64 mark, UINT timeout_ms)` waits, on any
+  thread, until that work is done, and returns whether it is.
+
+Any process of any user can read an IOSurface shared this way while it
+exists: it is for frames on their way to a headset, not for data to keep
+private.
+
 ### CrossOver
 
 CrossOver.app is signed and macOS does not let it be changed (`cp: ...:

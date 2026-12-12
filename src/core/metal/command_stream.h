@@ -234,7 +234,8 @@ public:
     // keepPendingClear: a pending clear stays pending (for the next command
     // buffer's pass on its target) instead of running as a pass of its own:
     // for commits WineMetalGL makes itself, which nothing outside sees.
-    uint64_t flush(bool keepPendingClear = false);
+    // mark: see markAndFlush.
+    uint64_t flush(bool keepPendingClear = false, uint64_t* mark = nullptr);
     // glFlush when nothing outside this context can see the commands yet
     // (one context in the share group, no front-buffer rendering): the
     // commit waits for the next render pass to start, a commit of its own,
@@ -251,8 +252,9 @@ public:
     void finish();
     // Waits for a serial, flushing first if it belongs to this stream.
     void waitFor(uint64_t serial);
-    // Commits recorded work (or a fence if previous work is still in flight)
-    // and returns a frame mark waitable from any thread via waitFrameMark().
+    // flush(), returning a mark that waitFrameMark waits for on any thread,
+    // with or without a context: complete once everything the share group
+    // committed so far is. 0 if it all is already.
     uint64_t markAndFlush();
     static bool waitFrameMark(uint64_t mark, uint32_t timeoutMs);
 

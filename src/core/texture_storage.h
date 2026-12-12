@@ -16,8 +16,9 @@ class Context;
 // covers the full mip chain derived from level 0 so later levels fit.
 // Returns false if the texture has no base image.
 bool ensureTextureStorage(Context& ctx, Texture& tex);
-// Backs a 2D texture with a global IOSurface for cross-process MetalVR
-// sharing, returning its IOSurfaceID (or 0 on failure).
+// Gives a 2D texture immutable storage, one level, in an IOSurface that other
+// processes find by its ID (GL_RGBA8, GL_SRGB8_ALPHA8 or GL_RGBA16F; MetalVR's
+// swapchains). Returns the ID, or 0 if it cannot (always on iOS).
 uint32_t allocateIOSurfaceTexture(Context& ctx, GLuint name, GLenum internalformat, GLsizei width, GLsizei height);
 // The size of `level` in tex.mtl.
 void storageLevelSize(const Texture& tex, int level, GLsizei& w, GLsizei& h, GLsizei& d);

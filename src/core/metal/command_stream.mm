@@ -54,17 +54,18 @@ bool sliceRangesOverlap(uint32_t sliceA, uint32_t layersA, uint32_t sliceB, uint
     return sliceA < endB && sliceB < endA;
 }
 
+// The marks of markAndFlush whose work still runs. A mark is waited for on
+// threads without a context, so they belong to no context or queue.
 class FrameMarkTracker {
 public:
     static FrameMarkTracker& get() {
-        static FrameMarkTracker tracker;
-        return tracker;
+        static FrameMarkTracker* tracker = new FrameMarkTracker();  // never destroyed: handlers may run at exit
+        return *tracker;
     }
 
     uint64_t reserve() {
         std::lock_guard<std::mutex> lock(mutex_);
         const uint64_t mark = next_++;
-        if (next_ == 0) next_ = 1;
         inflight_.insert(mark);
         return mark;
     }
@@ -1012,14 +1013,21 @@ void CommandStream::waitForPrelude() {
     lastPrelude_ = nil;
 }
 
-uint64_t CommandStream::flush(bool keepPendingClear) {
+uint64_t CommandStream::flush(bool keepPendingClear, uint64_t* mark) {
     flushDeferred_ = false;
     if (!keepPendingClear && __builtin_expect(surfaceBlit_ != nullptr, 0)) flushSurfaceBlit();
     if (__builtin_expect(deferred_ != nullptr, 0)) runDeferred();
     if (!keepPendingClear) resolvePendingClear();
     endEncoder(PassEnd::Commit);
     commitPrelude();
+    // Nothing recorded here, but work of the share group still runs: an empty
+    // command buffer completes after it (one queue, in order).
+    if (mark && !buffer_ && !queue_.idle()) commandBuffer();
     if (!buffer_) return lastCommitted_;
+    if (mark) {
+        const uint64_t reserved = *mark = FrameMarkTracker::get().reserve();
+        [buffer_ addCompletedHandler:^(id<MTLCommandBuffer>) { FrameMarkTracker::get().complete(reserved); }];
+    }
     stats::count(&stats::Frame::commits);
     lastCommitNanos_ = stats::nowNanos();
     drawsSinceCommit_ = 0;
@@ -1055,32 +1063,8 @@ void CommandStream::waitFor(uint64_t serial) {
 }
 
 uint64_t CommandStream::markAndFlush() {
-    flushDeferred_ = false;
-    if (__builtin_expect(surfaceBlit_ != nullptr, 0)) flushSurfaceBlit();
-    if (__builtin_expect(deferred_ != nullptr, 0)) runDeferred();
-    resolvePendingClear();
-    endEncoder(PassEnd::Commit);
-    commitPrelude();
-    if (!buffer_ && queue_.idle()) return 0;
-    if (!buffer_) commandBuffer();
-    if (!buffer_) return 0;
-
-    const uint64_t mark = FrameMarkTracker::get().reserve();
-    [buffer_ addCompletedHandler:^(id<MTLCommandBuffer>) { FrameMarkTracker::get().complete(mark); }];
-    stats::count(&stats::Frame::commits);
-    lastCommitNanos_ = stats::nowNanos();
-    drawsSinceCommit_ = 0;
-    if (!profile_.empty()) {
-        std::vector<ProfileEntry> entries = std::move(profile_);
-        profile_.clear();
-        [buffer_ addCompletedHandler:^(id<MTLCommandBuffer>) { profileCollect(entries); }];
-    }
-    queue_.commit(buffer_, serial_);
-    lastCommitted_ = serial_;
-    buffer_ = nil;
-    hoistBlocked_ = false;
-    visibility_ = nil;
-    serial_ = 0;
+    uint64_t mark = 0;
+    flush(false, &mark);
     return mark;
 }
 

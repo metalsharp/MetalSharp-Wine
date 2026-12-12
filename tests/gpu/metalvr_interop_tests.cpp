@@ -1,9 +1,12 @@
 // MetalVR interop GPU tests: global IOSurface backing, compute image writes,
 // and share-group frame mark fences.
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOSurface/IOSurface.h>
 
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #include "gpu.h"
@@ -105,15 +108,36 @@ void main() {
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glFlush();
 
-    {
-        // Obtain the shared context directly via a temporary secondary Fixture.
-        // Wait: Fixture creates a non-shared context unless we fetch the active context; verify current queue check.
-        const uint64_t postFlushMark = wmgl_mark_frame();
-        CHECK(wmgl_wait_frame_mark(postFlushMark, 5000));
-        pixels = readIOSurfaceRGBA8(ids[1], 16, 16);
-        const uint8_t wantFlush[4] = {64, 128, 255, 255};
-        CHECK(gpu::near(&pixels[0], wantFlush, 2));
-    }
+    const uint64_t postFlushMark = wmgl_mark_frame();
+    CHECK(wmgl_wait_frame_mark(postFlushMark, 5000));
+    pixels = readIOSurfaceRGBA8(ids[1], 16, 16);
+    const uint8_t wantFlush[4] = {64, 128, 255, 255};
+    if (pixels.size() == 16 * 16 * 4) CHECK(gpu::near(&pixels[0], wantFlush, 2));
+
+    // 5. Texels written by the client reach the surface.
+    std::vector<uint8_t> texels(16 * 16 * 4, 77);
+    glBindTexture(GL_TEXTURE_2D, texs[1]);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 16, 16, GL_RGBA, GL_UNSIGNED_BYTE, texels.data());
+    glBindTexture(GL_TEXTURE_2D, 0);
+    CHECK(wmgl_wait_frame_mark(wmgl_mark_frame(), 5000));
+    pixels = readIOSurfaceRGBA8(ids[1], 16, 16);
+    CHECK(pixels == texels);
+
+    // 6. The storage is immutable: the same request answers with the same
+    // surface, another size or a texture with storage of its own with none.
+    CHECK_EQ(wmgl_export_texture_iosurface(texs[1], GL_RGBA8, 16, 16), ids[1]);
+    CHECK_EQ(wmgl_export_texture_iosurface(texs[1], GL_RGBA8, 32, 16), 0u);
+    GLuint own = 0;
+    glGenTextures(1, &own);
+    glBindTexture(GL_TEXTURE_2D, own);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 16, 16);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    CHECK_EQ(wmgl_export_texture_iosurface(own, GL_RGBA8, 16, 16), 0u);
+    glDeleteTextures(1, &own);
+    glGenTextures(1, &own);
+    CHECK_EQ(wmgl_export_texture_iosurface(own, GL_RGBA8, 1 << 20, 16), 0u);
+    CHECK_EQ(wmgl_export_texture_iosurface(0, GL_RGBA8, 16, 16), 0u);
+    glDeleteTextures(1, &own);
 
     glDeleteFramebuffers(1, &fbo);
     glDeleteTextures(3, texs);
@@ -138,15 +162,32 @@ TEST(gpu_metalvr_shared_context_mark) {
     glGenFramebuffers(1, &fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
-    glClearColor(0.25f, 0.75f, 1.0f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
+    // The colour comes out of a shader that takes a while, so that the mark
+    // below, from a command buffer with nothing in it, would be early if the
+    // two did not complete in order.
+    const GLuint slow = gpu::program(
+        "#version 430 core\nin vec2 position;\nvoid main() { gl_Position = vec4(position, 0.0, 1.0); }\n",
+        "#version 430 core\nuniform int count;\nout vec4 color;\nvoid main() {\n"
+        "    float x = gl_FragCoord.x * 0.01;\n"
+        "    for (int i = 0; i < count; ++i) x = fract(sin(x) * 43758.5453 + 0.1);\n"
+        "    color = vec4(0.25, 0.75, x >= 0.0 ? 1.0 : 0.0, 1.0); }\n");
+    const GLuint vao = gpu::quad();
+    glViewport(0, 0, 16, 16);
+    glUseProgram(slow);
+    glUniform1i(glGetUniformLocation(slow, "count"), 60000);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glUseProgram(0);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glFlush();
 
     // Switch to an idle shared context (like MetalVR's worker_rc on xrEndFrame) and mark+wait.
     CHECK(wmgl_make_current(c2, f1.surface, f1.surface));
     const uint64_t mark = wmgl_mark_frame();
-    CHECK(wmgl_wait_frame_mark(mark, 5000));
+    // The thread that waits needs no context.
+    bool waited = false;
+    std::thread([&] { waited = wmgl_wait_frame_mark(mark, 10000) != 0; }).join();
+    CHECK(waited);
+    CHECK_EQ(wmgl_mark_frame(), 0ull);  // nothing runs any more
     const std::vector<uint8_t> pixels = readIOSurfaceRGBA8(id, 16, 16);
     CHECK_EQ(pixels.size(), static_cast<size_t>(16 * 16 * 4));
     if (pixels.size() == 16 * 16 * 4) {
@@ -155,8 +196,11 @@ TEST(gpu_metalvr_shared_context_mark) {
     }
 
     CHECK(wmgl_make_current(f1.context, f1.surface, f1.surface));
+    glDeleteProgram(slow);
+    glDeleteVertexArrays(1, &vao);
     glDeleteFramebuffers(1, &fbo);
     glDeleteTextures(1, &tex);
     wmgl_make_current(nullptr, nullptr, nullptr);
     wmgl_context_destroy(c2);
 }
+#endif  // TARGET_OS_OSX
