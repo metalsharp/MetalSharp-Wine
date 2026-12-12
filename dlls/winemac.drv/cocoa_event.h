@@ -59,6 +59,7 @@ enum {
     - (BOOL) query:(macdrv_query*)query timeout:(NSTimeInterval)timeout;
 
     - (void) resetMouseEventPositions:(CGPoint)pos;
+    - (int) originOfFirstMouseMove:(CGPoint*)origin;
 
 @end
 
