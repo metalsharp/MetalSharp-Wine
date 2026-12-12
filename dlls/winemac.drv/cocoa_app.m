@@ -234,6 +234,12 @@ CGPoint macdrv_desktop_offset;
 
 static WineDesktopFrame* desktop_frame;
 
+/* whether this process shows a virtual desktop's frame (main thread) */
+BOOL macdrv_desktop_frame_shown(void)
+{
+    return desktop_frame != nil;
+}
+
 /***********************************************************************
  *              macdrv_show_desktop_frame
  *
@@ -295,6 +301,8 @@ void macdrv_show_desktop_frame(CGSize size)
             if (![window isKindOfClass:[WineWindow class]] || [window parentWindow]) continue;
             [window setFrameOrigin:NSMakePoint(NSMinX([window frame]) + macdrv_desktop_offset.x,
                                                NSMinY([window frame]) - macdrv_desktop_offset.y)];
+            /* one already in native fullscreen comes back into the desktop */
+            macdrv_cocoa_fullscreen_reconcile(window);
         }
     });
 }
