@@ -67,6 +67,7 @@ Device::Device() {
     limits::metal3().store(caps_.metal3);
     caps_.meshShaders = caps_.metal3;
     caps_.meshGridThreadgroups = family.meshGridThreadgroups;
+    caps_.unalignedVertexFetch = family.unalignedVertexFetch;
 #if TARGET_OS_OSX
     caps_.uint32Multisample = true;
 #endif
@@ -75,6 +76,7 @@ Device::Device() {
     // The simulator reports an Apple GPU family but cannot read a render
     // target in a shader ("reading from a rendertarget is not supported").
     caps_.framebufferFetch = false;
+    caps_.unalignedVertexFetch = false;
 #else
     caps_.framebufferFetch = [device_ supportsFamily:MTLGPUFamilyApple1];
 #endif
