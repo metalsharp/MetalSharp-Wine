@@ -119,7 +119,7 @@ Its FEX (`source/fex-darwin`) is [Zagrios/FEX](https://github.com/Zagrios/FEX) a
 | DXC, d3dcompiler_47 | Microsoft | Microsoft redistribution terms | Unmodified redistributables |
 | Edge WebView2 Evergreen bootstrapper (`share/wine/webview2`) | Microsoft | Microsoft Edge WebView2 distribution terms | Unmodified; it downloads the WebView2 Runtime from Microsoft when a program needs it |
 | Metal Shader Converter library (`libmetalirconverter.dylib`, 4.0 beta 3) | Apple Inc. | Apple's Software License Agreement for Metal Shader Converter (proprietary) | Unmodified and Apple-signed, from metalsharp/VKD3D-Proton-MacOS's `deps-metal-shaderconverter-4.0b3` release |
-| D3DMetal (Game Porting Toolkit 4.0 beta 4; beta 3 in the x86_64 build) | Apple Inc. | Apple's Game Porting Toolkit license (proprietary, non-commercial distribution) | Unmodified and Apple-signed, from Apple's Game Porting Toolkit |
+| D3DMetal (Game Porting Toolkit 4.0 beta 4, and 3.0 in the x86_64 build for macOS below 27) | Apple Inc. | Apple's Game Porting Toolkit license (proprietary, non-commercial distribution) | Unmodified and Apple-signed, from Apple's Game Porting Toolkit |
 
 ### Apple's Metal Shader Converter
 
@@ -133,7 +133,7 @@ Apple's agreement governs; the details are in VKD3D-Proton-MacOS's README, under
 
 ### Apple's D3DMetal
 
-`MetalSharp-Wine-x86_64.app` carries D3DMetal from Apple's Game Porting Toolkit 4.0 beta 3: `D3DMetal.framework` and its Wine modules (`d3d11`, `d3d12`, `dxgi`, `nvapi64`, `nvngx-on-metalfx` and the rest), in `share/metalsharp/runtime/d3dmetal-gptk4-beta3`. `MetalSharp-Wine.app`, the arm64 build, carries the one from Game Porting Toolkit 4.0 beta 4, the first with arm64 code, in `share/metalsharp/runtime/d3dmetal-gptk4-beta4` (`scripts/stage-d3dmetal.sh`): `D3DMetal.framework` and the rest of Apple's `external` folder, and the arm64 Wine modules. Apple's own x86 translation layer, CrossArchitecture, comes with it and isn't used: x86 code runs through FEX. D3DMetal is proprietary and runs the `GRAPHICS_BACKEND=d3dmetal` lane only, on the arm64 side and, from the same copy, on the Linux engine.
+`MetalSharp-Wine-x86_64.app` carries D3DMetal from Apple's Game Porting Toolkit 4.0 beta 4: Apple's `external` folder, with `D3DMetal.framework`, and the x86_64 Wine modules (`d3d11`, `d3d12`, `dxgi`, `nvapi64`, `nvngx-on-metalfx` and the rest), in `share/metalsharp/runtime/d3dmetal-gptk4-beta4`, and Game Porting Toolkit 3.0's in `d3dmetal-gptk3`, for macOS below 27. `MetalSharp-Wine.app`, the arm64 build, carries the same Game Porting Toolkit 4.0 beta 4, the first with arm64 code, in `share/metalsharp/runtime/d3dmetal-gptk4-beta4` (`scripts/stage-d3dmetal.sh`): `D3DMetal.framework` and the rest of Apple's `external` folder, and the arm64 Wine modules. Apple's own x86 translation layer, CrossArchitecture, comes with it and isn't used: x86 code runs through FEX. D3DMetal is proprietary and runs the `GRAPHICS_BACKEND=d3dmetal` lane only, on the arm64 side and, from the same copy, on the Linux engine.
 
 Apple's Game Porting Toolkit license allows distributing it, with these conditions:
 - **Non-commercial only (section 2A(iii)):** MetalSharp Wine is free, and D3DMetal is shipped with it for nothing.

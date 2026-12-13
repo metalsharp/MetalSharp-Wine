@@ -1,0 +1,27 @@
+From 47eb1eeed25eac6f6f89345314a9640c63698ed1 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Sun, 13 Dec 2026 10:10:01 -0700
+Subject: [PATCH 180/180] ntdll: Find the D3DMetal of Game Porting Toolkit 4.0 beta 4
+
+MetalSharp-Wine-x86_64.app carries it in place of beta 3's. The earlier ones are still found next to Wine, where
+MetalSharp installed them.
+---
+ dlls/ntdll/unix/loader.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index 5bda52ec5d1..7eb79abbc11 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -331,8 +331,9 @@ static void set_metalsharp_runtime_defaults(void)
+ {
+     static const char *const wfdxcompat[] = { "../../../wfdxcompat", "../../share/metalsharp/runtime/wfdxcompat", NULL };
+     static const char *const dxmt[] = { "../dxmt", NULL };
+-    static const char *const d3dmetal[] = { "../../../d3dmetal-gptk4-beta3", "../../../d3dmetal-gptk4-beta2",
+-                                            "../../share/metalsharp/runtime/d3dmetal-gptk4-beta3", NULL };
++    static const char *const d3dmetal[] = { "../../../d3dmetal-gptk4-beta4", "../../../d3dmetal-gptk4-beta3",
++                                            "../../../d3dmetal-gptk4-beta2",
++                                            "../../share/metalsharp/runtime/d3dmetal-gptk4-beta4", NULL };
+     char *dir;
+ 
+     if (!dll_dir) return;

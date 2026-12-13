@@ -24,7 +24,7 @@ if [[ ! -f $BIN/d3d11info-x86_64.exe || ! -f $BIN/nvapiprobe-x86_64.exe ||
   zsh $S/build-tests.sh >/dev/null 2>&1 || { echo "smoke-routes: building tests/ failed (zsh scripts/build-tests.sh)" >&2; exit 1; }
 fi
 d3dmetal=($APP/Contents/share/metalsharp/runtime/d3dmetal-gptk4-beta*(N/))
-if (( $#d3dmetal )) && [[ ${d3dmetal[1]:t} == *beta3 || $(sw_vers -productVersion) == (2[7-9]|[3-9]<->)* ]]; then
+if (( $#d3dmetal )) && [[ ${APP:t} == *x86_64* || $(sw_vers -productVersion) == (2[7-9]|[3-9]<->)* ]]; then
   lanes=(dxmt d3dmetal vkd3d)
 else
   lanes=(dxmt vkd3d)
