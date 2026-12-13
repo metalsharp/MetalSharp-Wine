@@ -590,17 +590,31 @@ void BufferSubData(Context& ctx, GLenum target, GLintptr offset, GLsizeiptr size
     if (!size || !data || !buffer->mtl) return;
     if (gpuBusy(ctx, *buffer)) {
         // Immutable storage keeps its memory (it may be persistently mapped),
-        // and so does a mapped buffer.
-        if (!buffer->immutable && !buffer->pinned && !buffer->mapped && (size == buffer->size || buffer->size <= (256 << 10))) {
-            // Small or whole-buffer updates: copy-on-write.
+        // and so does a mapped buffer or one backing a bindless texture handle.
+        const bool canRename = !buffer->immutable && !buffer->pinned && !buffer->mapped &&
+                               !ctx.share().bindless().referencesBuffer(buffer);
+        if (canRename &&
+            (size == buffer->size || buffer->size <= (256 << 10) ||
+             (ctx.stream().currentRender() && !usesHostBufferMemory() && buffer->size <= (1 << 20) &&
+              (!buffer->lastWriteSerial || ctx.share().queue.isComplete(buffer->lastWriteSerial))))) {
+            // Small, whole-buffer, or mid-render-pass updates: copy-on-write
+            // avoids splitting the active render pass with a blit encoder.
             rename(ctx, *buffer, size != buffer->size, offset, size);
         } else {
             // Large partial update: ordered GPU copy from staging memory.
-            TransientAllocation staging = ctx.draw().transient().allocate(static_cast<size_t>(size), ctx.stream().serial(), 16);
+            CommandStream& stream = ctx.stream();
+            const uint64_t serial = stream.serial();
+            TransientAllocation staging = ctx.draw().transient().allocate(static_cast<size_t>(size), serial, 16);
             std::memcpy(staging.data, data, static_cast<size_t>(size));
-            [ctx.stream().blit(true) copyFromBuffer:staging.buffer sourceOffset:staging.offset toBuffer:buffer->mtl
-                                destinationOffset:static_cast<NSUInteger>(offset) size:static_cast<NSUInteger>(size)];
-            buffer->lastUseSerial = buffer->lastWriteSerial = ctx.stream().serial();
+            // If a render pass is open and this buffer has not been touched in
+            // this command buffer, hoist the copy to the prelude upload buffer
+            // so the render pass stays intact.
+            id<MTLBlitCommandEncoder> blit =
+                stream.currentRender() && buffer->lastUseSerial != serial ? stream.preludeUpload() : nil;
+            if (!blit) blit = stream.blit(true);
+            [blit copyFromBuffer:staging.buffer sourceOffset:staging.offset toBuffer:buffer->mtl
+                destinationOffset:static_cast<NSUInteger>(offset) size:static_cast<NSUInteger>(size)];
+            buffer->lastUseSerial = buffer->lastWriteSerial = serial;
             buffer->shadowWrite(offset, size, data);
             ++buffer->version;
             return;

@@ -261,3 +261,109 @@ void main() { o = vCol; })";
     glDeleteProgram(p);
     CHECK_GL();
 }
+
+// Partial glBufferSubData into a busy 512 KiB VBO mid-render-pass (copy-on-write
+// rename) and into a busy 2 MiB VBO untouched in the current command buffer
+// (prelude upload hoist) must keep the open render pass intact and preserve
+// draw ordering.
+GPU_TEST(gpu_buffer_subdata_keeps_open_pass) {
+    static const char* vs = R"(#version 330 core
+layout(location = 0) in vec2 pos;
+layout(location = 1) in vec4 col;
+out vec4 vCol;
+void main() {
+    gl_Position = vec4(pos, 0.0, 1.0);
+    vCol = col;
+})";
+    static const char* fs = R"(#version 330 core
+in vec4 vCol;
+out vec4 o;
+void main() { o = vCol; })";
+
+    GLuint p = gpu::program(vs, fs);
+    const float leftRed[4][6] = {
+        {-1, -1, 1, 0, 0, 1}, {0, -1, 1, 0, 0, 1},
+        {-1,  1, 1, 0, 0, 1}, {0,  1, 1, 0, 0, 1},
+    };
+    const float rightGreen[4][6] = {
+        {0, -1, 0, 1, 0, 1}, {1, -1, 0, 1, 0, 1},
+        {0,  1, 0, 1, 0, 1}, {1,  1, 0, 1, 0, 1},
+    };
+    const float rightBlue[4][6] = {
+        {0, -1, 0, 0, 1, 1}, {1, -1, 0, 0, 1, 1},
+        {0,  1, 0, 0, 1, 1}, {1,  1, 0, 0, 1, 1},
+    };
+    const uint8_t red[4] = {255, 0, 0, 255};
+    const uint8_t green[4] = {0, 255, 0, 255};
+    const uint8_t blue[4] = {0, 0, 255, 255};
+
+    GLuint vao = 0, medVbo = 0, bigVbo = 0;
+    glGenVertexArrays(1, &vao);
+    glGenBuffers(1, &medVbo);
+    glGenBuffers(1, &bigVbo);
+    glBindVertexArray(vao);
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glUseProgram(p);
+    glViewport(0, 0, 64, 64);
+
+    // 1. 512 KiB VBO: drawn, then overwritten at offset 0 in the same pass.
+    glBindBuffer(GL_ARRAY_BUFFER, medVbo);
+    glBufferData(GL_ARRAY_BUFFER, 512 << 10, nullptr, GL_DYNAMIC_DRAW);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(leftRed), leftRed);
+    glFinish();
+
+    {
+        gpu::Counters counters;
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glBindBuffer(GL_ARRAY_BUFFER, medVbo);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 6 * sizeof(float), nullptr);
+        glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 6 * sizeof(float), reinterpret_cast<void*>(2 * sizeof(float)));
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+        glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(rightGreen), rightGreen);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+        CHECK_EQ(counters["passes"], 1ull);
+    }
+    CHECK(gpu::near(gpu::readRGBA8(16, 32, 1, 1).data(), red));
+    CHECK(gpu::near(gpu::readRGBA8(48, 32, 1, 1).data(), green));
+
+    // 2. 2 MiB VBO: made busy in a prior command buffer, then updated mid-pass
+    //    before being drawn in the current command buffer (prelude upload hoist).
+    glBindBuffer(GL_ARRAY_BUFFER, bigVbo);
+    glBufferData(GL_ARRAY_BUFFER, 2 << 20, nullptr, GL_DYNAMIC_DRAW);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(rightGreen), rightGreen);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 6 * sizeof(float), nullptr);
+    glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 6 * sizeof(float), reinterpret_cast<void*>(2 * sizeof(float)));
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glFlush();
+
+    {
+        gpu::Counters counters;
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glBindBuffer(GL_ARRAY_BUFFER, medVbo);
+        glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(leftRed), leftRed);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 6 * sizeof(float), nullptr);
+        glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 6 * sizeof(float), reinterpret_cast<void*>(2 * sizeof(float)));
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+        glBindBuffer(GL_ARRAY_BUFFER, bigVbo);
+        glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(rightBlue), rightBlue);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 6 * sizeof(float), nullptr);
+        glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 6 * sizeof(float), reinterpret_cast<void*>(2 * sizeof(float)));
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+        CHECK_EQ(counters["passes"], 1ull);
+    }
+    CHECK(gpu::near(gpu::readRGBA8(16, 32, 1, 1).data(), red));
+    CHECK(gpu::near(gpu::readRGBA8(48, 32, 1, 1).data(), blue));
+
+    glDeleteBuffers(1, &bigVbo);
+    glDeleteBuffers(1, &medVbo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(p);
+    CHECK_GL();
+}

@@ -50,6 +50,7 @@ struct DeviceCaps {
     // their vertex numbers from indices (DrawState::issue).
     // WINEMETALGL_VERTEX_OFFSETS16=1 turns it on, to test that path.
     bool drawOffsets16 = false;
+    bool unalignedVertexFetch = false;  // 1-byte vertex stride and attribute offset alignment (Apple4+)
     bool primitiveId = false;
     bool rasterOrderGroups = false;
     bool samplerReduction = false;      // MTLSamplerDescriptor.reductionMode (macOS 26, Apple10)
