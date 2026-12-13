@@ -4,7 +4,8 @@
 #    Rosetta routes
 #  - Apple-signed code (Metal Shader Converter, universal) is checked for its minimum macOS only: its license forbids
 #    changing it
-#  - LC_BUILD_VERSION minos <= 15.0
+#  - LC_BUILD_VERSION minos <= 15.0, or 27.0 in Apple's D3DMetal of Game Porting Toolkit 4.0 (runtime/d3dmetal-gptk4-*),
+#    a lane MetalSharp offers on macOS 27 and later only
 #  - no dependencies on Homebrew or other non-system, non-bundle paths
 # Usage: audit-macho.sh <dir>... ; exits non-zero on any violation.
 bad=0
@@ -21,9 +22,10 @@ for d in "$@"; do
     apple=0; codesign -dvv $f 2>&1 | grep -qx 'Authority=Software Signing' && apple=1
     archs=$(lipo -archs $f 2>/dev/null)
     [[ $archs == arm64 || $f == */share/metalsharp/* || $apple == 1 ]] || { echo "ARCH  $f: $archs"; bad=1; }
+    newest=15.0; [[ $f == */runtime/d3dmetal-gptk4-*/* && $apple == 1 ]] && newest=27.0
     # every slice's minimum, not only the first
     for minos in $(vtool -show-build $f 2>/dev/null | awk '/minos/{print $2}' | sort -u); do
-      [[ $(printf '%s\n15.0\n' $minos | sort -V | tail -1) == 15.0 ]] || { echo "MINOS $f: $minos"; bad=1; }
+      [[ $(printf '%s\n%s\n' $minos $newest | sort -V | tail -1) == $newest ]] || { echo "MINOS $f: $minos"; bad=1; }
     done
     (( apple )) && continue
     # (otool -L names each slice of a universal file in a line of its own, ending in ':')
