@@ -36,12 +36,11 @@ with open(sys.argv[1], "r+b") as f:
     f.seek(64)
     f.write(b"Wine builtin DLL".ljust(32, b"\0"))
 PY
-  # Wine's opengl32 is whatever lib/wine has that is not the forwarder (build-wine.sh install just put it there)
-  if ! cmp -s $M/$d/opengl32.dll $I/lib/wine/$d/opengl32.dll; then
-    [[ -f $I/lib/wine/$d/opengl32.dll ]] || { echo "build-winemetalgl: no Wine opengl32.dll in lib/wine/$d (run build-wine.sh install)" >&2; exit 1; }
-    mv -f $I/lib/wine/$d/opengl32.dll $W/$d/opengl32.dll
-  fi
-  [[ -f $W/$d/opengl32.dll ]] || { echo "build-winemetalgl: lib/wine-opengl/$d has no Wine opengl32.dll (run build-wine.sh install)" >&2; exit 1; }
+  # Wine's opengl32 is the one in lib/wine that is not a forwarder (build-wine.sh install just put it there). A
+  # forwarder names winemetalgl in its exports; an older build's differs from this one's, so the name tells, not cmp.
+  [[ -f $I/lib/wine/$d/opengl32.dll ]] || { echo "build-winemetalgl: no Wine opengl32.dll in lib/wine/$d (run build-wine.sh install)" >&2; exit 1; }
+  grep -aq 'winemetalgl\.' $I/lib/wine/$d/opengl32.dll || mv -f $I/lib/wine/$d/opengl32.dll $W/$d/opengl32.dll
+  [[ -f $W/$d/opengl32.dll ]] && ! grep -aq 'winemetalgl\.' $W/$d/opengl32.dll || { echo "build-winemetalgl: lib/wine-opengl/$d has no Wine opengl32.dll (run build-wine.sh install)" >&2; exit 1; }
   cp $M/$d/opengl32.dll $I/lib/wine/$d/opengl32.dll
 done
 mkdir -p $I/share/licenses/winemetalgl
