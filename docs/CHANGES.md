@@ -13,6 +13,9 @@ The [release notes](https://github.com/metalsharp/MetalSharp-Wine/releases) have
   - Pixel shaders that write to resources are clipped by Metal again at one raster sample. Unreal's virtual shadow maps shaded the whole 16384x16384 map for each piece of it; in the new test 1/64 of a map takes 0.5 ms instead of 19 ms.
   - Converted shaders are kept when the Mac restarts. Their names had the GPU's ID on that boot in them, so every restart lost them all. Each game converts its shaders once more after this update.
   - Pipeline archives no longer fill the game's memory, and the pipelines made at launch fit the game's samplers.
+- **WineMetalGL `b5431271`** (from `60884986`), by pparanoiidd:
+  - Vertex data that is not laid out in whole 4-byte words goes to the GPU as it is, on every Apple silicon Mac, instead of being converted by the CPU for each draw. Minecraft with Iris shaders went from 71 to 74 FPS to 87 to 90, measured on an M3 Pro (metalsharp/WineMetalGL#155).
+  - Part of a large vertex buffer changed in the middle of a frame no longer splits the render pass: Minecraft without shaders went from 29 render passes a frame to 22 (metalsharp/WineMetalGL#156).
 
 ## 15.0
 
