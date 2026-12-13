@@ -878,13 +878,9 @@ static void SynchronousExceptionHandler(FEXCore::Context::Context* CTX, FEXCore:
   __asm volatile("mrs %[fpsr], fpsr" : [fpsr] "=r"(FPSR));
 
   auto Context = StoreStateToPackedECContext(Thread, static_cast<uint32_t>(FPCR), static_cast<uint32_t>(FPSR));
-  EXCEPTION_RECORD Record = {};
-  switch (Fault.Signal) {
-  case FEXCore::Core::FAULT_SIGILL: Record.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION; break;
-  case FEXCore::Core::FAULT_SIGTRAP: Record.ExceptionCode = EXCEPTION_BREAKPOINT; break;
-  case FEXCore::Core::FAULT_SIGSEGV: Record.ExceptionCode = EXCEPTION_ACCESS_VIOLATION; break;
-  default: ERROR_AND_DIE_FMT("Unknown fault signal"); break;
-  }
+  // MetalSharp: the same translation as WOW64. The list that was here had no FAULT_SIGFPE, so every divide error of an
+  // x64 program (protections divide by zero on purpose) ended in the assert below instead of the program's handler.
+  EXCEPTION_RECORD Record = FEX::Windows::ReconstructExceptionRecordFromSynchronousFault(Fault);
 
   RaiseException(Thread, Record, Context);
   ERROR_AND_DIE_FMT("This should always noreturn");
