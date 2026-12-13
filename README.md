@@ -39,8 +39,8 @@ Get it from the [latest release](https://github.com/metalsharp/MetalSharp-Wine/r
 
 | Download | What it is | Pick it if… |
 |---|---|---|
-| `MetalSharp-Wine-<version>-arm64.zip` | `MetalSharp-Wine.app`: native Apple silicon, x86 code through FEX | Most people. This is the main build. |
-| `MetalSharp-Wine-<version>-x86_64.zip` | `MetalSharp-Wine-x86_64.app`: x86_64 Wine under Rosetta 2, with Apple's D3DMetal | You want D3DMetal, or a game runs better under Rosetta. See [docs/X86_64.md](docs/X86_64.md). |
+| `MetalSharp-Wine-<version>-arm64.zip` | `MetalSharp-Wine.app`: native Apple silicon, x86 code through FEX | This is the main build. Only works with MacOS 27+ |
+| `MetalSharp-Wine-<version>-x86_64.zip` | `MetalSharp-Wine-x86_64.app`: x86_64 Wine under Rosetta 2 | This is a secondary, updated x86_64 runtime for MacOS 15+ |
 
 ## Install
 
