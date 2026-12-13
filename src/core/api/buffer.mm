@@ -65,12 +65,15 @@ id<MTLBuffer> allocateStorage(GLsizeiptr size) {
     // Padded to 256 bytes, so texture views of the buffer (texture buffers,
     // buffer images) have room for Metal's aligned rows at any size.
     const NSUInteger length = (static_cast<NSUInteger>(size) + 255) & ~NSUInteger(255);
+    const uint64_t maxLen = Device::get().caps().maxBufferLength;
+    if (length < static_cast<NSUInteger>(size) || (maxLen && length > maxLen)) return nil;
     if (!g_bufferAllocate || !Device::get().caps().hostMemoryBuffers)
         return [Device::get().mtl() newBufferWithLength:length options:MTLResourceStorageModeShared];
     // In the host's memory, in whole 16 KiB (kernel) pages as Metal needs,
     // zero-filled like Metal's.
     returnReleasedMemory();
     const NSUInteger pages = (length + 0x3fff) & ~NSUInteger(0x3fff);
+    if (pages < length || (maxLen && pages > maxLen)) return nil;
     void* memory = g_bufferAllocate(pages);
     if (!memory) return nil;
     std::memset(memory, 0, pages);
@@ -646,11 +649,32 @@ void ClearBufferSubData(Context& ctx, GLenum target, GLenum internalformat, GLin
         ps.alignment = 1;
         unpackPixels(data, format, type, 1, 1, 1, ps, *info, texel);
     }
-    TransientAllocation staging = ctx.draw().transient().allocate(static_cast<size_t>(size), ctx.stream().serial(), 16);
-    for (size_t at = 0; at < static_cast<size_t>(size); at += element)
-        std::memcpy(static_cast<uint8_t*>(staging.data) + at, texel, element);
-    [ctx.stream().blit(true) copyFromBuffer:staging.buffer sourceOffset:staging.offset toBuffer:buffer->mtl
-                        destinationOffset:static_cast<NSUInteger>(offset) size:static_cast<NSUInteger>(size)];
+    bool uniformByte = true;
+    for (size_t i = 1; i < element; ++i)
+        if (texel[i] != texel[0]) {
+            uniformByte = false;
+            break;
+        }
+    if (uniformByte && offset % 4 == 0 && size % 4 == 0) {
+        // Uniform-byte 4-byte-aligned clears (including zero-fills of large
+        // buffers) use Metal's fillBuffer directly without staging memory.
+        [ctx.stream().blit(true) fillBuffer:buffer->mtl
+                                      range:NSMakeRange(static_cast<NSUInteger>(offset), static_cast<NSUInteger>(size))
+                                      value:texel[0]];
+    } else {
+        const size_t total = static_cast<size_t>(size);
+        const size_t chunk = std::min(total, ((size_t{4} << 20) / element) * element);
+        TransientAllocation staging = ctx.draw().transient().allocate(chunk, ctx.stream().serial(), 16);
+        if (!staging.buffer) return ctx.setError(GL_OUT_OF_MEMORY);
+        for (size_t at = 0; at < chunk; at += element)
+            std::memcpy(static_cast<uint8_t*>(staging.data) + at, texel, element);
+        id<MTLBlitCommandEncoder> blit = ctx.stream().blit(true);
+        for (size_t done = 0; done < total; done += chunk) {
+            const size_t n = std::min(chunk, total - done);
+            [blit copyFromBuffer:staging.buffer sourceOffset:staging.offset toBuffer:buffer->mtl
+               destinationOffset:static_cast<NSUInteger>(offset) + done size:n];
+        }
+    }
     buffer->lastUseSerial = buffer->lastWriteSerial = ctx.stream().serial();
     buffer->shadowValid = false;
     ++buffer->version;
