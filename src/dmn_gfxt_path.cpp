@@ -12,6 +12,7 @@
 #include <strings.h>
 
 #include <cstring>
+#include <cstdlib>
 #include <mutex>
 #include <string>
 
@@ -45,6 +46,12 @@ std::string windows_exe_path(const char* path) {
 
 uint32_t exe_path_override(char* out, uint32_t bytes) {
     std::lock_guard<std::mutex> lock(g_exe_path_mutex);
+    /* DMN_EXECUTABLE_PATH: the same, for a host that only starts the process (a render server per session) */
+    if (g_exe_path_override.empty()) {
+        const char* env = getenv("DMN_EXECUTABLE_PATH");
+        if (env && *env)
+            g_exe_path_override = windows_exe_path(env);
+    }
     if (g_exe_path_override.empty())
         return 0;
     size_t n = g_exe_path_override.size();

@@ -59,8 +59,9 @@ your app ──> libd3dmetal-native.dylib ──> D3DMetal.framework ──> Met
 ## Requirements
 
 - macOS 14+.
-- **x86_64 only**: `D3DMetal.framework` ships as x86_64, so the entire process
-  must be x86_64. On Apple Silicon everything runs under Rosetta 2.
+- **arm64 or x86_64**: `D3DMetal.framework` has arm64 code from Game Porting
+  Toolkit 4.0 beta 4 on. Earlier ones are x86_64 only, so the entire process
+  must be x86_64, under Rosetta 2 on Apple Silicon.
 - `D3DMetal.framework` from Apple's Game Porting Toolkit. It is Apple-licensed
   and NOT bundled; obtain it from the GPTk evaluation environment and point
   the library at it (see below). If macOS quarantines it:
@@ -74,7 +75,8 @@ meson compile -C build
 meson test -C build          # optional; needs a D3DMetal.framework (see below)
 ```
 
-The cross file is required on Apple Silicon hosts (it selects
+On Apple Silicon, leave `--cross-file` out to build for arm64 (Game Porting
+Toolkit 4.0 beta 4 or later). The cross file is for the x86_64 build (it selects
 `-arch x86_64`; Rosetta runs the results, including the tests, transparently).
 
 ## Using it
@@ -124,6 +126,7 @@ over a Unix socket) and write back into the received copy before
 | Variable | Effect |
 | --- | --- |
 | `D3DMETAL_FRAMEWORK_PATH` | Path to `D3DMetal.framework` (or its binary). |
+| `DMN_EXECUTABLE_PATH` | What `dmn_set_executable_path` sets, for a host that only starts the process. |
 | `DMN_LOG` | Log threshold: `error`, `warn` (default), `info`, `debug`, `trace`, `quiet`. |
 | `DMN_REG_<NAME>` | Overrides registry value `<NAME>` (uppercased, non-alphanumerics as `_`) at read time. |
 | `DMN_VSYNC` | `0`/`1`: sets `displaySyncEnabled` on the presentation layer. |

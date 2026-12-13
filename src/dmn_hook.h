@@ -30,8 +30,13 @@ size_t dmn_vindex(F m) {
                   "unexpected pointer-to-member-function representation");
     union { F fn; uintptr_t w[2]; } u;
     u.fn = m;
+#if defined(__aarch64__)
+    /* ARM's variant: w[0] is the vtable byte offset, and the low bit of w[1] says the function is virtual. */
+    return u.w[0] / sizeof(void*);
+#else
     /* For a virtual function, w[0] == vtable byte offset + 1. */
     return (u.w[0] - 1) / sizeof(void*);
+#endif
 }
 
 /* == One hooked method ===================================================== */

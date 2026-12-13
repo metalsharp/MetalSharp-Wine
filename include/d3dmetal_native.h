@@ -26,8 +26,8 @@
  * This header is pure C with no Windows or Cocoa type dependencies and is
  * safe to include from C, C++, Objective-C, and Objective-C++.
  *
- * IMPORTANT: D3DMetal.framework is x86_64-only. The entire process must be
- * x86_64 (build with -arch x86_64; runs under Rosetta 2 on Apple Silicon).
+ * IMPORTANT: the process must be of an architecture D3DMetal.framework has:
+ * x86_64, and arm64 from Game Porting Toolkit 4.0 beta 4 on.
  */
 
 #ifndef D3DMETAL_NATIVE_H

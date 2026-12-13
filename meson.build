@@ -11,9 +11,10 @@ project('d3dmetal-native', ['c', 'cpp', 'objcpp'],
 if host_machine.system() != 'darwin'
   error('d3dmetal-native targets macOS only')
 endif
-if host_machine.cpu_family() != 'x86_64'
-  error('D3DMetal.framework is x86_64-only; configure with ' +
-        '--cross-file build-macos-x86_64.txt')
+# D3DMetal.framework has arm64 code from Game Porting Toolkit 4.0 beta 4 on; earlier ones are x86_64 only
+# (--cross-file build-macos-x86_64.txt).
+if not ['x86_64', 'aarch64'].contains(host_machine.cpu_family())
+  error('D3DMetal.framework has x86_64 and arm64 code only')
 endif
 
 add_project_arguments('-std=gnu++17', '-fno-objc-arc', language: 'objcpp')
