@@ -219,13 +219,15 @@ void Dispatcher::EmitDispatcher() {
     // without filling L2, so without this every entry from outside the JIT (e.g. native code calling a guest
     // callback on ARM64EC) to such a block would go through CompileBlock.
     ARMEmitter::ForwardLabel l_L1Miss;
-    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
-    // L1Mask is pre-shifted.
-    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg.R(), ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
-    add(TMP1, TMP1, TMP2);
-    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
-    sub(TMP1, TMP1, RipReg);
-    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &l_L1Miss);
+    ARMEmitter::ForwardLabel l_Way0Hit;
+    EmitL1SetAddress(TMP1, TMP2, RipReg.R());
+    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP4, TMP1, 0);
+    sub(TMP4, TMP4, RipReg);
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP4, &l_Way0Hit);
+    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP4, TMP1, sizeof(LookupCache::LookupCacheEntry));
+    sub(TMP4, TMP4, RipReg);
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP4, &l_L1Miss);
+    (void)Bind(&l_Way0Hit);
     // An empty entry is {0, 0}: it matches RIP 0, and branching to its host code would jump to address 0 natively,
     // raising the guest's null-call fault with FEX's stack and registers instead of the guest's.
     (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &l_L1Miss);
@@ -281,13 +283,7 @@ void Dispatcher::EmitDispatcher() {
       {
         // update 2-way L1 cache (Way 0 only here; lockless path must not copy Way 0 -> Way 1
         // to avoid resurrecting an entry concurrently cleared by cross-thread InvalidateCache).
-        ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
-
-        // Calculate (tmp1 + ((ripreg & L1_SETS_MASK) << 5)) for the 32-byte set.
-        // L1Mask is pre-shifted.
-        and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg.R(), ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::L1Set)));
-        add(TMP1, TMP1, TMP2);
-
+        EmitL1SetAddress(TMP1, TMP2, RipReg.R());
         stp<ARMEmitter::IndexType::OFFSET>(TMP4, RipReg, TMP1, 0);
 
         // Jump to the block

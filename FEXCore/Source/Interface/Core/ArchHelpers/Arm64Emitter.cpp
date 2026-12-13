@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "Interface/Core/ArchHelpers/Arm64Emitter.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
+#include "Interface/Core/LookupCache.h"
 #include "Interface/Context/Context.h"
 
 #include <FEXCore/Core/CoreState.h>
@@ -654,6 +655,15 @@ void Arm64Emitter::PopCalleeSavedRegisters() {
   for (const auto& [rt, rt2] : CalleeSaved) {
     ldp<ARMEmitter::IndexType::POST>(rt, rt2, ARMEmitter::Reg::rsp, 16);
   }
+}
+
+void Arm64Emitter::EmitL1SetAddress(ARMEmitter::XRegister Set, ARMEmitter::XRegister Tmp, ARMEmitter::Register Rip) {
+  // L1Mask is shifted by the set's size already.
+  eor(ARMEmitter::Size::i64Bit, Set.R(), Rip, Rip, ARMEmitter::ShiftType::LSR, LookupCache::L1_HASH_SHIFT);
+  ldr(Tmp, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Mask));
+  and_(ARMEmitter::Size::i64Bit, Tmp.R(), Tmp.R(), Set.R(), ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::L1Set)));
+  ldr(Set, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+  add(Set, Set, Tmp);
 }
 
 void Arm64Emitter::FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Register TmpReg2, const FillSpecialRegsOptions& Options) {

@@ -327,12 +327,7 @@ DEF_OP(ExitFunction) {
     // DispatcherLoopTop miss fallback lives out-of-line in PendingL1ColdStubs.
     ARMEmitter::ForwardLabel Way0Hit;
     ARMEmitter::ForwardLabel L1Done;
-    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
-
-    // Calculate (tmp1 + ((ripreg & L1_SETS_MASK) << 5)) for the 32-byte set.
-    // L1Mask is pre-shifted.
-    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::L1Set)));
-    add(TMP1, TMP1, TMP2);
+    EmitL1SetAddress(TMP1, TMP2, RipReg);
 
     // Probe Way 0 (MRU). Note: sub+cbz used over cmp+br to preserve flags.
     ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP3, TMP1, 0);
