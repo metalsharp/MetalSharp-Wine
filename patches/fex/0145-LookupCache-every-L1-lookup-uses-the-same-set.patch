@@ -1,0 +1,180 @@
+From 99508257750064fb433801731c3421295109d1c5 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Sat, 12 Dec 2026 18:58:56 -0700
+Subject: [PATCH 145/146] LookupCache: every L1 lookup uses the same set
+
+The L1 lookup cache became two-way with hashed sets (8a3928dceb8,
+6590b82c1d8), but only LookupCache's C++ side does both. In emitted
+code:
+
+- the dispatcher's probe used one-way entries and no hash, so it always
+  missed and each entry from native code went through L2 or
+  CompileBlock;
+- the dispatcher's fill from L2 and ExitFunction's probe didn't hash.
+  They found each other's entries, which InvalidateCache never clears:
+  other threads went on running code that had been rewritten;
+- the probe after a call-ret miss hashed but used one-way entries.
+
+All four use EmitL1SetAddress now and probe both ways.
+
+x86_64 calls into Wine, ms, M6: 10M critical section enter and leave
+333 to 43 (14.0: 144), 3M HeapFree and HeapAlloc 414 to 95 (97), 10M
+QueryPerformanceCounter 423 to 111 (189). Code rewritten by one thread
+and called by three others ran stale 511411 times of 768000, now never.
+---
+ .../Core/ArchHelpers/Arm64Emitter.cpp         | 10 ++++++++
+ .../Interface/Core/ArchHelpers/Arm64Emitter.h |  5 ++++
+ FEXCore/Source/Interface/Core/DiskCache.h     |  2 +-
+ .../Interface/Core/Dispatcher/Dispatcher.cpp  | 24 ++++++++-----------
+ .../Source/Interface/Core/JIT/BranchOps.cpp   |  7 +-----
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp     | 17 ++++++-------
+ 6 files changed, 36 insertions(+), 29 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+index dcffe9a7149..2e7426cf786 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #include "Interface/Core/ArchHelpers/Arm64Emitter.h"
+ #include "Interface/Core/Dispatcher/Dispatcher.h"
++#include "Interface/Core/LookupCache.h"
+ #include "Interface/Context/Context.h"
+ 
+ #include <FEXCore/Core/CoreState.h>
+@@ -656,6 +657,15 @@ void Arm64Emitter::PopCalleeSavedRegisters() {
+   }
+ }
+ 
++void Arm64Emitter::EmitL1SetAddress(ARMEmitter::XRegister Set, ARMEmitter::XRegister Tmp, ARMEmitter::Register Rip) {
++  // L1Mask is shifted by the set's size already.
++  eor(ARMEmitter::Size::i64Bit, Set.R(), Rip, Rip, ARMEmitter::ShiftType::LSR, LookupCache::L1_HASH_SHIFT);
++  ldr(Tmp, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Mask));
++  and_(ARMEmitter::Size::i64Bit, Tmp.R(), Tmp.R(), Set.R(), ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::L1Set)));
++  ldr(Set, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
++  add(Set, Set, Tmp);
++}
++
+ void Arm64Emitter::FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Register TmpReg2, const FillSpecialRegsOptions& Options) {
+ #ifndef VIXL_SIMULATOR
+   if (EmitterCTX->HostFeatures.SupportsAFP && EmitAFPState) {
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+index b119fccba37..ba7d4d53602 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+@@ -143,6 +143,11 @@ protected:
+     // not load predicates, even if set to true, on host systems that do not support SVE.
+     bool SetPredRegs {};
+   };
++  // Set = the thread's L1 lookup cache set for Rip. Every probe and fill in emitted code has to use this: the set index
++  // must be the one of LookupCache's C++ side (HashL1Index), whose InvalidateCache clears entries only there.
++  // Clobbers Tmp. Rip is kept; none of the three may be the same register.
++  void EmitL1SetAddress(ARMEmitter::XRegister Set, ARMEmitter::XRegister Tmp, ARMEmitter::Register Rip);
++
+   void FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Register TmpReg2, const FillSpecialRegsOptions& Options);
+ 
+   // Whether the code being emitted computes with FPRs and so needs the AFP bits (FPCR.NEP, AH and FIZ) when its
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index 5771c7c1814..e20a94f0c13 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -266,7 +266,7 @@ namespace DiskCache {
+   // The current version of the diskcache.
+   // This must be changed any time codegen changes occur!
+   // Be aware of the impact of changing this frequently!
+-  static constexpr uint16_t FormatVersion = 44;
++  static constexpr uint16_t FormatVersion = 45;
+ 
+   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
+ 
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 01c30e0f475..682257ca36f 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -219,13 +219,15 @@ void Dispatcher::EmitDispatcher() {
+     // without filling L2, so without this every entry from outside the JIT (e.g. native code calling a guest
+     // callback on ARM64EC) to such a block would go through CompileBlock.
+     ARMEmitter::ForwardLabel l_L1Miss;
+-    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+-    // L1Mask is pre-shifted.
+-    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg.R(), ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+-    add(TMP1, TMP1, TMP2);
+-    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
+-    sub(TMP1, TMP1, RipReg);
+-    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &l_L1Miss);
++    ARMEmitter::ForwardLabel l_Way0Hit;
++    EmitL1SetAddress(TMP1, TMP2, RipReg.R());
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP4, TMP1, 0);
++    sub(TMP4, TMP4, RipReg);
++    (void)cbz(ARMEmitter::Size::i64Bit, TMP4, &l_Way0Hit);
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP4, TMP1, sizeof(LookupCache::LookupCacheEntry));
++    sub(TMP4, TMP4, RipReg);
++    (void)cbnz(ARMEmitter::Size::i64Bit, TMP4, &l_L1Miss);
++    (void)Bind(&l_Way0Hit);
+     // An empty entry is {0, 0}: it matches RIP 0, and branching to its host code would jump to address 0 natively,
+     // raising the guest's null-call fault with FEX's stack and registers instead of the guest's.
+     (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &l_L1Miss);
+@@ -281,13 +283,7 @@ void Dispatcher::EmitDispatcher() {
+       {
+         // update 2-way L1 cache (Way 0 only here; lockless path must not copy Way 0 -> Way 1
+         // to avoid resurrecting an entry concurrently cleared by cross-thread InvalidateCache).
+-        ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+-
+-        // Calculate (tmp1 + ((ripreg & L1_SETS_MASK) << 5)) for the 32-byte set.
+-        // L1Mask is pre-shifted.
+-        and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg.R(), ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::L1Set)));
+-        add(TMP1, TMP1, TMP2);
+-
++        EmitL1SetAddress(TMP1, TMP2, RipReg.R());
+         stp<ARMEmitter::IndexType::OFFSET>(TMP4, RipReg, TMP1, 0);
+ 
+         // Jump to the block
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index 1ada29fa936..d510a0a1dcd 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -327,12 +327,7 @@ DEF_OP(ExitFunction) {
+     // DispatcherLoopTop miss fallback lives out-of-line in PendingL1ColdStubs.
+     ARMEmitter::ForwardLabel Way0Hit;
+     ARMEmitter::ForwardLabel L1Done;
+-    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+-
+-    // Calculate (tmp1 + ((ripreg & L1_SETS_MASK) << 5)) for the 32-byte set.
+-    // L1Mask is pre-shifted.
+-    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::L1Set)));
+-    add(TMP1, TMP1, TMP2);
++    EmitL1SetAddress(TMP1, TMP2, RipReg);
+ 
+     // Probe Way 0 (MRU). Note: sub+cbz used over cmp+br to preserve flags.
+     ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP3, TMP1, 0);
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 6e9223d7912..0bd935012c5 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -1400,14 +1400,15 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+ #endif
+ 
+     // L1 Cache
+-    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+-    eor(ARMEmitter::Size::i64Bit, TMP3, RipReg, RipReg, ARMEmitter::ShiftType::LSR, LookupCache::L1_HASH_SHIFT);
+-    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP3, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+-    add(TMP1, TMP1, TMP2);
+-
+-    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
+-    sub(TMP1, TMP1, RipReg.X());
+-    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &l_Dispatch);
++    ARMEmitter::ForwardLabel l_Way0Hit;
++    EmitL1SetAddress(TMP1, TMP2, RipReg);
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP3, TMP1, 0);
++    sub(TMP3, TMP3, RipReg.X());
++    (void)cbz(ARMEmitter::Size::i64Bit, TMP3, &l_Way0Hit);
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP3, TMP1, sizeof(LookupCache::LookupCacheEntry));
++    sub(TMP3, TMP3, RipReg.X());
++    (void)cbnz(ARMEmitter::Size::i64Bit, TMP3, &l_Dispatch);
++    (void)Bind(&l_Way0Hit);
+     (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &l_Hit);
+     (void)Bind(&l_Dispatch);
+ 
+-- 
+2.54.0 (Apple Git-157)
+

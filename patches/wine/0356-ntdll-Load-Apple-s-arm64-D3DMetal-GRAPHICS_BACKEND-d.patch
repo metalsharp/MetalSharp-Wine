@@ -1,0 +1,371 @@
+From 0520f6455168968cb9e4175190e2dbd71ca10f56 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Sun, 13 Dec 2026 06:49:48 -0700
+Subject: [PATCH 356/357] ntdll: Load Apple's arm64 D3DMetal
+ (GRAPHICS_BACKEND=d3dmetal).
+
+Game Porting Toolkit 4.0 beta 4 has arm64 code and ARM64X Windows modules, so
+the D3DMetal backend now works on an arm64 host. Its d3d10, d3d11, d3d12,
+d3d12core, dxgi, nvapi64 and nvngx come from D3DMETAL_RUNTIME_DIR, by default
+the app's share/metalsharp/runtime/d3dmetal-gptk4-beta4, in 64-bit programs
+(x86-64 ones through FEX). 32-bit programs, and an app without the payload,
+take the default backend. Games that come with DLSS get the NVIDIA GPU through
+D3DMetal's own settings, and nvngx-on-metalfx as their nvngx.
+---
+ dlls/ntdll/Makefile.in             |   1 +
+ dlls/ntdll/unix/d3dmetal_loader.c  | 130 +++++++++++++++++++++++++++++
+ dlls/ntdll/unix/env.c              |  24 ++++++
+ dlls/ntdll/unix/graphics_policy.c  |  16 ++--
+ dlls/ntdll/unix/loader.c           |  50 ++++++++++-
+ dlls/ntdll/unix/saved_resolution.c |   5 +-
+ dlls/ntdll/unix/unix_private.h     |   4 +
+ 7 files changed, 223 insertions(+), 7 deletions(-)
+ create mode 100644 dlls/ntdll/unix/d3dmetal_loader.c
+
+diff --git a/dlls/ntdll/Makefile.in b/dlls/ntdll/Makefile.in
+index ca5f906b794..42b34125191 100644
+--- a/dlls/ntdll/Makefile.in
++++ b/dlls/ntdll/Makefile.in
+@@ -52,6 +52,7 @@ SOURCES = \
+ 	unix/alpc.c \
+ 	unix/debug.c \
+ 	unix/env.c \
++	unix/d3dmetal_loader.c \
+ 	unix/dxmt_loader.c \
+ 	unix/file.c \
+ 	unix/graphics_policy.c \
+diff --git a/dlls/ntdll/unix/d3dmetal_loader.c b/dlls/ntdll/unix/d3dmetal_loader.c
+new file mode 100644
+index 00000000000..4e5e90093e1
+--- /dev/null
++++ b/dlls/ntdll/unix/d3dmetal_loader.c
+@@ -0,0 +1,130 @@
++/*
++ * D3DMetal runtime loader helpers
++ *
++ * WineForge-Internal: d3dmetal-runtime-loader-paths-v1.
++ *
++ * Copyright (C) 2026 Radim Vesely for WineForge
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include "windef.h"
++#include "unix_private.h"
++
++#ifdef __APPLE__
++
++/* Apple's D3DMetal has arm64 code from Game Porting Toolkit 4.0 beta 4 on: its Windows side
++ * (wine/aarch64-windows) is ARM64X, so that, as with Mullion, one DLL serves native ARM64 programs and x86_64
++ * ones, whose own code FEX runs. its Unix side (wine/aarch64-unix) is external/libd3dshared.dylib under each
++ * DLL's name. it has no 32-bit side. The libcrossarchitecture it comes with is another x86_64 emulator, which
++ * is not used here. */
++static const char *const d3dmetal_module_names[] =
++{
++    "dxgi.dll",
++    "d3d10.dll",
++    "d3d11.dll",
++    "d3d12.dll",
++    "d3d12core.dll",
++    "nvapi64.dll",
++    "nvngx.dll",
++    "nvngx-on-metalfx.dll",
++};
++
++/* <D3DMETAL_RUNTIME_DIR>/<format of name>, when it is there */
++static char *d3dmetal_runtime_file( const char *dir, const char *name )
++{
++    const char *runtime_dir = getenv( "D3DMETAL_RUNTIME_DIR" );
++    char *path;
++
++    if (!runtime_dir || !runtime_dir[0]) return NULL;
++    if (asprintf( &path, "%s/%s/%s", runtime_dir, dir, name ) == -1) return NULL;
++    if (!access( path, R_OK )) return path;
++    free( path );
++    return NULL;
++}
++
++BOOL d3dmetal_runtime_available(void)
++{
++    static const char *const required_files[][2] =
++    {
++        { "external/D3DMetal.framework/Versions/A", "D3DMetal" },
++        { "wine/aarch64-windows", "dxgi.dll" },
++        { "wine/aarch64-windows", "d3d12.dll" },
++        { "wine/aarch64-unix", "d3d12.so" },
++    };
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(required_files); i++)
++    {
++        char *path = d3dmetal_runtime_file( required_files[i][0], required_files[i][1] );
++
++        if (!path) return FALSE;
++        free( path );
++    }
++    return TRUE;
++}
++
++BOOL is_d3dmetal_module_name( const char *path )
++{
++    const char *name = strrchr( path, '/' );
++    unsigned int i;
++
++    name = name ? name + 1 : path;
++    for (i = 0; i < ARRAY_SIZE(d3dmetal_module_names); i++)
++        if (!strcasecmp( name, d3dmetal_module_names[i] )) return TRUE;
++    return FALSE;
++}
++
++char *resolve_d3dmetal_pe_path( const char *module, USHORT machine )
++{
++    const char *name = strrchr( module, '/' );
++
++    if (!d3dmetal_graphics_backend_enabled()) return NULL;
++    /* x86_64 processes are ARM64EC here and search builtins as ARM64 */
++    if (machine != IMAGE_FILE_MACHINE_AMD64 && machine != IMAGE_FILE_MACHINE_ARM64) return NULL;
++    name = name ? name + 1 : module;
++    /* NVIDIA's NGX, which DLSS games load, is D3DMetal's on MetalFX */
++    if (!strcasecmp( name, "nvngx.dll" )) name = "nvngx-on-metalfx.dll";
++    return d3dmetal_runtime_file( "wine/aarch64-windows", name );
++}
++
++/* the Unix side of a DLL of D3DMetal's, by the DLL's path or its .so's */
++char *resolve_d3dmetal_unixlib_path( const char *path )
++{
++    const char *name = strrchr( path, '/' );
++    char file[64], *ext;
++
++    name = name ? name + 1 : path;
++    if (strlen( name ) >= sizeof(file)) return NULL;
++    strcpy( file, name );
++    if (!(ext = strrchr( file, '.' ))) return NULL;
++    *ext = 0;
++    if (!strcasecmp( file, "nvngx" )) strcpy( file, "nvngx-on-metalfx" );
++    strcat( file, ".so" );
++    return d3dmetal_runtime_file( "wine/aarch64-unix", file );
++}
++
++#endif
+diff --git a/dlls/ntdll/unix/env.c b/dlls/ntdll/unix/env.c
+index 2b6ff8690ec..354878bddbc 100644
+--- a/dlls/ntdll/unix/env.c
++++ b/dlls/ntdll/unix/env.c
+@@ -1097,6 +1097,30 @@ static void fit_launch_resolution( WCHAR **env, SIZE_T *pos, SIZE_T *size, const
+     if (!metalsharp_dlss_game() ||
+         ntdll_get_gpu_override( &vendor, &device, &description, &driver_version ) != 1 || vendor != 0x10de)
+         return;
++    /* D3DMetal shows its own GPU ("AMD Compatibility Mode") unless told one: the NVIDIA one, so a game offers DLSS,
++     * which D3DMetal's nvngx-on-metalfx runs on MetalFX */
++    if (backend && !strcasecmp( backend, "d3dmetal" ))
++    {
++        static const WCHAR d3dm_metalfxW[] = {'D','3','D','M','_','E','N','A','B','L','E','_','M','E','T','A','L','F','X'};
++        static const WCHAR d3dm_vendorW[] = {'D','3','D','M','_','V','E','N','D','O','R','_','I','D'};
++        char id[16];
++
++        /* Apple's switch for it, off by default on macOS 26 */
++        if (!(value = get_env_var( *env, *pos, d3dm_metalfxW, ARRAY_SIZE(d3dm_metalfxW) )))
++            set_launch_var( env, pos, size, "D3DM_ENABLE_METALFX", "1" );
++        free( value );
++        if ((value = get_env_var( *env, *pos, d3dm_vendorW, ARRAY_SIZE(d3dm_vendorW) )))
++        {
++            free( value );
++            return;
++        }
++        set_launch_var( env, pos, size, "D3DM_VENDOR_ID", "0x10DE" );
++        snprintf( id, sizeof(id), "0x%04X", device );
++        set_launch_var( env, pos, size, "D3DM_DEVICE_ID", id );
++        set_launch_var( env, pos, size, "D3DM_DEVICE_DESCRIPTION",
++                        description[0] ? description : "NVIDIA GeForce RTX 4080" );
++        return;
++    }
+     if (!(value = get_env_var( *env, *pos, nvextW, ARRAY_SIZE(nvextW) )))
+         set_launch_var( env, pos, size, "MULLION_ENABLE_NVEXT", "1" );
+     free( value );
+diff --git a/dlls/ntdll/unix/graphics_policy.c b/dlls/ntdll/unix/graphics_policy.c
+index a54e137217e..a49bd53902a 100644
+--- a/dlls/ntdll/unix/graphics_policy.c
++++ b/dlls/ntdll/unix/graphics_policy.c
+@@ -62,9 +62,7 @@ static BOOL parse_graphics_backend( const char *name, enum process_graphics_back
+ {
+     if (name && !strcmp( name, "d3dmetal" ))
+     {
+-        /* D3DMetal (GPTK) ships only x86_64 Mach-O and cannot load into an arm64 Wine. */
+-        WARN( "D3DMetal is not available on arm64 hosts, using Wine's own backend\n" );
+-        *backend = PROCESS_GRAPHICS_BACKEND_WINE;
++        *backend = PROCESS_GRAPHICS_BACKEND_D3DMETAL;
+         return TRUE;
+     }
+     if (name && !strcmp( name, "dxmt" ))
+@@ -149,6 +147,14 @@ void init_process_graphics_backend( const WCHAR *image_path )
+         !(is_arm64ec() && vkd3d_runtime_available() && dxvk_runtime_available( IMAGE_FILE_MACHINE_AMD64 )))
+         configured_backend = dxmt_runtime_available() ? PROCESS_GRAPHICS_BACKEND_DXMT
+                                                       : PROCESS_GRAPHICS_BACKEND_WINE;
++    /* D3DMetal (opt-in) is D3D10 to D3D12 and DXGI in 64-bit programs, when the runtime has arm64 code (Game Porting
++     * Toolkit 4.0 beta 4 and later); 32-bit programs keep the default backend. */
++    if (configured_backend == PROCESS_GRAPHICS_BACKEND_D3DMETAL && (is_wow64() || !d3dmetal_runtime_available()))
++    {
++        if (!is_wow64()) ERR( "D3DMetal for arm64 is not installed, using the default backend\n" );
++        configured_backend = dxmt_runtime_available() ? PROCESS_GRAPHICS_BACKEND_DXMT
++                                                      : PROCESS_GRAPHICS_BACKEND_WINE;
++    }
+     process_graphics_backend = configured_backend;
+     get_launcher_policy( image_pathA, &launcher );
+ 
+@@ -166,7 +172,7 @@ void init_process_graphics_backend( const WCHAR *image_path )
+ 
+     /* WineForge-Internal: wfdxcompat/rockstar-launcher-policy-v1. The Rockstar Games Launcher
+      * and SocialClubHelper run on Mullion with WFDXCompat's launcher companion interposing
+-     * D3D11 device creation (WineForge ran it on D3DMetal, which arm64 hosts lack). */
++     * D3D11 device creation (WineForge ran it on D3DMetal). */
+     process_uses_wfdx_launchers = FALSE;
+     if (launcher.wfdx && dxmt_runtime_available())
+     {
+@@ -185,7 +191,7 @@ void init_process_graphics_backend( const WCHAR *image_path )
+ /* WineForge-Internal: graphics/process-backend-policy-v1. */
+ BOOL d3dmetal_graphics_backend_enabled(void)
+ {
+-    return FALSE;  /* x86_64-only, see parse_graphics_backend() */
++    return process_graphics_backend == PROCESS_GRAPHICS_BACKEND_D3DMETAL;
+ }
+ 
+ /* WineForge-Internal: graphics/process-backend-policy-v1. */
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index ef9260928ab..4dad46f8261 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -349,6 +349,19 @@ static void set_dll_path(void)
+         }
+     }
+ 
++    /* default to the D3DMetal runtime bundled with the app */
++    if (!getenv( "D3DMETAL_RUNTIME_DIR" ) && dll_dir)
++    {
++        char *runtime, *real = NULL;
++
++        if (asprintf( &runtime, "%s/../../share/metalsharp/runtime/d3dmetal-gptk4-beta4", dll_dir ) != -1)
++        {
++            if ((real = realpath( runtime, NULL ))) setenv( "D3DMETAL_RUNTIME_DIR", real, 0 );
++            free( real );
++            free( runtime );
++        }
++    }
++
+     /* default to the Mullion (DXMT) runtime bundled next to Wine's own modules */
+     if (!getenv( "DXMT_RUNTIME_DIR" ) && dll_dir)
+     {
+@@ -1546,7 +1559,7 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
+     NTSTATUS status = STATUS_DLL_NOT_FOUND;
+     BOOL found_image = FALSE;
+ #ifdef __APPLE__
+-    BOOL dxmt_runtime_pe = FALSE, winemetalgl_pe = FALSE;
++    BOOL dxmt_runtime_pe = FALSE, d3dmetal_runtime_pe = FALSE, winemetalgl_pe = FALSE;
+     char *wine_opengl_so = NULL;
+ #endif
+ 
+@@ -1677,6 +1690,27 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
+         }
+     }
+ 
++    /* D3DMetal (GRAPHICS_BACKEND=d3dmetal), in 64-bit programs */
++    if (d3dmetal_graphics_backend_enabled() && is_d3dmetal_module_name( file + pos + 1 ))
++    {
++        char *d3dmetal_pe = resolve_d3dmetal_pe_path( file + pos + 1, search_machine );
++
++        if (d3dmetal_pe)
++        {
++            status = open_builtin_pe_file( d3dmetal_pe, &attr, module, size_ptr, image_info,
++                                           limit_low, limit_high, load_machine, prefer_native, offset );
++            TRACE( "D3DMetal runtime PE %s for %s -> %#lx\n",
++                   debugstr_a(d3dmetal_pe), debugstr_us(nt_name), (long)status );
++            free( d3dmetal_pe );
++            if (status != STATUS_DLL_NOT_FOUND)
++            {
++                ptr = file + pos;
++                d3dmetal_runtime_pe = TRUE;
++                goto done;
++            }
++        }
++    }
++
+     /* WineForge-Internal: the selected DXMT runtime must win over Wine's own builtins. */
+     if (dxmt_graphics_backend_enabled() && is_dxmt_module_name( file + pos + 1 ))
+     {
+@@ -1762,6 +1796,20 @@ done:
+ #ifdef __APPLE__
+         if (winemetalgl_pe) ;
+         else if (wine_opengl_so) set_builtin_unixlib_name( *module, wine_opengl_so );
++        else if (d3dmetal_runtime_pe)
++        {
++            char *d3dmetal_unixlib = resolve_d3dmetal_unixlib_path( ptr );
++
++            if (d3dmetal_unixlib)
++            {
++                NTSTATUS unix_status;
++
++                set_builtin_unixlib_name( *module, d3dmetal_unixlib );
++                if ((unix_status = load_builtin_unixlib_now( *module )))
++                    ERR( "D3DMetal unixlib %s: %#lx\n", debugstr_a(d3dmetal_unixlib), (long)unix_status );
++                free( d3dmetal_unixlib );
++            }
++        }
+         else if (dxmt_runtime_pe)
+         {
+             /* DXMT modules use the runtime's winemetal.so; the others have no unix side */
+diff --git a/dlls/ntdll/unix/saved_resolution.c b/dlls/ntdll/unix/saved_resolution.c
+index 4151d31ec8d..b1a9ac80098 100644
+--- a/dlls/ntdll/unix/saved_resolution.c
++++ b/dlls/ntdll/unix/saved_resolution.c
+@@ -462,7 +462,10 @@ static void init_dlss_game( const char *exe )
+     dlss_game = 0;
+     eac_game = FALSE;
+     if (!is_launched_game( exe )) return;
+-    if (!is_mullion_backend( backend ) && !is_vulkan_lane_backend( backend )) return;
++    /* and D3DMetal's, whose nvngx-on-metalfx runs DLSS on MetalFX (env.c gives it the NVIDIA GPU) */
++    if (!is_mullion_backend( backend ) && !is_vulkan_lane_backend( backend ) &&
++        !(backend && !strcasecmp( backend, "d3dmetal" )))
++        return;
+     dlss_search_root( exe, root, sizeof(root) );
+     eac_game = ships_easy_anti_cheat( exe, root );
+     if (snprintf( cache, sizeof(cache), "%.*s/.metalsharp/dlss", (int)(exe_name - exe), exe ) >= sizeof(cache))
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 0e4bdc5720c..c6e05f0fb63 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -399,6 +399,10 @@ extern BOOL steam_cef_native_vulkan_loader( const UNICODE_STRING *nt_name, const
+ extern void init_process_graphics_backend( const WCHAR *image_path );
+ extern BOOL cef_software_policy_enabled(void);
+ extern BOOL d3dmetal_graphics_backend_enabled(void);
++extern BOOL d3dmetal_runtime_available(void);
++extern BOOL is_d3dmetal_module_name( const char *path );
++extern char *resolve_d3dmetal_pe_path( const char *module, USHORT machine );
++extern char *resolve_d3dmetal_unixlib_path( const char *path );
+ extern BOOL dxmt_graphics_backend_enabled(void);
+ extern BOOL dxmt_runtime_available(void);
+ extern BOOL wfdxcompat_launcher_runtime_enabled(void);
+-- 
+2.54.0 (Apple Git-157)
+

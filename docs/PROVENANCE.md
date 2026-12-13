@@ -118,7 +118,7 @@ Its FEX (`source/fex-darwin`) is [Zagrios/FEX](https://github.com/Zagrios/FEX) a
 | DXC, d3dcompiler_47 | Microsoft | Microsoft redistribution terms | Unmodified redistributables |
 | Edge WebView2 Evergreen bootstrapper (`share/wine/webview2`) | Microsoft | Microsoft Edge WebView2 distribution terms | Unmodified; it downloads the WebView2 Runtime from Microsoft when a program needs it |
 | Metal Shader Converter library (`libmetalirconverter.dylib`, 4.0 beta 3) | Apple Inc. | Apple's Software License Agreement for Metal Shader Converter (proprietary) | Unmodified and Apple-signed, from metalsharp/VKD3D-Proton-MacOS's `deps-metal-shaderconverter-4.0b3` release |
-| D3DMetal (Game Porting Toolkit 4.0 beta 3; x86_64 build only) | Apple Inc. | Apple's Game Porting Toolkit license (proprietary, non-commercial distribution) | Unmodified and Apple-signed, from Apple's Game Porting Toolkit |
+| D3DMetal (Game Porting Toolkit 4.0 beta 4; beta 3 in the x86_64 build) | Apple Inc. | Apple's Game Porting Toolkit license (proprietary, non-commercial distribution) | Unmodified and Apple-signed, from Apple's Game Porting Toolkit |
 
 ### Apple's Metal Shader Converter
 
@@ -130,15 +130,15 @@ Apple's agreement, section 2B, allows installing, using, testing and distributin
 
 Apple's agreement governs; the details are in VKD3D-Proton-MacOS's README, under third-party licenses.
 
-### Apple's D3DMetal (x86_64 build)
+### Apple's D3DMetal
 
-`MetalSharp-Wine-x86_64.app` carries D3DMetal from Apple's Game Porting Toolkit 4.0 beta 3: `D3DMetal.framework` and its Wine modules (`d3d11`, `d3d12`, `dxgi`, `nvapi64`, `nvngx-on-metalfx` and the rest), in `share/metalsharp/runtime/d3dmetal-gptk4-beta3`. It is proprietary, runs the `GRAPHICS_BACKEND=d3dmetal` lane only, and is not in the arm64 build.
+`MetalSharp-Wine-x86_64.app` carries D3DMetal from Apple's Game Porting Toolkit 4.0 beta 3: `D3DMetal.framework` and its Wine modules (`d3d11`, `d3d12`, `dxgi`, `nvapi64`, `nvngx-on-metalfx` and the rest), in `share/metalsharp/runtime/d3dmetal-gptk4-beta3`. `MetalSharp-Wine.app`, the arm64 build, carries the one from Game Porting Toolkit 4.0 beta 4, the first with arm64 code, in `share/metalsharp/runtime/d3dmetal-gptk4-beta4` (`scripts/stage-d3dmetal.sh`): `D3DMetal.framework` and the rest of Apple's `external` folder, and the arm64 Wine modules. Apple's own x86 translation layer, CrossArchitecture, comes with it and isn't used: x86 code runs through FEX. D3DMetal is proprietary and runs the `GRAPHICS_BACKEND=d3dmetal` lane only.
 
 Apple's Game Porting Toolkit license allows distributing it, with these conditions:
 - **Non-commercial only (section 2A(iii)):** MetalSharp Wine is free, and D3DMetal is shipped with it for nothing.
-- **Shipped whole (section 2C):** the framework may be distributed separately only in its entirety, and the redistributables individually. The app carries the framework whole.
+- **Shipped whole (section 2C):** the framework may be distributed separately only in its entirety, and the redistributables individually. Both apps carry the framework whole.
 - **Apple hardware only (section 2C):** MetalSharp Wine runs only on Macs.
-- **Unmodified (section 2D):** the app doesn't modify or re-sign D3DMetal. It keeps Apple's signature, as `scripts/package-x86_64.sh` does for all Apple-signed code.
+- **Unmodified (section 2D):** neither app modifies or re-signs D3DMetal. `scripts/package-x86_64.sh`, `scripts/package.sh` and `scripts/sign-app.sh` keep Apple's signature on all Apple-signed code.
 - **Notices kept (section 2A):** Apple's license and acknowledgements ship next to it and in `share/licenses/d3dmetal/`.
 
 Apple's license governs.

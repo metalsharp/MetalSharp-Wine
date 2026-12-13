@@ -8,7 +8,8 @@
 #   - load NVAPI (NvAPI_Initialize returns 0),
 #   - and, on Mullion, run Mullion (its log, with NVIDIA's extension on),
 # both when Wine starts it and when another Windows program starts it (cmd.exe here, Steam for games). The x86_64
-# app's lanes are Mullion, D3DMetal and VKD3D / DXVK; the FEX app's Mullion and VKD3D / DXVK. Any failure stops the
+# app's lanes are Mullion, D3DMetal and VKD3D / DXVK, and so are the FEX app's where it carries D3DMetal (macOS 27
+# and later, as MetalSharp offers it). Any failure stops the
 # build: run by package.sh's callers (build-all.sh's smoke step) and package-x86_64.sh.
 set -e
 APP=${1:?usage: smoke-routes.sh <MetalSharp-Wine.app>}
@@ -22,7 +23,8 @@ if [[ ! -f $BIN/d3d11info-x86_64.exe || ! -f $BIN/nvapiprobe-x86_64.exe ||
       $BIN/d3d11info-x86_64.exe -ot $ROOT/tests/src/d3d11info.c || $BIN/nvapiprobe-x86_64.exe -ot $ROOT/tests/src/nvapiprobe.c ]]; then
   zsh $S/build-tests.sh >/dev/null 2>&1 || { echo "smoke-routes: building tests/ failed (zsh scripts/build-tests.sh)" >&2; exit 1; }
 fi
-if [[ -d $APP/Contents/share/metalsharp/runtime/d3dmetal-gptk4-beta3 ]]; then
+d3dmetal=($APP/Contents/share/metalsharp/runtime/d3dmetal-gptk4-beta*(N/))
+if (( $#d3dmetal )) && [[ ${d3dmetal[1]:t} == *beta3 || $(sw_vers -productVersion) == (2[7-9]|[3-9]<->)* ]]; then
   lanes=(dxmt d3dmetal vkd3d)
 else
   lanes=(dxmt vkd3d)
