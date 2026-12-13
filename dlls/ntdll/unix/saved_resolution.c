@@ -462,7 +462,10 @@ static void init_dlss_game( const char *exe )
     dlss_game = 0;
     eac_game = FALSE;
     if (!is_launched_game( exe )) return;
-    if (!is_mullion_backend( backend ) && !is_vulkan_lane_backend( backend )) return;
+    /* and D3DMetal's, whose nvngx-on-metalfx runs DLSS on MetalFX (env.c gives it the NVIDIA GPU) */
+    if (!is_mullion_backend( backend ) && !is_vulkan_lane_backend( backend ) &&
+        !(backend && !strcasecmp( backend, "d3dmetal" )))
+        return;
     dlss_search_root( exe, root, sizeof(root) );
     eac_game = ships_easy_anti_cheat( exe, root );
     if (snprintf( cache, sizeof(cache), "%.*s/.metalsharp/dlss", (int)(exe_name - exe), exe ) >= sizeof(cache))

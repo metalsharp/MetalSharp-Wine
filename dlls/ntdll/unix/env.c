@@ -1097,6 +1097,30 @@ static void fit_launch_resolution( WCHAR **env, SIZE_T *pos, SIZE_T *size, const
     if (!metalsharp_dlss_game() ||
         ntdll_get_gpu_override( &vendor, &device, &description, &driver_version ) != 1 || vendor != 0x10de)
         return;
+    /* D3DMetal shows its own GPU ("AMD Compatibility Mode") unless told one: the NVIDIA one, so a game offers DLSS,
+     * which D3DMetal's nvngx-on-metalfx runs on MetalFX */
+    if (backend && !strcasecmp( backend, "d3dmetal" ))
+    {
+        static const WCHAR d3dm_metalfxW[] = {'D','3','D','M','_','E','N','A','B','L','E','_','M','E','T','A','L','F','X'};
+        static const WCHAR d3dm_vendorW[] = {'D','3','D','M','_','V','E','N','D','O','R','_','I','D'};
+        char id[16];
+
+        /* Apple's switch for it, off by default on macOS 26 */
+        if (!(value = get_env_var( *env, *pos, d3dm_metalfxW, ARRAY_SIZE(d3dm_metalfxW) )))
+            set_launch_var( env, pos, size, "D3DM_ENABLE_METALFX", "1" );
+        free( value );
+        if ((value = get_env_var( *env, *pos, d3dm_vendorW, ARRAY_SIZE(d3dm_vendorW) )))
+        {
+            free( value );
+            return;
+        }
+        set_launch_var( env, pos, size, "D3DM_VENDOR_ID", "0x10DE" );
+        snprintf( id, sizeof(id), "0x%04X", device );
+        set_launch_var( env, pos, size, "D3DM_DEVICE_ID", id );
+        set_launch_var( env, pos, size, "D3DM_DEVICE_DESCRIPTION",
+                        description[0] ? description : "NVIDIA GeForce RTX 4080" );
+        return;
+    }
     if (!(value = get_env_var( *env, *pos, nvextW, ARRAY_SIZE(nvextW) )))
         set_launch_var( env, pos, size, "MULLION_ENABLE_NVEXT", "1" );
     free( value );
