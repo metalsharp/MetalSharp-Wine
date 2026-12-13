@@ -1,0 +1,31 @@
+From 5da0be9dc87f79fdaee4cf123690aa2e8df9fb26 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Sun, 13 Dec 2026 14:25:36 -0700
+Subject: [PATCH 359/359] ntdll: Resume a suspended ARM64 thread in place when its pc
+ did not change.
+
+usr1_handler() restores the context of a thread that was not in a syscall.
+restore_context() took a pc outside ARM64EC code for x86-64 code and sent it to
+the emulator. D3DMetal's functions are called without a syscall frame, so a
+thread suspended in one resumed emulating native code and crashed ("page fault
+on execute access"). Any cross-process APC, CreateRemoteThread() or
+SuspendThread() could do it.
+---
+ dlls/ntdll/unix/signal_arm64.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
+index aadb6d3182a..ad4b03ea5e4 100644
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -353,7 +353,9 @@ static void restore_context( struct thread_data *data, const CONTEXT *context, u
+ {
+     DWORD i;
+ 
+-    if (is_emulated_code( context->Pc ))
++    /* A signal always interrupts native code, so an unchanged pc is native too. It can be in a
++     * library called without a syscall frame (D3DMetal), which is_emulated_code() takes for x86-64. */
++    if (context->Pc != PC_sig(sigcontext) && is_emulated_code( context->Pc ))
+     {
+         CONTEXT *user_context = (CONTEXT *)((context->Sp - sizeof(CONTEXT)) & ~15);
+ 
