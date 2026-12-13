@@ -5,6 +5,10 @@ The [release notes](https://github.com/metalsharp/MetalSharp-Wine/releases) have
 ## After 15.0
 
 - **D3DMetal on the arm64 build** (patches 0356 and 0357): Apple's D3DMetal from Game Porting Toolkit 4.0 beta 4, the first with arm64 code, as `GRAPHICS_BACKEND=d3dmetal` for 64-bit programs. ntdll loads its modules from the app and winemac.drv has the functions it calls, as on x86_64. `stage-d3dmetal.sh` puts Apple's files in the app as Apple signed them; `smoke-routes.sh` checks the lane. No game uses it unless it is picked.
+- **Mullion `09228336`** (from `c886b625`), for Phantom Blade Zero and other Direct3D 12 games:
+  - Pixel shaders that write to resources are clipped by Metal again at one raster sample. Unreal's virtual shadow maps shaded the whole 16384x16384 map for each piece of it; in the new test 1/64 of a map takes 0.5 ms instead of 19 ms.
+  - Converted shaders are kept when the Mac restarts. Their names had the GPU's ID on that boot in them, so every restart lost them all. Each game converts its shaders once more after this update.
+  - Pipeline archives no longer fill the game's memory, and the pipelines made at launch fit the game's samplers.
 
 ## 15.0
 
