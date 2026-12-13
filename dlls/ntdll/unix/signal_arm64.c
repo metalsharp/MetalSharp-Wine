@@ -353,7 +353,9 @@ static void restore_context( struct thread_data *data, const CONTEXT *context, u
 {
     DWORD i;
 
-    if (is_emulated_code( context->Pc ))
+    /* A signal always interrupts native code, so an unchanged pc is native too. It can be in a
+     * library called without a syscall frame (D3DMetal), which is_emulated_code() takes for x86-64. */
+    if (context->Pc != PC_sig(sigcontext) && is_emulated_code( context->Pc ))
     {
         CONTEXT *user_context = (CONTEXT *)((context->Sp - sizeof(CONTEXT)) & ~15);
 
