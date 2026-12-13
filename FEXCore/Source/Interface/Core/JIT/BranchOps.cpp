@@ -315,10 +315,12 @@ DEF_OP(ExitFunction) {
       // out-of-line L1 lookup + Dispatcher fallback stub that balances the CPU hardware RAS.
       PendingRetMissStubs.emplace_back(PendingRetMissStub {.RipReg = RipReg});
       auto& Stub = PendingRetMissStubs.back();
+      // Both branches have to be able to reach a stub past the end of a unit larger than 1 MB: a plain cbz stays short
+      // after the restart with far jumps, and the stub's label then couldn't be bound.
       ldp<ARMEmitter::IndexType::POST>(TMP1, TMP2, REG_CALLRET_SP, 0x10);
       sub(TMP1, TMP1, RipReg.X());
       cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &Stub.ColdLabel);
-      (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &Stub.ColdLabel);
+      cbz_OrRestart(ARMEmitter::Size::i64Bit, TMP2, &Stub.ColdLabel);
       ret(TMP2);
       return;
     }
@@ -347,7 +349,7 @@ DEF_OP(ExitFunction) {
     PendingL1ColdStubs.emplace_back(PendingL1ColdStub {.RipReg = RipReg, .IsCall = IsCall});
     auto& Stub = PendingL1ColdStubs.back();
     cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &Stub.ColdLabel);
-    (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &Stub.ColdLabel);
+    cbz_OrRestart(ARMEmitter::Size::i64Bit, TMP2, &Stub.ColdLabel);
 
     if (IsCall) {
       BindOrRestart(&Stub.ResumeLabel);
