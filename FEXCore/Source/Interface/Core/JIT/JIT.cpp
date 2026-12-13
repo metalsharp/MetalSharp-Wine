@@ -639,6 +639,8 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
   auto BlockIt = BlockList.find(GuestRip);
   if (static_cast<Arm64JITCore*>(Thread->CPUBackend.get())->CurrentCodeBuffer->Retired || BlockIt == BlockList.end() ||
       BlockIt->second.HostCode != HostCode) {
+    // The dispatcher looks up State.rip, which linked code doesn't keep current.
+    Frame->State.rip = GuestRip;
     return Frame->Pointers.DispatcherLoopTop;
   }
 
