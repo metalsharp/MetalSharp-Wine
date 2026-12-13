@@ -27,6 +27,7 @@ TEST(gpu_family_features_per_family) {
             CHECK_EQ(caps.samplerLodBias, apple10);
             CHECK_EQ(caps.samplerReduction, apple10);
             CHECK_EQ(caps.nativeAtomic64MinMax, family >= 8);
+            CHECK_EQ(caps.unalignedVertexFetch, family >= 4);
             CHECK_EQ(caps.metal3, family >= 7);
             CHECK_EQ(caps.meshGridThreadgroups, family >= 10 ? (1u << 22) - 1 : family == 9 ? (1u << 20) - 1 : 1024u);
         }
@@ -55,7 +56,7 @@ TEST(gpu_family_not_apple) {
     gpu.macos26 = true;
     const FamilyCaps caps = familyCaps(gpu);
     CHECK(caps.metal3);
-    CHECK(!caps.depthBounds && !caps.nativeAtomic64MinMax);
+    CHECK(!caps.depthBounds && !caps.nativeAtomic64MinMax && !caps.unalignedVertexFetch);
     CHECK_EQ(caps.meshGridThreadgroups, 1024u);
 }
 

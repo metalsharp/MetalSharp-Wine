@@ -10,6 +10,7 @@ FamilyCaps familyCaps(const GpuProfile& gpu) {
     caps.metal3 = gpu.metal3;
     caps.meshGridThreadgroups = gpu.appleFamily >= 10 ? (1u << 22) - 1 : gpu.appleFamily >= 9 ? (1u << 20) - 1 : 1024u;
     caps.nativeAtomic64MinMax = gpu.appleFamily >= 8;
+    caps.unalignedVertexFetch = gpu.appleFamily >= 4;
     const bool apple10 = gpu.macos26 && gpu.appleFamily >= 10;
     caps.depthBounds = caps.samplerLodBias = caps.samplerReduction = apple10;
     return caps;
