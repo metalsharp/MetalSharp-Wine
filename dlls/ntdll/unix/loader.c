@@ -331,8 +331,9 @@ static void set_metalsharp_runtime_defaults(void)
 {
     static const char *const wfdxcompat[] = { "../../../wfdxcompat", "../../share/metalsharp/runtime/wfdxcompat", NULL };
     static const char *const dxmt[] = { "../dxmt", NULL };
-    static const char *const d3dmetal[] = { "../../../d3dmetal-gptk4-beta3", "../../../d3dmetal-gptk4-beta2",
-                                            "../../share/metalsharp/runtime/d3dmetal-gptk4-beta3", NULL };
+    static const char *const d3dmetal[] = { "../../../d3dmetal-gptk4-beta4", "../../../d3dmetal-gptk4-beta3",
+                                            "../../../d3dmetal-gptk4-beta2",
+                                            "../../share/metalsharp/runtime/d3dmetal-gptk4-beta4", NULL };
     char *dir;
 
     if (!dll_dir) return;
