@@ -1,0 +1,36 @@
+From ff0b57e7585a3128e543b90d0c6694e97e7b8189 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Sat, 12 Dec 2026 18:20:30 -0700
+Subject: [PATCH 143/144] JIT: say where to go when a block link is dropped
+
+ExitFunctionLink returns to the dispatcher without patching the
+callsite when the code buffer was retired or the target was
+invalidated. The dispatcher looks up State.rip, which linked code
+doesn't keep current, so it ran whatever address was there last. The
+TF path above sets it first; do the same here.
+
+In Steam a steamwebhelper thread looped at that stale address for good,
+and no window ever opened.
+
+Fixes: 4e5a6a2570b ("FEXCore: do not patch links into retired or
+invalidated code buffers")
+---
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index ae3008f259e..6e9223d7912 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -639,6 +639,8 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
+   auto BlockIt = BlockList.find(GuestRip);
+   if (static_cast<Arm64JITCore*>(Thread->CPUBackend.get())->CurrentCodeBuffer->Retired || BlockIt == BlockList.end() ||
+       BlockIt->second.HostCode != HostCode) {
++    // The dispatcher looks up State.rip, which linked code doesn't keep current.
++    Frame->State.rip = GuestRip;
+     return Frame->Pointers.DispatcherLoopTop;
+   }
+ 
+-- 
+2.54.0 (Apple Git-157)
+
