@@ -7,7 +7,7 @@
 #   Contents/share/metalsharp/
 #     wine-bin/                        runtime/wine/bin's scripts (metalsharp-wine, ...), which a facade installs
 #     etc/                             runtime/wine/etc: dxmt.conf, mullion.conf, vkd3d.conf, dxvk.conf, vulkan/icd.d
-#     runtime/<name>                   ~/.metalsharp/runtime/<name>: host, d3dmetal-gptk4-beta3, d3dmetal-gptk3, wfdxcompat,
+#     runtime/<name>                   ~/.metalsharp/runtime/<name>: host, d3dmetal-gptk4-beta4, d3dmetal-gptk3, wfdxcompat,
 #                                      wfdxcompat-agility, mono-x86, mono-arm64, dxvk-1.10.3, goldberg, shims, fnalibs,
 #                                      fna-kickstart, faudio, steam-bridge, launchers, metalsharp-backend
 #     vkd3d/{vkd3d-proton,dxvk}        ~/.metalsharp/vkd3d/...: the VKD3D lane, D3D12 to D3D8 on MoltenVK, whose
@@ -28,7 +28,7 @@
 #   vkd3d/dxvk              its D3D11 to D3D8 half: MetalVulkan's DXVK packages (x86_64 and i386), with the same NGX core
 #                           and NVAPI
 #   MoltenVK                MetalVulkan's universal MoltenVK, Metal Shader Converter and dxbcconverter
-#   d3dmetal-gptk4-beta3    D3DMetal from Game Porting Toolkit 4.0 beta 3, Apple-signed and kept so: the D3DMetal lane
+#   d3dmetal-gptk4-beta4    D3DMetal from Game Porting Toolkit 4.0 beta 4, Apple-signed and kept so: the D3DMetal lane
 #                           (with DLSS on MetalFX) on macOS 27 and later
 #   d3dmetal-gptk3          D3DMetal from Game Porting Toolkit 3.0 (its evaluation environment's redist), Apple-signed and
 #                           kept so: the D3DMetal lane below macOS 27, which the backend picks by the host's version
@@ -53,7 +53,7 @@
 #   [ZINK=<install-x86_64/zink, from build-zink.sh x86_64>: OpenGL on Zink with SharpGL_Switch=1]
 #   [KOSMICKRISP=<install-x86_64/kosmickrisp, from build-kosmickrisp.sh x86_64>: Vulkan on KosmicKrisp with SharpVK_Switch=1]
 #   [METALVR=<MetalSharp Wine's install/ after build-metalvr.sh: bin/metalvrd and lib/metalvr>: VR, as in MetalSharp-Wine.app]
-#   D3DMETAL=<GPTK 4.0 beta 3: dir with external/ and wine/> D3DMETAL_GPTK3=<GPTK 3.0: the same, from redist/lib> MEDIA=<x86_64 GStreamer/FFmpeg prefix> SIGN_IDENTITY="Developer ID Application: ..." \
+#   D3DMETAL=<GPTK 4.0 beta 4: dir with external/ and wine/, as stage-d3dmetal.sh takes it> D3DMETAL_GPTK3=<GPTK 3.0: the same, from redist/lib> MEDIA=<x86_64 GStreamer/FFmpeg prefix> SIGN_IDENTITY="Developer ID Application: ..." \
 #   VERSION=<the MetalSharp Wine release, e.g. 5.1> [TIMESTAMP=1: secure timestamps, which notarization needs] \
 #   [WINE_MONO_X86=<wine-mono-11.3.99-x86.tar.xz>: else downloaded] \
 #     scripts/package-x86_64.sh <output dir>
@@ -92,6 +92,7 @@ need "$HERE/../resources/appcompat.env"
 need "$MOLTENVK/libMoltenVK.dylib"
 need "$NGX/nvngx.dll"
 need "$D3DMETAL/external/D3DMetal.framework"
+need "$D3DMETAL/wine/x86_64-windows/nvngx-on-metalfx.dll"
 need "$D3DMETAL_GPTK3/external/D3DMetal.framework"
 need "$D3DMETAL_GPTK3/wine/x86_64-windows/nvngx-on-metalfx.dll"
 need "$MEDIA/lib/libgstreamer-1.0.0.dylib"
@@ -267,7 +268,11 @@ R="$M/runtime"
 mkdir -p "$R"
 cp -Rp "$RT/host" "$RT/launchers" "$R/"
 cp -p "$RT/metalsharp-backend" "$R/"
-ditto "$D3DMETAL" "$R/d3dmetal-gptk4-beta3"
+# Apple's external/ whole, and the x86_64 Wine's modules; the arm64 ones (wine/aarch64-*) are the arm64 app's
+mkdir -p "$R/d3dmetal-gptk4-beta4/wine"
+ditto --noqtn "$D3DMETAL/external" "$R/d3dmetal-gptk4-beta4/external"
+for d in x86_64-unix x86_64-windows; do ditto --noqtn "$D3DMETAL/wine/$d" "$R/d3dmetal-gptk4-beta4/wine/$d"; done
+for f in License.rtf Acknowledgements.rtf; do cp -p "$D3DMETAL/$f" "$R/d3dmetal-gptk4-beta4/"; done
 ditto "$D3DMETAL_GPTK3" "$R/d3dmetal-gptk3"
 # Apple's license and acknowledgements for D3DMetal (Game Porting Toolkit), shipped unmodified and Apple-signed, also
 # where every other component's license is
