@@ -5,6 +5,12 @@ set -e
 source ${0:A:h}/env.sh
 NAME=${1:-metalsharp-wine-15.0-arm64}
 D=$ROOT/dist/$NAME
+# build-wine.sh install puts Wine's own opengl32.dll back in lib/wine: WineMetalGL's forwarder has to be there, and
+# Wine's in lib/wine-opengl, or OpenGL programs get Apple's OpenGL 2.1 and 4.1
+for d in aarch64-windows i386-windows; do
+  grep -aq 'winemetalgl\.' $ROOT/install/lib/wine/$d/opengl32.dll && ! grep -aq 'winemetalgl\.' $ROOT/install/lib/wine-opengl/$d/opengl32.dll ||
+    { echo "package: $d/opengl32.dll is not WineMetalGL's (run build-winemetalgl.sh after build-wine.sh install)" >&2; exit 1; }
+done
 rm -rf $D; mkdir -p $D
 rsync -a --exclude=/share/wine/shadercompilers/x64 $ROOT/install/ $D/  # x64: the x86_64 app's (package-x86_64.sh)
 
