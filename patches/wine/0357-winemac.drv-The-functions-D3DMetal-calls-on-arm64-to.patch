@@ -1,0 +1,970 @@
+From 891fbf1d11aecd428677475fcab40eed9a1fde6d Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Sun, 13 Dec 2026 06:49:48 -0700
+Subject: [PATCH 357/357] winemac.drv: The functions D3DMetal calls, on arm64
+ too.
+
+The macdrv_functions table of the x86_64 build (CodeWeavers'), for D3DMetal's
+windows, client surfaces, displays and registry. A window's Metal layer
+reports its frames to the client surface only once D3DMetal has asked for a
+window, so the other backends' layers are as they were.
+---
+ dlls/winemac.drv/Makefile.in     |   4 +-
+ dlls/winemac.drv/cocoa_window.m  |  19 +-
+ dlls/winemac.drv/d3dmetal.c      | 447 +++++++++++++++++++++++++++++++
+ dlls/winemac.drv/d3dmetal_objc.h |  29 ++
+ dlls/winemac.drv/d3dmetal_objc.m |  77 ++++++
+ dlls/winemac.drv/dllmain.c       |  67 +++++
+ dlls/winemac.drv/event.c         |   5 +
+ dlls/winemac.drv/macdrv.h        |   4 +
+ dlls/winemac.drv/macdrv_cocoa.h  |  10 +
+ dlls/winemac.drv/macdrv_main.c   |  12 +
+ dlls/winemac.drv/unixlib.h       |  44 +++
+ dlls/winemac.drv/window.c        |   2 +
+ 12 files changed, 718 insertions(+), 2 deletions(-)
+ create mode 100644 dlls/winemac.drv/d3dmetal.c
+ create mode 100644 dlls/winemac.drv/d3dmetal_objc.h
+ create mode 100644 dlls/winemac.drv/d3dmetal_objc.m
+
+diff --git a/dlls/winemac.drv/Makefile.in b/dlls/winemac.drv/Makefile.in
+index afb33e040ad..4cb04ed5efb 100644
+--- a/dlls/winemac.drv/Makefile.in
++++ b/dlls/winemac.drv/Makefile.in
+@@ -1,7 +1,7 @@
+ MODULE    = winemac.drv
+ UNIXLIB   = winemac.so
+ IMPORTS   = uuid rpcrt4 user32 gdi32 win32u
+-DELAYIMPORTS = ole32 shell32 imm32
++DELAYIMPORTS = advapi32 ole32 shell32 imm32
+ UNIX_LIBS    = \
+ 	-lwin32u \
+ 	-framework Accelerate \
+@@ -32,6 +32,8 @@ SOURCES = \
+ 	cocoa_opengl.m \
+ 	cocoa_status_item.m \
+ 	cocoa_window.m \
++	d3dmetal.c \
++	d3dmetal_objc.m \
+ 	display.c \
+ 	dllmain.c \
+ 	event.c \
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index 4043fd5d05d..b6b78929eec 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -29,6 +29,7 @@
+ #import <QuartzCore/QuartzCore.h>
+ #include <dlfcn.h>
+ 
++#import "d3dmetal_objc.h"
+ #import "cocoa_window.h"
+ #import "cocoa_fullscreen.h"
+ 
+@@ -279,6 +280,8 @@ @interface WineContentView : WineBaseView <NSTextInput, NSViewLayerContentScaleD
+ 
+     WineMetalView *_metalView;
+     NSMutableDictionary<NSNumber*, CALayerHost*>* _caLayerHosts;
++@public
++    void *d3dmetal_client_surface;
+ }
+ 
+ @property (readonly, nonatomic) BOOL everHadGLContext;
+@@ -915,7 +918,8 @@ - (void) setRetinaMode:(BOOL)mode
+ 
+     - (CALayer*) makeBackingLayer
+     {
+-        CAMetalLayer *layer = [CAMetalLayer layer];
++        /* D3DMetal's tells its client surface of each frame */
++        CAMetalLayer *layer = macdrv_d3dmetal_used ? [WineMetalLayer layer] : [CAMetalLayer layer];
+         layer.device = _device;
+         layer.framebufferOnly = YES;
+         layer.magnificationFilter = kCAFilterNearest;
+@@ -4131,6 +4135,19 @@ void macdrv_set_view_backing_size(WineContentView *view, const int backing_size[
+         [view wine_setBackingSize:backing_size];
+ }
+ 
++void *macdrv_get_view_d3dmetal_client_surface(WineContentView *view)
++{
++    if ([view isKindOfClass:[WineContentView class]])
++        return view->d3dmetal_client_surface;
++    return NULL;
++}
++
++void macdrv_set_view_d3dmetal_client_surface(WineContentView *view, void *client_surface)
++{
++    if ([view isKindOfClass:[WineContentView class]])
++        view->d3dmetal_client_surface = client_surface;
++}
++
+ /***********************************************************************
+  *              macdrv_window_background_color
+  *
+diff --git a/dlls/winemac.drv/d3dmetal.c b/dlls/winemac.drv/d3dmetal.c
+new file mode 100644
+index 00000000000..589f3773dbe
+--- /dev/null
++++ b/dlls/winemac.drv/d3dmetal.c
+@@ -0,0 +1,447 @@
++/*
++ * Mac graphics driver hooks used by D3DMetal (part of the Apple Game Porting Toolkit)
++ *
++ * Copyright 2023 Brendan Shanks for CodeWeavers, Inc.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#if defined(__x86_64__) || defined(__aarch64__)
++
++#include "config.h"
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "macdrv.h"
++#include "shellapi.h"
++#include "wine/server.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(macdrv_d3dmtl);
++
++typedef LONG LSTATUS;
++
++struct macdrv_functions_t
++{
++    void (*macdrv_init_display_devices)(BOOL);
++    struct d3dmetal_macdrv_win_data* (*get_win_data)(HWND hwnd);
++    void (*release_win_data)(struct d3dmetal_macdrv_win_data *data);
++    WineWindow *(*macdrv_get_cocoa_window)(HWND hwnd, BOOL require_on_screen);
++    MTLDevice_id (*macdrv_create_metal_device)(void);
++    void (*macdrv_release_metal_device)(MTLDevice_id device);
++    WineMetalView *(*macdrv_view_create_metal_view)(WineContentView *view, MTLDevice_id device);
++    CAMetalLayer *(*macdrv_view_get_metal_layer)(WineMetalView *view);
++    void (*macdrv_view_release_metal_view)(WineMetalView *view);
++    void (*on_main_thread)(dispatch_block_t b);
++    LSTATUS(WINAPI*RegQueryValueExA)(HKEY, LPCSTR, LPDWORD, LPDWORD, BYTE*, LPDWORD);
++    LSTATUS(WINAPI*RegSetValueExA)(HKEY, LPCSTR, DWORD, DWORD, const BYTE*, DWORD);
++    LSTATUS(WINAPI*RegOpenKeyExA)(HKEY, LPCSTR, DWORD, DWORD, HKEY*);
++    LSTATUS(WINAPI*RegCreateKeyExA)(HKEY, LPCSTR, DWORD, LPSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, HKEY*, LPDWORD);
++    LSTATUS(WINAPI*RegCloseKey)(HKEY);
++    BOOL(WINAPI*EnumDisplayMonitors)(HDC,LPRECT,MONITORENUMPROC,LPARAM);
++    BOOL(WINAPI*GetMonitorInfoA)(HMONITOR,LPMONITORINFO);
++    BOOL(WINAPI*AdjustWindowRectEx)(LPRECT,DWORD,BOOL,DWORD);
++    LONG_PTR(WINAPI*GetWindowLongPtrW)(HWND,int);
++    BOOL(WINAPI*GetWindowRect)(HWND,LPRECT);
++    BOOL(WINAPI*MoveWindow)(HWND,int,int,int,int,BOOL);
++    BOOL(WINAPI*SetWindowPos)(HWND,HWND,int,int,int,int,UINT);
++    INT(WINAPI*GetSystemMetrics)(INT);
++    LONG_PTR(WINAPI*SetWindowLongPtrW)(HWND,INT,LONG_PTR);
++};
++C_ASSERT(sizeof(struct macdrv_functions_t) == 192);
++
++/* whether D3DMetal has asked for a window to draw to: the views made from then on have its layer */
++bool macdrv_d3dmetal_used = false;
++
++/* macdrv private window data expected by D3DMetal */
++struct d3dmetal_macdrv_win_data
++{
++    HWND                hwnd;                   /* hwnd that this private data belongs to */
++    WineWindow         *cocoa_window;
++    WineContentView    *cocoa_view;
++    WineContentView    *client_cocoa_view;
++    RECT                window_rect;            /* USER window rectangle relative to parent */
++    RECT                whole_rect;             /* Mac window rectangle for the whole window relative to parent */
++    RECT                client_rect;            /* client area relative to parent */
++    int                 pixel_format;           /* pixel format for GL */
++    COLORREF            color_key;              /* color key for layered window; CLR_INVALID is not color keyed */
++    HANDLE              drag_event;             /* event to signal that Cocoa-driven window dragging has ended */
++    unsigned int        on_screen : 1;          /* is window ordered in? (minimized or not) */
++    unsigned int        shaped : 1;             /* is window using a custom region shape? */
++    unsigned int        layered : 1;            /* is window layered and with valid attributes? */
++    unsigned int        ulw_layered : 1;        /* has UpdateLayeredWindow() been called for window? */
++    unsigned int        per_pixel_alpha : 1;    /* is window using per-pixel alpha? */
++    unsigned int        minimized : 1;          /* is window minimized? */
++    void *              padding[2];             /* used to be struct window_surface* surface/unminimized_surface */
++};
++
++C_ASSERT(sizeof(struct d3dmetal_macdrv_win_data) == 120);
++
++void OnMainThread(dispatch_block_t block);
++static void cf_client_surface_release(CFAllocatorRef allocator, const void *client_surface);
++
++static void my_macdrv_init_display_devices(BOOL p1)
++{
++    TRACE("macdrv_init_display_devices %d - no-op\n", p1);
++}
++
++static struct d3dmetal_macdrv_win_data *my_get_win_data(HWND hwnd)
++{
++    struct macdrv_win_data *data;
++    struct d3dmetal_macdrv_win_data *d3dm_data;
++    struct macdrv_client_surface *client_surface;
++    TRACE("get_win_data %p\n", hwnd);
++
++    macdrv_d3dmetal_used = true;
++
++    /* Creating a client surface on each call to get_win_data() means it's no longer idempotent,
++     * but D3DMetal/DXMT both call it only when creating a new DXGI swapchain.
++     * They do:
++     * get_win_data() -> create_metal_device() -> create_metal_view() -> get_metal_layer() -> release_win_data()
++     */
++    /* Local Wine 11.12 adaptation: macdrv_CreateClientSurface() replaced the older helper. */
++    client_surface = impl_from_client_surface(macdrv_CreateClientSurface(hwnd, 0, FALSE));
++
++    /* get_win_data() needs to happen after client_surface creation to avoid deadlocks */
++    data = get_win_data(hwnd);
++    if (!data)
++    {
++        client_surface_release((struct client_surface *)client_surface);
++        return NULL;
++    }
++
++    macdrv_set_view_d3dmetal_client_surface(client_surface->cocoa_view, &client_surface->client);
++
++    if (!data->d3dmetal_client_surfaces)
++    {
++        static const CFArrayCallBacks callbacks = { .release = cf_client_surface_release };
++        data->d3dmetal_client_surfaces = CFArrayCreateMutable(NULL, 0, &callbacks);
++    }
++    CFArrayAppendValue(data->d3dmetal_client_surfaces, client_surface);
++
++    d3dm_data = calloc(1, sizeof(*d3dm_data));
++
++    d3dm_data->hwnd = data->hwnd;
++    d3dm_data->cocoa_window = data->cocoa_window;
++    /* cocoa_view is no longer present in macdrv_win_data. D3DMetal doesn't use it. */
++    d3dm_data->client_cocoa_view = client_surface->cocoa_view;
++    d3dm_data->window_rect = data->rects.window;
++    d3dm_data->whole_rect = data->rects.visible;
++    d3dm_data->client_rect = data->rects.client;
++    /* WineForge-Internal: d3dmetal/client-surface-pixel-format-v1.
++     * Wine 11.20 removed the driver window's format. Keep the legacy ABI slot
++     * and copy the format owned by this Metal client surface. */
++    d3dm_data->pixel_format = client_surface->client.format;
++    /* color_key is no longer present in macdrv_win_data. Assume D3DMetal doesn't use it. */
++    d3dm_data->drag_event = data->drag_event;
++    d3dm_data->on_screen = data->on_screen;
++    d3dm_data->shaped = data->shaped;
++    d3dm_data->layered = data->layered;
++    d3dm_data->ulw_layered = data->ulw_layered;
++    d3dm_data->per_pixel_alpha = data->per_pixel_alpha;
++    d3dm_data->minimized = data->minimized;
++    /* swap_interval is no longer present in macdrv_win_data. Assume D3DMetal doesn't use it. */
++    /* surface/unminimized_surface are no longer present in macdrv_win_data. Assume D3DMetal doesn't use it. */
++    d3dm_data->padding[0] = data;
++
++    return d3dm_data;
++}
++
++static void my_release_win_data(struct d3dmetal_macdrv_win_data *data)
++{
++    TRACE("release_win_data %p\n", data);
++
++    if (!data)
++        return;
++
++    release_win_data(data->padding[0]);
++    free(data);
++}
++
++static WineWindow *my_macdrv_get_cocoa_window(HWND hwnd, BOOL require_on_screen)
++{
++    TRACE("macdrv_get_cocoa_window %p %d\n", hwnd, require_on_screen);
++    return macdrv_get_cocoa_window(hwnd, require_on_screen);
++}
++
++static MTLDevice_id my_macdrv_create_metal_device(void)
++{
++    TRACE("macdrv_create_metal_device\n");
++    return macdrv_create_metal_device();
++}
++
++static void my_macdrv_release_metal_device(MTLDevice_id device)
++{
++    TRACE("macdrv_release_metal_device %p\n", device);
++    macdrv_release_metal_device(device);
++}
++
++static WineMetalView *my_macdrv_view_create_metal_view(WineContentView *view, MTLDevice_id device)
++{
++    TRACE("macdrv_view_create_metal_view %p %p\n", view, device);
++    return macdrv_view_create_metal_view(view, device);
++}
++
++static CAMetalLayer *my_macdrv_view_get_metal_layer(WineMetalView *view)
++{
++    TRACE("macdrv_view_get_metal_layer %p\n", view);
++    return macdrv_view_get_metal_layer(view);
++}
++
++static void my_macdrv_view_release_metal_view(WineMetalView *view)
++{
++    TRACE("macdrv_view_release_metal_view %p\n", view);
++    macdrv_view_release_metal_view(view);
++}
++
++static void my_OnMainThread(dispatch_block_t b)
++{
++    TRACE("OnMainThread %p\n", b);
++    OnMainThread(b);
++}
++
++
++static LSTATUS WINAPI my_RegQueryValueExA(HKEY p1, LPCSTR p2, LPDWORD p3, LPDWORD p4, BYTE* p5, LPDWORD p6)
++{
++    LSTATUS result;
++    void *ret_ptr;
++    ULONG ret_len;
++    struct regqueryvalueexa_params params =
++    {
++        .dispatch = {.callback = regqueryvalueexa_callback},
++        .hkey = HandleToUlong(p1),
++        .name = (UINT_PTR)p2,
++        .reserved = (UINT_PTR)p3,
++        .type = (UINT_PTR)p4,
++        .data = (UINT_PTR)p5,
++        .count = (UINT_PTR)p6,
++        .result = (UINT_PTR)&result,
++    };
++
++    TRACE("RegQueryValueExA %p %s %p %p %p %p\n", p1, p2, p3, p4, p5, p6);
++
++    KeUserDispatchCallback(&params.dispatch, sizeof(params), &ret_ptr, &ret_len);
++
++    return result;
++}
++
++static LSTATUS WINAPI my_RegSetValueExA(HKEY p1, LPCSTR p2, DWORD p3, DWORD p4, const BYTE* p5, DWORD p6)
++{
++    LSTATUS result;
++    void *ret_ptr;
++    ULONG ret_len;
++    struct regsetvalueexa_params params =
++    {
++        .dispatch = {.callback = regsetvalueexa_callback},
++        .hkey = HandleToUlong(p1),
++        .name = (UINT_PTR)p2,
++        .reserved = p3,
++        .type = p4,
++        .data = (UINT_PTR)p5,
++        .count = p6,
++        .result = (UINT_PTR)&result,
++    };
++
++    TRACE("RegSetValueExA %p %s(%p) %d %p %d\n", p1, p2, p2, p4, p5, p6);
++
++    KeUserDispatchCallback(&params.dispatch, sizeof(params), &ret_ptr, &ret_len);
++
++    return result;
++}
++
++static LSTATUS WINAPI my_RegOpenKeyExA(HKEY p1, LPCSTR p2, DWORD p3, DWORD p4, HKEY* p5)
++{
++    LSTATUS result;
++    void *ret_ptr;
++    ULONG ret_len;
++    struct regcreateopenkeyexa_params params =
++    {
++        .dispatch = {.callback = regcreateopenkeyexa_callback},
++        .create = 0,
++        .hkey = HandleToUlong(p1),
++        .name = (UINT_PTR)p2,
++        .options = p3,
++        .access = p4,
++        .retkey = (UINT_PTR)p5,
++        .result = (UINT_PTR)&result,
++    };
++
++    TRACE("RegOpenKeyExA %p %s\n", p1, p2);
++
++    KeUserDispatchCallback(&params.dispatch, sizeof(params), &ret_ptr, &ret_len);
++
++    return result;
++}
++
++static LSTATUS WINAPI my_RegCreateKeyExA(HKEY p1, LPCSTR p2, DWORD p3, LPSTR p4, DWORD p5, DWORD p6, LPSECURITY_ATTRIBUTES p7, HKEY* p8, LPDWORD p9)
++{
++    LSTATUS result;
++    void *ret_ptr;
++    ULONG ret_len;
++    struct regcreateopenkeyexa_params params =
++    {
++        .dispatch = {.callback = regcreateopenkeyexa_callback},
++        .create = 1,
++        .hkey = HandleToUlong(p1),
++        .name = (UINT_PTR)p2,
++        .reserved = p3,
++        .class = (UINT_PTR)p4,
++        .options = p5,
++        .access = p6,
++        .security = (UINT_PTR)p7,
++        .retkey = (UINT_PTR)p8,
++        .disposition = (UINT_PTR)p9,
++        .result = (UINT_PTR)&result,
++    };
++
++    TRACE("RegCreateKeyExA %p %s\n", p1, p2);
++
++    KeUserDispatchCallback(&params.dispatch, sizeof(params), &ret_ptr, &ret_len);
++
++    return result;
++}
++
++/* WineForge-Internal: d3dmetal-local-registry-close-v1. */
++static LSTATUS WINAPI DECLSPEC_HOTPATCH d3dmetal_reg_close_key( HKEY hkey )
++{
++    if (!hkey) return ERROR_INVALID_HANDLE;
++    if (hkey >= (HKEY)0x80000000) return ERROR_SUCCESS;
++    return RtlNtStatusToDosError( NtClose( hkey ) );
++}
++
++static LSTATUS WINAPI my_RegCloseKey(HKEY hkey)
++{
++    TRACE("RegCloseKey %p\n", hkey);
++    return d3dmetal_reg_close_key(hkey);
++}
++
++static BOOL WINAPI my_EnumDisplayMonitors(HDC h, LPRECT p2, MONITORENUMPROC p3, LPARAM p4)
++{
++    TRACE("EnumDisplayMonitors %p %p %p %ld\n", h, p2, p3, p4);
++    return NtUserEnumDisplayMonitors(h, p2, p3, p4);
++}
++
++static BOOL WINAPI my_GetMonitorInfoA(HMONITOR monitor, LPMONITORINFO info)
++{
++    MONITORINFOEXW miW;
++    BOOL ret;
++
++    TRACE("GetMonitorInfoA %p %p\n", monitor, info);
++
++    if (info->cbSize == sizeof(MONITORINFO)) return NtUserGetMonitorInfo( monitor, info );
++    if (info->cbSize != sizeof(MONITORINFOEXA)) return FALSE;
++
++    miW.cbSize = sizeof(miW);
++    ret = NtUserGetMonitorInfo( monitor, (MONITORINFO *)&miW );
++    if (ret)
++    {
++        MONITORINFOEXA *miA = (MONITORINFOEXA *)info;
++        ULONG size;
++        miA->rcMonitor = miW.rcMonitor;
++        miA->rcWork = miW.rcWork;
++        miA->dwFlags = miW.dwFlags;
++        RtlUnicodeToUTF8N(miA->szDevice, sizeof(miA->szDevice), &size, miW.szDevice, lstrlenW(miW.szDevice) * sizeof(WCHAR));
++    }
++    return ret;
++}
++
++static BOOL WINAPI my_AdjustWindowRectEx(LPRECT p1,DWORD p2,BOOL p3,DWORD p4)
++{
++    TRACE("AdjustWindowRectEx %p %u %d %u\n", p1, p2, p3, p4);
++    return NtUserAdjustWindowRect(p1, p2, p3, p4, NtUserGetSystemDpiForProcess(NULL));
++}
++
++static LONG_PTR WINAPI my_GetWindowLongPtrW(HWND h,int nIndex)
++{
++    TRACE("GetWindowLongPtrW %p\n", h);
++    /* ignore possibility of DWLP_DLGPROC */
++    return NtUserGetWindowLongPtrW(h, nIndex);
++}
++
++static BOOL WINAPI my_GetWindowRect(HWND h, LPRECT rect)
++{
++    TRACE("GetWindowRect %p %p\n", h, rect);
++    return NtUserGetWindowRect(h, rect, NtUserGetWinMonitorDpi(h, MDT_DEFAULT));
++}
++
++static BOOL WINAPI my_MoveWindow(HWND h, int X,int Y,int nWidth,int nHeight,BOOL bRepaint)
++{
++    TRACE("MoveWindow %p %d %d %d %d %d\n", h, X, Y, nWidth, nHeight, bRepaint);
++    return NtUserMoveWindow(h, X, Y, nWidth, nHeight, bRepaint);
++}
++
++static BOOL WINAPI my_SetWindowPos(HWND h,HWND h2,int x,int y,int cx,int cy,UINT flags)
++{
++    TRACE("SetWindowPos %p %p %d %d %d %d %u\n", h, h2, x, y, cx, cy, flags);
++    return NtUserSetWindowPos(h, h2, x, y, cx, cy, flags);
++}
++
++static INT WINAPI my_GetSystemMetrics(INT index)
++{
++    TRACE("GetSystemMetrics %d\n", index);
++    return NtUserGetSystemMetrics( index );
++}
++
++static LONG_PTR WINAPI my_SetWindowLongPtrW(HWND hwnd, INT offset, LONG_PTR newval)
++{
++    TRACE("SetWindowLongPtrW %p %d %ld\n", hwnd, offset, newval);
++    /* ignore possibility of DWLP_DLGPROC */
++    return NtUserSetWindowLongPtr( hwnd, offset, newval, FALSE );
++}
++
++DECLSPEC_EXPORT struct macdrv_functions_t macdrv_functions =
++{
++    &my_macdrv_init_display_devices,
++    &my_get_win_data,
++    &my_release_win_data,
++    &my_macdrv_get_cocoa_window,
++    &my_macdrv_create_metal_device,
++    &my_macdrv_release_metal_device,
++    &my_macdrv_view_create_metal_view,
++    &my_macdrv_view_get_metal_layer,
++    &my_macdrv_view_release_metal_view,
++    &my_OnMainThread,
++    &my_RegQueryValueExA,
++    &my_RegSetValueExA,
++    &my_RegOpenKeyExA,
++    &my_RegCreateKeyExA,
++    &my_RegCloseKey,
++    &my_EnumDisplayMonitors,
++    &my_GetMonitorInfoA,
++    &my_AdjustWindowRectEx,
++    &my_GetWindowLongPtrW,
++    &my_GetWindowRect,
++    &my_MoveWindow,
++    &my_SetWindowPos,
++    &my_GetSystemMetrics,
++    &my_SetWindowLongPtrW,
++};
++
++void macdrv_client_surface_presented(const macdrv_event *event)
++{
++    TRACE("client_surface %p\n", event->client_surface_presented.client_surface);
++
++    client_surface_present(event->client_surface_presented.client_surface);
++}
++
++static void cf_client_surface_release(CFAllocatorRef allocator, const void *client_surface)
++{
++    client_surface_release((struct client_surface *)client_surface);
++}
++
++#endif
+diff --git a/dlls/winemac.drv/d3dmetal_objc.h b/dlls/winemac.drv/d3dmetal_objc.h
+new file mode 100644
+index 00000000000..a9f32ea48b3
+--- /dev/null
++++ b/dlls/winemac.drv/d3dmetal_objc.h
+@@ -0,0 +1,29 @@
++/*
++ * Mac graphics driver hooks used by D3DMetal (part of the Apple Game Porting Toolkit)
++ *
++ * Copyright 2025 Brendan Shanks for CodeWeavers, Inc.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if defined(__x86_64__) || defined(__aarch64__)
++
++#import <QuartzCore/QuartzCore.h>
++
++@interface WineMetalLayer : CAMetalLayer
++
++@end
++
++#endif
+diff --git a/dlls/winemac.drv/d3dmetal_objc.m b/dlls/winemac.drv/d3dmetal_objc.m
+new file mode 100644
+index 00000000000..190cedff794
+--- /dev/null
++++ b/dlls/winemac.drv/d3dmetal_objc.m
+@@ -0,0 +1,77 @@
++/*
++ * Mac graphics driver hooks used by D3DMetal (part of the Apple Game Porting Toolkit)
++ *
++ * Copyright 2025 Brendan Shanks for CodeWeavers, Inc.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if defined(__x86_64__) || defined(__aarch64__)
++
++#include "config.h"
++
++/* WineForge-Internal: d3dmetal-objc-winemac-headers-v1. */
++#include "macdrv.h"
++
++#import <AppKit/AppKit.h>
++#import <QuartzCore/QuartzCore.h>
++#import <objc/runtime.h>
++
++#import "cocoa_app.h"
++#import "cocoa_event.h"
++#import "cocoa_window.h"
++#import "d3dmetal_objc.h"
++
++#pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
++
++
++@implementation WineMetalLayer
++
++    /* Extend [CAMetalLayer nextDrawable] so client_surface_present() can be
++     * called for the corresponding client_surface.
++     */
++    - (id<CAMetalDrawable>) nextDrawable
++    {
++        /* CAMetalLayer's delegate is the WineMetalView that contains it (seems like that's always true
++         * for an NSView backing layer).
++         * That WineMetalView's parent is the client_surface->cocoa_view WineContentView, it has the
++         * client_surface set on it as an associated object.
++         */
++        if ([self.delegate isKindOfClass:NSClassFromString(@"WineMetalView")])
++        {
++            NSView* view = (NSView *)self.delegate;
++            if ([view.superview isKindOfClass:NSClassFromString(@"WineContentView")] &&
++                [view.window    isKindOfClass:NSClassFromString(@"WineWindow")])
++            {
++                void *client_surface = macdrv_get_view_d3dmetal_client_surface((WineContentView *)view.superview);
++                if (client_surface)
++                {
++                    macdrv_event* event;
++                    event = macdrv_create_event(CLIENT_SURFACE_PRESENTED, (WineWindow*)view.window);
++                    event->client_surface_presented.client_surface = client_surface;
++
++                    WineEventQueue *queue = [(WineWindow*)view.window queue];
++                    [queue postEvent:event];
++                    macdrv_release_event(event);
++                }
++            }
++        }
++
++        return [super nextDrawable];
++    }
++
++@end
++
++#endif
+diff --git a/dlls/winemac.drv/dllmain.c b/dlls/winemac.drv/dllmain.c
+index bbd528d53b9..7dbabb86fe4 100644
+--- a/dlls/winemac.drv/dllmain.c
++++ b/dlls/winemac.drv/dllmain.c
+@@ -24,6 +24,7 @@
+ #include "winbase.h"
+ #include "ntgdi.h"
+ #include "macdrv_res.h"
++#include "winreg.h"
+ #include "shellapi.h"
+ #include "unixlib.h"
+ #include "wine/debug.h"
+@@ -369,6 +370,69 @@ cleanup:
+ }
+ 
+ 
++/* the registry, for D3DMetal (d3dmetal.c) */
++static NTSTATUS WINAPI macdrv_regcreateopenkeyexa(void *arg, ULONG size)
++{
++    struct regcreateopenkeyexa_params *params = arg;
++    LONG result;
++
++    if (params->create)
++    {
++        result = RegCreateKeyExA(UlongToHandle(params->hkey),
++                                 param_ptr(params->name),
++                                 params->reserved,
++                                 param_ptr(params->class),
++                                 params->options,
++                                 params->access,
++                                 param_ptr(params->security),
++                                 param_ptr(params->retkey),
++                                 param_ptr(params->disposition));
++    }
++    else
++    {
++        result = RegOpenKeyExA(UlongToHandle(params->hkey),
++                               param_ptr(params->name),
++                               params->options,
++                               params->access,
++                               param_ptr(params->retkey));
++    }
++    *(LONG *)param_ptr(params->result) = result;
++    return 0;
++}
++
++static NTSTATUS WINAPI macdrv_regqueryvalueexa(void *arg, ULONG size)
++{
++    struct regqueryvalueexa_params *params = arg;
++    LONG result;
++
++    result = RegQueryValueExA(UlongToHandle(params->hkey),
++                              param_ptr(params->name),
++                              param_ptr(params->reserved),
++                              param_ptr(params->type),
++                              param_ptr(params->data),
++                              param_ptr(params->count));
++
++    *(LONG *)param_ptr(params->result) = result;
++    return 0;
++}
++
++static NTSTATUS WINAPI macdrv_regsetvalueexa(void *arg, ULONG size)
++{
++    struct regsetvalueexa_params *params = arg;
++    LONG result;
++
++    result = RegSetValueExA(UlongToHandle(params->hkey),
++                            param_ptr(params->name),
++                            params->reserved,
++                            params->type,
++                            param_ptr(params->data),
++                            params->count);
++
++    *(LONG *)param_ptr(params->result) = result;
++    return 0;
++}
++
++
+ static BOOL process_attach(void)
+ {
+     struct init_params params;
+@@ -399,6 +463,9 @@ static BOOL process_attach(void)
+     params.strings = strings;
+     params.app_icon_callback = (UINT_PTR)macdrv_app_icon;
+     params.app_quit_request_callback = (UINT_PTR)macdrv_app_quit_request;
++    params.regcreateopenkeyexa_callback = (UINT_PTR)macdrv_regcreateopenkeyexa;
++    params.regqueryvalueexa_callback = (UINT_PTR)macdrv_regqueryvalueexa;
++    params.regsetvalueexa_callback = (UINT_PTR)macdrv_regsetvalueexa;
+ 
+     if (MACDRV_CALL(init, &params)) return FALSE;
+ 
+diff --git a/dlls/winemac.drv/event.c b/dlls/winemac.drv/event.c
+index 6fa6a5d0c8a..bc36d733e03 100644
+--- a/dlls/winemac.drv/event.c
++++ b/dlls/winemac.drv/event.c
+@@ -36,6 +36,7 @@ static const char *dbgstr_event(int type)
+ {
+     static const char * const event_names[] = {
+         "APP_DEACTIVATED",
++        "CLIENT_SURFACE_PRESENTED",
+         "APP_QUIT_REQUESTED",
+         "DISPLAYS_CHANGED",
+         "HOTKEY_PRESS",
+@@ -107,6 +108,7 @@ static macdrv_event_mask get_event_mask(DWORD mask)
+     if (mask & QS_POSTMESSAGE)
+     {
+         event_mask |= event_mask_for_type(APP_DEACTIVATED);
++        event_mask |= event_mask_for_type(CLIENT_SURFACE_PRESENTED);
+         event_mask |= event_mask_for_type(APP_QUIT_REQUESTED);
+         event_mask |= event_mask_for_type(DISPLAYS_CHANGED);
+         event_mask |= event_mask_for_type(LOST_PASTEBOARD_OWNERSHIP);
+@@ -317,6 +319,9 @@ void macdrv_handle_event(const macdrv_event *event)
+     case APP_DEACTIVATED:
+         macdrv_app_deactivated();
+         break;
++    case CLIENT_SURFACE_PRESENTED:
++        macdrv_client_surface_presented(event);
++        break;
+     case APP_QUIT_REQUESTED:
+         macdrv_app_quit_requested(event);
+         break;
+diff --git a/dlls/winemac.drv/macdrv.h b/dlls/winemac.drv/macdrv.h
+index b58ef91186f..a421cbbdf44 100644
+--- a/dlls/winemac.drv/macdrv.h
++++ b/dlls/winemac.drv/macdrv.h
+@@ -84,6 +84,9 @@
+ 
+ extern UINT64 app_icon_callback;
+ extern UINT64 app_quit_request_callback;
++extern UINT64 regcreateopenkeyexa_callback;
++extern UINT64 regqueryvalueexa_callback;
++extern UINT64 regsetvalueexa_callback;
+ 
+ extern const char* debugstr_cf(CFTypeRef t);
+ 
+@@ -259,6 +262,7 @@ extern void macdrv_ime_set_text(HWND hwnd, CFStringRef text, bool complete,
+     WineRemoteChild    *remote_child;
+     unsigned int        remote_context_id;
+     HWND                remote_host;            /* the top-level window hosting it */
++    CFMutableArrayRef   d3dmetal_client_surfaces;   /* the client surfaces D3DMetal draws to (d3dmetal.c) */
+ };
+ 
+ struct macdrv_client_surface
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index 9b317ce4ca7..d6956f8d3ae 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -308,6 +308,7 @@ extern CGDisplayModeRef macdrv_find_notch_twin(CFArrayRef modes, CGDisplayModeRe
+ /* event */
+ enum {
+     APP_DEACTIVATED,
++    CLIENT_SURFACE_PRESENTED,   /* from D3DMetal's layer (d3dmetal.c) */
+     APP_QUIT_REQUESTED,
+     DISPLAYS_CHANGED,
+     HOTKEY_PRESS,
+@@ -354,6 +355,9 @@ extern CGDisplayModeRef macdrv_find_notch_twin(CFArrayRef modes, CGDisplayModeRe
+     int                 type;
+     WineWindow         *window;
+     union {
++        struct {
++            void           *client_surface;
++        }                                           client_surface_presented;
+         struct {
+             int reason;
+         }                                           app_quit_requested;
+@@ -628,4 +632,10 @@ extern void macdrv_get_input_source_info(CFDataRef* uchr,CGEventSourceKeyboardTy
+ extern void macdrv_set_status_item_tooltip(WineStatusItem *item, CFStringRef cftip);
+ 
+ 
++/* D3DMetal's client surfaces (d3dmetal.c) */
++extern bool macdrv_d3dmetal_used;
++extern void macdrv_client_surface_presented(const macdrv_event *event);
++extern void *macdrv_get_view_d3dmetal_client_surface(WineContentView *view);
++extern void macdrv_set_view_d3dmetal_client_surface(WineContentView *view, void *client_surface);
++
+ #endif  /* __WINE_MACDRV_COCOA_H */
+diff --git a/dlls/winemac.drv/macdrv_main.c b/dlls/winemac.drv/macdrv_main.c
+index 6fd42380e61..36fddff4e9e 100644
+--- a/dlls/winemac.drv/macdrv_main.c
++++ b/dlls/winemac.drv/macdrv_main.c
+@@ -63,6 +63,9 @@ bool enable_app_nap = false;
+ pthread_key_t macdrv_thread_data_key = 0;
+ UINT64 app_icon_callback = 0;
+ UINT64 app_quit_request_callback = 0;
++UINT64 regcreateopenkeyexa_callback = 0;
++UINT64 regqueryvalueexa_callback = 0;
++UINT64 regsetvalueexa_callback = 0;
+ 
+ CFDictionaryRef localized_strings;
+ 
+@@ -469,6 +472,9 @@ static NTSTATUS macdrv_init(void *arg)
+ 
+     app_icon_callback = params->app_icon_callback;
+     app_quit_request_callback = params->app_quit_request_callback;
++    regcreateopenkeyexa_callback = params->regcreateopenkeyexa_callback;
++    regqueryvalueexa_callback = params->regqueryvalueexa_callback;
++    regsetvalueexa_callback = params->regsetvalueexa_callback;
+ 
+     status = SessionGetInfo(callerSecuritySession, NULL, &attributes);
+     if (status != noErr || !(attributes & sessionHasGraphicAccess))
+@@ -661,12 +667,18 @@ static NTSTATUS wow64_init(void *arg)
+         ULONG strings;
+         UINT64 app_icon_callback;
+         UINT64 app_quit_request_callback;
++        UINT64 regcreateopenkeyexa_callback;
++        UINT64 regqueryvalueexa_callback;
++        UINT64 regsetvalueexa_callback;
+     } *params32 = arg;
+     struct init_params params;
+ 
+     params.strings = UlongToPtr(params32->strings);
+     params.app_icon_callback = params32->app_icon_callback;
+     params.app_quit_request_callback = params32->app_quit_request_callback;
++    params.regcreateopenkeyexa_callback = params32->regcreateopenkeyexa_callback;
++    params.regqueryvalueexa_callback = params32->regqueryvalueexa_callback;
++    params.regsetvalueexa_callback = params32->regsetvalueexa_callback;
+     return macdrv_init(&params);
+ }
+ 
+diff --git a/dlls/winemac.drv/unixlib.h b/dlls/winemac.drv/unixlib.h
+index dc22da02d20..cc40ab34289 100644
+--- a/dlls/winemac.drv/unixlib.h
++++ b/dlls/winemac.drv/unixlib.h
+@@ -41,6 +41,9 @@
+     struct localized_string *strings;
+     UINT64 app_icon_callback;
+     UINT64 app_quit_request_callback;
++    UINT64 regcreateopenkeyexa_callback;
++    UINT64 regqueryvalueexa_callback;
++    UINT64 regsetvalueexa_callback;
+ };
+ 
+ /* macdrv_quit_result params */
+@@ -57,6 +60,47 @@
+     UINT32 icon;
+ };
+ 
++/* D3DMetal's registry calls (d3dmetal.c) */
++struct regcreateopenkeyexa_params
++{
++    struct dispatch_callback_params dispatch;
++    UINT32 create;
++    UINT32 hkey;
++    UINT64 name;
++    UINT32 reserved;
++    UINT64 class;
++    UINT32 options;
++    UINT32 access;
++    UINT64 security;
++    UINT64 retkey;
++    UINT64 disposition;
++    UINT32 result;
++};
++
++struct regqueryvalueexa_params
++{
++    struct dispatch_callback_params dispatch;
++    UINT32 hkey;
++    UINT64 name;
++    UINT64 reserved;
++    UINT64 type;
++    UINT64 data;
++    UINT64 count;
++    UINT32 result;
++};
++
++struct regsetvalueexa_params
++{
++    struct dispatch_callback_params dispatch;
++    UINT32 hkey;
++    UINT64 name;
++    UINT32 reserved;
++    UINT32 type;
++    UINT64 data;
++    UINT32 count;
++    UINT32 result;
++};
++
+ /* macdrv_app_quit_request params */
+ struct app_quit_request_params
+ {
+diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+index c42333011a5..cb7bb6a2df6 100644
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -1403,6 +1403,8 @@ void macdrv_DestroyWindow(HWND hwnd)
+         data->remote_child = NULL;
+     }
+ 
++    if (data->d3dmetal_client_surfaces) CFRelease(data->d3dmetal_client_surfaces);
++
+     CFDictionaryRemoveValue(win_datas, hwnd);
+     release_win_data(data);
+     free(data);
+-- 
+2.54.0 (Apple Git-157)
+

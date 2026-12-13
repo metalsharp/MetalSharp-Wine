@@ -2,6 +2,10 @@
 
 The [release notes](https://github.com/metalsharp/MetalSharp-Wine/releases) have the full list for each release.
 
+## After 15.0
+
+- **D3DMetal on the arm64 build** (patches 0356 and 0357): Apple's D3DMetal from Game Porting Toolkit 4.0 beta 4, the first with arm64 code, as `GRAPHICS_BACKEND=d3dmetal` for 64-bit programs. ntdll loads its modules from the app and winemac.drv has the functions it calls, as on x86_64. `stage-d3dmetal.sh` puts Apple's files in the app as Apple signed them; `smoke-routes.sh` checks the lane. No game uses it unless it is picked.
+
 ## 15.0
 
 Both builds:

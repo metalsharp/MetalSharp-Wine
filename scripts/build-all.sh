@@ -13,6 +13,8 @@
 #   MULLION_SIGNED_NGX_DIR, MULLION_NGX_SIGNING_KEY_FILE
 #                                       Mullion's signed NGX core (build-mullion.sh); with neither, the newest one
 #                                       signed for src/mullion's nvngx is fetched (fetch-signed-ngx.sh)
+#   D3DMETAL_ARM64=<dir>                Apple's D3DMetal with arm64 code (stage-d3dmetal.sh); without it the app has
+#                                       no D3DMetal lane
 #   SKIP="step step"                    steps to leave out (the app then lacks them). The first step, pins,
 #                                       stops a build whose src/ pins are behind their branches or whose
 #                                       submodule checkouts aren't at their pins (scripts/pins.py).
@@ -47,6 +49,7 @@ steps=(
   "cabextract|zsh $S/build-cabextract.sh"
   "metalsharp-assets|zsh $S/fetch-metalsharp-assets.sh && zsh $S/stage-metalsharp-assets.sh"
   "metalsharp-redist|zsh $S/stage-metalsharp-redist.sh"
+  "d3dmetal|zsh $S/stage-d3dmetal.sh"
   "kosmickrisp|zsh $S/build-kosmickrisp.sh"
   "zink|zsh $S/build-zink.sh"
   "metalvr|zsh $S/build-metalvr.sh"

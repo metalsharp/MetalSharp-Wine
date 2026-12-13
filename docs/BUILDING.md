@@ -93,6 +93,7 @@ Each step is also its own script:
 - `build-vkd3d-proton.sh`, which runs `src/metalvulkan`'s own scripts, then `stage-moltenvk.sh` and `stage-vkd3d-proton.sh`
 - `build-dxvk-macos.sh` then `stage-dxvk.sh`
 - `stage-shader-compilers.sh`
+- `stage-d3dmetal.sh`: Apple's D3DMetal, from a copy of Game Porting Toolkit 4.0 beta 4's `redist/lib` with its `License.rtf` and `Acknowledgements.rtf` in `downloads/d3dmetal-gptk4-beta4` (or `D3DMETAL_ARM64`). It is Apple's download, so nothing fetches it; without it the app has no D3DMetal lane
 - `fetch-addons.sh` (Mono and Gecko) and `fetch-fonts.sh`
 - `build-innoextract.sh` and `build-cabextract.sh`
 - `fetch-metalsharp-assets.sh`, `stage-metalsharp-assets.sh` and `stage-metalsharp-redist.sh`
@@ -103,7 +104,7 @@ Each step is also its own script:
 
 `sign-app.sh` builds `MetalSharp-Wine.app` with the hardened runtime and compiles the icon (`actool`, from Xcode). It needs a Developer ID certificate and a provisioning profile with the cross-architecture entitlement.
 
-**`smoke-routes.sh <app>`** runs last, on the signed app (build-all.sh's `smoke` step; `package-x86_64.sh` runs it on the x86_64 app). For each graphics lane (Mullion and VKD3D / DXVK, and D3DMetal on x86_64) it starts the D3D11 probe and NVAPI probe from a folder with a `.metalsharp/launch.env` and DLSS, both directly and from `cmd.exe` as Steam starts games, and fails unless they get the launch environment (`GRAPHICS_BACKEND`, `MTL_HUD_ENABLED`), the NVIDIA GPU (RTX 4080), NVAPI and, on Mullion, Mullion's log. It needs the Mac's GPU, so it runs where the apps are built, not in CI; an app it fails is not released.
+**`smoke-routes.sh <app>`** runs last, on the signed app (build-all.sh's `smoke` step; `package-x86_64.sh` runs it on the x86_64 app). For each graphics lane (Mullion, VKD3D / DXVK, and D3DMetal where the app carries it, on macOS 27 and later for the arm64 one) it starts the D3D11 probe and NVAPI probe from a folder with a `.metalsharp/launch.env` and DLSS, both directly and from `cmd.exe` as Steam starts games, and fails unless they get the launch environment (`GRAPHICS_BACKEND`, `MTL_HUD_ENABLED`), the NVIDIA GPU (RTX 4080), NVAPI and, on Mullion, Mullion's log. It needs the Mac's GPU, so it runs where the apps are built, not in CI; an app it fails is not released.
 
 **`smoke-steam.sh <app> [Steam folder]`** starts Steam, logged out, in a new prefix three times and waits for its window. It reads an installed Windows Steam from `STEAM_DIR`, without its login, games or settings. `build-all.sh` needs `STEAM_DIR` when `SIGN_IDENTITY` is set, and skips the step for an ad hoc build without it.
 

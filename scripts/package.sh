@@ -88,8 +88,8 @@ python3 -I ${0:A:h}/macos-floor.py --sdk ${MACOS15_SDK:?set MACOS15_SDK to a mac
 
 for f in $(find $D -type f \( -name '*.dylib' -o -name '*.so' -o -perm -u+x \)); do
   file -b $f | grep -q Mach-O || continue
-  # Apple's converter library ships unmodified (its license forbids changes); it links system libraries only.
-  [[ $f == $D/lib/libmetalirconverter.dylib ]] && continue
+  # Apple's code (the converter library, D3DMetal) ships unmodified: its licenses forbid changes
+  [[ $f == $D/lib/libmetalirconverter.dylib || $f == $D/share/metalsharp/runtime/d3dmetal-*/* ]] && continue
   args=()
   # dylib ids
   id=$(otool -D $f | sed -n 2p)

@@ -24,6 +24,8 @@
 
 ## Not portable: D3DMetal
 
+**Since Game Porting Toolkit 4.0 beta 4 (December 2026) it is:** that D3DMetal has arm64 code and ARM64X Wine modules, and patches 0356 and 0357 load it. What follows was true of the earlier ones.
+
 GPTK 4.0 beta 3 ships D3DMetal as **x86_64-only Mach-O**: `D3DMetal.framework`, `libd3dshared.dylib`, its `libdxcompiler`/`libmetalirconverter` dylibs, and every `x86_64-unix/*.so`. All of them were checked with `lipo`.
 
 An arm64 Wine process can't load them, and FEX only translates Windows PE code, not macOS Mach-O. Without Rosetta, D3DMetal is unusable until Apple ships arm64 slices. DirectX therefore goes through **DXMT** (D3D10/11 → Metal), **DXVK + MoltenVK** and **vkd3d(-proton)**. All of these are open source and can be built for arm64. DXMT is vendored at `MetalSharp-src/vendor/dxmt` and already has a `build-arm64ec.txt`.

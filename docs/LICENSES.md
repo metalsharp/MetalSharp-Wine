@@ -27,4 +27,4 @@
   - GPL-3.0 and AGPL-3.0 works may be combined and conveyed together (section 13 of each). Each part stays under its own license.
 - **Everything else:** each redistributed component keeps its own license, and the app carries them all in `share/licenses/`.
 - **Microsoft's VC++ and core-fonts installers and shader compilers (DXC, d3dcompiler_47)** are included unmodified under Microsoft's redistribution terms.
-- **Apple's Metal Shader Converter and, in the x86_64 build, D3DMetal (Game Porting Toolkit)** are included unmodified and Apple-signed under Apple's license.
+- **Apple's Metal Shader Converter and D3DMetal (Game Porting Toolkit)** are included unmodified and Apple-signed under Apple's license.
