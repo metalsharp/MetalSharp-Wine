@@ -36,6 +36,7 @@ static const char *dbgstr_event(int type)
 {
     static const char * const event_names[] = {
         "APP_DEACTIVATED",
+        "CLIENT_SURFACE_PRESENTED",
         "APP_QUIT_REQUESTED",
         "DISPLAYS_CHANGED",
         "HOTKEY_PRESS",
@@ -107,6 +108,7 @@ static macdrv_event_mask get_event_mask(DWORD mask)
     if (mask & QS_POSTMESSAGE)
     {
         event_mask |= event_mask_for_type(APP_DEACTIVATED);
+        event_mask |= event_mask_for_type(CLIENT_SURFACE_PRESENTED);
         event_mask |= event_mask_for_type(APP_QUIT_REQUESTED);
         event_mask |= event_mask_for_type(DISPLAYS_CHANGED);
         event_mask |= event_mask_for_type(LOST_PASTEBOARD_OWNERSHIP);
@@ -316,6 +318,9 @@ void macdrv_handle_event(const macdrv_event *event)
     {
     case APP_DEACTIVATED:
         macdrv_app_deactivated();
+        break;
+    case CLIENT_SURFACE_PRESENTED:
+        macdrv_client_surface_presented(event);
         break;
     case APP_QUIT_REQUESTED:
         macdrv_app_quit_requested(event);
