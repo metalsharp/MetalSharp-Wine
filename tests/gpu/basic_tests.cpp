@@ -538,3 +538,97 @@ GPU_TEST(gpu_uniform_arrays_stored_as_given) {
     glDeleteProgram(p);
     CHECK_GL();
 }
+
+// Non-4-byte-aligned vertex strides and attribute offsets (e.g. packed
+// interleaved layouts with 6-byte ushort3 or 1-byte fields) fetch natively on
+// Apple4+ GPUs without CPU vertex conversion, and still render identically on
+// the 4-byte-aligned fallback path (WINEMETALGL_GPU_FAMILY=3).
+GPU_TEST(gpu_unaligned_vertex_fetch) {
+    GLuint p = gpu::program(
+        "#version 330 core\n"
+        "layout(location = 0) in vec2 pos;\n"
+        "layout(location = 1) in uvec3 id;\n"
+        "layout(location = 2) in vec2 uv;\n"
+        "layout(location = 3) in vec4 tag;\n"
+        "out vec4 vColor;\n"
+        "void main() {\n"
+        "    bool ok = id == uvec3(10u, 20u, 77u) && abs(uv.x - 0.25) < 1e-4 && abs(uv.y - 0.75) < 1e-4 && abs(tag.x - 42.0) < 1e-4;\n"
+        "    vColor = ok ? vec4(0.0, 1.0, 0.0, 1.0) : vec4(1.0, 0.0, 0.0, 1.0);\n"
+        "    gl_Position = vec4(pos, 0.0, 1.0);\n"
+        "}\n",
+        "#version 330 core\n"
+        "in vec4 vColor;\n"
+        "out vec4 o;\n"
+        "void main() { o = vColor; }\n");
+
+    const char* renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+    const char* limitEnv = std::getenv("WINEMETALGL_GPU_FAMILY");
+    const int limit = limitEnv && *limitEnv ? std::atoi(limitEnv) : 0;
+    const bool expectDirect = renderer && std::strstr(renderer, "Apple") != nullptr && (limit == 0 || limit >= 4);
+
+    // Case 1: 54-byte stride (multiple of 2, not 4), offsets 36/42/50.
+    // Case 2: 23-byte odd stride starting at odd buffer offset 1.
+    struct Case {
+        GLsizei stride;
+        size_t baseOffset;
+        size_t idOffset;
+        size_t uvOffset;
+        size_t tagOffset;
+    };
+    const Case cases[] = {
+        {54, 0, 36, 42, 50},
+        {23, 1,  8, 14, 22},
+    };
+    const float quad[4][2] = {{-1.0f, -1.0f}, {1.0f, -1.0f}, {-1.0f, 1.0f}, {1.0f, 1.0f}};
+    const uint16_t indices[6] = {0, 1, 2, 2, 1, 3};
+    const uint8_t green[4] = {0, 255, 0, 255};
+
+    GLuint vao = 0, vbo = 0, ebo = 0;
+    glGenVertexArrays(1, &vao);
+    glGenBuffers(1, &vbo);
+    glGenBuffers(1, &ebo);
+    glBindVertexArray(vao);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glEnableVertexAttribArray(2);
+    glEnableVertexAttribArray(3);
+    glUseProgram(p);
+    glViewport(0, 0, 64, 64);
+
+    for (const Case& c : cases) {
+        std::vector<uint8_t> bytes(c.baseOffset + 4 * static_cast<size_t>(c.stride), 0);
+        for (int i = 0; i < 4; ++i) {
+            uint8_t* v = bytes.data() + c.baseOffset + static_cast<size_t>(i) * static_cast<size_t>(c.stride);
+            const uint16_t id[3] = {10, 20, 77};
+            const float uv[2] = {0.25f, 0.75f};
+            const int8_t tag = 42;
+            std::memcpy(v, quad[i], 8);
+            std::memcpy(v + c.idOffset, id, 6);
+            std::memcpy(v + c.uvOffset, uv, 8);
+            std::memcpy(v + c.tagOffset, &tag, 1);
+        }
+        glBindBuffer(GL_ARRAY_BUFFER, vbo);
+        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(bytes.size()), bytes.data(), GL_STATIC_DRAW);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, c.stride, reinterpret_cast<void*>(c.baseOffset));
+        glVertexAttribIPointer(1, 3, GL_UNSIGNED_SHORT, c.stride, reinterpret_cast<void*>(c.baseOffset + c.idOffset));
+        glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, c.stride, reinterpret_cast<void*>(c.baseOffset + c.uvOffset));
+        glVertexAttribPointer(3, 1, GL_BYTE, GL_FALSE, c.stride, reinterpret_cast<void*>(c.baseOffset + c.tagOffset));
+
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        {
+            gpu::Counters counters;
+            glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, nullptr);
+            if (expectDirect) CHECK_EQ(counters["convertedVertices"], 0ull);
+        }
+        CHECK(gpu::near(gpu::readRGBA8(32, 32, 1, 1).data(), green));
+    }
+
+    glDeleteBuffers(1, &ebo);
+    glDeleteBuffers(1, &vbo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(p);
+    CHECK_GL();
+}

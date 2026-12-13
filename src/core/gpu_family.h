@@ -25,6 +25,9 @@ struct FamilyCaps {
     // Apple10, 1024 on earlier GPUs (Metal feature set tables).
     uint32_t meshGridThreadgroups = 1024;
     bool nativeAtomic64MinMax = false;  // 64-bit atomic min and max: Apple8
+    // Metal feature set tables: 1-byte alignment for vertex buffer layout
+    // strides and attribute offsets from Apple4 on (4 bytes on Apple1-3 and Mac2).
+    bool unalignedVertexFetch = false;
     // Metal feature set tables: depth bounds tests, sampler LOD bias and
     // sampler reduction modes need macOS 26 and an Apple10 GPU. Earlier
     // Apple GPUs on macOS 26 have the calls, but ignore the bias and the

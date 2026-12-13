@@ -761,8 +761,11 @@ void DrawState::planVertexInputs(LinkedProgram& program, bool gather, VertexInpu
         }
         const uint32_t stride = static_cast<uint32_t>(a.effectiveStride());
         const VertexFetch fetch = vertexFetch(input, a, manualFetch_, allowSignFlip);
-        // (Metal's vertex fetch wants offsets and strides in whole words.)
-        const bool aligned = manualFetch_ ? stride > 0 : (fetch.offset % 4) == 0 && (stride % 4) == 0 && stride > 0;
+        // Metal's vertex fetch requires 4-byte-aligned offsets and strides on
+        // Apple1-3 and Mac2, and 1-byte alignment from Apple4 on (Metal
+        // feature set tables).
+        const bool wordAligned = !manualFetch_ && !Device::get().caps().unalignedVertexFetch;
+        const bool aligned = stride > 0 && (!wordAligned || ((fetch.offset % 4) == 0 && (stride % 4) == 0));
         const bool instanceGathered = gather && a.divisor && instanceGather_;
         const bool gathered = ((gather || partner) && !a.divisor) || instanceGathered;
         if (a.buffer && a.buffer->mtl && fetch.format != MTLVertexFormatInvalid && aligned && !gathered)
@@ -949,7 +952,9 @@ bool DrawState::bindVertexInputs(id<MTLRenderCommandEncoder> encoder, PipelineKe
                 const NSUInteger stride = static_cast<NSUInteger>(a.effectiveStride());
                 // Each copy may take a layout of its own: only with room for
                 // all of them next to the direct groups, conversion and constants.
-                if (fetch.format != MTLVertexFormatInvalid && fetch.offset % 4 == 0 && stride % 4 == 0 && stride > 0 &&
+                const bool wordAligned = !Device::get().caps().unalignedVertexFetch;
+                if (fetch.format != MTLVertexFormatInvalid && stride > 0 &&
+                    (!wordAligned || (fetch.offset % 4 == 0 && stride % 4 == 0)) &&
                     fetch.bytes <= stride && plan.groups.size() + clientCopies.size() + 4 <= slots) {
                     clientCopies.push_back({location, &a, fetch});
                     break;
@@ -3144,10 +3149,12 @@ void DrawState::noteIndirectCpu(stats::IndirectCpu reason, GLenum mode, GLenum t
                 plan.how[static_cast<size_t>(input.location)] != VertexInputPlan::Converted)
                 continue;
             const VertexAttrib& a = attribFor(*st.vertexArray, input.source());
-            const char* why = !a.buffer || !a.buffer->mtl                                        ? "client memory"
-                              : vertexFetch(input, a).format == MTLVertexFormatInvalid             ? "its format"
-                              : a.offset % 4 || a.effectiveStride() % 4 || !a.effectiveStride() ? "alignment"
-                                                                                                  : "vertex buffer slots";
+            const bool wordAligned = !Device::get().caps().unalignedVertexFetch;
+            const bool misaligned = !a.effectiveStride() || (wordAligned && (a.offset % 4 || a.effectiveStride() % 4));
+            const char* why = !a.buffer || !a.buffer->mtl                                       ? "client memory"
+                              : vertexFetch(input, a).format == MTLVertexFormatInvalid          ? "its format"
+                              : misaligned                                                      ? "alignment"
+                                                                                                : "vertex buffer slots";
             std::snprintf(at, left, "attribute %d converted for %s (type 0x%x, size %d, offset %lld, stride %d)", input.location,
                           why, a.type, a.size, static_cast<long long>(a.offset), static_cast<int>(a.effectiveStride()));
             cause = std::to_string(input.location);
@@ -5383,6 +5390,9 @@ bool DrawState::drawPatchesIndirectGpu(GLenum type, Buffer& commands, uintptr_t 
         }
     }
     if (plan.groups.size() > 8) return false;
+    // wmgl_mdi_patch_expand gathers each group's window in 4-byte words.
+    for (const VertexInputPlan::DirectGroup& g : plan.groups)
+        if ((g.base % 4) != 0 || (g.stride % 4) != 0) return false;
     // Errors (and a draw conditional rendering discards) as the CPU path's first command reports them.
     if (!validateDraw(GL_PATCHES) || !conditionalRenderAllows(ctx_)) return true;
 
