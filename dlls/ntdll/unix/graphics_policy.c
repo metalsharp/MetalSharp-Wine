@@ -62,9 +62,7 @@ static BOOL parse_graphics_backend( const char *name, enum process_graphics_back
 {
     if (name && !strcmp( name, "d3dmetal" ))
     {
-        /* D3DMetal (GPTK) ships only x86_64 Mach-O and cannot load into an arm64 Wine. */
-        WARN( "D3DMetal is not available on arm64 hosts, using Wine's own backend\n" );
-        *backend = PROCESS_GRAPHICS_BACKEND_WINE;
+        *backend = PROCESS_GRAPHICS_BACKEND_D3DMETAL;
         return TRUE;
     }
     if (name && !strcmp( name, "dxmt" ))
@@ -149,6 +147,14 @@ void init_process_graphics_backend( const WCHAR *image_path )
         !(is_arm64ec() && vkd3d_runtime_available() && dxvk_runtime_available( IMAGE_FILE_MACHINE_AMD64 )))
         configured_backend = dxmt_runtime_available() ? PROCESS_GRAPHICS_BACKEND_DXMT
                                                       : PROCESS_GRAPHICS_BACKEND_WINE;
+    /* D3DMetal (opt-in) is D3D10 to D3D12 and DXGI in 64-bit programs, when the runtime has arm64 code (Game Porting
+     * Toolkit 4.0 beta 4 and later); 32-bit programs keep the default backend. */
+    if (configured_backend == PROCESS_GRAPHICS_BACKEND_D3DMETAL && (is_wow64() || !d3dmetal_runtime_available()))
+    {
+        if (!is_wow64()) ERR( "D3DMetal for arm64 is not installed, using the default backend\n" );
+        configured_backend = dxmt_runtime_available() ? PROCESS_GRAPHICS_BACKEND_DXMT
+                                                      : PROCESS_GRAPHICS_BACKEND_WINE;
+    }
     process_graphics_backend = configured_backend;
     get_launcher_policy( image_pathA, &launcher );
 
@@ -166,7 +172,7 @@ void init_process_graphics_backend( const WCHAR *image_path )
 
     /* WineForge-Internal: wfdxcompat/rockstar-launcher-policy-v1. The Rockstar Games Launcher
      * and SocialClubHelper run on Mullion with WFDXCompat's launcher companion interposing
-     * D3D11 device creation (WineForge ran it on D3DMetal, which arm64 hosts lack). */
+     * D3D11 device creation (WineForge ran it on D3DMetal). */
     process_uses_wfdx_launchers = FALSE;
     if (launcher.wfdx && dxmt_runtime_available())
     {
@@ -185,7 +191,7 @@ void init_process_graphics_backend( const WCHAR *image_path )
 /* WineForge-Internal: graphics/process-backend-policy-v1. */
 BOOL d3dmetal_graphics_backend_enabled(void)
 {
-    return FALSE;  /* x86_64-only, see parse_graphics_backend() */
+    return process_graphics_backend == PROCESS_GRAPHICS_BACKEND_D3DMETAL;
 }
 
 /* WineForge-Internal: graphics/process-backend-policy-v1. */

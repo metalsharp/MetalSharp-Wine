@@ -29,6 +29,7 @@
 #import <QuartzCore/QuartzCore.h>
 #include <dlfcn.h>
 
+#import "d3dmetal_objc.h"
 #import "cocoa_window.h"
 #import "cocoa_fullscreen.h"
 
@@ -279,6 +280,8 @@ static inline BOOL stage_manager_enabled(void)
 
     WineMetalView *_metalView;
     NSMutableDictionary<NSNumber*, CALayerHost*>* _caLayerHosts;
+@public
+    void *d3dmetal_client_surface;
 }
 
 @property (readonly, nonatomic) BOOL everHadGLContext;
@@ -915,7 +918,8 @@ static inline BOOL stage_manager_enabled(void)
 
     - (CALayer*) makeBackingLayer
     {
-        CAMetalLayer *layer = [CAMetalLayer layer];
+        /* D3DMetal's tells its client surface of each frame */
+        CAMetalLayer *layer = macdrv_d3dmetal_used ? [WineMetalLayer layer] : [CAMetalLayer layer];
         layer.device = _device;
         layer.framebufferOnly = YES;
         layer.magnificationFilter = kCAFilterNearest;
@@ -4129,6 +4133,19 @@ void macdrv_set_view_backing_size(WineContentView *view, const int backing_size[
 {
     if ([view isKindOfClass:[WineContentView class]])
         [view wine_setBackingSize:backing_size];
+}
+
+void *macdrv_get_view_d3dmetal_client_surface(WineContentView *view)
+{
+    if ([view isKindOfClass:[WineContentView class]])
+        return view->d3dmetal_client_surface;
+    return NULL;
+}
+
+void macdrv_set_view_d3dmetal_client_surface(WineContentView *view, void *client_surface)
+{
+    if ([view isKindOfClass:[WineContentView class]])
+        view->d3dmetal_client_surface = client_surface;
 }
 
 /***********************************************************************

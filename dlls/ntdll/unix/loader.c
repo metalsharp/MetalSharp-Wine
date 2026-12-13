@@ -349,6 +349,19 @@ static void set_dll_path(void)
         }
     }
 
+    /* default to the D3DMetal runtime bundled with the app */
+    if (!getenv( "D3DMETAL_RUNTIME_DIR" ) && dll_dir)
+    {
+        char *runtime, *real = NULL;
+
+        if (asprintf( &runtime, "%s/../../share/metalsharp/runtime/d3dmetal-gptk4-beta4", dll_dir ) != -1)
+        {
+            if ((real = realpath( runtime, NULL ))) setenv( "D3DMETAL_RUNTIME_DIR", real, 0 );
+            free( real );
+            free( runtime );
+        }
+    }
+
     /* default to the Mullion (DXMT) runtime bundled next to Wine's own modules */
     if (!getenv( "DXMT_RUNTIME_DIR" ) && dll_dir)
     {
@@ -1546,7 +1559,7 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
     NTSTATUS status = STATUS_DLL_NOT_FOUND;
     BOOL found_image = FALSE;
 #ifdef __APPLE__
-    BOOL dxmt_runtime_pe = FALSE, winemetalgl_pe = FALSE;
+    BOOL dxmt_runtime_pe = FALSE, d3dmetal_runtime_pe = FALSE, winemetalgl_pe = FALSE;
     char *wine_opengl_so = NULL;
 #endif
 
@@ -1677,6 +1690,27 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
         }
     }
 
+    /* D3DMetal (GRAPHICS_BACKEND=d3dmetal), in 64-bit programs */
+    if (d3dmetal_graphics_backend_enabled() && is_d3dmetal_module_name( file + pos + 1 ))
+    {
+        char *d3dmetal_pe = resolve_d3dmetal_pe_path( file + pos + 1, search_machine );
+
+        if (d3dmetal_pe)
+        {
+            status = open_builtin_pe_file( d3dmetal_pe, &attr, module, size_ptr, image_info,
+                                           limit_low, limit_high, load_machine, prefer_native, offset );
+            TRACE( "D3DMetal runtime PE %s for %s -> %#lx\n",
+                   debugstr_a(d3dmetal_pe), debugstr_us(nt_name), (long)status );
+            free( d3dmetal_pe );
+            if (status != STATUS_DLL_NOT_FOUND)
+            {
+                ptr = file + pos;
+                d3dmetal_runtime_pe = TRUE;
+                goto done;
+            }
+        }
+    }
+
     /* WineForge-Internal: the selected DXMT runtime must win over Wine's own builtins. */
     if (dxmt_graphics_backend_enabled() && is_dxmt_module_name( file + pos + 1 ))
     {
@@ -1762,6 +1796,20 @@ done:
 #ifdef __APPLE__
         if (winemetalgl_pe) ;
         else if (wine_opengl_so) set_builtin_unixlib_name( *module, wine_opengl_so );
+        else if (d3dmetal_runtime_pe)
+        {
+            char *d3dmetal_unixlib = resolve_d3dmetal_unixlib_path( ptr );
+
+            if (d3dmetal_unixlib)
+            {
+                NTSTATUS unix_status;
+
+                set_builtin_unixlib_name( *module, d3dmetal_unixlib );
+                if ((unix_status = load_builtin_unixlib_now( *module )))
+                    ERR( "D3DMetal unixlib %s: %#lx\n", debugstr_a(d3dmetal_unixlib), (long)unix_status );
+                free( d3dmetal_unixlib );
+            }
+        }
         else if (dxmt_runtime_pe)
         {
             /* DXMT modules use the runtime's winemetal.so; the others have no unix side */

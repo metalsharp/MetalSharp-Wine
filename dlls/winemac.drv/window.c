@@ -1403,6 +1403,8 @@ void macdrv_DestroyWindow(HWND hwnd)
         data->remote_child = NULL;
     }
 
+    if (data->d3dmetal_client_surfaces) CFRelease(data->d3dmetal_client_surfaces);
+
     CFDictionaryRemoveValue(win_datas, hwnd);
     release_win_data(data);
     free(data);

@@ -84,6 +84,9 @@ extern bool allow_software_rendering;
 
 extern UINT64 app_icon_callback;
 extern UINT64 app_quit_request_callback;
+extern UINT64 regcreateopenkeyexa_callback;
+extern UINT64 regqueryvalueexa_callback;
+extern UINT64 regsetvalueexa_callback;
 
 extern const char* debugstr_cf(CFTypeRef t);
 
@@ -259,6 +262,7 @@ struct macdrv_win_data
     WineRemoteChild    *remote_child;
     unsigned int        remote_context_id;
     HWND                remote_host;            /* the top-level window hosting it */
+    CFMutableArrayRef   d3dmetal_client_surfaces;   /* the client surfaces D3DMetal draws to (d3dmetal.c) */
 };
 
 struct macdrv_client_surface
