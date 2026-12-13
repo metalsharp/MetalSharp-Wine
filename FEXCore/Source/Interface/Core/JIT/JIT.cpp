@@ -1400,14 +1400,15 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
 #endif
 
     // L1 Cache
-    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
-    eor(ARMEmitter::Size::i64Bit, TMP3, RipReg, RipReg, ARMEmitter::ShiftType::LSR, LookupCache::L1_HASH_SHIFT);
-    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP3, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
-    add(TMP1, TMP1, TMP2);
-
-    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
-    sub(TMP1, TMP1, RipReg.X());
-    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &l_Dispatch);
+    ARMEmitter::ForwardLabel l_Way0Hit;
+    EmitL1SetAddress(TMP1, TMP2, RipReg);
+    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP3, TMP1, 0);
+    sub(TMP3, TMP3, RipReg.X());
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP3, &l_Way0Hit);
+    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP3, TMP1, sizeof(LookupCache::LookupCacheEntry));
+    sub(TMP3, TMP3, RipReg.X());
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP3, &l_Dispatch);
+    (void)Bind(&l_Way0Hit);
     (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &l_Hit);
     (void)Bind(&l_Dispatch);
 

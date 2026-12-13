@@ -39,6 +39,11 @@ public:
   InvalidateContainingSectionResult InvalidateContainingSection(uint64_t Address, bool Free);
   void EndSectionUnmap();
   void InvalidateAlignedInterval(uint64_t Address, uint64_t Size, bool Free);
+  // Called around NtFreeVirtualMemory where frees aren't serialised with the rest of the process (ARM64EC). The range
+  // stops being tracked before the system call: once that returns, another thread may have the same addresses
+  // allocated, executable and tracked already. EndFree tracks the range again if the free failed.
+  void BeginFree(uint64_t Address, uint64_t Size);
+  void EndFree(uint64_t Address, uint64_t Size, bool Success);
   void ReprotectRWXIntervals(uint64_t Address, uint64_t Size);
   bool HandleRWXAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t FaultAddress);
 
@@ -98,6 +103,13 @@ private:
   // The sections in-flight NtUnmapViewOfSection calls remove, by the thread unmapping each: ARM64EC doesn't serialise
   // unmaps, so two threads may each be between InvalidateContainingSection and EndSectionUnmap. Protected by IntervalsLock
   std::unordered_map<DWORD, FEXCore::IntervalList<uint64_t>::Interval> UnmappingSections;
+
+  // What BeginFree stopped tracking, by the thread freeing it. Protected by IntervalsLock
+  struct FreeingRange {
+    using Intervals = std::vector<FEXCore::IntervalList<uint64_t>::Interval>;
+    Intervals X, RWX, InlineSMC, DEPPromoted;
+  };
+  std::unordered_map<DWORD, FreeingRange> FreeingRanges;
 
   struct SectionView {
     uint64_t Base;

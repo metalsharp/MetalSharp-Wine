@@ -143,6 +143,11 @@ protected:
     // not load predicates, even if set to true, on host systems that do not support SVE.
     bool SetPredRegs {};
   };
+  // Set = the thread's L1 lookup cache set for Rip. Every probe and fill in emitted code has to use this: the set index
+  // must be the one of LookupCache's C++ side (HashL1Index), whose InvalidateCache clears entries only there.
+  // Clobbers Tmp. Rip is kept; none of the three may be the same register.
+  void EmitL1SetAddress(ARMEmitter::XRegister Set, ARMEmitter::XRegister Tmp, ARMEmitter::Register Rip);
+
   void FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Register TmpReg2, const FillSpecialRegsOptions& Options);
 
   // Whether the code being emitted computes with FPRs and so needs the AFP bits (FPCR.NEP, AH and FIZ) when its

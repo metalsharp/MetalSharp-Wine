@@ -283,6 +283,91 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
   InvalidateIntervalInternalLocked(AlignedBase, AlignedSize);
 }
 
+void InvalidationTracker::BeginFree(uint64_t Address, uint64_t Size) {
+  auto Base = Address & FEXCore::Utils::FEX_PAGE_MASK;
+  auto End = (Address + Size + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK;
+
+  if (!Size) {
+    // The whole allocation. Anything but its base address makes the system call fail.
+    End = Base;
+    MEMORY_BASIC_INFORMATION Info;
+    while (Base && !NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(End), MemoryBasicInformation, &Info, sizeof(Info), nullptr) &&
+           Info.State != MEM_FREE && reinterpret_cast<uint64_t>(Info.AllocationBase) == Base) {
+      End = reinterpret_cast<uint64_t>(Info.BaseAddress) + Info.RegionSize;
+    }
+  }
+
+  const FEXCore::IntervalList<uint64_t>::Interval Range {Base, End};
+  const bool Tracked = [&]() {
+    std::shared_lock Lock(IntervalsLock);
+    return Base < End && XIntervals.Intersect(Range);
+  }();
+
+  FreeingRange Freeing;
+  if (Tracked) {
+    // As in InvalidateAlignedInterval: drop the intervals before invalidating, under the same lock.
+    std::scoped_lock CodeLock(CTX.GetCodeInvalidationMutex());
+    {
+      std::unique_lock Lock(IntervalsLock);
+      const auto Take = [&](auto& List, FreeingRange::Intervals& Taken) {
+        for (const auto& Interval : List) {
+          const auto Start = std::max(Interval.Offset, Range.Offset);
+          const auto Stop = std::min(Interval.End, Range.End);
+          if (Start < Stop) {
+            Taken.push_back({Start, Stop});
+          }
+        }
+        List.Remove(Range);
+      };
+      Take(XIntervals, Freeing.X);
+      Take(RWXIntervals, Freeing.RWX);
+      Take(InlineSMCIntervals, Freeing.InlineSMC);
+      Take(DEPPromotedIntervals, Freeing.DEPPromoted);
+    }
+    InvalidateIntervalInternalLocked(Base, End - Base);
+  }
+
+  // Last, as invalidation can free memory of its own.
+  std::unique_lock Lock(IntervalsLock);
+  FreeingRanges.insert_or_assign(GetCurrentThreadId(), std::move(Freeing));
+}
+
+void InvalidationTracker::EndFree(uint64_t Address, uint64_t Size, bool Success) {
+  FreeingRange Freeing;
+  bool Begun = false;
+  {
+    std::unique_lock Lock(IntervalsLock);
+    if (auto It = FreeingRanges.find(GetCurrentThreadId()); It != FreeingRanges.end()) {
+      Freeing = std::move(It->second);
+      FreeingRanges.erase(It);
+      Begun = true;
+    }
+    if (Begun && !Success) {
+      const auto Restore = [](auto& List, const FreeingRange::Intervals& Taken) {
+        for (const auto& Interval : Taken) {
+          List.Insert(Interval);
+        }
+      };
+      Restore(XIntervals, Freeing.X);
+      Restore(RWXIntervals, Freeing.RWX);
+      Restore(InlineSMCIntervals, Freeing.InlineSMC);
+      Restore(DEPPromotedIntervals, Freeing.DEPPromoted);
+    }
+  }
+
+  if (!Begun) {
+    // Another process freed it, and this thread only saw the second of the two notifications.
+    if (Success) {
+      InvalidateAlignedInterval(Address, Size, true);
+    }
+  } else if (!Success) {
+    // Drop the NoExec blocks compiled while the range wasn't tracked.
+    for (const auto& Interval : Freeing.X) {
+      InvalidateIntervalInternal(Interval.Offset, Interval.End - Interval.Offset);
+    }
+  }
+}
+
 void InvalidationTracker::ReprotectRWXIntervals(uint64_t Address, uint64_t Size) {
   ProtectRWXIntervalsInternal(Address, Size, false);
 }

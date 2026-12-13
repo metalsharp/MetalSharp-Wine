@@ -1302,11 +1302,11 @@ void NotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, NT
   // thread list the mutex guards. Holding it across the system call (as FEX did) or around the tracker update
   // deadlocked: FEX's own protection changes while compiling (holding the code invalidation lock) notify here too,
   // while a thread holding ThreadCreationMutex waited in code invalidation for that compile.
+  // Without it frees and allocations of other threads run in between, so the range is dropped before the call.
   if (!After) {
-    return;
-  }
-  if (!Status) {
-    InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), true);
+    InvalidationTracker->BeginFree(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
+  } else {
+    InvalidationTracker->EndFree(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Status == STATUS_SUCCESS);
   }
 }
 
