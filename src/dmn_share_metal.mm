@@ -1394,6 +1394,37 @@ id swz_dev_newtex(id self, SEL _cmd, MTLTextureDescriptor* desc) {
     return tex;
 }
 
+/* IOSurface path: -[dev newTextureWithDescriptor:iosurface:plane:]. GPTk 4.0 beta 4 makes the texture of a SHARED
+ * create (D3D11 MISC_SHARED, D3D12 HEAP_FLAG_SHARED) from an IOSurface of its own. The substitute is backed by the
+ * shm object its peers map instead, and the IOSurface goes unused. */
+id swz_dev_newtex_iosurface(id self, SEL _cmd, MTLTextureDescriptor* desc,
+                            IOSurfaceRef surface, NSUInteger plane) {
+    IMP orig = lookup_orig(object_getClass(self), _cmd);
+    char tb[160];
+    if (t_arm.armed && t_arm.kind == DMN_SHARE_TEXTURE) {
+        id<MTLTexture> sub = substitute((id<MTLDevice>)self, desc);
+        if (sub) {
+            t_arm.armed = false;
+            trace_alloc("dev_newtexio", true, 0, tex_desc_str(desc, tb, sizeof tb));
+            return sub;
+        }
+        DMN_WARN("share: armed dev newTextureWithDescriptor:iosurface:plane: not "
+                 "substituted; passing through");
+    }
+    if (!orig) {
+        DMN_ERROR("share: no original for dev newTextureWithDescriptor:iosurface:plane:");
+        return nil;
+    }
+    id tex = ((id (*)(id, SEL, MTLTextureDescriptor*, IOSurfaceRef, NSUInteger))orig)(
+        self, _cmd, desc, surface, plane);
+    trace_alloc("dev_newtexio", false,
+                tex ? (unsigned long long)[(id<MTLTexture>)tex allocatedSize] : 0,
+                tex_desc_str(desc, tb, sizeof tb));
+    if (tex)
+        ensure_texture_class_swizzled(tex);
+    return tex;
+}
+
 /* Heap placed path: -[heap newTextureWithDescriptor:offset:] (ignore offset:
  * — our texture is backed by its own buffer at offset 0). */
 id swz_heap_newtex(id self, SEL _cmd, MTLTextureDescriptor* desc,
@@ -2215,6 +2246,8 @@ id swz_dev_newqdesc(id self, SEL _cmd, id desc) {
 void swizzle_device_class(Class cls) {
     static const SwizzleJob jobs[] = {
         { @selector(newTextureWithDescriptor:), (IMP)swz_dev_newtex },
+        { @selector(newTextureWithDescriptor:iosurface:plane:),
+          (IMP)swz_dev_newtex_iosurface },
         { @selector(newBufferWithLength:options:), (IMP)swz_dev_newbuf },
         { @selector(newHeapWithDescriptor:), (IMP)swz_dev_newheap },
         { @selector(newCommandQueue), (IMP)swz_dev_newq },
