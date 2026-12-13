@@ -30,8 +30,8 @@ MetalSharp Wine is [Wine 12.0-rc1](https://www.winehq.org/) built as a native ma
 ## Requirements
 
 - A Mac with Apple silicon (M1 or later)
-- **macOS 15** or later
-- **macOS 26.4** or later for 32-bit Windows programs
+- **macOS 27** or later for Wine with FEX
+- **macOS 15** or later for Wine x86_64
 
 ## Download
 
