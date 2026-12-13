@@ -16,7 +16,8 @@
 # "prefix" (as the lane made them), else a folder beside it (<prefix>.linuxhost-home).
 # Environment:
 #   GRAPHICS_BACKEND   the lane, when the game's .metalsharp/launch.env doesn't name one (LINUXHOST_GRAPHICS_BACKEND
-#                      overrides both): neptune or dxmt (Direct3D 11 and 12 on Mullion, the default), dxvk (D3D8 to
+#                      overrides both): neptune or dxmt (Direct3D 11 and 12 on Mullion, the default), d3dmetal
+#                      (Direct3D 11 and 12 on Apple's D3DMetal, which needs macOS 27), dxvk (D3D8 to
 #                      11 on Venus), vkd3d (dxvk's, and D3D12 through VKD3D-Proton), wine (Wine's wined3d on
 #                      WineMetalGL, MetalSharp's OpenGL lane)
 #   WINEDEBUG (default -all,err+all), WINEDLLOVERRIDES (merged with the engine's own; a DLL named here wins), LC_ALL,
@@ -200,6 +201,7 @@ read_launch_env() {
         METALSHARP_PIPELINE) [ -n "$env_lane" ] || env_lane="$value" ;;
         WINEDLLOVERRIDES) env_overrides="$value" ;;
         MTL_HUD_ENABLED) export MTL_HUD_ENABLED="$value" ;;
+        D3DM_*) export "$name=$value" ;;   # D3DMetal's own, which the render server reads
         DXVK_*|VKD3D_*|MESA_*) case "$value" in /*) ;; *) env_guest+=("$name=$value") ;; esac ;;
         esac
     done < "$1"
@@ -216,10 +218,24 @@ fi
 
 # The graphics lane: LINUXHOST_GRAPHICS_BACKEND, else the game's launch.env, else GRAPHICS_BACKEND. MetalSharp's lanes
 # map to the engine's: Mullion (dxmt and the m9-m11 lanes) is Mullion through Neptune, with DXVK for Direct3D 9 and
-# older and for 32-bit programs; vkd3d is VKD3D-Proton with DXVK; dxvk is DXVK; the OpenGL lane (wine) is Wine's own
+# older and for 32-bit programs; d3dmetal is the same with Apple's D3DMetal in Mullion's place, from the app's
+# share/metalsharp/runtime (the arm64 side's lane uses the same copy); vkd3d is VKD3D-Proton with DXVK; dxvk is DXVK; the OpenGL lane (wine) is Wine's own
 # wined3d on WineMetalGL.
 lane="${LINUXHOST_GRAPHICS_BACKEND:-${env_lane:-${GRAPHICS_BACKEND:-neptune}}}"
+d3dmetal=
 case "$lane" in
+d3dmetal|m13)
+    backend=neptune
+    d3dmetal="$CONTENTS/share/metalsharp/runtime/d3dmetal-gptk4-beta4/external/D3DMetal.framework"
+    macos="$(sw_vers -productVersion 2>/dev/null)"
+    if [ ! -f "$ENGINE/graphics/lib/libd3dmetal-native.dylib" ] || [ ! -f "$d3dmetal/Versions/A/D3DMetal" ]; then
+        echo "$me: this MetalSharp Wine has no D3DMetal for the Linux engine: Direct3D 11 and 12 run on Mullion" >&2
+        d3dmetal=
+    elif [ "${macos%%.*}" -lt 27 ] 2>/dev/null; then
+        echo "$me: D3DMetal needs macOS 27: Direct3D 11 and 12 run on Mullion" >&2
+        d3dmetal=
+    fi
+    ;;
 dxvk) backend=dxvk ;;
 vkd3d) backend=vkd3d ;;
 wine|wine_bare|opengl|m32) backend=wine ;;
@@ -491,6 +507,7 @@ launch=()
 IFS=';' read -r -a bind_list <<< "$binds"
 for b in "${bind_list[@]}"; do launch+=(--bind "$b"); done
 launch+=(${env_args[@]+"${env_args[@]}"})
+export LINUXHOST_D3DMETAL="$d3dmetal" LINUXHOST_PROGRAM="$(basename "$program")"
 export METALSHARP_APP_NAME="${METALSHARP_APP_NAME:-$(basename "$program" .exe)}"
 "$ENGINE/bin/launch.sh" "$ENGINE" "$home" "$install" "$guest_cwd" ${launch[@]+"${launch[@]}"} -- "$guest_program" ${args[@]+"${args[@]}"} \
     > "$LOGS/$stamp.log" 2>&1 &

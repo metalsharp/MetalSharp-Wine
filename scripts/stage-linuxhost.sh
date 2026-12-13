@@ -3,7 +3,8 @@
 # Contents/lib/linuxhost, from what the engine's build steps made (build-all.sh's linuxhost steps), then check it
 # runs: an x86-64 program and Wine itself on the engine. After Zagrios/voile's build-linux.sh (build_stage).
 #   engine/      fexdarwin-run, wsd, wsdctl, obelisk-input, run-with-timeout.sh (voile-lkd)
-#   graphics/    Neptune's render server with Venus (bin/, libexec/), lib/ its libraries and libmullion-native.dylib;
+#   graphics/    Neptune's render server with Venus (bin/, libexec/), lib/ its libraries, libmullion-native.dylib and
+#                libd3dmetal-native.dylib (for the D3DMetal the app has in share/metalsharp/runtime);
 #                Venus finds the app's MoltenVK (Contents/lib/libMoltenVK.dylib) through VKR_VULKAN_LIBRARY
 #   opengl/      libwinemetalgl_bridge.dylib, and libwinemetalgl.dylib: a link to the arm64 side's core
 #                (lib/wine/aarch64-unix), which the bridge loads from its own folder
@@ -27,7 +28,7 @@ MINGW="${MINGW:-$(ls -d "$ROOT"/toolchain/llvm-mingw-*-ucrt-macos-universal 2>/d
 fail() { echo "!! $*" >&2; exit 1; }
 for f in "$ROOT/build/lkd/stage/engine/fexdarwin-run" "$L/stage/wine/bin/wine" "$L/neptune/graphics/bin/virgl_test_server" \
     "$L/venus/graphics/libexec/virgl_render_server" "$L/venus/vulkan/libvulkan_virtio.so" \
-    "$L/mullion-native/libmullion-native.dylib" "$L/winemetalgl/host/libwinemetalgl_bridge.dylib" \
+    "$L/mullion-native/libmullion-native.dylib" "$L/d3dmetal-native/libd3dmetal-native.dylib" "$L/winemetalgl/host/libwinemetalgl_bridge.dylib" \
     "$L/windows/dxvk/x86_64-windows/dxgi.dll" "$L/debian-root/root/usr/bin"; do
     [[ -e "$f" ]] || fail "$f is missing: run build-all.sh's linuxhost steps (build-all.sh --list)"
 done
@@ -45,7 +46,7 @@ resign "$O"/engine/fexdarwin-run "$O"/engine/wsd "$O"/engine/wsdctl "$O"/engine/
 # Neptune's render server, its Venus build over it
 ditto "$L/neptune/graphics" "$O/graphics"
 ditto "$L/venus/graphics" "$O/graphics"
-cp "$L/mullion-native/libmullion-native.dylib" "$O/graphics/lib/"
+cp "$L/mullion-native/libmullion-native.dylib" "$L/d3dmetal-native/libd3dmetal-native.dylib" "$O/graphics/lib/"
 
 mkdir -p "$O/opengl"
 cp "$L/winemetalgl/host/libwinemetalgl_bridge.dylib" "$O/opengl/"
@@ -94,7 +95,7 @@ mkdir -p "$O/bin"
 cp "$ROOT/scripts/linux-engine/launch.sh" "$ROOT/scripts/linux-engine/linuxhost" "$O/bin/"
 chmod 755 "$O"/bin/*
 mkdir -p "$O/licenses"
-cp "$L"/neptune/licenses/* "$L"/mullion-native/licenses/* "$O/licenses/" 2>/dev/null || true
+cp "$L"/neptune/licenses/* "$L"/mullion-native/licenses/* "$L"/d3dmetal-native/licenses/* "$O/licenses/" 2>/dev/null || true
 cp "$LKD/LICENSE" "$O/licenses/voile-lkd.txt"; cp "$LKD/NOTICE" "$O/licenses/voile-lkd-NOTICE.txt"
 # Neptune's own license (its Mesa, virglrenderer and libepoxy come with build-neptune.sh's), the Linux Wine's, and the
 # notice that says whose work each part is: most of the engine is Zagrios's, from Obelisk's projects
@@ -112,7 +113,7 @@ cp "$LKD/fex/LICENSE" "$O/licenses/fex.txt"
 [[ -f "$L/windows/vkd3d-proton/LICENSE" ]] && cp "$L/windows/vkd3d-proton/LICENSE" "$O/licenses/vkd3d-proton.txt"
 {
     cat "$ROOT/build/lkd/stage/VERSION"
-    cat "$O/wine/VERSION" "$L/neptune/VERSION" "$L/venus/VERSION" "$L/mullion-native/VERSION" "$L/winemetalgl/VERSION"
+    cat "$O/wine/VERSION" "$L/neptune/VERSION" "$L/venus/VERSION" "$L/mullion-native/VERSION" "$L/d3dmetal-native/VERSION" "$L/winemetalgl/VERSION"
     cat "$L/windows/VERSION.metalvulkan"
 } > "$O/VERSION"
 

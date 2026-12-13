@@ -41,3 +41,7 @@
 	path = src/neptune
 	url = https://github.com/metalsharp/MetalSharp-Wine.git
 	branch = source/neptune
+[submodule "src/d3dmetal-native"]
+	path = src/d3dmetal-native
+	url = https://github.com/metalsharp/MetalSharp-Wine.git
+	branch = source/d3dmetal-native

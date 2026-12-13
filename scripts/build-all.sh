@@ -58,6 +58,7 @@ steps=(
   "neptune|$E bash $S/build-neptune.sh"
   "venus|$E bash $S/build-venus.sh"
   "mullion-native|$E bash $S/build-mullion-native.sh"
+  "d3dmetal-native|$E bash $S/build-d3dmetal-native.sh"
   "winemetalgl-linuxhost|$E bash $S/build-winemetalgl-linuxhost.sh"
   "dxvk-vkd3d-linuxhost|$E bash $S/build-dxvk-vkd3d-linuxhost.sh"
   "stage-linuxhost|$E bash $S/stage-linuxhost.sh"
@@ -84,10 +85,10 @@ if [[ -n $1 ]]; then
 fi
 
 # What would otherwise stop a run hours in. wine -linuxhost's steps (the Linux engine: voile-lkd, its x86-64 Linux
-# Wine from src/wine, Neptune and Venus, Mullion's native build, WineMetalGL's bridge, x86-64 DXVK and VKD3D-Proton,
+# Wine from src/wine, Neptune and Venus, Mullion's native build, d3dmetal-native, WineMetalGL's bridge, x86-64 DXVK and VKD3D-Proton,
 # then their stage in install/lib/linuxhost) go with SKIP=linuxhost.
-linuxhost_steps=(lkd wine-linuxhost neptune venus mullion-native winemetalgl-linuxhost dxvk-vkd3d-linuxhost stage-linuxhost
-  smoke-linuxhost)
+linuxhost_steps=(lkd wine-linuxhost neptune venus mullion-native d3dmetal-native winemetalgl-linuxhost dxvk-vkd3d-linuxhost
+  stage-linuxhost smoke-linuxhost)
 skipped() { [[ " $SKIP " == *" $1 "* ]] || { [[ " $SKIP " == *" linuxhost "* ]] && (( ${linuxhost_steps[(Ie)$1]} )) } }
 missing=()
 tools=(cmake ninja meson pkgconf nasm gperf zstd rsync xz)

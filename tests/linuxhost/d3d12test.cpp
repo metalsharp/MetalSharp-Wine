@@ -126,7 +126,7 @@ int main() {
     if (!wait_gpu()) { printf("frame fence TIMED OUT\n"); ok = false; break; }
   }
   printf("presented %d frames in 3 s\n", presented);
-  ok = ok && presented >= 20;
+  ok = ok && presented >= 20 && presented <= 6000;   // more than any display shows: the frames were dropped
   printf("d3d12test: %s\n", ok ? "PASS" : "FAIL");
   return ok ? 0 : 3;
 }

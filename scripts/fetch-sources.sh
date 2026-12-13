@@ -10,6 +10,8 @@
 #                    (src/lkd/fex, branch source/fex-darwin, from Zagrios/FEX); build-lkd.sh builds it
 #   src/neptune      Neptune (branch source/neptune, from Zagrios/neptune): wine -linuxhost's Direct3D and, with its
 #                    virglrenderer and Mesa, Venus (build-neptune.sh, build-venus.sh)
+#   src/d3dmetal-native  d3dmetal-native (branch source/d3dmetal-native, from utmapp/d3dmetal-native): Apple's D3DMetal
+#                    for Neptune's render server (build-d3dmetal-native.sh)
 #   src/metalvulkan  MetalVulkan (metalsharp/MetalVulkan, branch main): MetalSharp's MoltenVK, and the
 #                    GRAPHICS_BACKEND=vkd3d and dxvk lanes. Its dxvk/ is DXVK (with d7vk's ddraw), built as ARM64X and
 #                    i386 by build-dxvk-macos.sh, with its submodules (dxbc-spirv, Vulkan and SPIR-V headers); its own
@@ -25,7 +27,7 @@
 set -e
 source ${0:A:h}/env.sh
 if [[ -f $ROOT/.gitmodules ]] && git -C $ROOT rev-parse --git-dir >/dev/null 2>&1; then
-  git -C $ROOT submodule update --init src/wine src/FEX src/winemetalgl src/mullion src/wfdxcompat src/lkd src/neptune src/metalvulkan src/metalvr
+  git -C $ROOT submodule update --init src/wine src/FEX src/winemetalgl src/mullion src/wfdxcompat src/lkd src/neptune src/d3dmetal-native src/metalvulkan src/metalvr
   [[ ${1:-} = x86_64 ]] && git -C $ROOT submodule update --init src/wine-x86_64
 else
   REPO=${METALSHARP_WINE_REPO:-https://github.com/metalsharp/MetalSharp-Wine.git}
@@ -40,6 +42,7 @@ else
   clone wfdxcompat $REPO source/wfdxcompat
   clone lkd $REPO source/lkd
   clone neptune $REPO source/neptune
+  clone d3dmetal-native $REPO source/d3dmetal-native
   clone mullion https://github.com/aaf2tbz/mullion.git metalsharp-2.1-main
   clone metalvulkan https://github.com/metalsharp/MetalVulkan.git main
   clone metalvr https://github.com/metalsharp/MetalVR.git main

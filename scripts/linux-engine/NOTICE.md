@@ -25,6 +25,7 @@ projects named below, and it is distributed here under their licenses. The licen
 | SDL 3 | inside `engine/obelisk-input` | [SDL](https://libsdl.org) | zlib (`sdl3.txt`) |
 | Wine, built for x86-64 Linux | `wine/` | MetalSharp Wine's own Wine (`source/wine`) | LGPL-2.1-or-later (`wine.txt`, `wine-LGPL.txt`) |
 | Mullion's native build | `graphics/lib/libmullion-native.dylib` | [Mullion](https://github.com/aaf2tbz/mullion), a DXMT fork; its native build has the work of Zagrios and osy from [Zagrios/dxmt](https://github.com/Zagrios/dxmt) | LGPL-2.1-or-later (`mullion.txt`) |
+| d3dmetal-native | `graphics/lib/libd3dmetal-native.dylib` | [utmapp/d3dmetal-native](https://github.com/utmapp/d3dmetal-native), Copyright Turing Software LLC, with [directx-native](https://github.com/osy/directx-native) | MIT (`d3dmetal-native.txt`), Apache-2.0 (`directx-native.txt`) |
 | DXVK and VKD3D-Proton | `windows/dxvk/`, `windows/vkd3d-proton/` | MetalVulkan's builds | zlib (`dxvk.txt`), LGPL-2.1 (`vkd3d-proton.txt`) |
 | WineMetalGL's bridge | `opengl/` | [WineMetalGL](https://github.com/metalsharp/WineMetalGL) | LGPL-3.0 |
 
@@ -37,5 +38,6 @@ under the AGPL-3.0.
 
 The source of everything here, with MetalSharp's changes to it, is in
 [metalsharp/MetalSharp-Wine](https://github.com/metalsharp/MetalSharp-Wine): the branches `source/lkd`,
-`source/fex-darwin`, `source/neptune` and `source/wine`, at the commits its `main` branch pins, and `main` itself
+`source/fex-darwin`, `source/neptune`, `source/d3dmetal-native` and `source/wine`, at the commits its `main` branch
+pins, and `main` itself
 (`scripts/linux-engine`, `tools/steambridge`). `VERSION`, in this folder, names the commits a build was made from.

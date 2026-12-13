@@ -68,7 +68,7 @@ int main() {
     if (SUCCEEDED(sc->Present(1, 0))) presented++;
   }
   printf("presented %d frames in 3 s\n", presented);
-  ok = ok && presented >= 20;
+  ok = ok && presented >= 20 && presented <= 6000;   // more than any display shows: the frames were dropped
   printf("d3dtest: %s\n", ok ? "PASS" : "FAIL");
   return ok ? 0 : 3;
 }

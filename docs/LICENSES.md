@@ -19,6 +19,7 @@
   - **voile-lkd** ([Zagrios/voile-lkd](https://github.com/Zagrios/voile-lkd): LKD, fexdarwin, the window server, the input service): GPL-3.0. It derives from HyperLinux (Apache-2.0), FEX-Emu (MIT) and the Linux uapi headers (GPL-2.0 WITH Linux-syscall-note, as numeric ABI facts only).
   - **Its FEX** ([Zagrios/FEX](https://github.com/Zagrios/FEX), FEX-Emu with the Darwin port): MIT.
   - **Neptune** ([Zagrios/neptune](https://github.com/Zagrios/neptune)): UTM's Direct3D driver for Windows guests, Copyright Turing Software LLC, MIT. Zagrios's changes, which adapt it to Wine on the Linux engine, are GPL-3.0. Its Mesa, virglrenderer and libepoxy are MIT.
+  - **d3dmetal-native** ([utmapp/d3dmetal-native](https://github.com/utmapp/d3dmetal-native)), Copyright Turing Software LLC: MIT. Its [directx-native](https://github.com/osy/directx-native) is Apache-2.0. Apple's D3DMetal, which it opens, is not part of it.
   - **The Linux Wine's drivers for the engine** (`wineobelisk.drv`, `wineobeliskaudio.drv`, `nptunix`, from [Zagrios/voile-wine](https://github.com/Zagrios/voile-wine)): LGPL-2.1-or-later, as Wine.
   - **The session launcher** (`bin/launch.sh`, from [Zagrios/Obelisk](https://github.com/Zagrios/Obelisk)): GPL-3.0.
   - **The Debian root** (Voile's Debian trixie root): each package's own license, in `usr/share/doc/*/copyright` inside it.
