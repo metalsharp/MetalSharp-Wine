@@ -4,7 +4,8 @@
 # wine -linuxhost's routes, checked on the built app before it ships: in a prefix of its own (a folder not named
 # "prefix", so the front end's own home scheme is used), through the app's launcher (Contents/MacOS/wine -linuxhost),
 #   - the Linux Wine starts (--version),
-#   - Direct3D 11 and 12 through Neptune (Mullion's native build),
+#   - Direct3D 11 and 12 through Neptune (Mullion's native build), and on D3DMetal when the app has it and this Mac
+#     macOS 27,
 #   - OpenGL 4.6 through WineMetalGL's bridge (the arm64 side's core),
 #   - Vulkan with a window through Venus (MetalSharp's MoltenVK),
 #   - Direct3D 11 through DXVK and Direct3D 12 through VKD3D-Proton (GRAPHICS_BACKEND=dxvk, vkd3d),
@@ -58,6 +59,10 @@ route() {  # <name> <backend> <program> <pattern of success in its session log>
 }
 route d3d11-neptune neptune $BIN/d3dtest.exe 'd3dtest: PASS'
 route d3d12-neptune neptune $BIN/d3d12test.exe 'd3d12test: PASS'
+if [[ -d $APP/Contents/share/metalsharp/runtime/d3dmetal-gptk4-beta4 ]] && (( $(sw_vers -productVersion | cut -d. -f1) >= 27 )); then
+  route d3d11-d3dmetal d3dmetal $BIN/d3dtest.exe 'd3dtest: PASS'
+  route d3d12-d3dmetal d3dmetal $BIN/d3d12test.exe 'd3d12test: PASS'
+fi
 route gl46 neptune $BIN/gltest.exe 'gltest: PASS'
 route vulkan-venus neptune $BIN/vkwin.exe 'vkwin: PASS'
 route d3d11-dxvk dxvk $BIN/d3dtest.exe 'd3dtest: PASS'

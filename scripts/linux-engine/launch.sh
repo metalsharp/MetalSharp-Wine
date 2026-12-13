@@ -1,7 +1,7 @@
 #!/bin/bash
 # From Obelisk (Zagrios/Obelisk, crates/game-runtime/src/wine/linux_engine/launch.sh, GPL-3.0), for MetalSharp:
-# Neptune's render server draws with Mullion's native build (graphics/lib/libmullion-native.dylib) instead of DXMT
-# or D3DMetal, and the bundles are MetalSharp's.
+# Neptune's render server draws with Mullion's native build (graphics/lib/libmullion-native.dylib) instead of DXMT, or
+# with Apple's arm64 D3DMetal, and the bundles are MetalSharp's.
 #
 # Runs a Windows game through the Linux engine (voile-lkd): MetalSharp's Wine built for x86-64 Linux, which
 # fexdarwin-run executes in native macOS processes. Starts the window server, Neptune's render server and the input
@@ -22,6 +22,8 @@
 #   --env NAME=VALUE          a variable of the guest
 #   --pass NAME               this script's variable NAME, when set, as a variable of the guest
 # METALSHARP_APP_NAME names the game in the menu bar, the Dock and Cmd-Tab.
+# LINUXHOST_D3DMETAL=<D3DMetal.framework>  the guest's Direct3D 11 and 12 on Apple's D3DMetal instead of Mullion, with
+# LINUXHOST_PROGRAM (the game's .exe) as the program its per-game settings are looked up by.
 set -u
 # Nothing a launcher inserts into its own processes belongs in these; on a Mac with SIP off, dyld would also insert it
 # into the system tools this script runs (mkdir, tr, tail), which are arm64e and abort without that slice.
@@ -162,19 +164,27 @@ render_server() {
 PLIST
     printf '%s\n' "$server"
 }
-render=$(render_server "$runtime/graphics/libexec/virgl_render_server" mullion) || exit 1
+d3dmetal="${LINUXHOST_D3DMETAL:-}"
+render=$(render_server "$runtime/graphics/libexec/virgl_render_server" "$([ -n "$d3dmetal" ] && echo d3dmetal || echo mullion)") || exit 1
 
 "$app/Contents/MacOS/wsd" --dir "$sockets" ${render_percent:+--render-percent "$render_percent"} &
 helpers+=($!)
 # Neptune draws the guest's Direct3D 11 and 12 with Mullion's native build. Its embedder API keeps DXMT's dxmt_
-# names, which is how Neptune tells the backend (NPT_BACKEND=dxmt). Vulkan: --venus serves Mesa's Venus driver in the
+# names, which is how Neptune tells the backend (NPT_BACKEND=dxmt). On the D3DMetal lane it draws with
+# libd3dmetal-native.dylib, which opens the framework D3DMETAL_FRAMEWORK_PATH names. Vulkan: --venus serves Mesa's Venus driver in the
 # guest on MetalSharp's MoltenVK (LINUXHOST_MOLTENVK, else graphics/lib/libMoltenVK.dylib), which VKR_VULKAN_LIBRARY
 # names by its path (a signed render server ignores DYLD_FALLBACK_LIBRARY_PATH);
 # --multi-clients: every Vulkan process of the session is a client at once (win32u's display code in explorer.exe
 # keeps an instance open), each context in a render worker of its own.
-mullion="$runtime/graphics/lib/libmullion-native.dylib"
-RENDER_SERVER_EXEC_PATH="$render" NPT_BACKEND=dxmt \
-    NPT_D3D11_LIBRARY_PATH="$mullion" NPT_DXGI_LIBRARY_PATH="$mullion" NPT_D3D12_LIBRARY_PATH="$mullion" \
+npt_backend=dxmt
+direct3d="$runtime/graphics/lib/libmullion-native.dylib"
+if [ -n "$d3dmetal" ]; then
+    npt_backend=d3dmetal
+    direct3d="$runtime/graphics/lib/libd3dmetal-native.dylib"
+    export D3DMETAL_FRAMEWORK_PATH="$d3dmetal" DMN_EXECUTABLE_PATH="${LINUXHOST_PROGRAM:-}"
+fi
+RENDER_SERVER_EXEC_PATH="$render" NPT_BACKEND=$npt_backend \
+    NPT_D3D11_LIBRARY_PATH="$direct3d" NPT_DXGI_LIBRARY_PATH="$direct3d" NPT_D3D12_LIBRARY_PATH="$direct3d" \
     VKR_VULKAN_LIBRARY="${LINUXHOST_MOLTENVK:-$runtime/graphics/lib/libMoltenVK.dylib}" \
     DYLD_FALLBACK_LIBRARY_PATH="$runtime/graphics/lib" \
     "$runtime/graphics/bin/virgl_test_server" --no-virgl --venus --multi-clients --no-fork --socket-path "$sockets/vtest.sock" &

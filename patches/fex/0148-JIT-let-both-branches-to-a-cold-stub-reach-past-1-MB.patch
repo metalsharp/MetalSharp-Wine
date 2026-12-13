@@ -1,0 +1,44 @@
+From f4a81f8b2bfb6ba646fc145d5099e7a033ba4f83 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Sun, 13 Dec 2026 09:33:33 -0700
+Subject: [PATCH 148/148] JIT: let both branches to a cold stub reach past 1 MB
+
+"invert RET & L1 hit to fall-through cold stubs" moved the miss paths of returns and indirect jumps
+to the end of the unit, with a cbnz that is made again as a far jump when the unit turns out larger
+than 1 MB, and a plain cbz that isn't. The restarted compile then couldn't bind the stub's label and
+stopped with "Unhandled long bind". Diablo II: Resurrected's loader has such a unit, and the game
+ended before its first window.
+---
+ FEXCore/Source/Interface/Core/JIT/BranchOps.cpp | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index d510a0a1dcd..82c7cf2684c 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -315,10 +315,12 @@ DEF_OP(ExitFunction) {
+       // out-of-line L1 lookup + Dispatcher fallback stub that balances the CPU hardware RAS.
+       PendingRetMissStubs.emplace_back(PendingRetMissStub {.RipReg = RipReg});
+       auto& Stub = PendingRetMissStubs.back();
++      // Both branches have to be able to reach a stub past the end of a unit larger than 1 MB: a plain cbz stays short
++      // after the restart with far jumps, and the stub's label then couldn't be bound.
+       ldp<ARMEmitter::IndexType::POST>(TMP1, TMP2, REG_CALLRET_SP, 0x10);
+       sub(TMP1, TMP1, RipReg.X());
+       cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &Stub.ColdLabel);
+-      (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &Stub.ColdLabel);
++      cbz_OrRestart(ARMEmitter::Size::i64Bit, TMP2, &Stub.ColdLabel);
+       ret(TMP2);
+       return;
+     }
+@@ -347,7 +349,7 @@ DEF_OP(ExitFunction) {
+     PendingL1ColdStubs.emplace_back(PendingL1ColdStub {.RipReg = RipReg, .IsCall = IsCall});
+     auto& Stub = PendingL1ColdStubs.back();
+     cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &Stub.ColdLabel);
+-    (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &Stub.ColdLabel);
++    cbz_OrRestart(ARMEmitter::Size::i64Bit, TMP2, &Stub.ColdLabel);
+ 
+     if (IsCall) {
+       BindOrRestart(&Stub.ResumeLabel);
+-- 
+2.54.0 (Apple Git-157)
+

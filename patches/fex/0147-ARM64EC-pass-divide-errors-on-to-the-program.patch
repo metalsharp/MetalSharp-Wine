@@ -1,0 +1,36 @@
+From 3bf05adcd5b296de3c9df68f717efd1b89c44bb6 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Sun, 13 Dec 2026 08:32:20 -0700
+Subject: [PATCH 147/148] ARM64EC: pass divide errors on to the program
+
+SynchronousExceptionHandler had its own list of fault signals, without the FAULT_SIGFPE that
+"raise #DE on DIV and IDIV zero/overflow" added: a division by zero in x64 code ended in
+ERROR_AND_DIE_FMT instead of the program's handler. Use the translation WOW64 already shares.
+---
+ Source/Windows/ARM64EC/Module.cpp | 10 +++-------
+ 1 file changed, 3 insertions(+), 7 deletions(-)
+
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 5e0e858ffd2..a8f5f356c18 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -878,13 +878,9 @@ static void SynchronousExceptionHandler(FEXCore::Context::Context* CTX, FEXCore:
+   __asm volatile("mrs %[fpsr], fpsr" : [fpsr] "=r"(FPSR));
+ 
+   auto Context = StoreStateToPackedECContext(Thread, static_cast<uint32_t>(FPCR), static_cast<uint32_t>(FPSR));
+-  EXCEPTION_RECORD Record = {};
+-  switch (Fault.Signal) {
+-  case FEXCore::Core::FAULT_SIGILL: Record.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION; break;
+-  case FEXCore::Core::FAULT_SIGTRAP: Record.ExceptionCode = EXCEPTION_BREAKPOINT; break;
+-  case FEXCore::Core::FAULT_SIGSEGV: Record.ExceptionCode = EXCEPTION_ACCESS_VIOLATION; break;
+-  default: ERROR_AND_DIE_FMT("Unknown fault signal"); break;
+-  }
++  // MetalSharp: the same translation as WOW64. The list that was here had no FAULT_SIGFPE, so every divide error of an
++  // x64 program (protections divide by zero on purpose) ended in the assert below instead of the program's handler.
++  EXCEPTION_RECORD Record = FEX::Windows::ReconstructExceptionRecordFromSynchronousFault(Fault);
+ 
+   RaiseException(Thread, Record, Context);
+   ERROR_AND_DIE_FMT("This should always noreturn");
+-- 
+2.54.0 (Apple Git-157)
+
