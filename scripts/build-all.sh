@@ -64,6 +64,7 @@ steps=(
   "audit-dist|STRICT=1 zsh $S/audit-macho.sh $ROOT/dist/$NAME"
   "sign|zsh $S/sign-app.sh"
   "smoke|zsh $S/smoke-routes.sh $ROOT/dist/MetalSharp-Wine.app"
+  "smoke-steam|zsh $S/smoke-steam.sh $ROOT/dist/MetalSharp-Wine.app"
   "smoke-linuxhost|zsh $S/smoke-linuxhost.sh $ROOT/dist/MetalSharp-Wine.app"
 )
 
@@ -109,6 +110,13 @@ if ! skipped mullion && [[ -z $MULLION_SIGNED_NGX_DIR && -z $MULLION_NGX_SIGNING
   ngx=$(zsh $S/fetch-signed-ngx.sh) ||
     { echo "build-all: Mullion's NGX core (DLSS) needs signing: see scripts/fetch-signed-ngx.sh" >&2; exit 1; }
   export MULLION_SIGNED_NGX_DIR=$ngx
+fi
+# A signed build is for other people: Steam has to open on it. An ad hoc one can go without (smoke-steam.sh).
+if ! skipped smoke-steam && [[ ! -f $STEAM_DIR/steam.exe ]]; then
+  [[ -z $SIGN_IDENTITY ]] ||
+    { echo "build-all: set STEAM_DIR to an installed Windows Steam folder for the smoke-steam step" >&2; exit 1; }
+  echo "build-all: no STEAM_DIR: not checking that Steam starts" >&2
+  SKIP="$SKIP smoke-steam"
 fi
 [[ -n $SIGN_IDENTITY ]] || echo "build-all: no SIGN_IDENTITY: the app will be signed ad hoc (sign-app.sh)" >&2
 

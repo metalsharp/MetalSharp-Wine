@@ -588,4 +588,5 @@ rm -rf "$WORK"
 # What every game relies on (launch.env, the Metal HUD, DLSS's NVIDIA GPU and NVAPI, on every lane): an app that fails
 # it is not shipped
 zsh "$HERE/smoke-routes.sh" "$APP"
+[[ -z ${STEAM_DIR:-} ]] || zsh "$HERE/smoke-steam.sh" "$APP"
 echo "built: $APP ($(du -sh "$APP" | cut -f1), signed by $IDENTITY)"
