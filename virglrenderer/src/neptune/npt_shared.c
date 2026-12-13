@@ -27,6 +27,8 @@
 #include "virgl_hw.h"
 
 #include "npt_context.h"
+#include "npt_library.h"
+#include "npt_renderer.h"
 #include "npt_transport_defs.h"
 
 #include "neptune-protocol/npt_protocol_defs.h"
@@ -65,9 +67,9 @@ npt_shared_dxgi_to_virgl_format(uint32_t dxgi_format)
 #ifdef __APPLE__
 /* The POD both darwin backends hand through GetSharedHandle /
  * OpenSharedResource, defined here so the renderer neither links nor
- * includes a backend header.  d3dmetal's dmn_shared_texture_handle and
- * dxmt's dxmt_shared_texture_handle share this exact ABI: same 'DMTX'
- * magic, version, and field layout. */
+ * includes a backend header.  This is dxmt's dxmt_shared_texture_handle
+ * (Mullion's too), and what d3dmetal-native had before it took up
+ * directx-native's descriptor, npt_dxn_shared_texture below. */
 #define NPT_DARWIN_SHARED_TEXTURE_MAGIC   0x58544D44u /* 'DMTX' */
 /* Every peer that builds or reads the POD declares the same version, and
  * an import refuses a handle whose version differs rather than read a
@@ -87,6 +89,76 @@ struct npt_darwin_shared_texture {
                             * surface placed in a shared heap is a window
                             * into the heap's one object); 0 otherwise */
 };
+
+/* directx-native's dxn_shared_texture (its dxn_shared.h, version 1), which
+ * d3dmetal-native hands out and reads: the same surface in another layout. */
+#define NPT_DXN_SHARED_TEXTURE_MAGIC 0x744E5844u /* 'DXNt' */
+#define NPT_DXN_SHARED_VERSION       1u
+struct npt_dxn_shared_texture {
+   uint32_t magic;
+   uint32_t version;
+   uint32_t struct_size;
+   int32_t  fd;
+   struct {
+      uint32_t width, height;
+      uint32_t mip_levels, array_size;
+      uint32_t dxgi_format;
+      uint32_t sample_count, sample_quality;
+      uint32_t usage;
+      uint32_t bind_flags, cpu_access, misc_flags;
+      uint32_t texture_layout;
+   } meta;
+   uint64_t drm_modifier;
+   uint32_t plane_count;
+   uint32_t reserved;
+   struct {
+      uint64_t offset;
+      uint64_t pitch;
+   } planes[4];
+   uint64_t size;
+};
+_Static_assert(sizeof(struct npt_dxn_shared_texture) == 152,
+               "dxn_shared_texture's layout");
+
+/* Read either descriptor into the first one's layout. */
+static bool
+npt_darwin_read_descriptor(const void *handle,
+                           struct npt_darwin_shared_texture *out)
+{
+   const struct npt_dxn_shared_texture *dxn = handle;
+
+   if (dxn->magic == NPT_DARWIN_SHARED_TEXTURE_MAGIC) {
+      if (dxn->version != NPT_DARWIN_SHARED_HANDLE_VERSION)
+         return false;
+      memcpy(out, handle, sizeof(*out));
+      return out->fd >= 0;
+   }
+
+   if (dxn->magic != NPT_DXN_SHARED_TEXTURE_MAGIC ||
+       dxn->version != NPT_DXN_SHARED_VERSION ||
+       dxn->struct_size != sizeof(*dxn) || dxn->plane_count != 1 ||
+       dxn->fd < 0)
+      return false;
+
+   *out = (struct npt_darwin_shared_texture){
+      .magic = NPT_DARWIN_SHARED_TEXTURE_MAGIC,
+      .version = NPT_DARWIN_SHARED_HANDLE_VERSION,
+      .fd = dxn->fd,
+      .width = dxn->meta.width,
+      .height = dxn->meta.height,
+      .dxgi_format = dxn->meta.dxgi_format,
+      .mip_levels = dxn->meta.mip_levels,
+      .array_size = dxn->meta.array_size,
+      .sample_count = dxn->meta.sample_count,
+      .bind_flags = dxn->meta.bind_flags,
+      .misc_flags = dxn->meta.misc_flags,
+      .cpu_access = dxn->meta.cpu_access,
+      .stride = dxn->planes[0].pitch,
+      .size = dxn->size,
+      .offset = dxn->planes[0].offset,
+   };
+   return true;
+}
 #endif
 
 /* OPEN_RES arrives on the consumer's ring thread; the resource fd
@@ -175,10 +247,9 @@ npt_shared_export_blob(struct npt_context *ctx, uint64_t texture_id,
    memset(&info, 0, sizeof(info));
 
 #ifdef __APPLE__
-   const struct npt_darwin_shared_texture *desc =
-      (const struct npt_darwin_shared_texture *)(uintptr_t)handle;
-   if (desc->magic != NPT_DARWIN_SHARED_TEXTURE_MAGIC ||
-       desc->version != NPT_DARWIN_SHARED_HANDLE_VERSION || desc->fd < 0) {
+   struct npt_darwin_shared_texture read;
+   const struct npt_darwin_shared_texture *desc = &read;
+   if (!npt_darwin_read_descriptor((const void *)(uintptr_t)handle, &read)) {
       npt_log("shared: export: blob_id %" PRIu64 " bad descriptor", blob_id);
       return NPT_E_FAIL;
    }
@@ -381,6 +452,35 @@ npt_shared_open_res(struct npt_context *ctx, uint64_t device_id,
    if (desc.fd < 0)
       return NPT_E_FAIL;
 
+   HANDLE import = (HANDLE)(uintptr_t)&desc;
+#ifdef __APPLE__
+   /* d3dmetal-native reads directx-native's descriptor. */
+   struct npt_dxn_shared_texture dxn;
+   if (npt_renderer_get_library()->backend == NPT_BACKEND_D3DMETAL) {
+      memset(&dxn, 0, sizeof(dxn));
+      dxn.magic = NPT_DXN_SHARED_TEXTURE_MAGIC;
+      dxn.version = NPT_DXN_SHARED_VERSION;
+      dxn.struct_size = sizeof(dxn);
+      dxn.fd = desc.fd;
+      dxn.meta.width = desc.width;
+      dxn.meta.height = desc.height;
+      dxn.meta.mip_levels = desc.mip_levels;
+      dxn.meta.array_size = desc.array_size;
+      dxn.meta.dxgi_format = desc.dxgi_format;
+      dxn.meta.sample_count = desc.sample_count;
+      dxn.meta.usage = cmd->usage;
+      dxn.meta.bind_flags = desc.bind_flags;
+      dxn.meta.cpu_access = desc.cpu_access;
+      dxn.meta.misc_flags = desc.misc_flags;
+      dxn.meta.texture_layout = cmd->export_info.texture_layout;
+      dxn.plane_count = 1;
+      dxn.planes[0].offset = desc.offset;
+      dxn.planes[0].pitch = desc.stride;
+      dxn.size = desc.size;
+      import = (HANDLE)(uintptr_t)&dxn;
+   }
+#endif
+
    void *texture = NULL;
    HRESULT hr;
    if (is_d3d12) {
@@ -389,7 +489,7 @@ npt_shared_open_res(struct npt_context *ctx, uint64_t device_id,
                            npt_com_vtable(device),
                            NPT_VTBL_ID3D12Device_OpenSharedHandle);
       hr = open_shared12
-              ? open_shared12(device, (HANDLE)(uintptr_t)&desc,
+              ? open_shared12(device, import,
                               &NPT_IID_ID3D12Resource, &texture)
               : NPT_E_NOTIMPL;
    } else {
@@ -398,7 +498,7 @@ npt_shared_open_res(struct npt_context *ctx, uint64_t device_id,
                            npt_com_vtable(device),
                            NPT_VTBL_ID3D11Device_OpenSharedResource);
       hr = open_shared
-              ? open_shared(device, (HANDLE)(uintptr_t)&desc,
+              ? open_shared(device, import,
                             &NPT_IID_ID3D11Texture2D, &texture)
               : NPT_E_NOTIMPL;
    }
