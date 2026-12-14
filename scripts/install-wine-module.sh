@@ -189,35 +189,54 @@ install_file() {
         exit 1
     fi
 }
-install_file "$MODULE/$WIN_DIR/winemetalgl.dll" "$LIB/$WIN_DIR/winemetalgl.dll"
-if test -d "$LIB/i386-windows"; then
-    install_file "$MODULE/i386-windows/winemetalgl.dll" "$LIB/i386-windows/winemetalgl.dll"
-else
-    echo "This Wine has no i386-windows: 32-bit programs keep Wine's OpenGL."
-fi
-install_file "$MODULE/$UNIX_DIR/winemetalgl.so" "$LIB/$UNIX_DIR/winemetalgl.so"
-if test "$CORE" != "$LIB/$UNIX_DIR/libwinemetalgl.dylib"; then install_file "$CORE" "$LIB/$UNIX_DIR/libwinemetalgl.dylib"; fi
-# The x87 acceleration helper (WINEMETALGL_X87), when the module has one. It hooks Rosetta's
-# x87 path, so an arm64 Wine (which runs x86 code through its own emulator) has none.
-if test "$ARCH" = arm64; then
-    :
-elif test -e "$MODULE/x86_64-unix/x87sidecar"; then
-    install_file "$MODULE/x86_64-unix/x87sidecar" "$LIB/x86_64-unix/x87sidecar"
-else
-    echo "This module has no x87sidecar: x87 acceleration (WINEMETALGL_X87) stays off."
-fi
-# Copies keep a valid signature (a release's Developer ID one); others are
-# signed ad hoc.
-for f in "$LIB/$UNIX_DIR/winemetalgl.so" "$LIB/$UNIX_DIR/libwinemetalgl.dylib" "$LIB/x86_64-unix/x87sidecar"; do
-    test -e "$f" || continue
-    codesign --verify "$f" 2>/dev/null && continue
-    if ! out=$(codesign -f -s - "$f" 2>&1); then
-        echo "$out" >&2
-        echo "codesign failed: $f" >&2
-        exit 1
+# install_lib LIB: the module into a Wine's lib/wine.
+install_lib() {
+    install_file "$MODULE/$WIN_DIR/winemetalgl.dll" "$1/$WIN_DIR/winemetalgl.dll"
+    if test -d "$1/i386-windows"; then
+        install_file "$MODULE/i386-windows/winemetalgl.dll" "$1/i386-windows/winemetalgl.dll"
+    else
+        echo "This Wine has no i386-windows: 32-bit programs keep Wine's OpenGL."
     fi
-done
-echo "Installed winemetalgl into $LIB"
+    install_file "$MODULE/$UNIX_DIR/winemetalgl.so" "$1/$UNIX_DIR/winemetalgl.so"
+    if test "$CORE" != "$1/$UNIX_DIR/libwinemetalgl.dylib"; then install_file "$CORE" "$1/$UNIX_DIR/libwinemetalgl.dylib"; fi
+    # The x87 acceleration helper (WINEMETALGL_X87), when the module has one. It hooks Rosetta's
+    # x87 path, so an arm64 Wine (which runs x86 code through its own emulator) has none.
+    if test "$ARCH" = arm64; then
+        :
+    elif test -e "$MODULE/x86_64-unix/x87sidecar"; then
+        install_file "$MODULE/x86_64-unix/x87sidecar" "$1/x86_64-unix/x87sidecar"
+    else
+        echo "This module has no x87sidecar: x87 acceleration (WINEMETALGL_X87) stays off."
+    fi
+    # Copies keep a valid signature (a release's Developer ID one); others are
+    # signed ad hoc.
+    for f in "$1/$UNIX_DIR/winemetalgl.so" "$1/$UNIX_DIR/libwinemetalgl.dylib" "$1/x86_64-unix/x87sidecar"; do
+        test -e "$f" || continue
+        codesign --verify "$f" 2>/dev/null && continue
+        if ! out=$(codesign -f -s - "$f" 2>&1); then
+            echo "$out" >&2
+            echo "codesign failed: $f" >&2
+            exit 1
+        fi
+    done
+    echo "Installed winemetalgl into $1"
+}
+install_lib "$LIB"
+
+# NotProton runs each game from its own copy of the runner's lib/wine,
+# ~/Library/Application Support/notproton/launchers/<appid>/runner, whose other entries
+# (bin, share, lib/*) link back to the runner. It copies the runner again only when it sees
+# lib/wine change, and a game kept loading the WineMetalGL its copy was made with (4.1.0
+# after 4.7.1 was installed, issue #134), so each copy made from this Wine gets it too.
+# WINEMETALGL_NOTPROTON_LAUNCHERS names another launchers directory (for tests).
+LAUNCHERS=${WINEMETALGL_NOTPROTON_LAUNCHERS:-$HOME/Library/Application Support/notproton/launchers}
+if test -d "$LAUNCHERS" && wine_bin=$(cd "$WINE/bin" 2>/dev/null && pwd -P); then
+    for game in "$LAUNCHERS"/*/runner; do
+        test -L "$game/bin" && test -d "$game/lib/wine/$UNIX_DIR" && ! test -L "$game/lib/wine" || continue
+        test "$(cd "$game/bin" 2>/dev/null && pwd -P)" = "$wine_bin" || continue
+        install_lib "$game/lib/wine"
+    done
+fi
 
 # MetalSharp's Wine (a folder of it; the app is handled above) serves WineMetalGL's opengl32.dll
 # from lib/winemetalgl in every prefix, so its forwarders are updated and prefixes need nothing.
