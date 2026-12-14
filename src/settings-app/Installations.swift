@@ -19,6 +19,7 @@ struct WineTarget: Identifiable, Hashable, Sendable {
     var wine: URL?       // a prefix's Wine (the directory with bin/wine); CrossOver's own for a bottle;
                          // for a NotProton game, its runner (a copy of CrossOver)
     var installed: Bool  // winemetalgl.dll is in its system32
+    var incomplete = false  // a NotProton game's WineMetalGL is partly gone: Install again
     var enabled: Bool    // opengl32=native
     var id: String { prefix.path }
 }
@@ -193,9 +194,43 @@ final class Installations: ObservableObject {
 
     private func target(_ kind: WineTarget.Kind, name: String, prefix: URL, wine: URL?) -> WineTarget {
         let system32 = prefix.appendingPathComponent("drive_c/windows/system32/winemetalgl.dll")
-        return WineTarget(kind: kind, name: name, prefix: prefix, wine: wine,
-                          installed: FileManager.default.fileExists(atPath: system32.path),
-                          enabled: Self.overrideIsNative(prefix: prefix))
+        var found = WineTarget(kind: kind, name: name, prefix: prefix, wine: wine,
+                               installed: FileManager.default.fileExists(atPath: system32.path),
+                               enabled: Self.overrideIsNative(prefix: prefix))
+        if kind == .notproton, found.installed, let wine {
+            found.incomplete = !Self.notProtonComplete(runner: wine, prefix: prefix, home: home)
+        }
+        return found
+    }
+
+    /// Whether a NotProton game that has had WineMetalGL installed still has
+    /// all of it: WineMetalGL's opengl32.dll in its prefix's system32 (a prefix
+    /// NotProton builds again, or Wine's wine.inf, can leave Wine's own there),
+    /// and the module in the runner and in the game's copy of it (issue #134).
+    nonisolated static func notProtonComplete(runner: URL, prefix: URL, home: URL) -> Bool {
+        let fm = FileManager.default
+        let opengl32 = prefix.appendingPathComponent("drive_c/windows/system32/opengl32.dll")
+        guard fm.fileExists(atPath: opengl32.path), !isWineBuiltin(opengl32) else { return false }
+        let unix = peMachine(prefix.appendingPathComponent("drive_c/windows/system32/ntdll.dll")) == 0xaa64
+            ? "aarch64-unix" : "x86_64-unix"
+        var wines = [runner]
+        // The game's copy, when it was made from this runner or a variant of it (those are
+        // installed into with it); a copy of another build is made again at the next launch.
+        let appID = prefix.deletingLastPathComponent().lastPathComponent
+        if let copy = notProtonGameRunner(appID: appID, home: home),
+           copy.base.standardizedFileURL.path == runner.standardizedFileURL.path {
+            wines.append(copy.clone)
+        }
+        return wines.allSatisfy { fm.fileExists(atPath: $0.appendingPathComponent("lib/wine/\(unix)/winemetalgl.so").path) }
+    }
+
+    /// A DLL with the signature winebuild writes over the DOS stub (Wine's own
+    /// builtin DLLs and the placeholders wineboot puts in system32 for them).
+    nonisolated static func isWineBuiltin(_ file: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return false }
+        defer { try? handle.close() }
+        guard (try? handle.seek(toOffset: 64)) != nil, let data = try? handle.read(upToCount: 16) else { return false }
+        return data == Data("Wine builtin DLL".utf8)
     }
 
     /// Every Wine on this Mac (the directories with bin/wine), for Install:
@@ -210,6 +245,9 @@ final class Installations: ObservableObject {
             let real = dir.resolvingSymlinksInPath()
             guard fm.isExecutableFile(atPath: real.appendingPathComponent("bin/wine").path),
                   !real.path.contains("/CrossOver.app/"),
+                  // NotProton's runners: their games are listed on their own, and Install
+                  // here would set up ~/.wine instead of a game's prefix (issue #134).
+                  !real.path.contains("/notproton/runners/"), !real.path.contains("/notproton/launchers/"),
                   !found.contains(where: { $0.wine.path == real.path }) else { return }
             found.append(FoundWine(name: name, wine: real))
         }
@@ -289,20 +327,50 @@ final class Installations: ObservableObject {
             let apps = (try? fm.contentsOfDirectory(at: compatdata, includingPropertiesForKeys: nil)) ?? []
             for app in apps.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
                 let prefix = app.appendingPathComponent("pfx")
-                guard fm.fileExists(atPath: prefix.appendingPathComponent("drive_c").path),
-                      let record = try? String(contentsOf: app.appendingPathComponent("notproton-build"), encoding: .utf8)
-                else { continue }
-                let lines = record.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
-                guard let build = lines.first, !build.isEmpty, !build.contains("/") else { continue }
-                let runner = runners.appendingPathComponent("crossover-\(build)/CrossOver")
-                guard fm.fileExists(atPath: runner.appendingPathComponent("lib/wine").path) else { continue }
+                guard fm.fileExists(atPath: prefix.appendingPathComponent("drive_c").path) else { continue }
                 let appID = app.lastPathComponent
+                let record = (try? String(contentsOf: app.appendingPathComponent("notproton-build"), encoding: .utf8)) ?? ""
+                let lines = record.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+                var runner: URL?
+                var runnerName: String?
+                if let build = lines.first, !build.isEmpty, !build.contains("/") {
+                    let recorded = runners.appendingPathComponent("crossover-\(build)/CrossOver")
+                    if fm.fileExists(atPath: recorded.appendingPathComponent("lib/wine").path) {
+                        runner = recorded
+                        runnerName = lines.count > 1 && !lines[1].isEmpty ? lines[1] : build
+                    }
+                }
+                // Without the record, the runner the game's own copy was made from.
+                if runner == nil, let copy = notProtonGameRunner(appID: appID, home: home) {
+                    runner = copy.base
+                    runnerName = String(copy.base.deletingLastPathComponent().lastPathComponent.dropFirst("crossover-".count))
+                }
+                guard let runner, let runnerName else { continue }
                 let title = appName(appID, steamapps: steamapps) ?? "App \(appID)"
-                let runnerName = lines.count > 1 && !lines[1].isEmpty ? lines[1] : build
                 games.append(NotProtonGame(name: "\(title) (NotProton \(runnerName))", prefix: prefix, runner: runner))
             }
         }
         return games
+    }
+
+    /// The copy of its runner NotProton runs a game from,
+    /// ~/Library/Application Support/notproton/launchers/<appid>/runner (lib/wine
+    /// copied, the rest linked back): the copy, the runner it was made from (a
+    /// variant's, runners/crossover-<build>+<name>…@<hash>/CrossOver, for a game
+    /// with one), and that runner's base, runners/crossover-<build>/CrossOver.
+    nonisolated static func notProtonGameRunner(appID: String, home: URL) -> (clone: URL, runner: URL, base: URL)? {
+        let fm = FileManager.default
+        let clone = home.appendingPathComponent("Library/Application Support/notproton/launchers/\(appID)/runner")
+        guard let bin = try? fm.destinationOfSymbolicLink(atPath: clone.appendingPathComponent("bin").path),
+              bin.hasPrefix("/"), fm.fileExists(atPath: clone.appendingPathComponent("lib/wine").path)
+        else { return nil }
+        let runner = URL(fileURLWithPath: bin).deletingLastPathComponent()
+        let dir = runner.deletingLastPathComponent()
+        guard runner.lastPathComponent == "CrossOver", dir.lastPathComponent.hasPrefix("crossover-") else { return nil }
+        let baseName = dir.lastPathComponent.split(separator: "+", maxSplits: 1).first.map(String.init) ?? dir.lastPathComponent
+        let base = dir.deletingLastPathComponent().appendingPathComponent(baseName).appendingPathComponent("CrossOver")
+        guard fm.fileExists(atPath: base.appendingPathComponent("lib/wine").path) else { return nil }
+        return (clone, runner, base)
     }
 
     /// The "name" in a Steam library's appmanifest_<appid>.acf.
@@ -503,7 +571,8 @@ final class Installations: ObservableObject {
             .filter { entry in
                 let name = entry.lastPathComponent
                 // Hidden ones are NotProton's scratch (builds in progress, old builds being removed).
-                guard !name.hasPrefix("."), name.hasPrefix(stem), let at = name.firstIndex(of: "@") else { return false }
+                guard !name.hasPrefix("."), name.hasPrefix(stem), let at = name.firstIndex(of: "@"),
+                      name.distance(from: name.startIndex, to: at) >= stem.count else { return false }
                 // crossover-<build>+<name>…@…, not another build whose name starts with this one's.
                 let rest = name[name.index(name.startIndex, offsetBy: stem.count)..<at]
                 return rest.hasPrefix("+")
@@ -815,7 +884,13 @@ struct InstallationsCard: View {
                     .truncationMode(.middle)
             }
             Spacer()
-            if target.installed {
+            if target.kind == .notproton, target.incomplete {
+                // Part of it is gone (the prefix built again, or Wine's opengl32.dll back in it).
+                Button("Install Again") { installations.installNotProton(target) }
+                    .glassButton(prominent: false)
+                    .disabled(installations.installer == nil || installations.busy != nil)
+                    .help("WineMetalGL is no longer all in this game's NotProton runner and prefix: install it again.")
+            } else if target.installed {
                 Toggle(target.name, isOn: Binding(get: { target.enabled },
                                                   set: { installations.setEnabled(target, $0) }))
                     .toggleStyle(.switch)
