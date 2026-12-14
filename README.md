@@ -11,7 +11,7 @@
 
 **Run Windows games and programs on Apple silicon Macs.**
 
-The open-source Wine behind [MetalSharp](https://github.com/metalsharp/MetalSharp). Used inside of; [LeviLauncher](https://github.com/LiteLDev/LeviLauncher) , [Blockintosh](https://www.blockintosh.org) , [PearSilicon](https://github.com/denizomer10/PearSilicon)
+The open-source Wine behind [MetalSharp](https://github.com/metalsharp/MetalSharp). Used inside of [LeviLauncher](https://github.com/LiteLDev/LeviLauncher) [Blockintosh](https://www.blockintosh.org) [PearSilicon](https://github.com/denizomer10/PearSilicon)
 
 </div>
 
