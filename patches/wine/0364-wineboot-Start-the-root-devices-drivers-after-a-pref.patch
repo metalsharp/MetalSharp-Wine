@@ -1,0 +1,76 @@
+From 03684b82cc262abd191d9fbcf118212fbbc90b12 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Mon, 14 Dec 2026 22:12:48 -0700
+Subject: [PATCH 364/364] wineboot: Start the root devices' drivers after a prefix
+ update.
+
+The same change as in the x86_64 Wine, which shares its prefixes with
+this one. The services start before the prefix is updated, so a root
+device's driver may have failed to load from the other architecture's
+files. The update replaces the files, but skips root devices that exist
+already, so nothing loads the driver again and the session has no HID
+mouse and keyboard.
+
+This Wine usually loads winebus all the same; the x86_64 one never does
+on the first start after a switch.
+---
+ programs/wineboot/wineboot.c | 29 +++++++++++++++++++++++++----
+ 1 file changed, 25 insertions(+), 4 deletions(-)
+
+diff --git a/programs/wineboot/wineboot.c b/programs/wineboot/wineboot.c
+index fec0bdcd44f..a3a7848bb39 100644
+--- a/programs/wineboot/wineboot.c
++++ b/programs/wineboot/wineboot.c
+@@ -1610,6 +1610,24 @@ static HANDLE start_rundll32( const WCHAR *inf_path, const WCHAR *install, WORD
+     return pi.hProcess;
+ }
+ 
++/* The services started before the prefix was updated. When another architecture's Wine ran in the prefix last,
++ * its drivers were still in place then, and the ones of the root devices could not be loaded. */
++static void start_root_pnp_driver( const WCHAR *name )
++{
++    SC_HANDLE manager, service;
++
++    if (!(manager = OpenSCManagerW( NULL, NULL, SC_MANAGER_CONNECT ))) return;
++    if ((service = OpenServiceW( manager, name, SERVICE_START )))
++    {
++        if (StartServiceW( service, 0, NULL ))
++            WINE_TRACE( "Started %s.\n", debugstr_w(name) );
++        else if (GetLastError() != ERROR_SERVICE_ALREADY_RUNNING)
++            WINE_WARN( "Failed to start %s, error %lu.\n", debugstr_w(name), GetLastError() );
++        CloseServiceHandle( service );
++    }
++    CloseServiceHandle( manager );
++}
++
+ static void install_root_pnp_devices(void)
+ {
+     static const struct
+@@ -1617,12 +1635,13 @@ static void install_root_pnp_devices(void)
+         const char *name;
+         const char *hardware_id;
+         const char *infpath;
++        const WCHAR *service;
+     }
+     root_devices[] =
+     {
+-        {"root\\wine\\winebth", "root\\winebth\0", "C:\\windows\\inf\\winebth.inf"},
+-        {"root\\wine\\winebus", "root\\winebus\0", "C:\\windows\\inf\\winebus.inf"},
+-        {"root\\wine\\wineusb", "root\\wineusb\0", "C:\\windows\\inf\\wineusb.inf"},
++        {"root\\wine\\winebth", "root\\winebth\0", "C:\\windows\\inf\\winebth.inf", L"winebth"},
++        {"root\\wine\\winebus", "root\\winebus\0", "C:\\windows\\inf\\winebus.inf", L"winebus"},
++        {"root\\wine\\wineusb", "root\\wineusb\0", "C:\\windows\\inf\\wineusb.inf", L"wineusb"},
+     };
+     SP_DEVINFO_DATA device = {sizeof(device)};
+     unsigned int i;
+@@ -1638,7 +1657,9 @@ static void install_root_pnp_devices(void)
+     {
+         if (!SetupDiCreateDeviceInfoA( set, root_devices[i].name, &GUID_NULL, NULL, NULL, 0, &device))
+         {
+-            if (GetLastError() != ERROR_DEVINST_ALREADY_EXISTS)
++            if (GetLastError() == ERROR_DEVINST_ALREADY_EXISTS)
++                start_root_pnp_driver( root_devices[i].service );
++            else
+                 WINE_ERR("Failed to create device %s, error %#lx.\n", debugstr_a(root_devices[i].name), GetLastError());
+             continue;
+         }

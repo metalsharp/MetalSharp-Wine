@@ -2,6 +2,25 @@
 
 The [release notes](https://github.com/metalsharp/MetalSharp-Wine/releases) have the full list for each release.
 
+## Unreleased
+
+arm64 build:
+
+- **Apple's CrossArchitecture as the x86_64 emulator of a program** (patch 0363): with `METALSHARP_CROSSARCHITECTURE=1`, a program's x86_64 code runs in Apple's emulator, which comes with the Game Porting Toolkit 4.0 beta 4's arm64 D3DMetal, instead of FEX, on any graphics lane. macOS 27 and later; where it can't be loaded the program runs on FEX, and the log says so. 32-bit programs stay on FEX. FEX is still the default. `smoke-routes.sh` checks it.
+- **FEX `b00ee060`** (from `a30542b0`, patch 0149, #278): a call from x86_64 code to a Windows function keeps the arguments it passes on the stack when the stack isn't aligned. AION 2's anti-cheat makes such calls, and the game crashed as it started. On this build the anti-cheat still closes the game afterwards.
+
+x86_64 build:
+
+- **The fault AION 2's anti-cheat expects of a CPU check is reported** (patch 0185, #281). The check runs one CPUID in Windows' 32-bit code segment, which macOS doesn't have, and the game hung or closed before it had a window. ntdll now reports the fault Windows does. Based on `ncgate.c` (MIT License) in [Shadow0Broker/aion2-crossover-fix](https://github.com/Shadow0Broker/aion2-crossover-fix).
+
+Both builds:
+
+- **MetalVulkan 13.0, `e9c997fb`** (from `6945a48d`). Only MoltenVK and SPIRV-Cross changed; DXVK, VKD3D-Proton and the Wine module are the same.
+- **The Steam installer no longer freezes when Next is clicked** (patches 0360 for arm64, 0181 for x86_64, #272 and #271). A 32-bit program that listed the GPUs through MetalVulkan's MoltenVK called a function that isn't there, and stopped at its next mouse message.
+- **Programs that watch a large folder no longer hold up the whole prefix** (patches 0361 for arm64, 0182 for x86_64, #274 and #273). BeamNG.drive never got past its start, and the Steam client stopped responding with it. Up to 65536 entries are followed, instead of 8192.
+- **The network connection's cost is reported** (patches 0362 for arm64, 0183 for x86_64, #276 and #277), as unmetered. VRChat asks for it when it enters a world, and crashed without it.
+- **The mouse, keyboard and controllers are there on the first start after a switch between the two builds** (patches 0364 for arm64, 0184 for x86_64, #280 and #279). `winebus` could not load from the other build's files, and was not tried again once the prefix was updated.
+
 ## 15.0
 
 arm64 build:

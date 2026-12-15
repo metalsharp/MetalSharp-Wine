@@ -1,0 +1,493 @@
+From 75a5db8b2722ccd815c3511e3a441a8cbcf2dfa3 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Mon, 14 Dec 2026 20:08:32 -0700
+Subject: [PATCH 182/182] server: Keep the macOS directory watch from stopping the
+ server on large trees
+
+A recursive ReadDirectoryChangesW had the server compare the whole tree with
+its snapshot every 50 ms, looking each name up in a linked list. With a tree
+the size of BeamNG.drive's (16700 entries, of which the first 8192 were
+followed) one pass takes tens of millions of string comparisons, and the next
+one started 50 ms later: every request of every process in the prefix waited
+for them. BeamNG.drive never got past its start and the Steam client stopped
+responding with it.
+
+Each directory's entries are now in a tree by name, and a scan is of one
+directory: the one the kernel reports a change of, or the next ones of the
+poll, which stops after 2.5 ms and goes on at the next one, at most a
+twentieth of the time. The first snapshot gets 50 ms and is finished by the
+polls. A small tree is still compared whole at each poll.
+
+With passes of bounded cost, up to 65536 entries are followed.
+---
+ server/change.c | 326 +++++++++++++++++++++++++++++++-----------------
+ 1 file changed, 211 insertions(+), 115 deletions(-)
+
+diff --git a/server/change.c b/server/change.c
+index a4f2612833b..cf557835b3e 100644
+--- a/server/change.c
++++ b/server/change.c
+@@ -47,6 +47,7 @@
+ #include "process.h"
+ #include "security.h"
+ #include "winternl.h"
++#include "wine/rbtree.h"
+ 
+ /* dnotify support */
+ 
+@@ -78,12 +79,27 @@ struct change_record {
+ };
+ 
+ #if defined(__APPLE__) && !defined(HAVE_SYS_INOTIFY_H)
++/* a file or directory in the snapshot of a watched directory, which is an entry itself (the root) */
+ struct change_poll_entry {
+-    struct list entry;
+-    char *name;      /* relative to the watched directory, with '/' between the parts */
+-    struct stat st;
+-    int seen;
+-    int watch_fd;    /* a subdirectory the kernel reports changes of, or -1 */
++    struct rb_entry           rb;         /* entry in the parent's tree, by name */
++    struct list               entry;      /* entry in the parent's children */
++    struct change_poll_entry *parent;
++    struct dir               *dir;        /* the watched directory */
++    char                     *name;       /* relative to the watched directory, with '/' between the parts */
++    const char               *base;       /* last part of the name */
++    struct stat               st;
++    unsigned int              seen;       /* the parent's scan that last found it */
++    unsigned int              depth;
++    /* for a directory that is looked into */
++    int                       followed;
++    int                       silent;     /* what its first scan finds was there before the watch */
++    int                       scanned;    /* its first scan is done */
++    unsigned int              scan;       /* number of its last scan */
++    struct list               scan_entry; /* entry in the watched directory's poll_due or poll_done */
++    struct list               children;
++    struct rb_tree            tree;       /* the children by name */
++    int                       watched;    /* the kernel reports changes of its entries */
++    int                       watch_fd;   /* file descriptor opened for that, or -1 */
+ };
+ #endif
+ 
+@@ -105,10 +121,11 @@ struct dir
+     int             client_entry;    /* entry in client process cache */
+     struct list    kernel_object;    /* list of kernel object pointers */
+ #if defined(__APPLE__) && !defined(HAVE_SYS_INOTIFY_H)
+-    struct list    poll_entries;     /* polling fallback snapshot */
+-    int            poll_watched;     /* the kernel reports changes of the directory's entries */
+-    int            poll_subdirs;     /* subdirectories it reports changes of, for a recursive watch */
+-    int            poll_subtree;     /* the snapshot covers subdirectories */
++    struct change_poll_entry *poll_root; /* polling fallback snapshot */
++    struct list    poll_due;         /* its directories still to scan in this pass */
++    struct list    poll_done;        /* its directories scanned in this pass */
++    unsigned int   poll_count;       /* entries in the snapshot */
++    int            poll_subdirs;     /* subdirectories the kernel reports changes of */
+ #endif
+ };
+ 
+@@ -326,7 +343,14 @@ void sigio_callback(void)
+  * MetalSharp-Internal: launcher-compat/epic-launcher-v1.
+  * MetalSharp-Feature: launcher-compat/epic-install-dir-change-poll-v1.
+  */
+-#define CHANGE_POLL_INTERVAL (-500000)  /* 50 ms */
++#define CHANGE_POLL_INTERVAL 500000  /* 50 ms */
++
++/* The scans run in the server's only thread, so every process of the prefix waits for them. They are done one
++ * directory at a time, and stop when their time is up: a pass over a large tree takes many polls. */
++#define CHANGE_POLL_TIME       25000  /* 2.5 ms for all the watches in a poll */
++#define CHANGE_POLL_LOAD          20  /* the next poll is at least that many times the last one's duration away */
++#define CHANGE_POLL_EVENT_TIME 50000  /* 5 ms to look into directories that just appeared */
++#define CHANGE_POLL_FIRST_TIME 500000 /* 50 ms for the first snapshot; the next polls finish it */
+ 
+ static struct timeout_user *change_poll_timer;
+ 
+@@ -340,14 +364,9 @@ static char *change_poll_get_path( struct dir *dir )
+     return NULL;
+ }
+ 
+-static struct change_poll_entry *change_poll_find_entry( struct dir *dir, const char *name )
++static int change_poll_compare_name( const void *key, const struct rb_entry *entry )
+ {
+-    struct change_poll_entry *entry;
+-
+-    LIST_FOR_EACH_ENTRY( entry, &dir->poll_entries, struct change_poll_entry, entry )
+-        if (!strcmp( entry->name, name ))
+-            return entry;
+-    return NULL;
++    return strcmp( key, RB_ENTRY_VALUE( entry, const struct change_poll_entry, rb )->base );
+ }
+ 
+ static unsigned int change_poll_name_filter( const struct stat *st )
+@@ -399,177 +418,256 @@ static void change_poll_notify( struct dir *dir, unsigned int action, unsigned i
+ 
+ static void change_poll_vnode_event( void *private );
+ 
+-static void change_poll_free_entry( struct dir *dir, struct change_poll_entry *entry )
++/* A recursive watch follows subdirectories, up to these limits: past them the rest of the tree is not looked at.
++ * Each subdirectory the kernel reports changes of, as they happen, costs an open file. */
++#define CHANGE_POLL_MAX_TREE_ENTRIES 65536
++#define CHANGE_POLL_MAX_TREE_DEPTH   16
++#define CHANGE_POLL_MAX_SUBDIRS      64
++
++/* free an entry and what is below it, reporting them as removed if asked to */
++static void change_poll_free_entry( struct change_poll_entry *entry, int notify )
+ {
+-    if (entry->watch_fd != -1)
++    struct change_poll_entry *child, *next;
++    struct dir *dir = entry->dir;
++
++    if (notify) change_poll_notify( dir, FILE_ACTION_REMOVED, change_poll_name_filter( &entry->st ), entry->name );
++
++    if (entry->followed)
+     {
+-        remove_vnode_watch( entry->watch_fd, dir );
+-        close( entry->watch_fd );
+-        dir->poll_subdirs--;
++        LIST_FOR_EACH_ENTRY_SAFE( child, next, &entry->children, struct change_poll_entry, entry )
++            change_poll_free_entry( child, notify );
++        if (entry->watched) remove_vnode_watch( entry->parent ? entry->watch_fd : get_unix_fd( dir->fd ), entry );
++        if (entry->watch_fd != -1)
++        {
++            close( entry->watch_fd );
++            dir->poll_subdirs--;
++        }
++        list_remove( &entry->scan_entry );
++    }
++    if (entry->parent)
++    {
++        rb_remove( &entry->parent->tree, &entry->rb );
++        list_remove( &entry->entry );
++        dir->poll_count--;
+     }
+-    list_remove( &entry->entry );
+     free( entry->name );
+     free( entry );
+ }
+ 
+ static void change_poll_free_entries( struct dir *dir )
+ {
+-    struct change_poll_entry *entry, *next;
+-
+-    LIST_FOR_EACH_ENTRY_SAFE( entry, next, &dir->poll_entries, struct change_poll_entry, entry )
+-        change_poll_free_entry( dir, entry );
++    if (dir->poll_root) change_poll_free_entry( dir->poll_root, 0 );
++    dir->poll_root = NULL;
+ }
+ 
+-static struct change_poll_entry *change_poll_add_entry( struct dir *dir, const char *name,
+-                                                        const struct stat *st )
++/* add an entry to a directory, or the root if parent is NULL */
++static struct change_poll_entry *change_poll_add_entry( struct dir *dir, struct change_poll_entry *parent,
++                                                        const char *base, const struct stat *st )
+ {
++    size_t prefix_len = parent && parent->name[0] ? strlen( parent->name ) + 1 : 0;
++    size_t size = prefix_len + strlen( base ) + 1;
+     struct change_poll_entry *entry;
+ 
+-    if (!(entry = malloc( sizeof(*entry) ))) return NULL;
+-    if (!(entry->name = strdup( name )))
++    if (!(entry = calloc( 1, sizeof(*entry) ))) return NULL;
++    if (!(entry->name = malloc( size )))
+     {
+         free( entry );
+         return NULL;
+     }
+-    entry->st = *st;
+-    entry->seen = 1;
++    snprintf( entry->name, size, "%s%s%s", prefix_len ? parent->name : "", prefix_len ? "/" : "", base );
++    entry->base = entry->name + prefix_len;
++    entry->dir = dir;
++    entry->parent = parent;
+     entry->watch_fd = -1;
+-    list_add_tail( &dir->poll_entries, &entry->entry );
++    if (st) entry->st = *st;
++    if (parent)
++    {
++        entry->depth = parent->depth + 1;
++        rb_put( &parent->tree, entry->base, &entry->rb );
++        list_add_tail( &parent->children, &entry->entry );
++        dir->poll_count++;
++    }
+     return entry;
+ }
+ 
+-/* A recursive watch follows subdirectories, up to these limits: past them the rest of the tree is not looked at.
+- * Each followed subdirectory costs an open file, for the kernel to report its changes as they happen. */
+-#define CHANGE_POLL_MAX_TREE_ENTRIES 8192
+-#define CHANGE_POLL_MAX_TREE_DEPTH   16
+-#define CHANGE_POLL_MAX_SUBDIRS      64
++static char *change_poll_get_entry_path( const struct change_poll_entry *entry )
++{
++    char *path, *ret;
++    size_t size;
+ 
+-static void change_poll_scan_path( struct dir *dir, const char *path, const char *prefix, int initial,
+-                                   unsigned int depth, unsigned int *count )
++    if (!(path = change_poll_get_path( entry->dir ))) return NULL;
++    if (!entry->name[0]) return path;
++    size = strlen( path ) + strlen( entry->name ) + 2;
++    if ((ret = malloc( size ))) snprintf( ret, size, "%s/%s", path, entry->name );
++    free( path );
++    return ret;
++}
++
++/* look into a directory from now on */
++static void change_poll_follow( struct change_poll_entry *entry, int silent )
+ {
+-    struct change_poll_entry *entry;
++    struct dir *dir = entry->dir;
++    char *path;
++
++    entry->followed = 1;
++    entry->silent = silent;
++    list_init( &entry->children );
++    rb_init( &entry->tree, change_poll_compare_name );
++
++    /* new directories are looked into first; for a snapshot the directories near the root come first */
++    if (silent) list_add_tail( &dir->poll_due, &entry->scan_entry );
++    else list_add_head( &dir->poll_due, &entry->scan_entry );
++
++    /* Additions, removals and renames are reported by the kernel as they happen. The poll stays for what it does
++     * not report on a directory: changes to the files in it. */
++    if (!entry->parent)
++        entry->watched = add_vnode_watch( get_unix_fd( dir->fd ), change_poll_vnode_event, entry );
++    else if (dir->poll_subdirs < CHANGE_POLL_MAX_SUBDIRS && (path = change_poll_get_entry_path( entry )))
++    {
++        if ((entry->watch_fd = open( path, O_EVTONLY | O_CLOEXEC )) != -1)
++        {
++            if ((entry->watched = add_vnode_watch( entry->watch_fd, change_poll_vnode_event, entry )))
++                dir->poll_subdirs++;
++            else
++            {
++                close( entry->watch_fd );
++                entry->watch_fd = -1;
++            }
++        }
++        free( path );
++    }
++}
++
++/* compare a directory, without those below it, with its snapshot */
++static void change_poll_scan( struct change_poll_entry *parent )
++{
++    struct change_poll_entry *entry, *next;
++    struct dir *dir = parent->dir;
++    int initial = parent->silent && !parent->scanned;
+     struct dirent *de;
+     DIR *unix_dir;
+-    size_t path_len = strlen( path ), prefix_len = prefix ? strlen( prefix ) + 1 : 0;
++    char *path;
+ 
+-    if (!(unix_dir = opendir( path ))) return;
++    list_remove( &parent->scan_entry );
++    list_add_tail( &dir->poll_done, &parent->scan_entry );
+ 
++    if (!(path = change_poll_get_entry_path( parent ))) return;
++    unix_dir = opendir( path );
++    free( path );
++    if (!unix_dir) return;
++
++    parent->scan++;
+     while ((de = readdir( unix_dir )))
+     {
++        struct rb_entry *rb;
+         struct stat st;
+-        char *full_path, *name;
+         unsigned int filter;
++        int added = 0;
+ 
+         if (!strcmp( de->d_name, "." ) || !strcmp( de->d_name, ".." )) continue;
+-        if (!(full_path = malloc( path_len + strlen( de->d_name ) + 2 ))) continue;
+-        snprintf( full_path, path_len + strlen( de->d_name ) + 2, "%s/%s", path, de->d_name );
++        if (fstatat( dirfd( unix_dir ), de->d_name, &st, AT_SYMLINK_NOFOLLOW ) == -1) continue;
+ 
+-        if (lstat( full_path, &st ) == -1 || !(name = malloc( prefix_len + strlen( de->d_name ) + 1 )))
++        entry = NULL;
++        if ((rb = rb_get( &parent->tree, de->d_name )))
+         {
+-            free( full_path );
+-            continue;
++            entry = RB_ENTRY_VALUE( rb, struct change_poll_entry, rb );
++            if (S_ISDIR( entry->st.st_mode ) != S_ISDIR( st.st_mode ))  /* another one of the same name */
++            {
++                change_poll_free_entry( entry, 1 );
++                entry = NULL;
++            }
+         }
+-        snprintf( name, prefix_len + strlen( de->d_name ) + 1, "%s%s%s", prefix ? prefix : "", prefix ? "/" : "",
+-                  de->d_name );
+-        (*count)++;
+ 
+-        if (!(entry = change_poll_find_entry( dir, name )))
++        if (!entry)
+         {
+-            if ((entry = change_poll_add_entry( dir, name, &st )) && !initial)
+-            {
+-                filter = change_poll_name_filter( &st ) | FILE_NOTIFY_CHANGE_CREATION;
+-                change_poll_notify( dir, FILE_ACTION_ADDED, filter, name );
+-            }
++            if (!(entry = change_poll_add_entry( dir, parent, de->d_name, &st ))) continue;
++            added = 1;
++            filter = change_poll_name_filter( &st ) | FILE_NOTIFY_CHANGE_CREATION;
++            if (!initial) change_poll_notify( dir, FILE_ACTION_ADDED, filter, entry->name );
+         }
+         else
+         {
+-            entry->seen = 1;
+             filter = change_poll_modified_filter( &entry->st, &st );
+-            if (!initial && filter) change_poll_notify( dir, FILE_ACTION_MODIFIED, filter, name );
++            if (filter) change_poll_notify( dir, FILE_ACTION_MODIFIED, filter, entry->name );
+             entry->st = st;
+         }
++        entry->seen = parent->scan;
+ 
+-        if (entry && dir->subtree && S_ISDIR( st.st_mode ) && depth < CHANGE_POLL_MAX_TREE_DEPTH &&
+-            *count < CHANGE_POLL_MAX_TREE_ENTRIES)
+-        {
+-            if (entry->watch_fd == -1 && dir->poll_subdirs < CHANGE_POLL_MAX_SUBDIRS &&
+-                (entry->watch_fd = open( full_path, O_EVTONLY )) != -1)
+-            {
+-                if (add_vnode_watch( entry->watch_fd, change_poll_vnode_event, dir )) dir->poll_subdirs++;
+-                else
+-                {
+-                    close( entry->watch_fd );
+-                    entry->watch_fd = -1;
+-                }
+-            }
+-            change_poll_scan_path( dir, full_path, name, initial, depth + 1, count );
+-        }
+-        free( name );
+-        free( full_path );
++        if (dir->subtree && S_ISDIR( st.st_mode ) && !entry->followed &&
++            entry->depth <= CHANGE_POLL_MAX_TREE_DEPTH && dir->poll_count < CHANGE_POLL_MAX_TREE_ENTRIES)
++            change_poll_follow( entry, initial || !added );
+     }
+     closedir( unix_dir );
++    parent->scanned = 1;
++
++    LIST_FOR_EACH_ENTRY_SAFE( entry, next, &parent->children, struct change_poll_entry, entry )
++        if (entry->seen != parent->scan) change_poll_free_entry( entry, 1 );
+ }
+ 
+-static void change_poll_scan_dir( struct dir *dir, int initial )
++/* scan directories until the pass over the tree is complete or the time is up, at least one */
++static void change_poll_run( struct dir *dir, timeout_t end )
+ {
+-    struct change_poll_entry *entry, *next;
+-    unsigned int count = 0;
+-    char *path;
+-
+-    LIST_FOR_EACH_ENTRY( entry, &dir->poll_entries, struct change_poll_entry, entry )
+-        entry->seen = 0;
+-
+-    if (!(path = change_poll_get_path( dir ))) return;
+-    change_poll_scan_path( dir, path, NULL, initial, 0, &count );
+-    free( path );
++    struct list *ptr;
+ 
+-    LIST_FOR_EACH_ENTRY_SAFE( entry, next, &dir->poll_entries, struct change_poll_entry, entry )
++    while ((ptr = list_head( &dir->poll_due )))
+     {
+-        if (entry->seen) continue;
+-        if (!initial) change_poll_notify( dir, FILE_ACTION_REMOVED,
+-                                          change_poll_name_filter( &entry->st ), entry->name );
+-        change_poll_free_entry( dir, entry );
++        change_poll_scan( LIST_ENTRY( ptr, struct change_poll_entry, scan_entry ));
++        if (monotonic_counter() >= end) break;
+     }
++    if (list_empty( &dir->poll_due )) list_move_tail( &dir->poll_due, &dir->poll_done );
+ }
+ 
+ static void change_poll_callback( void *private )
+ {
++    timeout_t start = monotonic_counter(), elapsed;
++    unsigned int count = 0;
+     struct dir *dir;
+ 
+     (void)private;
+     change_poll_timer = NULL;
+ 
+     LIST_FOR_EACH_ENTRY( dir, &change_list, struct dir, entry )
+-        if (dir->filter)
+-            change_poll_scan_dir( dir, 0 );
++        if (dir->poll_root) count++;
++
++    LIST_FOR_EACH_ENTRY( dir, &change_list, struct dir, entry )
++        if (dir->poll_root) change_poll_run( dir, monotonic_counter() + CHANGE_POLL_TIME / count );
+ 
+-    if (!list_empty( &change_list ))
+-        change_poll_timer = add_timeout_user( CHANGE_POLL_INTERVAL, change_poll_callback, NULL );
++    if (list_empty( &change_list )) return;
++    elapsed = monotonic_counter() - start;
++    change_poll_timer = add_timeout_user( -max( CHANGE_POLL_INTERVAL, elapsed * CHANGE_POLL_LOAD ),
++                                          change_poll_callback, NULL );
+ }
+ 
+ /* the kernel says the directory's entries changed: report them now, without waiting for the next poll */
+ static void change_poll_vnode_event( void *private )
+ {
+-    struct dir *dir = private;
++    struct change_poll_entry *entry = private;
++    struct dir *dir = entry->dir;
++    timeout_t end = monotonic_counter() + CHANGE_POLL_EVENT_TIME;
++    struct list *ptr;
++
++    change_poll_scan( entry );
+ 
+-    if (dir->filter) change_poll_scan_dir( dir, 0 );
++    /* and what is in the directories that were added */
++    while ((ptr = list_head( &dir->poll_due )) && monotonic_counter() < end)
++    {
++        entry = LIST_ENTRY( ptr, struct change_poll_entry, scan_entry );
++        if (entry->silent || entry->scanned) break;
++        change_poll_scan( entry );
++    }
+ }
+ 
+ static void change_poll_adjust_changes( struct dir *dir )
+ {
+-    /* the first snapshot, taken again when the watch becomes recursive: what is in the tree now is not a change */
+-    if (list_empty( &dir->poll_entries ) || (dir->subtree && !dir->poll_subtree))
++    /* the first snapshot: what is in the tree now is not a change */
++    if (!dir->poll_root && (dir->poll_root = change_poll_add_entry( dir, NULL, "", NULL )))
+     {
+-        dir->poll_subtree = dir->subtree;
+-        change_poll_scan_dir( dir, 1 );
++        change_poll_follow( dir->poll_root, 1 );
++        change_poll_run( dir, monotonic_counter() + CHANGE_POLL_FIRST_TIME );
+     }
+-    /* Additions, removals and renames are reported by the kernel as they happen. The poll below stays for what
+-     * it does not report on a directory: changes to the files in it. */
+-    if (!dir->poll_watched)
+-        dir->poll_watched = add_vnode_watch( get_unix_fd( dir->fd ), change_poll_vnode_event, dir );
+ 
+     if (!change_poll_timer)
+-        change_poll_timer = add_timeout_user( CHANGE_POLL_INTERVAL, change_poll_callback, NULL );
++        change_poll_timer = add_timeout_user( -CHANGE_POLL_INTERVAL, change_poll_callback, NULL );
+ }
+ 
+ #else
+@@ -710,9 +808,6 @@ static void dir_destroy( struct object *obj )
+ 
+     while ((record = get_first_change_record( dir ))) free( record );
+ 
+-#if defined(__APPLE__) && !defined(HAVE_SYS_INOTIFY_H)
+-    if (dir->poll_watched) remove_vnode_watch( get_unix_fd( dir->fd ), dir );
+-#endif
+     change_poll_free_entries( dir );
+     release_dir_cache_entry( dir );
+     release_object( dir->fd );
+@@ -1435,10 +1530,11 @@ struct object *create_dir_obj( struct fd *fd, unsigned int access, mode_t mode )
+     dir->client_process = NULL;
+     set_fd_user( fd, &dir_fd_ops, &dir->obj );
+ #if defined(__APPLE__) && !defined(HAVE_SYS_INOTIFY_H)
+-    list_init( &dir->poll_entries );
+-    dir->poll_watched = 0;
++    dir->poll_root = NULL;
++    list_init( &dir->poll_due );
++    list_init( &dir->poll_done );
++    dir->poll_count = 0;
+     dir->poll_subdirs = 0;
+-    dir->poll_subtree = 0;
+ #endif
+ 
+     dir_add_to_existing_notify( dir );

@@ -1,0 +1,126 @@
+From 5f0f1460518c122a03a372122a5788b8e2f3a489 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Mon, 14 Dec 2026 22:12:34 -0700
+Subject: [PATCH 185/185] ntdll: Emulate a CPUID in the 32-bit code segment on macOS.
+
+NCGuard, in AION 2, runs one CPUID in code segment 0x23 and continues
+from the fault after it. macOS has no such segment, and Rosetta raises
+SIGILL before the code that switches to it ran: the game's handler then
+goes back with a stack pointer that was never saved, and the game hangs
+or exits before it has a window. Report the fault that Windows does.
+
+Based on ncgate.c (MIT License) in
+https://github.com/Shadow0Broker/aion2-crossover-fix
+---
+ dlls/ntdll/unix/signal_x86_64.c | 91 +++++++++++++++++++++++++++++++++
+ 1 file changed, 91 insertions(+)
+
+diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
+index f12e2225155..41b1a994fb7 100644
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -2232,6 +2232,88 @@ static inline BOOL emulate_xgetbv( ucontext_t *sigcontext, CONTEXT *context )
+     TRACE_(seh)( "emulated an XGETBV instruction\n" );
+     return TRUE;
+ }
++
++/***********************************************************************
++ *           emulate_cpuid_cs32
++ *
++ * NCGuard (AION 2) runs one CPUID in the 32-bit code segment: a stub saves the registers, switches to cs 0x23 and
++ * another stack with IRETQ, and lands on a CPUID in the last two bytes below 4GB. The instruction pointer then wraps
++ * to 0, which faults, and the program's exception handler goes back to the 64-bit part of the stub.
++ *
++ * 0x23 is the 32-bit code segment on Windows, but not on macOS. Rosetta raises SIGILL at the start of the stub,
++ * before any of it ran, and the handler goes back with a stack pointer that was never saved. Do what the stub does
++ * and report the fault that Windows does.
++ *
++ * Based on https://github.com/Shadow0Broker/aion2-crossover-fix (ncgate.c),
++ * Copyright (c) 2026 Joseph Gunthner, MIT License:
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
++ * documentation files (the "Software"), to deal in the Software without restriction, including without limitation
++ * the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and
++ * to permit persons to whom the Software is furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all copies or substantial portions of
++ * the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
++ * THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
++ * CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
++ * IN THE SOFTWARE.
++ */
++static BOOL emulate_cpuid_cs32( ucontext_t *sigcontext, CONTEXT *context )
++{
++    static const BYTE stub[] =
++    {
++        0x53, 0x55, 0x57, 0x56,                          /* push %rbx; push %rbp; push %rdi; push %rsi */
++        0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,  /* push %r12; push %r13; push %r14; push %r15 */
++        0x49, 0x89, 0x20,                                /* movq %rsp,(%r8) */
++        0x66, 0x8c, 0xd0, 0x50, 0x52, 0x9c,              /* movw %ss,%ax; push %rax; push %rdx; pushfq */
++        0x48, 0x8b, 0x41, 0x08, 0x50,                    /* movq 8(%rcx),%rax; push %rax */
++        0x48, 0x8b, 0x01, 0x50,                          /* movq (%rcx),%rax; push %rax */
++        0x48, 0xcf,                                      /* iretq */
++        0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c,  /* pop %r15; pop %r14; pop %r13; pop %r12 */
++        0x5e, 0x5f, 0x5d, 0x5b, 0xc3                     /* pop %rsi; pop %rdi; pop %rbp; pop %rbx; ret */
++    };
++    BYTE code[sizeof(stub)];
++    ULONG64 target[2], regs[8], rsp = context->Rsp - sizeof(regs);
++    unsigned int eax, ebx, ecx, edx;
++
++    if (virtual_uninterrupted_read_memory( (void *)context->Rip, code, sizeof(code) ) != sizeof(code) ||
++        memcmp( code, stub, sizeof(stub) ))
++        return FALSE;
++    if (virtual_uninterrupted_read_memory( (void *)context->Rcx, target, sizeof(target) ) != sizeof(target) ||
++        target[0] != 0xfffffffe || target[1] != 0x23)
++        return FALSE;
++    if (virtual_uninterrupted_read_memory( (void *)target[0], code, 2 ) != 2 || code[0] != 0x0f || code[1] != 0xa2)
++        return FALSE;
++
++    regs[0] = context->R15;
++    regs[1] = context->R14;
++    regs[2] = context->R13;
++    regs[3] = context->R12;
++    regs[4] = context->Rsi;
++    regs[5] = context->Rdi;
++    regs[6] = context->Rbp;
++    regs[7] = context->Rbx;
++    if (virtual_uninterrupted_write_memory( (void *)rsp, regs, sizeof(regs) ) ||
++        virtual_uninterrupted_write_memory( (void *)context->R8, &rsp, sizeof(rsp) ))
++        return FALSE;
++
++    __asm__ __volatile__( "cpuid" : "=a" (eax), "=b" (ebx), "=c" (ecx), "=d" (edx)
++                          : "0" ((unsigned int)target[0]), "2" ((unsigned int)context->Rcx) );
++    context->Rsp   = context->Rdx;
++    context->Rax   = eax;
++    context->Rbx   = ebx;
++    context->Rcx   = ecx;
++    context->Rdx   = edx;
++    context->Rip   = 0;
++    context->SegCs = target[1];
++    /* the exception is delivered on the stack that the stub switched to */
++    RSP_sig(sigcontext) = context->Rsp;
++    TRACE_(seh)( "emulated a CPUID instruction in the 32-bit code segment\n" );
++    return TRUE;
++}
+ #endif
+ 
+ 
+@@ -2702,6 +2784,15 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+         if (handle_cet_nop( sigcontext, &context.c )) return;
+         /* CW HACK 23427 */
+         if (emulate_xgetbv( sigcontext, &context.c )) return;
++        if (emulate_cpuid_cs32( sigcontext, &context.c ))
++        {
++            rec.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
++            rec.ExceptionAddress = NULL;
++            rec.NumberParameters = 2;
++            rec.ExceptionInformation[0] = EXCEPTION_EXECUTE_FAULT;
++            rec.ExceptionInformation[1] = 0;
++            break;
++        }
+ #endif
+         rec.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
+         break;
