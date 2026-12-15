@@ -21,7 +21,7 @@ if [[ $step == configure || $step == all ]]; then
   grep -E "^configure: (WARNING|error)|won't be supported" $ROOT/logs/wine-configure.log || true
 fi
 # Add the optional D3DMetal cache to the native loader, including incremental builds.
-cache=(-f Makefile -f $ROOT/scripts/d3dmetal-cache.mk CACHE_ARCH=arm64)
+cache=(-f Makefile -f $ROOT/tools/d3dmetal-cache/cache.mk CACHE_ARCH=arm64)
 if [[ $step == build || $step == all ]]; then
   make -C $B $cache -j$JOBS > $ROOT/logs/wine-make.log 2>&1
 fi

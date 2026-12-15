@@ -35,7 +35,7 @@ if [[ -n $X86_WINE_MODULES ]]; then
   exit 0
 fi
 # Add the optional D3DMetal cache to the native loader, including incremental builds.
-cache=(-f Makefile -f $ROOT/scripts/d3dmetal-cache.mk CACHE_ARCH=x86_64)
+cache=(-f Makefile -f $ROOT/tools/d3dmetal-cache/cache.mk CACHE_ARCH=x86_64)
 
 make -C $B $cache -j${JOBS:-$(sysctl -n hw.ncpu)}
 rm -rf $I

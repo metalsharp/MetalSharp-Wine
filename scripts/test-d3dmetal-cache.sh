@@ -42,7 +42,7 @@ cat > Makefile <<'EOF'
 loader/wine: probe.mm
 	/usr/bin/clang++ -arch $(CACHE_ARCH) -std=c++17 -framework Foundation $< $(LDFLAGS) -o $@
 EOF
-make -f Makefile -f "$here/d3dmetal-cache.mk" CACHE_ARCH="$arch" \
+make -f Makefile -f "$here/../tools/d3dmetal-cache/cache.mk" CACHE_ARCH="$arch" \
   cache_test_flags=-DMETALSHARP_CACHE_TEST loader/wine
 export METALSHARP_CACHE_TEST_ROOT="$tmp/cache"
 unset METALSHARP_PIPELINE_CACHE_MAX_MB
