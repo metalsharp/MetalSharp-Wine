@@ -68,46 +68,64 @@ static BOOL send_chunk(Relay *r, const char *buf, uint32_t n) {
  * A signal too many makes that reader block on an empty pipe: in Steam that is the IPC thread every client shares,
  * and Steam stops answering. So signals are not made here: each one the writer gives crosses the socket, as an empty
  * chunk, after the bytes written before it. */
+#define SIGNAL_POINT (5 + 0x400) /* what the writer has written of a frame, at most, when it signals */
+
+/* Read n bytes that are in the pipe and send them on. */
+static BOOL forward(Relay *r, char *buf, DWORD n, uint64_t *total) {
+    while (n) {
+        DWORD k = 0;
+        if (!ReadFile(r->rd, buf, n, &k, NULL) || !k) { LOG("%s: pipe read ended (%lu) after %llu bytes", r->name, GetLastError(), (unsigned long long)*total); return FALSE; }
+        *total += k;
+        if (getenv("STEAMBRIDGE_VERBOSE")) { char h[100] = ""; for (DWORD i = 0; i < k && i < 32; i++) sprintf(h + 3 * i, "%02x ", (unsigned char)buf[i]); LOG("%s: pipe->sock %lu bytes: %s", r->name, k, h); }
+        if (!send_chunk(r, buf, k)) { LOG("%s: socket send failed %d", r->name, WSAGetLastError()); return FALSE; }
+        n -= k;
+    }
+    return TRUE;
+}
+
+static BOOL forward_signal(Relay *r) {
+    if (getenv("STEAMBRIDGE_VERBOSE")) LOG("%s: pipe->sock signal", r->name);
+    if (send_chunk(r, NULL, 0)) return TRUE;
+    LOG("%s: socket send failed %d", r->name, WSAGetLastError());
+    return FALSE;
+}
+
+/* A signal comes after its frame's head and first 1 KiB, and the writer may then block on the rest until the reader
+ * takes it: the signal follows the bytes that were in the pipe when it was seen, and goes before what comes later.
+ *
+ * The relay can read a frame's head before the writer has signalled, so it looks at the event before every read, not
+ * only when the pipe is empty. A large frame otherwise goes ahead of its own signal: the far relay blocks on the full
+ * pipe of a reader that still waits for the signal, which is in the socket behind the frame, and the game hangs.
+ * The peek comes before the look: with no signal yet, none of the bytes it counted came after one. */
 static DWORD WINAPI pipe_to_sock(void *p) {
     Relay *r = p;
     char buf[0x2000];
     uint64_t total = 0;
+    BOOL unmarked = FALSE; /* without the writer's event (its duplicate failed): bytes sent since the last signal */
     for (;;) {
+        DWORD avail = 0;
         BOOL signalled = FALSE;
-        if (r->ev_in) {
-            signalled = WaitForSingleObject(r->ev_in, 2) == WAIT_OBJECT_0;
-            if (signalled) ResetEvent(r->ev_in);
-        } else Sleep(2);
-        /* A signal comes after its frame's head and first 1 KiB, and the writer may then block on the rest until
-         * the reader takes it: the signal follows the bytes that were in the pipe when it was seen, and goes before
-         * what comes later. */
-        BOOL any = FALSE, marked = !signalled;
-        DWORD before_mark = 0;
-        if (signalled && !PeekNamedPipe(r->rd, NULL, 0, NULL, &before_mark, NULL)) before_mark = 0;
-        if (before_mark > 5 + 0x400) before_mark = 5 + 0x400; /* what the writer wrote before it signalled */
-        for (;;) {
-            DWORD avail = 0, n = 0;
-            if (!marked && !before_mark) {
-                if (getenv("STEAMBRIDGE_VERBOSE")) LOG("%s: pipe->sock signal", r->name);
-                if (!send_chunk(r, NULL, 0)) { LOG("%s: socket send failed %d", r->name, WSAGetLastError()); goto out; }
-                marked = TRUE;
-            }
-            if (!PeekNamedPipe(r->rd, NULL, 0, NULL, &avail, NULL)) { LOG("%s: pipe ended (%lu) after %llu bytes", r->name, GetLastError(), (unsigned long long)total); goto out; }
-            if (!avail) break;
-            if (avail > sizeof buf) avail = sizeof buf;
-            if (!marked && avail > before_mark) avail = before_mark;
-            if (!ReadFile(r->rd, buf, avail, &n, NULL) || !n) { LOG("%s: pipe read ended (%lu) after %llu bytes", r->name, GetLastError(), (unsigned long long)total); goto out; }
-            total += n;
-            any = TRUE;
-            if (!marked) before_mark -= n < before_mark ? n : before_mark;
-            if (getenv("STEAMBRIDGE_VERBOSE")) { char h[100] = ""; for (DWORD i = 0; i < n && i < 32; i++) sprintf(h + 3 * i, "%02x ", (unsigned char)buf[i]); LOG("%s: pipe->sock %lu bytes: %s", r->name, n, h); }
-            if (!send_chunk(r, buf, n)) { LOG("%s: socket send failed %d", r->name, WSAGetLastError()); goto out; }
+        if (!PeekNamedPipe(r->rd, NULL, 0, NULL, &avail, NULL)) goto ended;
+        if (r->ev_in) signalled = WaitForSingleObject(r->ev_in, avail ? 0 : 2) == WAIT_OBJECT_0;
+        if (signalled) {
+            ResetEvent(r->ev_in);
+            if (!PeekNamedPipe(r->rd, NULL, 0, NULL, &avail, NULL)) goto ended;
+            if (!forward(r, buf, avail < SIGNAL_POINT ? avail : SIGNAL_POINT, &total) || !forward_signal(r)) break;
+        } else if (avail) {
+            if (!forward(r, buf, avail < sizeof buf ? avail : sizeof buf, &total)) break;
+            unmarked = !r->ev_in;
+        } else {
+            /* every batch of bytes counts as signalled */
+            if (unmarked && !forward_signal(r)) break;
+            unmarked = FALSE;
+            if (r->done) break;
+            if (!r->ev_in) Sleep(2);
         }
-        /* without the writer's event (its duplicate failed), every batch of bytes counts as signalled */
-        if (any && !r->ev_in && !send_chunk(r, NULL, 0)) { LOG("%s: socket send failed %d", r->name, WSAGetLastError()); goto out; }
-        if (r->done) break;
+        continue;
+    ended:
+        LOG("%s: pipe ended (%lu) after %llu bytes", r->name, GetLastError(), (unsigned long long)total);
+        break;
     }
-out:
     shutdown(r->s, SD_SEND);
     InterlockedExchange(&r->done, 1);
     return 0;
