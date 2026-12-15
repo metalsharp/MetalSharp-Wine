@@ -544,7 +544,10 @@ static VkResult init_physical_device( struct vulkan_physical_device *physical_de
             VkPhysicalDeviceMapMemoryPlacedPropertiesEXT map_placed_props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_PROPERTIES_EXT};
             VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,.pNext = &map_placed_props};
 
-            instance->p_vkGetPhysicalDeviceProperties2( host_physical_device, &props );
+            /* MetalSharp: the KHR entry point, as for vkGetPhysicalDeviceFeatures2KHR above. MoltenVK, which Wine
+             * opens without a loader, has no core 1.1 functions in a Vulkan 1.0 instance such as win32u's own for
+             * D3DKMT: a 32-bit process called a null pointer here, holding display_lock, on a display change. */
+            instance->p_vkGetPhysicalDeviceProperties2KHR( host_physical_device, &props );
             physical_device->map_placed_align = map_placed_props.minPlacedMemoryMapAlignment;
             TRACE( "Using placed map with alignment %u\n", physical_device->map_placed_align );
         }
