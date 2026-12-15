@@ -32,5 +32,14 @@ mkdir -p "$OUT" "$STAGE"
     "$ROOT/exports/wfdx-launchers-v1.def" \
     -ldxguid -lgdi32 -luser32 -o "$OUT/wfdx-launchers-v1.dll"
 "$WINEBUILD" --builtin "$OUT/wfdx-launchers-v1.dll"
-cp -f "$OUT/wfdx-launchers-v1.dll" "$STAGE/"
-echo "staged: $STAGE/wfdx-launchers-v1.dll"
+# The D3D11 frontend for D3DMetal (src/d3d11guard), and the placeholder it loads D3DMetal's d3d11
+# through, as build.sh makes them for x86_64
+"$CC" -shared -O2 -Wall -Wextra -Werror \
+    $WFDXCOMPAT_CFLAGS \
+    "$ROOT/src/d3d11guard/frontend.c" "$ROOT/exports/d3d11guard.def" \
+    -ldxguid -o "$OUT/d3d11.dll"
+"$WINEBUILD" --builtin "$OUT/d3d11.dll"
+"$WINEBUILD" --dll --fake-module -b arm64ec-w64-mingw32 -F wfdxbackend-d3d11.dll \
+    -o "$OUT/wfdxbackend-d3d11.dll"
+cp -f "$OUT/wfdx-launchers-v1.dll" "$OUT/d3d11.dll" "$OUT/wfdxbackend-d3d11.dll" "$STAGE/"
+echo "staged: $STAGE"
