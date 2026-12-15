@@ -26,6 +26,7 @@
 
 #include "config.h"
 
+#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,14 +34,17 @@
 
 #include "windef.h"
 #include "unix_private.h"
+#include "wine/debug.h"
 
 #ifdef __APPLE__
+
+WINE_DEFAULT_DEBUG_CHANNEL(module);
 
 /* Apple's D3DMetal has arm64 code from Game Porting Toolkit 4.0 beta 4 on: its Windows side
  * (wine/aarch64-windows) is ARM64X, so that, as with Mullion, one DLL serves native ARM64 programs and x86_64
  * ones, whose own code FEX runs. its Unix side (wine/aarch64-unix) is external/libd3dshared.dylib under each
  * DLL's name. it has no 32-bit side. The libcrossarchitecture it comes with is another x86_64 emulator, which
- * is not used here. */
+ * runs a program's code in place of FEX when METALSHARP_CROSSARCHITECTURE=1 (load_arm64ec_module). */
 static const char *const d3dmetal_module_names[] =
 {
     "dxgi.dll",
@@ -125,6 +129,20 @@ char *resolve_d3dmetal_unixlib_path( const char *path )
     if (!strcasecmp( file, "nvngx" )) strcpy( file, "nvngx-on-metalfx" );
     strcat( file, ".so" );
     return d3dmetal_runtime_file( "wine/aarch64-unix", file );
+}
+
+/* Apple's x86_64 emulator, whatever the graphics backend. Its Unix side and CrossArchitecture.framework need
+ * macOS 27: where they don't load there is no DLL either, and ntdll takes FEX. */
+char *resolve_crossarchitecture_pe_path( const char *name )
+{
+    char *unixlib;
+    void *handle;
+
+    if (strcasecmp( name, "libcrossarchitecture.dll" )) return NULL;
+    if (!(unixlib = d3dmetal_runtime_file( "wine/aarch64-unix", "libcrossarchitecture.so" ))) return NULL;
+    if (!(handle = dlopen( unixlib, RTLD_NOW ))) ERR( "failed to load %s: %s\n", debugstr_a(unixlib), dlerror() );
+    free( unixlib );
+    return handle ? d3dmetal_runtime_file( "wine/aarch64-windows", "libcrossarchitecture.dll" ) : NULL;
 }
 
 #endif

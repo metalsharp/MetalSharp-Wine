@@ -403,6 +403,7 @@ extern BOOL d3dmetal_runtime_available(void);
 extern BOOL is_d3dmetal_module_name( const char *path );
 extern char *resolve_d3dmetal_pe_path( const char *module, USHORT machine );
 extern char *resolve_d3dmetal_unixlib_path( const char *path );
+extern char *resolve_crossarchitecture_pe_path( const char *name );
 extern BOOL dxmt_graphics_backend_enabled(void);
 extern BOOL dxmt_runtime_available(void);
 extern BOOL wfdxcompat_launcher_runtime_enabled(void);
