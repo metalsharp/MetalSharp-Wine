@@ -1,0 +1,106 @@
+--- pipeline_cache.mm
++++ pipeline_cache.mm
+@@ -16,5 +16,5 @@
+  * two previous sessions wrote. The classic calls are cached one pipeline to an
+  * archive (below). A game sees nothing of it, as of a driver's shader cache.
+- * <prefix>=0 turns it off. rosetta_pipeline_cache.mm runs it inside a Rosetta game,
++ * MetalSharp enables it only for <prefix>=1 or full. rosetta_pipeline_cache.mm runs it inside a Rosetta game,
+  * where D3DMetal is loaded into the game itself (pbz_pipeline_cache_configure names it).
+  *
+@@ -30,9 +30,6 @@
+  * deleted in the background, except the most recently used one for the same GPU and macOS
+  * (two runners used in turn); the folder itself starts over when the macOS build changed.
+- * The writer is on only for the D3DMetal builds this code is meant for (kKnownD3DMetal).
+- * Any other D3DMetal gets lookups only, which find what a <prefix>_WRITE_ANY=1 run wrote
+- * in that build's own folder and nothing else, and leaves every folder as it is.
+  *
+- * <prefix>_CLASSIC_ONLY=1 keeps the classic calls' cache and leaves Metal 4 alone: no
++ * <prefix>=1 keeps the classic calls' cache and leaves Metal 4 alone: no
+  * Metal 4 compiler is probed or hooked, no serializer is made, no Metal 4 archive is loaded
+  * or written (not at the end either) and no older session's archive is removed. The
+@@ -102,8 +99,7 @@
+
+ bool cache_on;
+-/* Off on a D3DMetal not in kKnownD3DMetal: then archives already in its folder are looked
+- * up and nothing is written, pruned or moved (<prefix>_WRITE_ANY=1 turns it on anyway). */
++/* MetalSharp enables the cache explicitly for the current process. */
+ bool writer_on;
+-/* <prefix>_CLASSIC_ONLY=1: the classic calls only; nothing of Metal 4 is touched. */
++/* <prefix>=1: the classic calls only; nothing of Metal 4 is touched. */
+ bool classic_only;
+ NSString *cache_directory;            /* retained */
+@@ -116,14 +112,4 @@
+ std::string &d3dmetal_uuid = *new std::string;   /* "8E9588FC-...", or empty */
+ std::string &converter_uuid = *new std::string;  /* the same for libmetalirconverter */
+-
+-/* The D3DMetal builds this cache writes for (ORIGIN.md): 4.0b3, CrossOver Preview 41303's,
+- * played with the first version of this code; 4.0b4, 41428's (Rosetta's x86_64 slice and the
+- * arm64 slice FEX's worker loads), where the first version failed and this one has run only
+- * in a test harness so far. */
+-const char *const kKnownD3DMetal[] = {
+-    "4418EC47-C3F0-3285-A056-15D87D785FFE",   /* 4.0b3 x86_64 */
+-    "8E9588FC-7832-3849-9E77-EF3F68CE3AC8",   /* 4.0b4 x86_64 */
+-    "2F5B0986-3A8C-35FB-9C4E-9F1F9EEA4519",   /* 4.0b4 arm64 */
+-};
+
+ /* Metal 4: what each serializer captured since it was last written.
+@@ -370,4 +356,7 @@
+ void sweep()
+ {
++#ifdef METALSHARP_CACHE_TEST
++    return;  // Keep device probes out of the user's gpuarchiver folders.
++#endif
+     std::unique_lock<std::mutex> busy(sweep_mutex, std::try_to_lock);
+     if (!busy.owns_lock()) return;
+@@ -1122,11 +1111,4 @@
+ }
+
+-bool known_d3dmetal()
+-{
+-    for (const char *known : kKnownD3DMetal)
+-        if (d3dmetal_uuid == known) return true;
+-    return false;
+-}
+-
+ NSString *os_version()
+ {
+@@ -1396,8 +1378,7 @@
+         {
+             const char *setting = std::getenv(off_variable);
+-            cache_on = !(setting && !std::strcmp(setting, "0"));
+-            const std::string only = std::string(off_variable) + "_CLASSIC_ONLY";
+-            const char *only_setting = std::getenv(only.c_str());
+-            classic_only = only_setting && !std::strcmp(only_setting, "1");
++            classic_only = setting && !std::strcmp(setting, "1");
++            cache_on = classic_only || (setting && !std::strcmp(setting, "full"));
++            if (!cache_on) return;
+             /* In classic-only mode not even a probe: Metal 4's compilers stay as D3DMetal makes them. */
+             if (!classic_only)
+@@ -1421,12 +1402,5 @@
+             {
+                 identify_images();
+-                const std::string any = std::string(off_variable) + "_WRITE_ANY";
+-                const char *write_any = std::getenv(any.c_str());
+-                writer_on = known_d3dmetal() || (write_any && !std::strcmp(write_any, "1"));
+-                if (!known_d3dmetal())
+-                    std::fprintf(stderr, "%s: pipeline cache: D3DMetal %s is not a version this cache knows; %s%s%s\n",
+-                                 log_prefix, d3dmetal_uuid.empty() ? "(no LC_UUID)" : d3dmetal_uuid.c_str(),
+-                                 writer_on ? "writing anyway, as " : "lookups only", writer_on ? any.c_str() : "",
+-                                 writer_on ? "=1" : "");
++                writer_on = cache_on;
+
+                 char base[PATH_MAX] = {0};
+@@ -1435,5 +1409,5 @@
+                 else
+                 {
+-                    confstr(_CS_DARWIN_USER_CACHE_DIR, base, sizeof(base));
++                    if (!confstr(_CS_DARWIN_USER_CACHE_DIR, base, sizeof(base)) || base[0] != '/') return;
+                     strlcat(base, "/", sizeof(base));
+                     strlcat(base, cache_root, sizeof(base));
+@@ -1555,5 +1529,5 @@
+                     std::fprintf(stderr, "%s: pipeline cache: classic only (Metal 4 archives disabled), as %s=1; "
+                                  "%llu Metal 4 archives (%.1f MB) in the folder are left as they are, not loaded\n",
+-                                 log_prefix, only.c_str(), static_cast<unsigned long long>(left_files), bytes / 1e6);
++                                 log_prefix, off_variable, static_cast<unsigned long long>(left_files), bytes / 1e6);
+                 std::fprintf(stderr, "%s: pipeline cache: %lu Metal 4 archives (%.1f MB) and %llu "
+                              "classic pipelines in %zu keys (%.1f MB) in %s; D3DMetal %s, IR converter %s\n", log_prefix,
