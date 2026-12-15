@@ -6,11 +6,14 @@ The [release notes](https://github.com/metalsharp/MetalSharp-Wine/releases) have
 
 arm64 build:
 
-- **Apple's CrossArchitecture as the x86_64 emulator of a program** (Wine's ntdll): with `METALSHARP_CROSSARCHITECTURE=1`, a program's x86_64 code runs in Apple's emulator, which comes with the Game Porting Toolkit 4.0 beta 4's arm64 D3DMetal, instead of FEX, on any graphics lane. macOS 27 and later; where it can't be loaded the program runs on FEX, and the log says so. 32-bit programs stay on FEX. FEX is still the default. `smoke-routes.sh` checks it.
+- **Apple's CrossArchitecture as the x86_64 emulator of a program** (patch 0363): with `METALSHARP_CROSSARCHITECTURE=1`, a program's x86_64 code runs in Apple's emulator, which comes with the Game Porting Toolkit 4.0 beta 4's arm64 D3DMetal, instead of FEX, on any graphics lane. macOS 27 and later; where it can't be loaded the program runs on FEX, and the log says so. 32-bit programs stay on FEX. FEX is still the default. `smoke-routes.sh` checks it.
 
 Both builds:
 
 - **MetalVulkan 13.0, `e9c997fb`** (from `6945a48d`). Only MoltenVK and SPIRV-Cross changed; DXVK, VKD3D-Proton and the Wine module are the same.
+- **The Steam installer no longer freezes when Next is clicked** (patches 0360 for arm64, 0181 for x86_64, #272 and #271). A 32-bit program that listed the GPUs through MetalVulkan's MoltenVK called a function that isn't there, and stopped at its next mouse message.
+- **Programs that watch a large folder no longer hold up the whole prefix** (patches 0361 for arm64, 0182 for x86_64, #274 and #273). BeamNG.drive never got past its start, and the Steam client stopped responding with it. Up to 65536 entries are followed, instead of 8192.
+- **The network connection's cost is reported** (patches 0362 for arm64, 0183 for x86_64, #276 and #277), as unmetered. VRChat asks for it when it enters a world, and crashed without it.
 
 ## 15.0
 

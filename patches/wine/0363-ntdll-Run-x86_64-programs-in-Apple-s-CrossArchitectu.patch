@@ -1,0 +1,178 @@
+From 78a1c46223e13b76d7535d61a7a087b108cd168b Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Mon, 14 Dec 2026 22:33:29 -0700
+Subject: [PATCH 363/363] ntdll: Run x86_64 programs in Apple's CrossArchitecture when
+ asked to.
+
+Game Porting Toolkit 4.0 beta 4 has an x86_64 emulator for arm64 Wine,
+with the interface Wine loads FEX through. METALSHARP_CROSSARCHITECTURE=1
+takes it in place of the one the registry names, for a program and what
+it starts. No prefix holds its DLL: it is loaded from the D3DMetal runtime
+in the app, on any graphics backend.
+
+Its Unix side needs macOS 27. Where that doesn't load, the program runs in
+the default emulator. 32-bit programs are not affected.
+---
+ dlls/ntdll/loader.c               | 46 +++++++++++++++++++++++++++++++
+ dlls/ntdll/unix/d3dmetal_loader.c | 20 +++++++++++++-
+ dlls/ntdll/unix/loader.c          | 20 ++++++++++++++
+ dlls/ntdll/unix/unix_private.h    |  1 +
+ 4 files changed, 86 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index 71b883fad26..c0d99992eb2 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -4658,6 +4658,45 @@ static void open_known_dll_ntdir(void)
+ 
+ #ifdef __arm64ec__
+ 
++/* METALSHARP_CROSSARCHITECTURE=1: the program's x86_64 code runs in Apple's CrossArchitecture, which comes with the
++ * Game Porting Toolkit's D3DMetal, instead of the emulator the registry names (FEX). No prefix holds its DLL: the
++ * Unix loader maps it from D3DMetal's runtime (D3DMETAL_RUNTIME_DIR, share/metalsharp/runtime in the app). */
++static BOOL load_crossarchitecture_module( WINE_MODREF **wm )
++{
++    static const WCHAR dll[] = L"\\wine\\aarch64-windows\\libcrossarchitecture.dll";
++    static const WCHAR runtime[] = L"\\share\\metalsharp\\runtime\\d3dmetal-gptk4-beta4";
++    UNICODE_STRING value, path;
++    NTSTATUS status;
++    BOOL enabled;
++    WCHAR *p;
++    int i;
++
++    if (get_env_var( L"METALSHARP_CROSSARCHITECTURE", 0, &value )) return FALSE;
++    enabled = !wcscmp( value.Buffer, L"1" );
++    RtlFreeUnicodeString( &value );
++    if (!enabled) return FALSE;
++
++    /* <app>/lib/wine -> <app>/share/metalsharp/runtime */
++    if (get_env_var( L"WINEDLLDIR0", ARRAY_SIZE(runtime) + ARRAY_SIZE(dll), &path )) return FALSE;
++    for (i = 0; i < 2; i++)
++    {
++        if (!(p = wcsrchr( path.Buffer, '\\' ))) break;
++        *p = 0;
++    }
++    if (i == 2)
++    {
++        wcscat( path.Buffer, runtime );
++        wcscat( path.Buffer, dll );
++        p = path.Buffer;
++        if (!wcsncmp( p, L"\\??\\", 4 )) p += 4;
++        status = load_dll( NULL, p, 0, wm, FALSE );
++    }
++    else status = STATUS_DLL_NOT_FOUND;
++    if (status) ERR( "could not load %s, status %lx, using the default emulator\n", debugstr_w(path.Buffer), status );
++    RtlFreeUnicodeString( &path );
++    return !status;
++}
++
+ static void load_arm64ec_module(void)
+ {
+     ULONG buffer[16];
+@@ -4669,6 +4708,13 @@ static void load_arm64ec_module(void)
+     NTSTATUS status;
+     HANDLE key;
+ 
++    if (load_crossarchitecture_module( &wm ))
++    {
++        /* it fails before it has set anything up where its Unix side doesn't load (before macOS 27) */
++        if (!(status = arm64ec_process_init( wm->ldr.DllBase ))) return;
++        ERR( "could not start CrossArchitecture, status %lx, using the default emulator\n", status );
++    }
++
+     InitializeObjectAttributes( &attr, &nameW, OBJ_CASE_INSENSITIVE, 0, NULL );
+     if (!NtOpenKey( &key, KEY_READ | KEY_WOW64_64KEY, &attr ))
+     {
+diff --git a/dlls/ntdll/unix/d3dmetal_loader.c b/dlls/ntdll/unix/d3dmetal_loader.c
+index 4e5e90093e1..47954d0d05e 100644
+--- a/dlls/ntdll/unix/d3dmetal_loader.c
++++ b/dlls/ntdll/unix/d3dmetal_loader.c
+@@ -26,6 +26,7 @@
+ 
+ #include "config.h"
+ 
++#include <dlfcn.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -33,14 +34,17 @@
+ 
+ #include "windef.h"
+ #include "unix_private.h"
++#include "wine/debug.h"
+ 
+ #ifdef __APPLE__
+ 
++WINE_DEFAULT_DEBUG_CHANNEL(module);
++
+ /* Apple's D3DMetal has arm64 code from Game Porting Toolkit 4.0 beta 4 on: its Windows side
+  * (wine/aarch64-windows) is ARM64X, so that, as with Mullion, one DLL serves native ARM64 programs and x86_64
+  * ones, whose own code FEX runs. its Unix side (wine/aarch64-unix) is external/libd3dshared.dylib under each
+  * DLL's name. it has no 32-bit side. The libcrossarchitecture it comes with is another x86_64 emulator, which
+- * is not used here. */
++ * runs a program's code in place of FEX when METALSHARP_CROSSARCHITECTURE=1 (load_arm64ec_module). */
+ static const char *const d3dmetal_module_names[] =
+ {
+     "dxgi.dll",
+@@ -127,4 +131,18 @@ char *resolve_d3dmetal_unixlib_path( const char *path )
+     return d3dmetal_runtime_file( "wine/aarch64-unix", file );
+ }
+ 
++/* Apple's x86_64 emulator, whatever the graphics backend. Its Unix side and CrossArchitecture.framework need
++ * macOS 27: where they don't load there is no DLL either, and ntdll takes FEX. */
++char *resolve_crossarchitecture_pe_path( const char *name )
++{
++    char *unixlib;
++    void *handle;
++
++    if (strcasecmp( name, "libcrossarchitecture.dll" )) return NULL;
++    if (!(unixlib = d3dmetal_runtime_file( "wine/aarch64-unix", "libcrossarchitecture.so" ))) return NULL;
++    if (!(handle = dlopen( unixlib, RTLD_NOW ))) ERR( "failed to load %s: %s\n", debugstr_a(unixlib), dlerror() );
++    free( unixlib );
++    return handle ? d3dmetal_runtime_file( "wine/aarch64-windows", "libcrossarchitecture.dll" ) : NULL;
++}
++
+ #endif
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index 4dad46f8261..f0991b243ba 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -1711,6 +1711,26 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
+         }
+     }
+ 
++    /* Apple's x86_64 emulator, which comes with D3DMetal (METALSHARP_CROSSARCHITECTURE=1) */
++    {
++        char *emulator_pe = resolve_crossarchitecture_pe_path( file + pos + 1 );
++
++        if (emulator_pe)
++        {
++            status = open_builtin_pe_file( emulator_pe, &attr, module, size_ptr, image_info,
++                                           limit_low, limit_high, load_machine, prefer_native, offset );
++            TRACE( "CrossArchitecture %s for %s -> %#lx\n",
++                   debugstr_a(emulator_pe), debugstr_us(nt_name), (long)status );
++            free( emulator_pe );
++            if (status != STATUS_DLL_NOT_FOUND)
++            {
++                ptr = file + pos;
++                d3dmetal_runtime_pe = TRUE;
++                goto done;
++            }
++        }
++    }
++
+     /* WineForge-Internal: the selected DXMT runtime must win over Wine's own builtins. */
+     if (dxmt_graphics_backend_enabled() && is_dxmt_module_name( file + pos + 1 ))
+     {
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index c6e05f0fb63..6dbd2c7034f 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -403,6 +403,7 @@ extern BOOL d3dmetal_runtime_available(void);
+ extern BOOL is_d3dmetal_module_name( const char *path );
+ extern char *resolve_d3dmetal_pe_path( const char *module, USHORT machine );
+ extern char *resolve_d3dmetal_unixlib_path( const char *path );
++extern char *resolve_crossarchitecture_pe_path( const char *name );
+ extern BOOL dxmt_graphics_backend_enabled(void);
+ extern BOOL dxmt_runtime_available(void);
+ extern BOOL wfdxcompat_launcher_runtime_enabled(void);
