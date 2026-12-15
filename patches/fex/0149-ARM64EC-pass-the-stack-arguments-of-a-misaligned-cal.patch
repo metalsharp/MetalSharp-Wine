@@ -1,0 +1,37 @@
+From 18b8c71d803559c3be4e56acac3ff8974d20391e Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Mon, 14 Dec 2026 21:10:58 -0700
+Subject: [PATCH 149/149] ARM64EC: pass the stack arguments of a misaligned call
+
+An x64 caller whose RSP is only 8-byte aligned at a call to a native
+function keeps its return address on the stack (ret_sp_misaligned). x4
+was then left pointing at that return address instead of past it, so
+the entry thunk read the fifth and later arguments one slot too early.
+
+AION 2 (3393110) calls NtQueryVirtualMemory() like this at startup. The
+call got the buffer's length from the wrong slot and failed, and the
+game crashed reading address 8. The same failure is reported in
+FEX-Emu/FEX#6015.
+
+Tested with an x64 program that calls NtQueryVirtualMemory,
+NtQueryInformationProcess, sprintf, MultiByteToWideChar and qsort_s with
+RSP aligned and 8 bytes off: the misaligned calls all failed before and
+pass now; an exception raised from such a call still returns to it.
+---
+ Source/Windows/ARM64EC/Module.S | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/Source/Windows/ARM64EC/Module.S b/Source/Windows/ARM64EC/Module.S
+index 4e3c1c79277..812a0f8a2de 100644
+--- a/Source/Windows/ARM64EC/Module.S
++++ b/Source/Windows/ARM64EC/Module.S
+@@ -103,6 +103,9 @@ ret_sp_misaligned:
+   // In the case of the x64 caller leaving sp only 8-byte aligned, leave the return address on the stack to keep 16-byte
+   // alignment and have the callee return to an x86 ret instruction. FEX can then return to the actual caller keeping
+   // the misaligned RSP.
++  // x4 still has to point past the return address, as it does when that is popped: the entry thunk reads the fifth and
++  // later arguments relative to it, and read each of them one slot too early.
++  add x4, x4, #0x8
+   adrp lr, X64ReturnInstr
+   ldr lr, [lr, #:lo12:X64ReturnInstr]
+   br x17
