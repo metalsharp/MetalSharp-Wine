@@ -4711,7 +4711,9 @@ static void load_arm64ec_module(void)
     if (load_crossarchitecture_module( &wm ))
     {
         /* it fails before it has set anything up where its Unix side doesn't load (before macOS 27) */
+        arm64ec_crossarchitecture = TRUE;
         if (!(status = arm64ec_process_init( wm->ldr.DllBase ))) return;
+        arm64ec_crossarchitecture = FALSE;
         ERR( "could not start CrossArchitecture, status %lx, using the default emulator\n", status );
     }
 

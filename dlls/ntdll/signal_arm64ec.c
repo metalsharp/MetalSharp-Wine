@@ -60,6 +60,8 @@ static NTSTATUS (WINAPI *pThreadInit)(void);
 static void     (WINAPI *pThreadTerm)(HANDLE,LONG);
 static void     (WINAPI *pUpdateProcessorInformation)(SYSTEM_CPU_INFORMATION*);
 
+BOOL arm64ec_crossarchitecture = FALSE;  /* the emulator is Apple's CrossArchitecture */
+
 static BOOLEAN emulated_processor_features[PROCESSOR_FEATURE_MAX];
 static BYTE KiUserExceptionDispatcher_orig[16]; /* to detect patching */
 extern void KiUserExceptionDispatcher_thunk(void) asm("EXP+#KiUserExceptionDispatcher");
@@ -95,6 +97,33 @@ static inline void leave_syscall_callback(void)
     {
         RtlCaptureContext( &ctx );
         if (*cpu_area->SuspendDoorbell) NtContinue( &ctx, FALSE );
+    }
+}
+
+/**********************************************************************
+ *           flush_instruction_cache
+ */
+static void flush_instruction_cache( const void *addr, SIZE_T size )
+{
+    const char *ptr = addr, *end = ptr + size;
+    MEMORY_BASIC_INFORMATION info;
+
+    if (pBTCpu64FlushInstructionCache) pBTCpu64FlushInstructionCache( addr, size );
+
+    /* CrossArchitecture doesn't flush code in pages that can't be written to. Code in a section that is mapped a second
+     * time, writable, changes there all the same (.NET writes all its code that way), and the old code kept running.
+     * It does look at the pages again when their protection is set, even to what it was. */
+    if (!arm64ec_crossarchitecture || !pNotifyMemoryProtect) return;
+    while (ptr < end && !NtQueryVirtualMemory( GetCurrentProcess(), ptr, MemoryBasicInformation, &info, sizeof(info), NULL ))
+    {
+        const char *next = min( (const char *)info.BaseAddress + info.RegionSize, end );
+
+        if (info.Type == MEM_MAPPED && (info.Protect == PAGE_EXECUTE || info.Protect == PAGE_EXECUTE_READ))
+        {
+            pNotifyMemoryProtect( (void *)ptr, next - ptr, info.Protect, FALSE, 0 );
+            pNotifyMemoryProtect( (void *)ptr, next - ptr, info.Protect, TRUE, STATUS_SUCCESS );
+        }
+        ptr = next;
     }
 }
 
@@ -734,8 +763,8 @@ NTSTATUS SYSCALL_API NtFlushInstructionCache( HANDLE process, const void *addr, 
     {
         if (!RtlIsCurrentProcess( process ))
             send_cross_process_notification( process, CrossProcessFlushCache, addr, size, 0 );
-        else if (pBTCpu64FlushInstructionCache)
-            pBTCpu64FlushInstructionCache( addr, size );
+        else
+            flush_instruction_cache( addr, size );
         leave_syscall_callback();
     }
     return status;
@@ -1137,8 +1166,7 @@ void WINAPI ProcessPendingCrossProcessEmulatorWork(void)
                                   entry->id == CrossProcessPostVirtualProtect, entry->args[1] );
             break;
         case CrossProcessFlushCache:
-            if (!pBTCpu64FlushInstructionCache) break;
-            pBTCpu64FlushInstructionCache( (void *)entry->addr, entry->size );
+            flush_instruction_cache( (void *)entry->addr, entry->size );
             break;
         case CrossProcessFlushCacheHeavy:
             if (!pFlushInstructionCacheHeavy) break;
