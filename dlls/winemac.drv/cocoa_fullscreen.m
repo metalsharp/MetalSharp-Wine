@@ -32,6 +32,11 @@
     BOOL requested, managed, transitioning, failed, suppressed, suspended;
     BOOL restoreResizable;
     NSWindowCollectionBehavior restoreFullscreenBehavior;
+    /* MetalSharp: a window with a title bar (NativeFullscreenCaptioned), and what it fills in full screen */
+    BOOL captioned;
+    NSRect fullscreenFrame;
+    NSTimeInterval fillStart;
+    int fillCount;
 }
 @end
 @implementation WineDarwinFullscreenState
@@ -268,6 +273,32 @@ NSUInteger macdrv_cocoa_fullscreen_style(NSWindow *window, NSUInteger style)
     return style;
 }
 
+/* MetalSharp: lift the size limits that keep a window of a fixed size at it; its next resize sets them again */
+static void lift_size_limits(NSWindow *window)
+{
+    [window setContentMinSize:NSZeroSize];
+    [window setContentMaxSize:NSMakeSize(FLT_MAX, FLT_MAX)];
+}
+
+/* MetalSharp: a captioned window's program goes on placing it as a window, with room for the caption, while it is
+ * in full screen. Have it fill the screen again, unless the program won't have it. */
+static void fill_screen(NSWindow *window, WineDarwinFullscreenState *state)
+{
+    NSTimeInterval now;
+
+    if (!state->captioned || !state->managed || NSIsEmptyRect(state->fullscreenFrame) ||
+        NSEqualRects(window.frame, state->fullscreenFrame)) return;
+    now = [NSDate timeIntervalSinceReferenceDate];
+    if (now - state->fillStart > 2.0)
+    {
+        state->fillStart = now;
+        state->fillCount = 0;
+    }
+    if (++state->fillCount > 5) return;
+    lift_size_limits(window);
+    [window setFrame:state->fullscreenFrame display:YES];
+}
+
 void macdrv_cocoa_fullscreen_reconcile(NSWindow *window)
 {
     WineDarwinFullscreenState *state = fullscreen_state(window, NO);
@@ -286,6 +317,7 @@ void macdrv_cocoa_fullscreen_reconcile(NSWindow *window)
         }
         return;
     }
+    if (native) fill_screen(window, state);
     if (native || state->suppressed || !NSApp.active || !window.keyWindow || !window.visible ||
         !window.onActiveSpace || window.miniaturized || window.parentWindow ||
         window.styleMask & (NSWindowStyleMaskUtilityWindow | NSWindowStyleMaskNonactivatingPanel)) return;
@@ -299,6 +331,7 @@ void macdrv_cocoa_fullscreen_reconcile(NSWindow *window)
     [window setStyleMask:window.styleMask | NSWindowStyleMaskResizable];
     [window setCollectionBehavior:(window.collectionBehavior & ~NSWindowCollectionBehaviorFullScreenAuxiliary) |
                                  NSWindowCollectionBehaviorFullScreenPrimary];
+    if (state->captioned) lift_size_limits(window);
     [window toggleFullScreen:nil];
 }
 
@@ -316,6 +349,7 @@ void macdrv_set_window_native_fullscreen(macdrv_window w, int requested)
             state->failed = FALSE;
             state->suppressed = FALSE;
         }
+        state->captioned = requested == MACDRV_FULLSCREEN_CAPTIONED;
         macdrv_cocoa_fullscreen_reconcile(window);
         [[WineDarwinFullscreenPresentation sharedController] update];
     });
@@ -332,6 +366,7 @@ void macdrv_cocoa_fullscreen_transition(NSWindow *window, BOOL entering, BOOL co
         return;
     }
     state->failed = failed;
+    state->fullscreenFrame = entering && !failed ? window.frame : NSZeroRect;
     if ((!entering && !failed) || (entering && failed))
     {
         state->managed = FALSE;

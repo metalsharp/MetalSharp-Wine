@@ -128,6 +128,7 @@ extern bool use_precise_scrolling;
 extern bool mac_style_scroll_wheel;  /* MetalSharp: "MacStyleScrollWheel" Mac Driver option */
 extern bool scroll_momentum;  /* MetalSharp: "ScrollMomentum" Mac Driver option */
 extern bool native_fullscreen;  /* MetalSharp: "NativeFullscreen" Mac Driver option */
+extern bool native_fullscreen_captioned;  /* MetalSharp: "NativeFullscreenCaptioned" Mac Driver option */
 extern bool use_gcmouse;
 extern bool disable_controller_gestures;  /* MetalSharp: "DisableControllerGestures" Mac Driver option */
 extern bool use_notch_area;  /* MetalSharp: "UseNotchArea" Mac Driver option */
@@ -561,6 +562,7 @@ extern void macdrv_window_use_per_pixel_alpha(WineWindow *window, bool use_per_p
 extern void macdrv_set_window_mask(WineWindow *window, CGRect rect);
 /* WineForge-Internal: fullscreen/native-window-intent-v1. */
 extern int macdrv_cocoa_fullscreen_available(void);
+#define MACDRV_FULLSCREEN_CAPTIONED 2  /* MetalSharp: requested for a window with a title bar */
 extern void macdrv_set_window_native_fullscreen(WineWindow *window, int requested);
 extern void macdrv_give_cocoa_window_focus(WineWindow *window, bool activate);
 extern void macdrv_set_window_min_max_sizes(WineWindow *window, CGSize min_size, CGSize max_size);
