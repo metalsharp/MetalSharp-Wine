@@ -9,7 +9,8 @@
 #   - and, on Mullion, run Mullion (its log, with NVIDIA's extension on),
 # both when Wine starts it and when another Windows program starts it (cmd.exe here, Steam for games). The x86_64
 # app's lanes are Mullion, D3DMetal and VKD3D / DXVK, and so are the FEX app's where it carries D3DMetal (macOS 27
-# and later, as MetalSharp offers it). Any failure stops the
+# and later, as MetalSharp offers it). There a program must also run in Apple's CrossArchitecture, the x86_64 emulator
+# that comes with D3DMetal, when its launch.env has METALSHARP_CROSSARCHITECTURE=1, and draw on Mullion. Any failure stops the
 # build: run by package.sh's callers (build-all.sh's smoke step) and package-x86_64.sh.
 set -e
 APP=${1:?usage: smoke-routes.sh <MetalSharp-Wine.app>}
@@ -19,7 +20,7 @@ ROOT=${S:h}
 WINE=$APP/Contents/MacOS/wine
 [[ -x $WINE ]] || { echo "smoke-routes: no $WINE" >&2; exit 1; }
 BIN=$ROOT/tests/bin
-if [[ ! -f $BIN/d3d11info-x86_64.exe || ! -f $BIN/nvapiprobe-x86_64.exe ||
+if [[ ! -f $BIN/d3d11info-x86_64.exe || ! -f $BIN/nvapiprobe-x86_64.exe || ! -f $BIN/cpuident-x86_64.exe ||
       $BIN/d3d11info-x86_64.exe -ot $ROOT/tests/src/d3d11info.c || $BIN/nvapiprobe-x86_64.exe -ot $ROOT/tests/src/nvapiprobe.c ]]; then
   zsh $S/build-tests.sh >/dev/null 2>&1 || { echo "smoke-routes: building tests/ failed (zsh scripts/build-tests.sh)" >&2; exit 1; }
 fi
@@ -76,6 +77,21 @@ MULLION_LOG_PATH=$dir/logs/" > $dir/.metalsharp/launch.env
     else failures+=("dxmt: Mullion wrote no log (MULLION_LOG_PATH)"); fi
   fi
 done
+
+crossarch=($d3dmetal/external/CrossArchitecture.framework(N/))
+if [[ ${APP:t} != *x86_64* && $lanes = *d3dmetal* ]] && (( $#crossarch )); then
+  dir=$WORK/crossarchitecture
+  mkdir -p $dir/.metalsharp
+  cp $BIN/d3d11info-x86_64.exe $BIN/cpuident-x86_64.exe $dir/
+  print -r -- "GRAPHICS_BACKEND=dxmt
+METALSHARP_CROSSARCHITECTURE=1" > $dir/.metalsharp/launch.env
+  for probe in cpuident d3d11info; do
+    (cd $dir && timeout 180 $WINE ./$probe-x86_64.exe > $dir/$probe.txt 2>&1) || true
+  done
+  check "CrossArchitecture" $dir/cpuident.txt 'VirtualApple'  # its CPU's name; FEX's is "Apple Silicon"
+  check "CrossArchitecture" $dir/d3d11info.txt 'frames presented: ok'
+  lanes+=(crossarchitecture)
+fi
 
 if (( $#failures )); then
   print -l "smoke-routes: FAILED for ${APP:t}:" "  "${^failures}

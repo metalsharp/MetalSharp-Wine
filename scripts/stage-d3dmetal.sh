@@ -27,6 +27,10 @@ for f in external/D3DMetal.framework/Versions/A/D3DMetal external/libd3dshared.d
   [[ " $(lipo -archs $X/$f 2>/dev/null) " == *" arm64 "* ]] || fail "$X/$f has no arm64 code (it is an earlier Game Porting Toolkit's)"
   codesign --verify --strict -R='anchor apple' $X/$f 2>/dev/null || fail "$X/$f is not as Apple signed it"
 done
+# CrossArchitecture, Apple's x86_64 emulator (METALSHARP_CROSSARCHITECTURE=1)
+for f in external/CrossArchitecture.framework wine/aarch64-unix/libcrossarchitecture.so; do
+  codesign --verify --strict -R='anchor apple' $X/$f 2>/dev/null || fail "$X/$f is missing or not as Apple signed it"
+done
 rm -rf $O $L; mkdir -p $O/wine $L
 # the arm64 Wine's modules; the x86_64 ones (wine/x86_64-*) are the x86_64 app's
 ditto --noqtn $X/external $O/external

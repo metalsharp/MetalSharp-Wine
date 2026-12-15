@@ -2,6 +2,16 @@
 
 The [release notes](https://github.com/metalsharp/MetalSharp-Wine/releases) have the full list for each release.
 
+## Unreleased
+
+arm64 build:
+
+- **Apple's CrossArchitecture as the x86_64 emulator of a program** (Wine's ntdll): with `METALSHARP_CROSSARCHITECTURE=1`, a program's x86_64 code runs in Apple's emulator, which comes with the Game Porting Toolkit 4.0 beta 4's arm64 D3DMetal, instead of FEX, on any graphics lane. macOS 27 and later; where it can't be loaded the program runs on FEX, and the log says so. 32-bit programs stay on FEX. FEX is still the default. `smoke-routes.sh` checks it.
+
+Both builds:
+
+- **MetalVulkan 13.0, `e9c997fb`** (from `6945a48d`). Only MoltenVK and SPIRV-Cross changed; DXVK, VKD3D-Proton and the Wine module are the same.
+
 ## 15.0
 
 arm64 build:
