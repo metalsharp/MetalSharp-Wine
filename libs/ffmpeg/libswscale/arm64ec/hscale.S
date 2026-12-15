@@ -1256,9 +1256,7 @@ function ff_hscale16to19_X8_neon_asm, export=1
         lsl             w11, w11, #1
         add             x12, x16, x7                // filter1 = filter0 + filterSize*2
         lsl             w9, w9, #1
-        add             x15, x12, x7                // filter2 = filter1 + filterSize*2
         lsl             w10, w10, #1
-        add             x4, x15, x7                 // filter3 = filter2 + filterSize*2
         movi            v0.16b, #0                  // val sum part 1 (for dst[0])
         movi            v1.16b, #0                  // val sum part 2 (for dst[1])
         movi            v2.16b, #0                  // val sum part 3 (for dst[2])
@@ -1267,6 +1265,8 @@ function ff_hscale16to19_X8_neon_asm, export=1
         add             x8,  x3, w10, uxtw          // srcp + filterPos[1]
         add             x10, x3, w11, uxtw          // srcp + filterPos[2]
         add             x11, x3, w9, uxtw           // srcp + filterPos[3]
+        add             x9, x12, x7                 // filter2 = filter1 + filterSize*2
+        add             x4, x9, x7                  // filter3 = filter2 + filterSize*2
         mov             w15, w6                     // filterSize counter
 2:      ld1             {v4.8h}, [x17], #16         // srcp[filterPos[0] + {0..7}]
         ld1             {v5.8h}, [x16], #16         // load 8x16-bit filter values, part 1
@@ -1284,7 +1284,7 @@ function ff_hscale16to19_X8_neon_asm, export=1
         sxtl2           v7.4s, v7.8h                // extend filter upper half
         ld1             {v4.8h}, [x10], #16         // srcp[filterPos[2] + {0..7}]
         mla             v1.4s, v10.4s, v11.4s       // v1 accumulates srcp[filterPos[1] + {0..3}] * filter[{0..3}]
-        ld1             {v5.8h}, [x15], #16         // load 8x16-bit at filter+2*filterSize
+        ld1             {v5.8h}, [x9], #16          // load 8x16-bit at filter+2*filterSize
         uxtl            v10.4s, v4.4h               // extend srcp lower half
         sxtl            v11.4s, v5.4h               // extend filter lower half
         uxtl2           v4.4s, v4.8h                // extend srcp upper half
