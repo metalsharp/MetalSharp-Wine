@@ -67,6 +67,10 @@ Steam's handshake and stream are in `PROTOCOL.md`. In short:
   - host also sends the logged-in account (`ActiveUser`) over it, read live from Steam's registry.
 - Saves: a LinuxHost prefix that is the twin of the arm64 one (`LINUXHOST_TWIN_PREFIX`) uses that prefix's own
   profile folders (AppData's three, Documents, Saved Games), so a game finds the saves Steam Cloud syncs there.
-- One start in about ten stalled after the game's first message, with Steam's IPC thread idle. Not reproduced since.
+- Some starts stalled just after the game connected (VRChat's black window, two of three starts): the relay read a large
+  frame's head before Steam had signalled and then sent the whole frame ahead of the signal, which the game waits for
+  before it reads. Fixed 2026-12-14: the relay looks at the writer's event before every read.
+- `relaytest.c`: the relay alone, between a writer and a reader that behave as Steam's do. `relaytest.exe 800 late`
+  makes the writer signal late and got stuck in most runs before that fix.
 - `probe.c`: the handshake capture tool. `apitest.c`: SteamAPI_Init and a few calls with a game's own
   steam_api64.dll, used to test the bridge.

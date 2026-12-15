@@ -80,6 +80,8 @@ What follows for a relay:
   notice (type 7) reaches the game's thread only through it.
 - **A signal must not wait behind a large frame.** The writer signals after the first 1 KiB and may then block until
   the reader takes the rest.
+- **A signal can come after the relay has read its frame's head.** The writer's event is looked at before every read of
+  the pipe, or the rest of the frame overtakes the signal and the previous rule is broken.
 - **The head in one write**, because of the 4-byte read.
 
 | type | direction | content |
