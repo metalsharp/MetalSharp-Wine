@@ -4658,6 +4658,45 @@ static void open_known_dll_ntdir(void)
 
 #ifdef __arm64ec__
 
+/* METALSHARP_CROSSARCHITECTURE=1: the program's x86_64 code runs in Apple's CrossArchitecture, which comes with the
+ * Game Porting Toolkit's D3DMetal, instead of the emulator the registry names (FEX). No prefix holds its DLL: the
+ * Unix loader maps it from D3DMetal's runtime (D3DMETAL_RUNTIME_DIR, share/metalsharp/runtime in the app). */
+static BOOL load_crossarchitecture_module( WINE_MODREF **wm )
+{
+    static const WCHAR dll[] = L"\\wine\\aarch64-windows\\libcrossarchitecture.dll";
+    static const WCHAR runtime[] = L"\\share\\metalsharp\\runtime\\d3dmetal-gptk4-beta4";
+    UNICODE_STRING value, path;
+    NTSTATUS status;
+    BOOL enabled;
+    WCHAR *p;
+    int i;
+
+    if (get_env_var( L"METALSHARP_CROSSARCHITECTURE", 0, &value )) return FALSE;
+    enabled = !wcscmp( value.Buffer, L"1" );
+    RtlFreeUnicodeString( &value );
+    if (!enabled) return FALSE;
+
+    /* <app>/lib/wine -> <app>/share/metalsharp/runtime */
+    if (get_env_var( L"WINEDLLDIR0", ARRAY_SIZE(runtime) + ARRAY_SIZE(dll), &path )) return FALSE;
+    for (i = 0; i < 2; i++)
+    {
+        if (!(p = wcsrchr( path.Buffer, '\\' ))) break;
+        *p = 0;
+    }
+    if (i == 2)
+    {
+        wcscat( path.Buffer, runtime );
+        wcscat( path.Buffer, dll );
+        p = path.Buffer;
+        if (!wcsncmp( p, L"\\??\\", 4 )) p += 4;
+        status = load_dll( NULL, p, 0, wm, FALSE );
+    }
+    else status = STATUS_DLL_NOT_FOUND;
+    if (status) ERR( "could not load %s, status %lx, using the default emulator\n", debugstr_w(path.Buffer), status );
+    RtlFreeUnicodeString( &path );
+    return !status;
+}
+
 static void load_arm64ec_module(void)
 {
     ULONG buffer[16];
@@ -4668,6 +4707,13 @@ static void load_arm64ec_module(void)
     WINE_MODREF *wm;
     NTSTATUS status;
     HANDLE key;
+
+    if (load_crossarchitecture_module( &wm ))
+    {
+        /* it fails before it has set anything up where its Unix side doesn't load (before macOS 27) */
+        if (!(status = arm64ec_process_init( wm->ldr.DllBase ))) return;
+        ERR( "could not start CrossArchitecture, status %lx, using the default emulator\n", status );
+    }
 
     InitializeObjectAttributes( &attr, &nameW, OBJ_CASE_INSENSITIVE, 0, NULL );
     if (!NtOpenKey( &key, KEY_READ | KEY_WOW64_64KEY, &attr ))

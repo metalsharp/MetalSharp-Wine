@@ -1711,6 +1711,26 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
         }
     }
 
+    /* Apple's x86_64 emulator, which comes with D3DMetal (METALSHARP_CROSSARCHITECTURE=1) */
+    {
+        char *emulator_pe = resolve_crossarchitecture_pe_path( file + pos + 1 );
+
+        if (emulator_pe)
+        {
+            status = open_builtin_pe_file( emulator_pe, &attr, module, size_ptr, image_info,
+                                           limit_low, limit_high, load_machine, prefer_native, offset );
+            TRACE( "CrossArchitecture %s for %s -> %#lx\n",
+                   debugstr_a(emulator_pe), debugstr_us(nt_name), (long)status );
+            free( emulator_pe );
+            if (status != STATUS_DLL_NOT_FOUND)
+            {
+                ptr = file + pos;
+                d3dmetal_runtime_pe = TRUE;
+                goto done;
+            }
+        }
+    }
+
     /* WineForge-Internal: the selected DXMT runtime must win over Wine's own builtins. */
     if (dxmt_graphics_backend_enabled() && is_dxmt_module_name( file + pos + 1 ))
     {
