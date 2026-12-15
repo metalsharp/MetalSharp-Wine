@@ -100,7 +100,8 @@ The cache separates executable names, GPUs, OS versions and D3DMetal builds.
 Classic mode leaves Metal 4 archives alone and excludes them from that limit.
 Disabling the cache leaves existing files in place.
 
-The library builds from [MacGameFix #393](https://github.com/MathiasKowoll/MacGameFix/pull/393),
+The [bundled source](../tools/d3dmetal-cache/pipeline_cache.mm) is adapted from
+[MacGameFix #393](https://github.com/MathiasKowoll/MacGameFix/pull/393),
 including [#392](https://github.com/MathiasKowoll/MacGameFix/pull/392). Its GPLv3 license,
 source and build files ship in `share/licenses/d3dmetal-cache`. To check with a local GPTK
 4.0 beta 4 installation, run `bash scripts/test-d3dmetal-cache.sh /absolute/path/to/D3DMetal.framework/Versions/A/D3DMetal`.
