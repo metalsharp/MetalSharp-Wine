@@ -50,6 +50,7 @@ $end_info$
 #include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/Event.h>
 #include <FEXCore/Utils/File.h>
+#include <FEXCore/Utils/GuestCodeRead.h>
 #include <FEXCore/Utils/LogManager.h>
 #include "FEXCore/Utils/SignalScopeGuards.h"
 #include <FEXCore/Utils/Threads.h>
@@ -733,7 +734,14 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
           auto ExistingCodePtr = reinterpret_cast<uint8_t*>(Block.Entry + BlockInstructionsLength);
           auto InstAddressReg = Thread->OpDispatcher->_EntrypointOffset(GPRSize, InstAddress - GuestRIP);
 
-          auto Value = FEXCore::Utils::crc32(ExistingCodePtr, DecodedInfo->InstSize);
+          // If the code can't be read any more, the check is given a value it won't match and the block is translated again.
+          uint8_t ExistingCode[15] {}; // The longest x86 instruction
+          LOGMAN_THROW_A_FMT(DecodedInfo->InstSize <= sizeof(ExistingCode), "Instruction too long");
+          const bool Readable = GuestCodeRead::Read(ExistingCode, ExistingCodePtr, DecodedInfo->InstSize);
+          auto Value = FEXCore::Utils::crc32(ExistingCode, DecodedInfo->InstSize);
+          if (!Readable) {
+            Value = ~Value;
+          }
           auto CRC = WantsDiskCachePatching ?
                        Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, Value, (int64_t)ExistingCodePtr, DecodedInfo->InstSize) :
                        Thread->OpDispatcher->Constant(Value);

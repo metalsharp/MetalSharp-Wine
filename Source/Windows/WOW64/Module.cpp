@@ -18,6 +18,7 @@ $end_info$
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Utils/Allocator.h>
+#include <FEXCore/Utils/GuestCodeRead.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/Threads.h>
 #include <FEXCore/Utils/Profiler.h>
@@ -420,6 +421,14 @@ bool HandleSuspendInterrupt(CONTEXT* Context) {
 } // namespace Context
 
 namespace Exception {
+// MetalSharp: report the first byte of the instruction that can't be executed, as for x64 (see the ARM64EC frontend).
+static void ReportExecuteFaultAddress(EXCEPTION_RECORD& Rec, uint32_t Eip) {
+  if (Rec.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && Rec.NumberParameters >= 2 &&
+      Rec.ExceptionInformation[0] == EXCEPTION_EXECUTE_FAULT && Rec.ExceptionInformation[1] == Eip) {
+    Rec.ExceptionInformation[1] = InvalidationTracker->ExecuteFaultAddress(Eip);
+  }
+}
+
 static void RaiseException(FEXCore::Core::InternalThreadState* Thread, const PEXCEPTION_RECORD Rec, WOW64_CONTEXT* GuestContext,
                            FEXCore::Core::CpuStateFrame::SynchronousFaultDataStruct& Fault) {
   auto FrontendData = GetFrontendThreadData(Thread);
@@ -427,6 +436,7 @@ static void RaiseException(FEXCore::Core::InternalThreadState* Thread, const PEX
 
   // Needs to be stored in not a stack-variable otherwise WINE can overwrite it on NtRaiseException.
   FrontendData->TmpRecord = FEX::Windows::HandleGuestException(Fault, *Rec, GuestContext->Eip, GuestContext->Eax, GuestContext->Ecx, FirstChance);
+  ReportExecuteFaultAddress(FrontendData->TmpRecord, GuestContext->Eip);
   if (Rec->ExceptionCode == EXCEPTION_SINGLE_STEP) {
     GuestContext->EFlags &= ~(1 << FEXCore::X86State::RFLAG_TF_RAW_LOC);
   }
@@ -849,6 +859,12 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
 
   FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedSignalTime);
 
+  // MetalSharp: a page of code another thread locked or freed while this one was translating it (see the ARM64EC frontend).
+  if ((Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION || Exception->ExceptionCode == EXCEPTION_IN_PAGE_ERROR) &&
+      FEXCore::GuestCodeRead::HandleFault(&Context->Pc)) {
+    return true;
+  }
+
   if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
     const auto FaultAddress = static_cast<uint64_t>(Exception->ExceptionInformation[1]);
 
@@ -912,11 +928,7 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
   BOOL FirstChance = TRUE;
   EXCEPTION_RECORD GuestException =
     FEX::Windows::HandleGuestException(Fault, *Exception, WowContext->Eip, WowContext->Eax, WowContext->Ecx, FirstChance);
-  if (GuestException.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && GuestException.NumberParameters >= 2 &&
-      GuestException.ExceptionInformation[0] == EXCEPTION_EXECUTE_FAULT && GuestException.ExceptionInformation[1] == WowContext->Eip) {
-    // MetalSharp: report the first non-executable byte, as for x64 (see the ARM64EC frontend).
-    GuestException.ExceptionInformation[1] = InvalidationTracker->ExecuteFaultAddress(WowContext->Eip);
-  }
+  Exception::ReportExecuteFaultAddress(GuestException, WowContext->Eip);
   if (GuestException.ExceptionCode == EXCEPTION_SINGLE_STEP) {
     WowContext->EFlags &= ~(1 << FEXCore::X86State::RFLAG_TF_RAW_LOC);
   }

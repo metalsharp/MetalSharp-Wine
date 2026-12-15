@@ -13,6 +13,7 @@
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/File.h>
 #include <FEXCore/Utils/FileUtils.h>
+#include <FEXCore/Utils/GuestCodeRead.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/Profiler.h>
 #include <FEXCore/Utils/TypeDefines.h>
@@ -571,6 +572,22 @@ namespace DiskCache {
     }
   };
 
+  // Feeds guest code to a hash. False if another thread made it unreadable meanwhile.
+  template<typename TUpdate>
+  static bool HashGuestCode(uint64_t Address, uint64_t Size, TUpdate&& Update) {
+    uint8_t Buffer[1024];
+    while (Size) {
+      const size_t Chunk = std::min<uint64_t>(Size, sizeof(Buffer));
+      if (!GuestCodeRead::Read(Buffer, reinterpret_cast<const void*>(Address), Chunk)) {
+        return false;
+      }
+      Update(Buffer, Chunk);
+      Address += Chunk;
+      Size -= Chunk;
+    }
+    return true;
+  }
+
   std::optional<CodeHitData> DiskCache::Lookup(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region,
                                                uint64_t GuestRIP, std::optional<uint64_t>& GuestCodeKey) {
     if (!IsReadingDiskCache()) {
@@ -591,6 +608,9 @@ namespace DiskCache {
 
       XXH3_state_t HashState;
       XXH3_64bits_reset(&HashState);
+      const auto Update = [&](const uint8_t* Data, size_t Size) {
+        XXH3_64bits_update(&HashState, Data, Size);
+      };
       for (auto& SubBlock : BlockInfo->Blocks) {
         if (SubBlock.BlockStatus != Frontend::Decoder::DecodedBlockStatus::SUCCESS) {
           return std::nullopt;
@@ -598,11 +618,15 @@ namespace DiskCache {
         uint64_t HashStart = SubBlock.Entry;
         // skip over masked in-block data and data/etc gaps between blocks
         for (auto& DataMask : SubBlock.DataMasks) {
-          XXH3_64bits_update(&HashState, reinterpret_cast<const uint8_t*>(HashStart), DataMask.FieldAddress - HashStart);
+          if (!HashGuestCode(HashStart, DataMask.FieldAddress - HashStart, Update)) {
+            return std::nullopt;
+          }
           HashStart = DataMask.FieldAddress + DataMask.ValueSize;
         }
         if (HashStart != SubBlock.Entry + SubBlock.Size) {
-          XXH3_64bits_update(&HashState, reinterpret_cast<const uint8_t*>(HashStart), SubBlock.Size - (HashStart - SubBlock.Entry));
+          if (!HashGuestCode(HashStart, SubBlock.Size - (HashStart - SubBlock.Entry), Update)) {
+            return std::nullopt;
+          }
         }
       }
       GuestCodeKey = XXH3_64bits_digest(&HashState);
@@ -726,7 +750,10 @@ namespace DiskCache {
           XXH3_state_t HashState;
           XXH3_128bits_reset(&HashState);
           for (uint32_t i = 0; i < Entry.GuestExtents.size(); i += 2) {
-            XXH3_128bits_update(&HashState, reinterpret_cast<uint8_t*>(GuestRIP) + Entry.GuestExtents[i], Entry.GuestExtents[i + 1]);
+            if (!HashGuestCode(GuestRIP + Entry.GuestExtents[i], Entry.GuestExtents[i + 1],
+                               [&](const uint8_t* Data, size_t Size) { XXH3_128bits_update(&HashState, Data, Size); })) {
+              return std::nullopt;
+            }
           }
           LiveGuestHash = XXH3_128bits_digest(&HashState);
           LastFootprintHashed = CurrentFootprint;
@@ -738,9 +765,10 @@ namespace DiskCache {
           break;
         } else if (Validation) {
           fextl::vector<uint8_t> GuestCode(Entry.GuestSize);
-          if (Entry.Size >= Entry.GuestSize && Entry.DB && Entry.DB->ReadCacheBlob(Entry.Offset + Entry.Size - Entry.GuestSize, GuestCode)) {
+          fextl::vector<uint8_t> LiveGuestCode(Entry.GuestSize);
+          if (GuestCodeRead::Read(LiveGuestCode.data(), reinterpret_cast<const void*>(GuestRIP), Entry.GuestSize) && Entry.Size >= Entry.GuestSize && Entry.DB && Entry.DB->ReadCacheBlob(Entry.Offset + Entry.Size - Entry.GuestSize, GuestCode)) {
             const uint8_t* CachedGuest = GuestCode.data();
-            const uint8_t* LiveGuest = reinterpret_cast<const uint8_t*>(GuestRIP);
+            const uint8_t* LiveGuest = LiveGuestCode.data();
             uint64_t DiffCount = 0;
             uint64_t DiffOffset = 0;
             for (uint32_t i = 0; i < Entry.GuestExtents.size(); i += 2) {
@@ -1058,6 +1086,11 @@ namespace DiskCache {
     Blob.resize(TotalSize);
     uint8_t* BlobData = Blob.data();
 
+    // Everything below uses this copy: the code itself can become unreadable at any time.
+    if (!GuestCodeRead::Read(BlobData + GuestCodeOffset, GuestCode.data(), GuestCode.size())) {
+      return false;
+    }
+
     BlobFixedHeader Header {
       .GuestSize = (uint32_t)GuestCode.size(),
       .HostSize = (uint32_t)CompiledCode.Size,
@@ -1231,7 +1264,7 @@ namespace DiskCache {
       XXH3_state_t HashState;
       XXH3_128bits_reset(&HashState);
       for (uint32_t i = 0; i < ExactGuestCodeExtents.size(); i += 2) {
-        XXH3_128bits_update(&HashState, GuestCode.data() + ExactGuestCodeExtents[i], ExactGuestCodeExtents[i + 1]);
+        XXH3_128bits_update(&HashState, BlobData + GuestCodeOffset + ExactGuestCodeExtents[i], ExactGuestCodeExtents[i + 1]);
       }
       Header.GuestHash = XXH3_128bits_digest(&HashState);
     }
@@ -1275,8 +1308,6 @@ namespace DiskCache {
         It->second.MoreEntries->insert({GuestFootprint, std::move(NewEntry)});
       }
     }
-
-    memcpy(BlobData + GuestCodeOffset, GuestCode.data(), GuestCode.size());
 
     MesaFOZ::foz_payload_key Key = {};
     {
