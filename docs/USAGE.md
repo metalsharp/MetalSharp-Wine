@@ -97,7 +97,10 @@ The first run still compiles pipelines. Check stderr for `metalsharp: pipeline c
 and the directory under `$(getconf DARWIN_USER_CACHE_DIR)metalsharp-wine/pipelines/`.
 The cache separates executable names, GPUs, OS versions and D3DMetal builds.
 `METALSHARP_PIPELINE_CACHE_MAX_MB` sets the write limit per active folder (default 10240 MiB).
-Classic mode leaves Metal 4 archives alone and excludes them from that limit.
+Classic mode leaves Metal 4 archives alone and excludes them from that limit. Whatever the limit,
+the cache leaves at least 10 GB free on its disk and says so when that lowers it.
+Pipelines are saved while the game runs, whenever it stops making them for about 10 seconds, so a
+game that crashes or is force quit keeps them. Each save prints a summary to stderr.
 Disabling the cache leaves existing files in place.
 
 The [bundled source](../tools/d3dmetal-cache/pipeline_cache.mm) is adapted from

@@ -56,11 +56,14 @@
 #include <dirent.h>
 #include <signal.h>
 #include <sys/file.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <time.h>
 
-extern "C" NSString *MTLGetShaderCachePath(void);
+/* Not in Metal's headers. Every Wine process loads this library, cache or not, so it is imported
+ * weakly: a macOS without it must not keep Wine from starting. */
+extern "C" NSString *MTLGetShaderCachePath(void) __attribute__((weak_import));
 
 namespace {
 
@@ -257,6 +260,13 @@ std::atomic<uint64_t> classic_kept_bytes, archive_kept_bytes;
 uint64_t left_archive_bytes;
 constexpr double kStuckAfter = 300;
 uint64_t cap_bytes = 10240ull << 20;
+/* What the cache leaves free on its volume: macOS swaps to the same one, and a game that fills
+ * memory with no room left to swap takes the whole Mac down. */
+#ifdef METALSHARP_CACHE_TEST
+constexpr uint64_t kLeaveFree = 0;
+#else
+constexpr uint64_t kLeaveFree = 10240ull << 20;
+#endif
 
 uint64_t kept_bytes()
 {
@@ -322,7 +332,7 @@ void end_flight(Flight start)
 NSArray<NSString *> *archiver_folders()
 {
     NSMutableArray<NSString *> *folders = [NSMutableArray array];
-    NSString *metal_cache = MTLGetShaderCachePath();
+    NSString *metal_cache = MTLGetShaderCachePath ? MTLGetShaderCachePath() : nil;
     if (metal_cache.length) [folders addObject:metal_cache];
     char user_cache[PATH_MAX];
     NSString *bundle = [[NSBundle mainBundle] bundleIdentifier];
@@ -456,7 +466,7 @@ void flush_serializers(const char *why, uint64_t at_least, double wait) API_AVAI
         else if (at_least > 1) write_at = captured_since_flush.load() + flush_every;
         std::fprintf(stderr, "%s: pipeline cache: a compile did not end within %.1f s (%u times); %s\n", log_prefix,
                      seconds_since(waited), timeouts,
-                     at_least == 1 ? "what was captured since the last write is not written"
+                     at_least == 1 ? "what was captured since the last write is not written now"
                      : stop        ? "Metal 4 pipelines are not written again this session"
                                    : "the write is tried again later");
         return;
@@ -1464,6 +1474,20 @@ void start_cache(const char *game, const char *cache_root)
                 left_archive_bytes = classic_only ? bytes : 0;
                 const char *cap = std::getenv("METALSHARP_PIPELINE_CACHE_MAX_MB");
                 if (cap && std::atoll(cap) > 0) cap_bytes = static_cast<uint64_t>(std::atoll(cap)) << 20;
+                struct statfs volume;
+                if (!statfs(cache_directory.fileSystemRepresentation, &volume))
+                {
+                    const uint64_t available = static_cast<uint64_t>(volume.f_bavail) * volume.f_bsize;
+                    const uint64_t room = kept_bytes() + (available > kLeaveFree ? available - kLeaveFree : 0);
+                    if (room < cap_bytes)
+                    {
+                        std::fprintf(stderr, "%s: pipeline cache: %.1f GB free on its disk; it keeps at most %llu MB "
+                                     "this session, not %llu\n", log_prefix, available / 1e9,
+                                     static_cast<unsigned long long>(room >> 20),
+                                     static_cast<unsigned long long>(cap_bytes >> 20));
+                        cap_bytes = room;
+                    }
+                }
                 const char *every = std::getenv("METALSHARP_PIPELINE_CACHE_FLUSH_EVERY");
                 if (every && std::atoll(every) > 0)
                 {
@@ -1537,9 +1561,14 @@ void start_cache(const char *game, const char *cache_root)
     }
 }
 
-/* Writes what was captured since the last archive, and says what Metal was asked for. */
+/* Writes what was captured since the last archive, and says what Metal was asked for. One at a
+ * time: the end can come while a pause is being written. */
+std::timed_mutex &finish_mutex = *new std::timed_mutex;
+
 void finish_cache(const char *why, double seconds)
 {
+    std::unique_lock<std::timed_mutex> one(finish_mutex, std::chrono::duration<double>(seconds));
+    if (!one.owns_lock()) return;
     /* On write_queue, after any write still going, so the end waits for it at most
      * kWriteWaitAtEnd and never takes the write lock on the thread that ends the game. */
     if (@available(macOS 26.0, *))
@@ -1597,6 +1626,37 @@ void finish_at_exit()
     finish_cache("the game ended", 0.3);
 }
 
+/* Wine ends a process that used Direct3D with _exit, which runs no exit handler, and a game can
+ * crash or be killed. So the same is done whenever the game stops making pipelines for kPause
+ * seconds (a level has loaded), once for each such pause; finish_at_exit is for the programs
+ * that do end with exit. */
+#ifdef METALSHARP_CACHE_TEST
+constexpr double kPause = 1;
+#else
+constexpr double kPause = 10;
+#endif
+dispatch_source_t pause_timer;        /* never released */
+
+void finish_at_pauses()
+{
+    dispatch_queue_t queue = dispatch_queue_create("pipeline cache pause", dispatch_queue_attr_make_with_qos_class(
+                                                       DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    pause_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+    dispatch_source_set_timer(pause_timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kPause * NSEC_PER_SEC)),
+                              (uint64_t)(kPause * NSEC_PER_SEC), NSEC_PER_SEC / 10);
+    __block uint64_t seen = 0, written = 0;
+    dispatch_source_set_event_handler(pause_timer, ^{
+        const uint64_t total = total_calls.load(std::memory_order_relaxed);
+        if (total == seen && total != written)
+        {
+            written = total;
+            finish_cache("a pause", 5);
+        }
+        seen = total;
+    });
+    dispatch_resume(pause_timer);
+}
+
 void start_for(const void *caller)
 {
     if (started.load()) return;
@@ -1623,7 +1683,9 @@ void start_for(const void *caller)
     d3dmetal_path = info.dli_fname;
     classic_only = classic;
     start_cache(getprogname(), root);
+    if (!cache_on) return;
     std::atexit(finish_at_exit);
+    finish_at_pauses();
 }
 
 id<MTLDevice> interposed_create_device(void)

@@ -8,7 +8,8 @@ CACHE_ARCH ?= arm64
 # The installed arm64 loader looks in lib (sign-app.sh adds the rpath
 # after moving it to wine.app). The x86_64 package copies lib/wine.
 loader/wine: $(cache_lib)
-loader/wine: LDFLAGS += -Wl,-needed_library,$(cache_lib),-rpath,@loader_path/ -Wl,-rpath,@loader_path/../..
+# Weak: without the library (a loader copied or run from elsewhere) Wine still starts, uncached.
+loader/wine: LDFLAGS += -Wl,-weak_library,$(cache_lib),-rpath,@loader_path/ -Wl,-rpath,@loader_path/../..
 
 $(cache_lib): $(cache_src)pipeline_cache.mm $(cache_src)cache.mk
 	/usr/bin/clang++ -arch $(CACHE_ARCH) -std=c++17 -mmacosx-version-min=15.0 -O2 \

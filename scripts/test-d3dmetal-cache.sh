@@ -66,4 +66,59 @@ grep -q 'classic only' warm.log
 [[ -z $(find cache -name 'archive-*.bin' -print -quit) ]]
 run d3dmetal full full
 grep -Eq '"mode" *: *"full"' cache/pipelines/*/*/manifest.json
+
+# Wine ends a process that used Direct3D with _exit, which runs no exit handler: what was made must be kept by then.
+# A stand-in D3DMetal makes Metal 4 compute pipelines, fewer than start a write by themselves, and ends that way.
+cat > fake.mm <<'EOF'
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <unistd.h>
+extern "C" int run(void)
+{
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    MTL4CompilerDescriptor *descriptor = [MTL4CompilerDescriptor new];
+    id<MTL4Compiler> compiler = [device newCompilerWithDescriptor:descriptor error:nil];
+    NSString *source = @"kernel void k(device uint *b [[buffer(0)]], uint i [[thread_position_in_grid]]) { b[i] = i * N; }";
+    for (int i = 0; i < 8; ++i)
+    {
+        MTLCompileOptions *options = [MTLCompileOptions new];
+        options.preprocessorMacros = @{@"N" : @(i + 3)};
+        id<MTLLibrary> library = [device newLibraryWithSource:source options:options error:nil];
+        MTL4LibraryFunctionDescriptor *function = [MTL4LibraryFunctionDescriptor new];
+        function.library = library;
+        function.name = @"k";
+        MTL4ComputePipelineDescriptor *pipeline = [MTL4ComputePipelineDescriptor new];
+        pipeline.computeFunctionDescriptor = function;
+        if (![compiler newComputePipelineStateWithDescriptor:pipeline compilerTaskOptions:nil error:nil]) return 1;
+    }
+    sleep(4);
+    return 0;
+}
+EOF
+cat > end.mm <<'EOF'
+#include <dlfcn.h>
+#include <unistd.h>
+int main(int, char **argv)
+{
+    void *lib = dlopen(argv[1], RTLD_NOW);
+    auto run = lib ? (int (*)(void))dlsym(lib, "run") : nullptr;
+    _exit(run ? run() : 2);
+}
+EOF
+mkdir fake
+/usr/bin/clang++ -arch "$arch" -std=c++17 -mmacosx-version-min=26.0 -dynamiclib -framework Metal -framework Foundation \
+  fake.mm -o fake/D3DMetal
+sed 's/probe\.mm/end.mm/' Makefile > Makefile.end
+rm loader/wine
+make -f Makefile.end -f "$here/../tools/d3dmetal-cache/cache.mk" CACHE_ARCH="$arch" \
+  cache_test_flags=-DMETALSHARP_CACHE_TEST loader/wine
+export METALSHARP_CACHE_TEST_ROOT="$tmp/ended"
+framework="$tmp/fake/D3DMetal"
+run d3dmetal full ended
+[[ -n $(find ended -name 'archive-*.bin' -print -quit) ]] ||
+  { cat ended.log >&2; echo "Metal 4 pipelines were lost when the process ended with _exit" >&2; exit 1; }
+
+# Without the library next to it (a loader run from elsewhere) the loader still starts
+mkdir alone && cp loader/wine alone/wine
+GRAPHICS_BACKEND= alone/wine "$framework" 2>alone.log || { cat alone.log >&2; exit 1; }
 echo "D3DMetal pipeline cache ($arch): ok"

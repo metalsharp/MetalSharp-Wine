@@ -14,6 +14,7 @@
 - **Mullion/DXMT:** LGPL-2.1-or-later.
 - **VKD3D-Proton:** LGPL-2.1. **DXVK and DXVK-MacOS:** zlib; DXVK-MacOS's dxbc-spirv: MIT. **MoltenVK:** Apache-2.0.
 - **WineMetalGL:** LGPL-3.0.
+- **D3DMetal pipeline cache** (`tools/d3dmetal-cache`, adapted from [MacGameFix](https://github.com/MathiasKowoll/MacGameFix)): GPL-3.0. Wine's loader loads it as a library of its own, `libmetalsharp-cache.dylib`. Both apps carry its license and source in `share/licenses/d3dmetal-cache/`.
 - **MetalVR:** MIT. It links ALVR's `server_core` (MIT), and builds OpenComposite (GPL-3.0) as a separate DLL that is not linked into it.
 - **`wine -linuxhost`'s Linux engine** (`lib/linuxhost`): most of it is the work of Zagrios and the contributors of [Obelisk](https://github.com/Zagrios/Obelisk), whose Linux engine it is. The app carries each license in `lib/linuxhost/licenses/`, with a `NOTICE.md` that says whose work each part is ([scripts/linux-engine/NOTICE.md](../scripts/linux-engine/NOTICE.md)).
   - **voile-lkd** ([Zagrios/voile-lkd](https://github.com/Zagrios/voile-lkd): LKD, fexdarwin, the window server, the input service): GPL-3.0. It derives from HyperLinux (Apache-2.0), FEX-Emu (MIT) and the Linux uapi headers (GPL-2.0 WITH Linux-syscall-note, as numeric ABI facts only).
