@@ -1605,6 +1605,24 @@ static HANDLE start_rundll32( const WCHAR *inf_path, const WCHAR *install, WORD 
     return pi.hProcess;
 }
 
+/* The services started before the prefix was updated. When another architecture's Wine ran in the prefix last,
+ * its drivers were still in place then, and the ones of the root devices could not be loaded. */
+static void start_root_pnp_driver( const WCHAR *name )
+{
+    SC_HANDLE manager, service;
+
+    if (!(manager = OpenSCManagerW( NULL, NULL, SC_MANAGER_CONNECT ))) return;
+    if ((service = OpenServiceW( manager, name, SERVICE_START )))
+    {
+        if (StartServiceW( service, 0, NULL ))
+            WINE_TRACE( "Started %s.\n", debugstr_w(name) );
+        else if (GetLastError() != ERROR_SERVICE_ALREADY_RUNNING)
+            WINE_WARN( "Failed to start %s, error %lu.\n", debugstr_w(name), GetLastError() );
+        CloseServiceHandle( service );
+    }
+    CloseServiceHandle( manager );
+}
+
 static void install_root_pnp_devices(void)
 {
     static const struct
@@ -1612,12 +1630,13 @@ static void install_root_pnp_devices(void)
         const char *name;
         const char *hardware_id;
         const char *infpath;
+        const WCHAR *service;
     }
     root_devices[] =
     {
-        {"root\\wine\\winebth", "root\\winebth\0", "C:\\windows\\inf\\winebth.inf"},
-        {"root\\wine\\winebus", "root\\winebus\0", "C:\\windows\\inf\\winebus.inf"},
-        {"root\\wine\\wineusb", "root\\wineusb\0", "C:\\windows\\inf\\wineusb.inf"},
+        {"root\\wine\\winebth", "root\\winebth\0", "C:\\windows\\inf\\winebth.inf", L"winebth"},
+        {"root\\wine\\winebus", "root\\winebus\0", "C:\\windows\\inf\\winebus.inf", L"winebus"},
+        {"root\\wine\\wineusb", "root\\wineusb\0", "C:\\windows\\inf\\wineusb.inf", L"wineusb"},
     };
     SP_DEVINFO_DATA device = {sizeof(device)};
     unsigned int i;
@@ -1633,7 +1652,9 @@ static void install_root_pnp_devices(void)
     {
         if (!SetupDiCreateDeviceInfoA( set, root_devices[i].name, &GUID_NULL, NULL, NULL, 0, &device))
         {
-            if (GetLastError() != ERROR_DEVINST_ALREADY_EXISTS)
+            if (GetLastError() == ERROR_DEVINST_ALREADY_EXISTS)
+                start_root_pnp_driver( root_devices[i].service );
+            else
                 WINE_ERR("Failed to create device %s, error %#lx.\n", debugstr_a(root_devices[i].name), GetLastError());
             continue;
         }
