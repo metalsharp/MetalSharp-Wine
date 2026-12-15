@@ -1690,10 +1690,29 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
         }
     }
 
-    /* D3DMetal (GRAPHICS_BACKEND=d3dmetal), in 64-bit programs */
-    if (d3dmetal_graphics_backend_enabled() && is_d3dmetal_module_name( file + pos + 1 ))
+    /* WFDXCompat's D3D11 frontend for D3DMetal, PE only */
     {
-        char *d3dmetal_pe = resolve_d3dmetal_pe_path( file + pos + 1, search_machine );
+        char *frontend = resolve_wfdxcompat_frontend_pe_path( file + pos + 1 );
+
+        if (frontend)
+        {
+            status = open_builtin_pe_file( frontend, &attr, module, size_ptr, image_info,
+                                           limit_low, limit_high, load_machine, prefer_native, offset );
+            TRACE( "WFDXCompat frontend %s for %s -> %#lx\n",
+                   debugstr_a(frontend), debugstr_us(nt_name), (long)status );
+            free( frontend );
+            if (status != STATUS_DLL_NOT_FOUND)
+            {
+                winemetalgl_pe = TRUE;  /* no unix side */
+                goto done;
+            }
+        }
+    }
+
+    /* D3DMetal (GRAPHICS_BACKEND=d3dmetal), in 64-bit programs */
+    if (d3dmetal_graphics_backend_enabled() && is_d3dmetal_module_name( d3dmetal_module_for( file + pos + 1 )))
+    {
+        char *d3dmetal_pe = resolve_d3dmetal_pe_path( d3dmetal_module_for( file + pos + 1 ), search_machine );
 
         if (d3dmetal_pe)
         {
@@ -1818,7 +1837,7 @@ done:
         else if (wine_opengl_so) set_builtin_unixlib_name( *module, wine_opengl_so );
         else if (d3dmetal_runtime_pe)
         {
-            char *d3dmetal_unixlib = resolve_d3dmetal_unixlib_path( ptr );
+            char *d3dmetal_unixlib = resolve_d3dmetal_unixlib_path( d3dmetal_module_for( ptr ));
 
             if (d3dmetal_unixlib)
             {
