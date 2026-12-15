@@ -17,7 +17,7 @@ x86_64 build:
 
 Both builds:
 
-- **MetalVulkan 13.0, `e9c997fb`** (from `6945a48d`). Only MoltenVK and SPIRV-Cross changed; DXVK, VKD3D-Proton and the Wine module are the same.
+- **MetalVulkan 13.0, `e9c997fb`** (from `3ae9e30d`). MoltenVK and SPIRV-Cross: faster acceleration structure builds, refits and ray tracing, fixes for compacted and animated meshes and deeper recursion, H.265 and AV1 decoding, H.264 and H.265 encoding, and 13 more Vulkan extensions (222 to 235). VKD3D-Proton keeps separate descriptor bindings on MoltenVK, which now offers mutable ones, unless `VKD3D_MOLTENVK_MUTABLE_DESCRIPTORS=1`. DXVK is the same.
 - **The Steam installer no longer freezes when Next is clicked** (patches 0360 for arm64, 0181 for x86_64, #272 and #271). A 32-bit program that listed the GPUs through MetalVulkan's MoltenVK called a function that isn't there, and stopped at its next mouse message.
 - **Programs that watch a large folder no longer hold up the whole prefix** (patches 0361 for arm64, 0182 for x86_64, #274 and #273). BeamNG.drive never got past its start, and the Steam client stopped responding with it. Up to 65536 entries are followed, instead of 8192.
 - **The network connection's cost is reported** (patches 0362 for arm64, 0183 for x86_64, #276 and #277), as unmetered. VRChat asks for it when it enters a world, and crashed without it.
