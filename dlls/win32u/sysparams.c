@@ -6355,6 +6355,41 @@ static char *get_app_compat_flags( const WCHAR *appname )
     return compat_flags;
 }
 
+#ifdef __APPLE__
+
+/* MetalSharp: an option of the Mac driver's, for this program or else for all */
+static DWORD get_mac_driver_key( const char *name, WCHAR *buffer, DWORD size )
+{
+    static const WCHAR macdriverW[] = {'\\','M','a','c',' ','D','r','i','v','e','r',0};
+    WCHAR path[MAX_PATH + ARRAY_SIZE(macdriverW)], *appname, *p;
+    HKEY hkey, appkey = 0, tmpkey;
+    DWORD ret, i;
+
+    /* @@ Wine registry key: HKCU\Software\Wine\Mac Driver */
+    hkey = reg_open_hkcu_key( "Software\\Wine\\Mac Driver" );
+
+    appname = RtlGetCurrentPeb()->ProcessParameters->ImagePathName.Buffer;
+    if ((p = wcsrchr( appname, '/' ))) appname = p + 1;
+    if ((p = wcsrchr( appname, '\\' ))) appname = p + 1;
+    i = lstrlenW( appname );
+
+    /* @@ Wine registry key: HKCU\Software\Wine\AppDefaults\app.exe\Mac Driver */
+    if (i && i < MAX_PATH && (tmpkey = reg_open_hkcu_key( "Software\\Wine\\AppDefaults" )))
+    {
+        memcpy( path, appname, i * sizeof(WCHAR) );
+        memcpy( path + i, macdriverW, sizeof(macdriverW) );
+        appkey = reg_open_key( tmpkey, path, lstrlenW( path ) * sizeof(WCHAR) );
+        NtClose( tmpkey );
+    }
+
+    ret = get_config_key( hkey, appkey, name, buffer, size );
+    if (appkey) NtClose( appkey );
+    if (hkey) NtClose( hkey );
+    return ret;
+}
+
+#endif
+
 void sysparams_init(void)
 {
     WCHAR buffer[MAX_PATH+16], *p, *appname;
@@ -6462,6 +6497,11 @@ void sysparams_init(void)
         grab_fullscreen = IS_OPTION_TRUE( buffer[0] );
     if (!get_config_key( hkey, appkey, "Decorated", buffer, sizeof(buffer) ))
         decorated_mode = IS_OPTION_TRUE( buffer[0] );
+#ifdef __APPLE__
+    /* MetalSharp: with the Mac driver's other options too, where one looks for it on a Mac */
+    if (!get_mac_driver_key( "Decorated", buffer, sizeof(buffer) ))
+        decorated_mode = IS_OPTION_TRUE( buffer[0] );
+#endif
     if (!get_config_key( hkey, appkey, "UseEGL", buffer, sizeof(buffer) ))
         use_egl = IS_OPTION_TRUE( buffer[0] );
     if (!get_config_key( hkey, appkey, "EmulateModeset", buffer, sizeof(buffer) ))

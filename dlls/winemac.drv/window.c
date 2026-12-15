@@ -1797,6 +1797,35 @@ BOOL macdrv_GetWindowStyleMasks(HWND hwnd, UINT style, UINT ex_style, UINT *styl
 
 
 /***********************************************************************
+ *              captioned_window_covers_screen
+ *
+ * MetalSharp: whether a window with a title bar is to go to native full screen: with NativeFullscreenCaptioned,
+ * one at least as large as its screen, wherever it is. Some games only have a window to offer, and take away its
+ * caption neither themselves nor when asked. macOS puts the title bar away in full screen, so it has to be
+ * macOS's: one that Wine draws (Decorated=N) would show at the top of the screen.
+ */
+static BOOL captioned_window_covers_screen(const struct macdrv_win_data *data, unsigned int style)
+{
+    const RECT *rect = &data->rects.window;
+    MONITORINFO info = {.cbSize = sizeof(info)};
+    HMONITOR monitor;
+    UINT context;
+    BOOL ret;
+
+    if (!native_fullscreen_captioned) return FALSE;
+    if ((style & WS_CAPTION) != WS_CAPTION || (style & (WS_CHILD | WS_MINIMIZE | WS_MAXIMIZE))) return FALSE;
+    if (data->rects.visible.top <= rect->top) return FALSE;
+
+    context = NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE_V2);
+    ret = (monitor = NtUserMonitorFromRect(rect, MONITOR_DEFAULTTONEAREST)) && NtUserGetMonitorInfo(monitor, &info);
+    NtUserSetThreadDpiAwarenessContext(context);
+
+    return ret && rect->right - rect->left >= info.rcMonitor.right - info.rcMonitor.left &&
+           rect->bottom - rect->top >= info.rcMonitor.bottom - info.rcMonitor.top;
+}
+
+
+/***********************************************************************
  *              WindowPosChanged   (MACDRV.@)
  */
 void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
@@ -1845,6 +1874,7 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
             set_cocoa_window_properties(data);
         /* Native frame feedback must not overwrite Win32 fullscreen intent. */
         macdrv_set_window_native_fullscreen(data->cocoa_window,
+                captioned_window_covers_screen(data, new_style) ? MACDRV_FULLSCREEN_CAPTIONED :
                 fullscreen && !(new_style & (WS_CAPTION | WS_CHILD)));
     }
 
