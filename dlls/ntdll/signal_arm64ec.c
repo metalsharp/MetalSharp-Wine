@@ -1433,9 +1433,23 @@ static void dispatch_syscall( ARM64_NT_CONTEXT *context )
 
 static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD *rec, ARM64EC_NT_CONTEXT *context, ARM64_NT_CONTEXT *arm_ctx )
 {
-    if (rec->ExceptionCode == STATUS_EMULATION_SYSCALL) dispatch_syscall( arm_ctx );
+    NTSTATUS code = rec->ExceptionCode;
+
+    if (code == STATUS_EMULATION_SYSCALL) dispatch_syscall( arm_ctx );
     context_arm_to_x64( context, arm_ctx );
     if (pResetToConsistentState) pResetToConsistentState( rec, &context->AMD64_Context, arm_ctx );
+    /* CrossArchitecture makes an access violation of the first access to a guard page, which is no guard page anymore */
+    if (code == STATUS_GUARD_PAGE_VIOLATION && rec->ExceptionCode == STATUS_ACCESS_VIOLATION) rec->ExceptionCode = code;
+    /* The unwinder goes on from arm_ctx, through .seh_context. An emulator that only puts the x64 context right
+     * (Apple's CrossArchitecture) leaves it with the address in its translated code, where unwinding gets lost: the
+     * function's unwind info was not found and its caller's nonvolatile registers not restored. */
+    if (arm_ctx->Pc != context->Pc)
+    {
+        ULONG flags = arm_ctx->ContextFlags;
+
+        context_x64_to_arm( arm_ctx, context );
+        arm_ctx->ContextFlags = flags;
+    }
     /* call x64 dispatcher if the thunk or the function pointer was modified */
     if (pWow64PrepareForException || memcmp( KiUserExceptionDispatcher_thunk, KiUserExceptionDispatcher_orig,
                                              sizeof(KiUserExceptionDispatcher_orig) ))
