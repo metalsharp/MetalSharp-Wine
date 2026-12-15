@@ -1,0 +1,16 @@
+From 186128ed7cf960e3544618b49580fedb0b85edab Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Mon, 14 Dec 2026 22:44:04 -0700
+Subject: [PATCH 186/186] MetalSharp Wine 15.5.
+
+---
+ METALSHARP_VERSION | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/METALSHARP_VERSION b/METALSHARP_VERSION
+index fe6b09a7d14..db50370908b 100644
+--- a/METALSHARP_VERSION
++++ b/METALSHARP_VERSION
+@@ -1 +1 @@
+-15.0
++15.5
