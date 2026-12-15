@@ -869,9 +869,11 @@ static void notify_map_view_of_section( HANDLE handle, void *addr, SIZE_T size, 
             pNotifyMemoryAlloc( addr, size, MEM_COMMIT, protect, FALSE, 0 );
             pNotifyMemoryAlloc( addr, size, MEM_COMMIT, protect, TRUE, STATUS_SUCCESS );
         }
-        /* MetalSharp: every view of a data section, with its section and offset, so the emulator sees when code it
-         * translated from one view is rewritten through another view of the same section */
-        pNotifyMapViewOfSection( handle, addr, (void *)(ULONG_PTR)(offset ? offset->QuadPart : 0), size, alloc, protect );
+        /* MetalSharp: every view of a data section, with its section and offset, so FEX sees when code it translated
+         * from one view is rewritten through another view of the same section. Only FEX knows such calls: they are for
+         * images otherwise, and CrossArchitecture took a DLL that was mapped as data for a loaded one and crashed. */
+        if (!arm64ec_crossarchitecture)
+            pNotifyMapViewOfSection( handle, addr, (void *)(ULONG_PTR)(offset ? offset->QuadPart : 0), size, alloc, protect );
         return;
     }
     if (!NtCurrentTeb()->Tib.ArbitraryUserPointer) return;
