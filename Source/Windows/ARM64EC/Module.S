@@ -103,6 +103,9 @@ ret_sp_misaligned:
   // In the case of the x64 caller leaving sp only 8-byte aligned, leave the return address on the stack to keep 16-byte
   // alignment and have the callee return to an x86 ret instruction. FEX can then return to the actual caller keeping
   // the misaligned RSP.
+  // x4 still has to point past the return address, as it does when that is popped: the entry thunk reads the fifth and
+  // later arguments relative to it, and read each of them one slot too early.
+  add x4, x4, #0x8
   adrp lr, X64ReturnInstr
   ldr lr, [lr, #:lo12:X64ReturnInstr]
   br x17
