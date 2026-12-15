@@ -953,6 +953,11 @@ static const WCHAR *get_cpu_dll_name(void)
     {
         ((WCHAR *)info->Data)[info->DataLength / sizeof(WCHAR)] = 0;
         ret = (WCHAR *)info->Data;
+        /* MetalSharp: a prefix an x86_64 host made names wow64cpu here, which only an x86_64 host runs, and
+         * wine.inf leaves a value that is already set. An ARM64 host needs FEX's emulator. */
+        if (native_machine == IMAGE_FILE_MACHINE_ARM64 && current_machine == IMAGE_FILE_MACHINE_I386 &&
+            !wcsicmp( ret, L"wow64cpu.dll" ))
+            ret = L"libwow64fex.dll";
     }
     NtClose( key );
     return ret;
