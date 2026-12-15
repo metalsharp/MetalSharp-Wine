@@ -874,15 +874,21 @@ static void wrap_device(ID3D11Device *device, ID3D11DeviceContext *immediate)
 /* The backend is D3DMetal's d3d11 under a private name, which Wine's loader maps when it loads a
  * Wine placeholder with that name. The placeholder ships next to this frontend, so prefixes need
  * no copy of it; one in system32 is used first. */
-static HMODULE load_backend_module(void)
+#ifdef __arm64ec__
+#define BACKEND_PATH L"\\aarch64-windows\\wfdxbackend-d3d11.dll"
+#define APP_RUNTIME_DIR L"\\lib\\wfdxcompat"
+#else
+#define BACKEND_PATH L"\\x86_64-windows\\wfdxbackend-d3d11.dll"
+#define APP_RUNTIME_DIR L"\\share\\metalsharp\\runtime\\wfdxcompat"
+#endif
+
+/* from the WFDXCompat runtime the environment names */
+static HMODULE load_backend_from_runtime_dir(void)
 {
     char unix_dir[MAX_PATH], *slash;
     WCHAR *dos_dir, path[MAX_PATH];
     WCHAR *(CDECL *get_dos_file_name)(const char *);
-    HMODULE module;
     DWORD len;
-
-    if ((module = LoadLibraryA("wfdxbackend-d3d11.dll"))) return module;
 
     len = GetEnvironmentVariableA("WFDXCOMPAT_RUNTIME_DIR", unix_dir, sizeof(unix_dir));
     if (!len || len >= sizeof(unix_dir))
@@ -892,18 +898,48 @@ static HMODULE load_backend_module(void)
         if (!len || len >= sizeof(unix_dir) - 16) return NULL;
         while (len > 1 && unix_dir[len - 1] == '/') unix_dir[--len] = 0;
         if (!(slash = strrchr(unix_dir, '/')) || slash == unix_dir) return NULL;
-        strcpy(slash, "/wfdxcompat");
+        strcpy(slash + 1, "wfdxcompat");
     }
     get_dos_file_name = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "wine_get_dos_file_name");
     if (!get_dos_file_name || !(dos_dir = get_dos_file_name(unix_dir))) return NULL;
-#ifdef __arm64ec__
-    _snwprintf(path, ARRAYSIZE(path), L"%s\\aarch64-windows\\wfdxbackend-d3d11.dll", dos_dir);
-#else
-    _snwprintf(path, ARRAYSIZE(path), L"%s\\x86_64-windows\\wfdxbackend-d3d11.dll", dos_dir);
-#endif
+    _snwprintf(path, ARRAYSIZE(path), L"%s" BACKEND_PATH, dos_dir);
     path[ARRAYSIZE(path) - 1] = 0;
     HeapFree(GetProcessHeap(), 0, dos_dir);
     return LoadLibraryW(path);
+}
+
+/* from the one in Wine's own app. Wine sets WINEDATADIR, the app's share/wine, in every process, while a
+ * program started with an environment of its launcher's making can lack the others. */
+static HMODULE load_backend_from_app(void)
+{
+    WCHAR dir[MAX_PATH], path[MAX_PATH], *start = dir, *slash;
+    DWORD i, len = GetEnvironmentVariableW(L"WINEDATADIR", dir, ARRAYSIZE(dir));
+
+    if (!len || len >= ARRAYSIZE(dir)) return NULL;
+    if (!wcsncmp(dir, L"\\??\\", 4))
+    {
+        if (dir[4] && dir[5] == ':') start = dir + 4;
+        else dir[1] = '\\';  /* \\?\unix\... */
+    }
+    for (i = 0; i < 2; ++i)
+    {
+        if (!(slash = wcsrchr(start, '\\'))) return NULL;
+        *slash = 0;
+    }
+    _snwprintf(path, ARRAYSIZE(path), L"%s" APP_RUNTIME_DIR BACKEND_PATH, start);
+    path[ARRAYSIZE(path) - 1] = 0;
+    return LoadLibraryW(path);
+}
+
+static HMODULE load_backend_module(void)
+{
+    HMODULE module;
+
+    if ((module = LoadLibraryA("wfdxbackend-d3d11.dll"))) return module;
+    if ((module = load_backend_from_runtime_dir())) return module;
+    if ((module = load_backend_from_app())) return module;
+    OutputDebugStringA("d3d11 frontend: wfdxbackend-d3d11.dll was not found, so there is no D3D11\n");
+    return NULL;
 }
 
 static BOOL load_backend(void)
