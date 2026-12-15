@@ -1,4 +1,4 @@
-/* archs: x86_64 */
+/* archs: x86_64 i686 */
 /* execfault: code that runs into a page it may not execute, as decrypt-on-execute protectors (Overwatch's loader)
  * arrange it.
  *
