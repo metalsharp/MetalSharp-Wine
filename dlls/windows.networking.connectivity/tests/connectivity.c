@@ -54,9 +54,12 @@ static void test_NetworkInformationStatics(void)
     INetworkListManager *network_list_manager = (void *)0xdeadbeef;
     IConnectionProfile *connection_profile = (void *)0xdeadbeef;
     IConnectionProfile2 *connection_profile2;
+    IConnectionCost *connection_cost;
     NetworkConnectivityLevel network_connectivity_level;
     IActivationFactory *factory = (void *)0xdeadbeef;
     NLM_CONNECTIVITY connectivity;
+    NetworkCostType cost_type;
+    boolean value;
     HSTRING str;
     HRESULT hr;
     LONG ref;
@@ -186,6 +189,34 @@ static void test_NetworkInformationStatics(void)
         ok( network_connectivity_level == NetworkConnectivityLevel_LocalAccess, "got network_connectivity_level %d.\n", network_connectivity_level );
     else
         ok( network_connectivity_level == NetworkConnectivityLevel_ConstrainedInternetAccess, "got network_connectivity_level %d.\n", network_connectivity_level );
+
+    hr = IConnectionProfile_GetConnectionCost( connection_profile, &connection_cost );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (hr == S_OK)
+    {
+        check_interface( connection_cost, &IID_IUnknown );
+        check_interface( connection_cost, &IID_IInspectable );
+        check_interface( connection_cost, &IID_IAgileObject );
+
+        cost_type = 0xdeadbeef;
+        hr = IConnectionCost_get_NetworkCostType( connection_cost, &cost_type );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ok( cost_type >= NetworkCostType_Unknown && cost_type <= NetworkCostType_Variable, "got cost_type %d.\n", cost_type );
+        value = 0xcc;
+        hr = IConnectionCost_get_Roaming( connection_cost, &value );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ok( value == TRUE || value == FALSE, "got Roaming %#x.\n", value );
+        value = 0xcc;
+        hr = IConnectionCost_get_OverDataLimit( connection_cost, &value );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ok( value == TRUE || value == FALSE, "got OverDataLimit %#x.\n", value );
+        value = 0xcc;
+        hr = IConnectionCost_get_ApproachingDataLimit( connection_cost, &value );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ok( value == TRUE || value == FALSE, "got ApproachingDataLimit %#x.\n", value );
+        ref = IConnectionCost_Release( connection_cost );
+        ok( ref == 0, "got ref %ld.\n", ref );
+    }
 
     ref = IConnectionProfile_Release( connection_profile );
     ok( ref == 0, "got ref %ld.\n", ref );
