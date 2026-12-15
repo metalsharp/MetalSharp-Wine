@@ -34,8 +34,11 @@ if [[ -n $X86_WINE_MODULES ]]; then
   echo "built in $B: $X86_WINE_MODULES"
   exit 0
 fi
+# Add the optional D3DMetal cache to the native loader, including incremental builds.
+cache=(-f Makefile -f $ROOT/tools/d3dmetal-cache/cache.mk CACHE_ARCH=x86_64)
 
-make -C $B -j${JOBS:-$(sysctl -n hw.ncpu)}
+make -C $B $cache -j${JOBS:-$(sysctl -n hw.ncpu)}
 rm -rf $I
-make -C $B -j${JOBS:-$(sysctl -n hw.ncpu)} install prefix=$I > $B/install.log
+make -C $B $cache -j${JOBS:-$(sysctl -n hw.ncpu)} install prefix=$I > $B/install.log
+make -C $B $cache install-cache CACHE_DEST=$I/lib/wine/x86_64-unix CACHE_LICENSE=$I/share/licenses/d3dmetal-cache
 echo "built $B and installed it in $I: $($I/bin/wine --version)"
