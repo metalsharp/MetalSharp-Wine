@@ -2,12 +2,14 @@
 
 The [release notes](https://github.com/metalsharp/MetalSharp-Wine/releases) have the full list for each release.
 
-## Unreleased
+## 15.5
 
 arm64 build:
 
 - **Apple's CrossArchitecture as the x86_64 emulator of a program** (patch 0363): with `METALSHARP_CROSSARCHITECTURE=1`, a program's x86_64 code runs in Apple's emulator, which comes with the Game Porting Toolkit 4.0 beta 4's arm64 D3DMetal, instead of FEX, on any graphics lane. macOS 27 and later; where it can't be loaded the program runs on FEX, and the log says so. 32-bit programs stay on FEX. FEX is still the default. `smoke-routes.sh` checks it.
 - **FEX `b00ee060`** (from `a30542b0`, patch 0149, #278): a call from x86_64 code to a Windows function keeps the arguments it passes on the stack when the stack isn't aligned. AION 2's anti-cheat makes such calls, and the game crashed as it started. On this build the anti-cheat still closes the game afterwards.
+- **A thread stopped in D3DMetal's own arm64 code goes on where it was** (patch 0359, #268). Wine sent it to the x86_64 emulator, and the game could crash when a tool loaded a DLL into it.
+- **VRChat with Easy Anti-Cheat no longer stops at a black window on the Linux engine** (#275). `steambridge.exe` now passes on Steam's signal before the rest of a large message, which the game was waiting for.
 
 x86_64 build:
 
@@ -20,6 +22,8 @@ Both builds:
 - **Programs that watch a large folder no longer hold up the whole prefix** (patches 0361 for arm64, 0182 for x86_64, #274 and #273). BeamNG.drive never got past its start, and the Steam client stopped responding with it. Up to 65536 entries are followed, instead of 8192.
 - **The network connection's cost is reported** (patches 0362 for arm64, 0183 for x86_64, #276 and #277), as unmetered. VRChat asks for it when it enters a world, and crashed without it.
 - **The mouse, keyboard and controllers are there on the first start after a switch between the two builds** (patches 0364 for arm64, 0184 for x86_64, #280 and #279). `winebus` could not load from the other build's files, and was not tried again once the prefix was updated.
+- **Mullion `744b3941`** (from `a0a4ddfc`, aaf2tbz/mullion#36, #37 and #38, #269, #270): the 227 commits of dttdrv/mullion's main since the last merge. A crash when a clear is followed by a render pass it can't be folded into is fixed, and an upscaler that resets its history by itself does so for one frame instead of two.
+- **The version reads "MetalSharp Wine 15.5"** (#284, #285; patches 0365 and 0186).
 
 ## 15.0
 
