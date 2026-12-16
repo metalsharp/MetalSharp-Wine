@@ -91,4 +91,39 @@ char *resolve_wfdxcompat_launcher_pe_path( USHORT machine )
     return NULL;
 }
 
+/* WFDXCompat's D3D11 frontend for D3DMetal, which gives it shared textures with NT handles and the D3D11
+ * runtime's checks, loads D3DMetal's own d3d11 as wfdxbackend-d3d11.dll. It is ARM64EC, so native ARM64
+ * programs get D3DMetal's. */
+static const char wfdx_d3d11_frontend[] = "aarch64-windows/d3d11.dll";
+static const char wfdx_d3d11_backend[] = "wfdxbackend-d3d11";
+
+static BOOL is_wfdxcompat_backend_name( const char *path )
+{
+    const char *name = strrchr( path, '/' );
+
+    name = name ? name + 1 : path;
+    return !strncasecmp( name, wfdx_d3d11_backend, sizeof(wfdx_d3d11_backend) - 1 ) &&
+           name[sizeof(wfdx_d3d11_backend) - 1] == '.';
+}
+
+char *resolve_wfdxcompat_frontend_pe_path( const char *name )
+{
+    const char *runtime_dir = get_wfdxcompat_runtime_dir();
+    char *path;
+
+    if (!is_arm64ec() || !d3dmetal_graphics_backend_enabled() || strcasecmp( name, "d3d11.dll" )) return NULL;
+    if (!runtime_dir || !runtime_dir[0]) return NULL;
+    if (asprintf( &path, "%s/%s", runtime_dir, wfdx_d3d11_frontend ) == -1) return NULL;
+    if (!access( path, R_OK )) return path;
+    free( path );
+    return NULL;
+}
+
+/* the module D3DMetal's is loaded for: the one asked for, or the one behind the frontend's name for it */
+const char *d3dmetal_module_for( const char *name )
+{
+    if (!is_wfdxcompat_backend_name( name )) return name;
+    return strcasecmp( strrchr( name, '.' ), ".so" ) ? "d3d11.dll" : "d3d11.so";
+}
+
 #endif
