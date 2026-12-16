@@ -2,7 +2,7 @@
 
 The [release notes](https://github.com/metalsharp/MetalSharp-Wine/releases) have the full list for each release.
 
-## Unreleased
+## 16.0
 
 arm64 build:
 
@@ -15,12 +15,15 @@ arm64 build:
 - **Programs that lock their code pages while they run** (FEX patch 0150, #289). When another thread locked a page that FEX was reading to translate it, the fault went to the program as one in FEX's own code, and the program hung or went on with damaged state. It now gets the execute fault a processor raises, which names the right page. Tests `codelock` and `execfault`.
 - **A suspended thread keeps its native registers** when its x64 context is read and written back (patch 0367, #290). With FEX, the thread could crash as it went on. Test `ctxroundtrip`.
 - **32-bit programs run with FEX in a prefix the x86_64 build made** (patch 0366, #288).
+- **[mtld3d](https://github.com/athei/mtld3d) can attach to windows** (#267, by catalinb13). It and DXMT look up the Mac Driver's `macdrv_functions` table, which winemac.so exports (`dlls/winemac.drv/d3dmetal.c`). mtld3d is not included.
 
 Both builds:
 
 - **Full screen for games that only have a window with a title bar** (patches 0370 for arm64, 0187 for x86_64, #297 and #298), such as EverQuest. With the Mac Driver option `NativeFullscreenCaptioned`, off by default, such a window goes to native full screen when it is as large as the screen (docs/USAGE.md). Also, a window with a title bar that was given a new size while in full screen no longer comes back too small by the title bar's height.
 - **`Decorated` is read from the Mac Driver's options too**, where CrossOver has it (the same patches).
 - **An optional pipeline cache for D3DMetal** (#292, by tlzxsun in #287), on macOS 26 and later: Metal pipelines are kept from one launch to the next. Off by default, and turned on for one game at a time (docs/USAGE.md).
+- **WineMetalGL 4.8.1 and a fix after it, `6d24c700`** (#300). `GL_MAX_SHADER_STORAGE_BLOCK_SIZE` is what the Mac's GPU allows (metalsharp/WineMetalGL#159, by pparanoiidd). Draws whose flat shader outputs are written twice stay on the GPU: Minecraft with the Create mod waited for the GPU in every frame (metalsharp/WineMetalGL#162, by pparanoiidd).
+- **The version reads "MetalSharp Wine 16.0"** (#301, #302; patches 0375 and 0188).
 
 ## 15.5
 
