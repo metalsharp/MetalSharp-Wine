@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 #include <fcntl.h>
@@ -76,6 +77,18 @@ constexpr NTSTATUS STATUS_INTERNAL_ERROR = 0xC00000E5;
 #endif
 static NTSTATUS FEXUnixLib_SetHardwareTSOControlHandler(void* _Args) {
   auto Args = reinterpret_cast<const FEXUnixLib_SetHardwareTSOControlArgs*>(_Args);
+#if defined(__APPLE__) && defined(__aarch64__)
+  const char* DisableHwTso = getenv("FEX_DISABLE_HW_TSO");
+  if (DisableHwTso && *DisableHwTso == '1') {
+    return STATUS_NOT_SUPPORTED;
+  }
+  using SetCompatFn = int (*)(uint32_t);
+  static auto SetCompat = reinterpret_cast<SetCompatFn>(dlsym(RTLD_DEFAULT, "thread_set_x86_64_compat"));
+  if (!SetCompat) {
+    return STATUS_NOT_SUPPORTED;
+  }
+  return SetCompat(Args->Enable ? 1U : 0U) == 0 ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+#else
   if (Args->Enable) {
     int ret = prctl(PR_GET_MEM_MODEL, 0, 0, 0, 0);
     if (ret == PR_SET_MEM_MODEL_DEFAULT) {
@@ -86,6 +99,7 @@ static NTSTATUS FEXUnixLib_SetHardwareTSOControlHandler(void* _Args) {
 
   prctl(PR_SET_MEM_MODEL, PR_SET_MEM_MODEL_DEFAULT, 0, 0, 0);
   return STATUS_SUCCESS;
+#endif
 }
 
 static NTSTATUS FEXUnixLib_SetKernelUnalignedAtomicControlHandler(void* _Args) {
