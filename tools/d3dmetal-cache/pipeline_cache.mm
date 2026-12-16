@@ -1711,23 +1711,20 @@ const char *shader_store(const char *path)
     return p + 1;
 }
 
-int requested_shader_mib()
+bool native_budget_enabled()
 {
-    const char *mb = std::getenv("METALSHARP_SHADER_CACHE_MB");
-    if (!mb || std::strspn(mb, "0123456789") != 4 || mb[4]) return 0;
-    const int size = std::atoi(mb);
-    if (size <= 1024 || size > 2048) return 0;
+    const char *mode = std::getenv(mode_variable);
+    if (!mode || std::strcmp(mode, "hack")) return false;
     const char *lane = std::getenv("GRAPHICS_BACKEND");
-    if (!lane || strcasecmp(lane, "d3dmetal")) return 0;
-    if (!__builtin_available(macOS 27.2, *)) return 0;
-    if (__builtin_available(macOS 28.0, *)) return 0;
-    return size;
+    if (!lane || strcasecmp(lane, "d3dmetal")) return false;
+    if (!__builtin_available(macOS 27.2, *)) return false;
+    if (__builtin_available(macOS 28.0, *)) return false;
+    return true;
 }
 
 int interposed_cache_open(const char *path, const void *options, void *out, const void *key)
 {
-    const int size = requested_shader_mib();
-    const char *store = size && options && out ? shader_store(path) : nullptr;
+    const char *store = options && out && native_budget_enabled() ? shader_store(path) : nullptr;
     if (!store) return fscache_open_with_key(path, options, out, key);
 
     // Two 64-bit words observed on 27.3. Preserve all flags and the caller's memory.
@@ -1737,10 +1734,10 @@ int interposed_cache_open(const char *path, const void *options, void *out, cons
     if (copy[0] != (1ULL << 30) || copy[1] != 0x01b6000100200002ULL)
         return fscache_open_with_key(path, options, out, key);
 
-    copy[0] = static_cast<uint64_t>(size) << 20;
+    copy[0] = 8ULL << 30;
     const int result = fscache_open_with_key(path, copy, out, key);
-    std::fprintf(stderr, "metalsharp: shader cache: %s 1024 -> %d MiB, open returned %d\n",
-                 store, size, result);
+    std::fprintf(stderr, "metalsharp: shader cache: %s 1024 -> 8192 MiB, open returned %d\n",
+                 store, result);
     return result;
 }
 
@@ -1760,7 +1757,7 @@ NSArray<id<MTLDevice>> *interposed_copy_devices(void)
 
 } // namespace
 
-/* dyld's interposing: every other image's calls come here; this image's own go to Metal. */
+/* dyld's interposing: every other image's calls come here; this image's own go to the originals. */
 __attribute__((used, section("__DATA,__interpose"))) static const struct
 {
     const void *replacement;
