@@ -104,6 +104,9 @@ constexpr GLint kMaxVertexAtomicCounterBuffers = 8;
 constexpr GLint kMaxAtomicCounterBufferSize = 16384;
 // GL 4.3 shader storage blocks: an argument buffer per stage function,
 // emulated geometry and tessellation stages included (shader/compiler.h).
+// kMaxShaderStorageBlockSize is the GL 4.3 / ES 3.1 minimum and the 32-bit
+// address-space cap; 64-bit contexts report up to INT32_MAX bounded by
+// DeviceCaps::maxBufferLength (api/get.mm).
 constexpr GLint kMaxShaderStorageBufferBindings = 16, kMaxStageStorageBlocks = 16, kMaxCombinedStorageBlocks = 48;
 constexpr GLint kMaxShaderStorageBlockSize = 1 << 27, kShaderStorageBufferOffsetAlignment = 16;
 constexpr GLint kMaxCombinedShaderOutputResources = kMaxCombinedStorageBlocks + kMaxImageUniformsPerStage + kMaxDrawBuffers;

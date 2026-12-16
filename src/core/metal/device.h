@@ -62,6 +62,7 @@ struct DeviceCaps {
     uint32_t maxColorAttachments = 8;
     uint32_t maxSamples = 4;            // highest power of two supported for colour and depth
     uint64_t workingSetBytes = 0;       // recommendedMaxWorkingSetSize
+    uint64_t maxBufferLength = 0;       // MTLDevice.maxBufferLength
     bool sampleCountSupported[9] = {};  // index = sample count (1, 2, 4, 8)
 };
 

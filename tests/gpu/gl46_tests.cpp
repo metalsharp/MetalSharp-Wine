@@ -2788,3 +2788,73 @@ GPU_TEST_VERSION(gpu_gl46_aliased_vertex_inputs, 46) {
     glDeleteVertexArrays(1, &vao);
     glDeleteProgram(p);
 }
+
+// GL_MAX_SHADER_STORAGE_BLOCK_SIZE reflects the device's single-buffer limit
+// (up to INT32_MAX, at least the 128 MiB GL 4.3 minimum), and both uniform-byte
+// and chunked pattern glClearBufferSubData work on buffers larger than 128 MiB.
+GPU_TEST_VERSION(gpu_gl46_large_ssbo_and_clear, 46) {
+    GLint64 limit64 = 0;
+    GLint limit32 = 0;
+    glGetInteger64v(GL_MAX_SHADER_STORAGE_BLOCK_SIZE, &limit64);
+    glGetIntegerv(GL_MAX_SHADER_STORAGE_BLOCK_SIZE, &limit32);
+    CHECK(limit64 >= (1ll << 27));
+    CHECK(limit64 <= INT32_MAX);
+    CHECK_EQ(limit64, static_cast<GLint64>(limit32));
+    CHECK_GL();
+
+    constexpr GLsizeiptr kSize = 160ll << 20;  // 160 MiB (> 128 MiB minimum)
+    if (limit64 < kSize) return;
+
+    const char* source = "#version 460 core\nlayout(local_size_x = 1) in;\n"
+                         "layout(std430, binding = 0) buffer Large { uint data[]; };\n"
+                         "layout(std430, binding = 1) buffer Out { uint results[6]; };\n"
+                         "void main() {\n"
+                         "    results[0] = uint(data.length());\n"
+                         "    results[1] = data[0];\n"
+                         "    results[2] = data[1024];\n"
+                         "    results[3] = data[39845888];\n"  // 152 MiB / 4
+                         "    results[4] = data[41418751];\n"  // (158 MiB - 4) / 4
+                         "    data[41943039] = 0xCAFEBABEu;\n" // (160 MiB - 4) / 4
+                         "    results[5] = data[41943039];\n"
+                         "}\n";
+    GLuint p = glCreateShaderProgramv(GL_COMPUTE_SHADER, 1, &source);
+    GLint linked = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &linked);
+    CHECK(linked);
+
+    GLuint buffers[2] = {};
+    glGenBuffers(2, buffers);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buffers[0]);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, kSize, nullptr, GL_DYNAMIC_COPY);
+    const GLuint zero = 0u;
+    glClearBufferSubData(GL_SHADER_STORAGE_BUFFER, GL_R32UI, 0, kSize, GL_RED_INTEGER, GL_UNSIGNED_INT, &zero);
+    const GLuint pattern = 0x12345678u;
+    glClearBufferSubData(GL_SHADER_STORAGE_BUFFER, GL_R32UI, 152ll << 20, 6ll << 20, GL_RED_INTEGER, GL_UNSIGNED_INT, &pattern);
+    const GLubyte byteFill = 0xABu;
+    glClearBufferSubData(GL_SHADER_STORAGE_BUFFER, GL_R8UI, 1, 3, GL_RED_INTEGER, GL_UNSIGNED_BYTE, &byteFill);
+
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buffers[1]);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, 6 * sizeof(GLuint), nullptr, GL_DYNAMIC_READ);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buffers[0]);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, buffers[1]);
+    glUseProgram(p);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+
+    GLuint results[6] = {};
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(results), results);
+    CHECK_EQ(results[0], 41943040u);
+    CHECK_EQ(results[1], 0xABABAB00u);
+    CHECK_EQ(results[2], 0u);
+    CHECK_EQ(results[3], pattern);
+    CHECK_EQ(results[4], pattern);
+    CHECK_EQ(results[5], 0xCAFEBABEu);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buffers[0]);
+    GLuint sentinel = 0;
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, kSize - 4, 4, &sentinel);
+    CHECK_EQ(sentinel, 0xCAFEBABEu);
+    CHECK_GL();
+
+    glDeleteBuffers(2, buffers);
+    glDeleteProgram(p);
+}

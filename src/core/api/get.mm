@@ -36,6 +36,19 @@ int64_t reportedMemoryKiB(uint64_t bytes) {
     return g_bufferAllocate ? std::min<int64_t>(kib, 2047 * 1024) : kib;
 }
 
+// GL 4.6 section 7.8 / ES 3.2 table 21.43: maximum shader storage block size
+// in bytes. Bounded by Metal's single-buffer limit (rounded down to
+// allocateStorage's 256-byte padding) and INT32_MAX so GLint queries,
+// StorageBlockInfo::dataSize, and SPIRV-Cross's 32-bit buffer size constants
+// all agree. 32-bit programs stay at the 128 MiB minimum so they do not
+// attempt gigabyte allocations in a 4 GB address space.
+int64_t maxShaderStorageBlockSize(const DeviceCaps& caps) {
+    if (g_bufferAllocate) return limits::kMaxShaderStorageBlockSize;
+    const uint64_t aligned = caps.maxBufferLength & ~uint64_t{255};
+    const uint64_t clamped = std::min<uint64_t>(aligned, static_cast<uint64_t>(INT32_MAX));
+    return static_cast<int64_t>(std::max<uint64_t>(clamped, static_cast<uint64_t>(limits::kMaxShaderStorageBlockSize)));
+}
+
 }  // namespace
 
 bool implementationReadFormat(Context& ctx, GLenum& format, GLenum& type) {
@@ -367,7 +380,7 @@ bool getState(Context& ctx, GLenum pname, Value& out) {
         switch (pname) {
         case GL_SHADER_STORAGE_BUFFER_BINDING: out = ints({nameOf(s.shaderStorageBuffer)}); break;
         case GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS: out = ints({kMaxShaderStorageBufferBindings}); break;
-        case GL_MAX_SHADER_STORAGE_BLOCK_SIZE: out = ints({kMaxShaderStorageBlockSize}); break;
+        case GL_MAX_SHADER_STORAGE_BLOCK_SIZE: out = int64v(maxShaderStorageBlockSize(caps)); break;
         case GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT: out = ints({kShaderStorageBufferOffsetAlignment}); break;
         case GL_MAX_COMBINED_SHADER_STORAGE_BLOCKS: out = ints({kMaxCombinedStorageBlocks}); break;
         default: out = ints({kMaxStageStorageBlocks}); break;
