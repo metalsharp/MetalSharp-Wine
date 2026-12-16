@@ -33,6 +33,7 @@ Some WineForge notices were rebranded on the way into MetalSharp. In particular,
 
 [WFDXCompat](https://github.com/metalsharp/MetalSharp-Wine/tree/source/wfdxcompat), WineForge's DirectX compatibility companion by Radim Vesely, is carried with its LGPL 2.1 license. MetalSharp Wine's changes to it are separate commits on top:
 - the launcher companion runs on Mullion, built as ARM64EC for the arm64 build;
+- the D3D11 frontend is built as ARM64EC too, for the arm64 D3DMetal, and shares textures through NT handles, which D3DMetal doesn't;
 - upstream's service swapchain guard is merged, with MetalSharp's `NATIVE_D3D10` flag moved to `0x10`;
 - the x86_64 build runs its native x86_64 companion on Mullion too.
 

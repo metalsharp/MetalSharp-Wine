@@ -1,0 +1,284 @@
+From 33b96aeb21b039f9ad33ef48046bc5f17e61b0fb Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Tue, 15 Dec 2026 13:58:32 -0700
+Subject: [PATCH 370/370] winemac.drv: Let a window with a title bar go to native full
+ screen (NativeFullscreenCaptioned).
+
+Some games only have a window with a title bar to offer, EverQuest for one. One as large
+as the screen stayed an ordinary window, which macOS moves below the menu bar, with the
+title bar, the menu bar and the Dock in view and no Game Mode. With the new Mac Driver
+option NativeFullscreenCaptioned=y, for a program or for all, such a window goes to
+native full screen: macOS puts the title bar away and the program's client area is the
+whole screen, also after the program places its window again. It leaves when the program
+makes the window smaller. Off by default.
+
+Found with it, for any window with a title bar: a size the program gave its window while
+it was in full screen was taken without the title bar, and the window came back from full
+screen with a client area too small by the title bar's height.
+
+win32u: Read Decorated from the Mac driver's options too, where CrossOver has it. It was
+only read from HKCU\Software\Wine\X11 Driver.
+---
+ dlls/win32u/sysparams.c             | 40 +++++++++++++++++++++++++++++
+ dlls/winemac.drv/cocoa_fullscreen.m | 35 +++++++++++++++++++++++++
+ dlls/winemac.drv/cocoa_window.m     |  9 ++++++-
+ dlls/winemac.drv/macdrv_cocoa.h     |  2 ++
+ dlls/winemac.drv/macdrv_main.c      |  3 +++
+ dlls/winemac.drv/window.c           | 30 ++++++++++++++++++++++
+ 6 files changed, 118 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index b9df6c81746..6ed8f8b957d 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -6355,6 +6355,41 @@ static char *get_app_compat_flags( const WCHAR *appname )
+     return compat_flags;
+ }
+ 
++#ifdef __APPLE__
++
++/* MetalSharp: an option of the Mac driver's, for this program or else for all */
++static DWORD get_mac_driver_key( const char *name, WCHAR *buffer, DWORD size )
++{
++    static const WCHAR macdriverW[] = {'\\','M','a','c',' ','D','r','i','v','e','r',0};
++    WCHAR path[MAX_PATH + ARRAY_SIZE(macdriverW)], *appname, *p;
++    HKEY hkey, appkey = 0, tmpkey;
++    DWORD ret, i;
++
++    /* @@ Wine registry key: HKCU\Software\Wine\Mac Driver */
++    hkey = reg_open_hkcu_key( "Software\\Wine\\Mac Driver" );
++
++    appname = RtlGetCurrentPeb()->ProcessParameters->ImagePathName.Buffer;
++    if ((p = wcsrchr( appname, '/' ))) appname = p + 1;
++    if ((p = wcsrchr( appname, '\\' ))) appname = p + 1;
++    i = lstrlenW( appname );
++
++    /* @@ Wine registry key: HKCU\Software\Wine\AppDefaults\app.exe\Mac Driver */
++    if (i && i < MAX_PATH && (tmpkey = reg_open_hkcu_key( "Software\\Wine\\AppDefaults" )))
++    {
++        memcpy( path, appname, i * sizeof(WCHAR) );
++        memcpy( path + i, macdriverW, sizeof(macdriverW) );
++        appkey = reg_open_key( tmpkey, path, lstrlenW( path ) * sizeof(WCHAR) );
++        NtClose( tmpkey );
++    }
++
++    ret = get_config_key( hkey, appkey, name, buffer, size );
++    if (appkey) NtClose( appkey );
++    if (hkey) NtClose( hkey );
++    return ret;
++}
++
++#endif
++
+ void sysparams_init(void)
+ {
+     WCHAR buffer[MAX_PATH+16], *p, *appname;
+@@ -6462,6 +6497,11 @@ void sysparams_init(void)
+         grab_fullscreen = IS_OPTION_TRUE( buffer[0] );
+     if (!get_config_key( hkey, appkey, "Decorated", buffer, sizeof(buffer) ))
+         decorated_mode = IS_OPTION_TRUE( buffer[0] );
++#ifdef __APPLE__
++    /* MetalSharp: with the Mac driver's other options too, where one looks for it on a Mac */
++    if (!get_mac_driver_key( "Decorated", buffer, sizeof(buffer) ))
++        decorated_mode = IS_OPTION_TRUE( buffer[0] );
++#endif
+     if (!get_config_key( hkey, appkey, "UseEGL", buffer, sizeof(buffer) ))
+         use_egl = IS_OPTION_TRUE( buffer[0] );
+     if (!get_config_key( hkey, appkey, "EmulateModeset", buffer, sizeof(buffer) ))
+diff --git a/dlls/winemac.drv/cocoa_fullscreen.m b/dlls/winemac.drv/cocoa_fullscreen.m
+index baec181e85e..23b3a190ac3 100644
+--- a/dlls/winemac.drv/cocoa_fullscreen.m
++++ b/dlls/winemac.drv/cocoa_fullscreen.m
+@@ -32,6 +32,11 @@ @interface WineDarwinFullscreenState : NSObject
+     BOOL requested, managed, transitioning, failed, suppressed, suspended;
+     BOOL restoreResizable;
+     NSWindowCollectionBehavior restoreFullscreenBehavior;
++    /* MetalSharp: a window with a title bar (NativeFullscreenCaptioned), and what it fills in full screen */
++    BOOL captioned;
++    NSRect fullscreenFrame;
++    NSTimeInterval fillStart;
++    int fillCount;
+ }
+ @end
+ @implementation WineDarwinFullscreenState
+@@ -268,6 +273,32 @@ NSUInteger macdrv_cocoa_fullscreen_style(NSWindow *window, NSUInteger style)
+     return style;
+ }
+ 
++/* MetalSharp: lift the size limits that keep a window of a fixed size at it; its next resize sets them again */
++static void lift_size_limits(NSWindow *window)
++{
++    [window setContentMinSize:NSZeroSize];
++    [window setContentMaxSize:NSMakeSize(FLT_MAX, FLT_MAX)];
++}
++
++/* MetalSharp: a captioned window's program goes on placing it as a window, with room for the caption, while it is
++ * in full screen. Have it fill the screen again, unless the program won't have it. */
++static void fill_screen(NSWindow *window, WineDarwinFullscreenState *state)
++{
++    NSTimeInterval now;
++
++    if (!state->captioned || !state->managed || NSIsEmptyRect(state->fullscreenFrame) ||
++        NSEqualRects(window.frame, state->fullscreenFrame)) return;
++    now = [NSDate timeIntervalSinceReferenceDate];
++    if (now - state->fillStart > 2.0)
++    {
++        state->fillStart = now;
++        state->fillCount = 0;
++    }
++    if (++state->fillCount > 5) return;
++    lift_size_limits(window);
++    [window setFrame:state->fullscreenFrame display:YES];
++}
++
+ void macdrv_cocoa_fullscreen_reconcile(NSWindow *window)
+ {
+     WineDarwinFullscreenState *state = fullscreen_state(window, NO);
+@@ -286,6 +317,7 @@ void macdrv_cocoa_fullscreen_reconcile(NSWindow *window)
+         }
+         return;
+     }
++    if (native) fill_screen(window, state);
+     if (native || state->suppressed || !NSApp.active || !window.keyWindow || !window.visible ||
+         !window.onActiveSpace || window.miniaturized || window.parentWindow ||
+         window.styleMask & (NSWindowStyleMaskUtilityWindow | NSWindowStyleMaskNonactivatingPanel)) return;
+@@ -299,6 +331,7 @@ void macdrv_cocoa_fullscreen_reconcile(NSWindow *window)
+     [window setStyleMask:window.styleMask | NSWindowStyleMaskResizable];
+     [window setCollectionBehavior:(window.collectionBehavior & ~NSWindowCollectionBehaviorFullScreenAuxiliary) |
+                                  NSWindowCollectionBehaviorFullScreenPrimary];
++    if (state->captioned) lift_size_limits(window);
+     [window toggleFullScreen:nil];
+ }
+ 
+@@ -314,6 +347,7 @@ void macdrv_set_window_native_fullscreen(WineWindow *window, int requested)
+             state->failed = FALSE;
+             state->suppressed = FALSE;
+         }
++        state->captioned = requested == MACDRV_FULLSCREEN_CAPTIONED;
+         macdrv_cocoa_fullscreen_reconcile(window);
+         [[WineDarwinFullscreenPresentation sharedController] update];
+     });
+@@ -330,6 +364,7 @@ void macdrv_cocoa_fullscreen_transition(NSWindow *window, BOOL entering, BOOL co
+         return;
+     }
+     state->failed = failed;
++    state->fullscreenFrame = entering && !failed ? window.frame : NSZeroRect;
+     if ((!entering && !failed) || (entering && failed))
+     {
+         state->managed = FALSE;
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index b6b78929eec..fb39eb414ad 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -1982,7 +1982,11 @@ - (void) setFrameFromWine:(NSRect)contentRect
+ 
+                 if (!enteringFullScreen &&
+                     [[NSProcessInfo processInfo] systemUptime] - enteredFullScreenTime > 1.0)
+-                    nonFullscreenFrame = frame;
++                {
++                    /* MetalSharp: the frame for after full screen, where the window has its title bar again */
++                    nonFullscreenFrame = [[self class] frameRectForContentRect:contentRect
++                                                                     styleMask:[self styleMask] & ~NSWindowStyleMaskFullScreen];
++                }
+ 
+                 [self updateFullscreen];
+ 
+@@ -2779,6 +2783,9 @@ - (NSSize) window:(NSWindow*)window willUseFullScreenContentSize:(NSSize)propose
+         [self.queue query:query timeout:0.5];
+         macdrv_release_query(query);
+ 
++        /* MetalSharp: a window that is to cover the screen takes all of it, also one of a fixed size */
++        if (macdrv_cocoa_fullscreen_managed(self)) return proposedSize;
++
+         NSSize size = [self contentMaxSize];
+         if (proposedSize.width < size.width)
+             size.width = proposedSize.width;
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index d6956f8d3ae..9f57ca6b19c 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -118,6 +118,7 @@ extern bool use_precise_scrolling;
+ extern bool mac_style_scroll_wheel;  /* MetalSharp: "MacStyleScrollWheel" Mac Driver option */
+ extern bool scroll_momentum;  /* MetalSharp: "ScrollMomentum" Mac Driver option */
+ extern bool native_fullscreen;  /* MetalSharp: "NativeFullscreen" Mac Driver option */
++extern bool native_fullscreen_captioned;  /* MetalSharp: "NativeFullscreenCaptioned" Mac Driver option */
+ extern bool use_gcmouse;
+ extern bool disable_controller_gestures;  /* MetalSharp: "DisableControllerGestures" Mac Driver option */
+ extern bool use_notch_area;  /* MetalSharp: "UseNotchArea" Mac Driver option */
+@@ -558,6 +559,7 @@ extern void macdrv_window_use_per_pixel_alpha(WineWindow *window, bool use_per_p
+ extern void macdrv_set_window_mask(WineWindow *window, CGRect rect);
+ /* WineForge-Internal: fullscreen/native-window-intent-v1. */
+ extern int macdrv_cocoa_fullscreen_available(void);
++#define MACDRV_FULLSCREEN_CAPTIONED 2  /* MetalSharp: requested for a window with a title bar */
+ extern void macdrv_set_window_native_fullscreen(WineWindow *window, int requested);
+ extern void macdrv_give_cocoa_window_focus(WineWindow *window, bool activate);
+ extern void macdrv_set_window_min_max_sizes(WineWindow *window, CGSize min_size, CGSize max_size);
+diff --git a/dlls/winemac.drv/macdrv_main.c b/dlls/winemac.drv/macdrv_main.c
+index 36fddff4e9e..7701cdd1f07 100644
+--- a/dlls/winemac.drv/macdrv_main.c
++++ b/dlls/winemac.drv/macdrv_main.c
+@@ -53,6 +53,7 @@ bool use_precise_scrolling = true;
+ bool mac_style_scroll_wheel = false;
+ bool scroll_momentum = false;
+ bool native_fullscreen = true;
++bool native_fullscreen_captioned = false;
+ bool use_gcmouse = true;
+ bool disable_controller_gestures = true;
+ bool use_notch_area = false;
+@@ -386,6 +387,8 @@ static void setup_options(void)
+     if (ntdll_get_metalfx_scale() > 1.0) native_fullscreen = false;
+     if (!get_config_key(hkey, appkey, "NativeFullscreen", buffer, sizeof(buffer)))
+         native_fullscreen = IS_OPTION_TRUE(buffer[0]);
++    if (!get_config_key(hkey, appkey, "NativeFullscreenCaptioned", buffer, sizeof(buffer)))
++        native_fullscreen_captioned = IS_OPTION_TRUE(buffer[0]);
+ 
+     if (!get_config_key(hkey, appkey, "UseGCMouse", buffer, sizeof(buffer)))
+         use_gcmouse = IS_OPTION_TRUE(buffer[0]);
+diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+index cb7bb6a2df6..8a1ea4c41b3 100644
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -1796,6 +1796,35 @@ BOOL macdrv_GetWindowStyleMasks(HWND hwnd, UINT style, UINT ex_style, UINT *styl
+ }
+ 
+ 
++/***********************************************************************
++ *              captioned_window_covers_screen
++ *
++ * MetalSharp: whether a window with a title bar is to go to native full screen: with NativeFullscreenCaptioned,
++ * one at least as large as its screen, wherever it is. Some games only have a window to offer, and take away its
++ * caption neither themselves nor when asked. macOS puts the title bar away in full screen, so it has to be
++ * macOS's: one that Wine draws (Decorated=N) would show at the top of the screen.
++ */
++static BOOL captioned_window_covers_screen(const struct macdrv_win_data *data, unsigned int style)
++{
++    const RECT *rect = &data->rects.window;
++    MONITORINFO info = {.cbSize = sizeof(info)};
++    HMONITOR monitor;
++    UINT context;
++    BOOL ret;
++
++    if (!native_fullscreen_captioned) return FALSE;
++    if ((style & WS_CAPTION) != WS_CAPTION || (style & (WS_CHILD | WS_MINIMIZE | WS_MAXIMIZE))) return FALSE;
++    if (data->rects.visible.top <= rect->top) return FALSE;
++
++    context = NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE_V2);
++    ret = (monitor = NtUserMonitorFromRect(rect, MONITOR_DEFAULTTONEAREST)) && NtUserGetMonitorInfo(monitor, &info);
++    NtUserSetThreadDpiAwarenessContext(context);
++
++    return ret && rect->right - rect->left >= info.rcMonitor.right - info.rcMonitor.left &&
++           rect->bottom - rect->top >= info.rcMonitor.bottom - info.rcMonitor.top;
++}
++
++
+ /***********************************************************************
+  *              WindowPosChanged   (MACDRV.@)
+  */
+@@ -1845,6 +1874,7 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
+             set_cocoa_window_properties(data);
+         /* Native frame feedback must not overwrite Win32 fullscreen intent. */
+         macdrv_set_window_native_fullscreen(data->cocoa_window,
++                captioned_window_covers_screen(data, new_style) ? MACDRV_FULLSCREEN_CAPTIONED :
+                 fullscreen && !(new_style & (WS_CAPTION | WS_CHILD)));
+     }
+ 

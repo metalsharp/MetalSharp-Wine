@@ -1,0 +1,127 @@
+From 30566321bc411be61c57e7387eaf47e580a0e76f Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Tue, 15 Dec 2026 14:40:01 -0700
+Subject: [PATCH 371/371] server: Signal a thread again when it doesn't answer a
+ suspend.
+
+Apple's CrossArchitecture has its own handler for the signal. Interrupted on
+its way into or out of translated code it rings the thread's doorbell and
+goes on without calling Wine's handler, and a loop in the translated code
+never looked at the doorbell: the thread ran on, and whoever suspended it
+waited for its context forever. In a test that suspends a thread in such a
+loop 20000 times, about one run in eight hung.
+
+Signal the thread again after 20 ms, and then at growing intervals, until it
+has answered. Other emulators answer the first one.
+---
+ server/thread.c | 51 +++++++++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 47 insertions(+), 4 deletions(-)
+
+diff --git a/server/thread.c b/server/thread.c
+index 5e63e0a3599..2e6d85c9fac 100644
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -117,6 +117,9 @@ struct context
+     struct object          *sync;       /* sync object for wait/signal */
+     unsigned int            status;     /* status of the context */
+     int                     cooperative;/* waiting for the cooperative suspend */
++    struct thread          *thread;     /* thread that was signaled, while signal_again is set */
++    struct timeout_user    *signal_again; /* timeout to signal the thread again */
++    timeout_t               signal_delay; /* delay until then */
+     struct context_data     regs[2];    /* context data */
+ };
+ #define CTX_NATIVE  0  /* context for native machine */
+@@ -428,10 +431,44 @@ static struct object *context_get_sync( struct object *obj )
+     return grab_object( context->sync );
+ }
+ 
++/* An x86_64 emulator with its own handler for the signal may not pass it on: Apple's CrossArchitecture, interrupted
++ * on its way into or out of the translated code, rings the thread's doorbell and goes on, and code that doesn't look
++ * at the doorbell then runs forever. Signal a thread that doesn't answer again.
++ *
++ * Not too soon: the thread may only be slow to run, and would then be interrupted again right as it is resumed. */
++#define SIGNAL_AGAIN_MIN  (20 * -10000)   /* 20 ms */
++#define SIGNAL_AGAIN_MAX  (500 * -10000)
++
++static void signal_again_timeout( void *private );
++
++static void signal_thread_context( struct context *context, struct thread *thread, timeout_t delay )
++{
++    if (!send_thread_signal( thread, SIGUSR1 )) return;
++    context->thread       = thread;
++    context->signal_delay = max( delay, SIGNAL_AGAIN_MAX );
++    context->signal_again = add_timeout_user( context->signal_delay, signal_again_timeout, context );
++}
++
++static void signal_again_timeout( void *private )
++{
++    struct context *context = private;
++
++    context->signal_again = NULL;
++    signal_thread_context( context, context->thread, context->signal_delay * 2 );
++}
++
++static void stop_signaling( struct context *context )
++{
++    if (context->signal_again) remove_timeout_user( context->signal_again );
++    context->signal_again = NULL;
++    context->thread       = NULL;
++}
++
+ static void context_destroy( struct object *obj )
+ {
+     struct context *context = (struct context *)obj;
+     assert( obj->ops == &context_ops );
++    stop_signaling( context );
+     if (context->sync) release_object( context->sync );
+ }
+ 
+@@ -439,9 +476,12 @@ static struct context *create_thread_context( struct thread *thread )
+ {
+     struct context *context;
+     if (!(context = alloc_object( &context_ops ))) return NULL;
+-    context->sync        = NULL;
+-    context->status      = STATUS_PENDING;
+-    context->cooperative = 0;
++    context->sync         = NULL;
++    context->status       = STATUS_PENDING;
++    context->cooperative  = 0;
++    context->thread       = NULL;
++    context->signal_again = NULL;
++    context->signal_delay = 0;
+     memset( &context->regs, 0, sizeof(context->regs) );
+     context->regs[CTX_NATIVE].machine = native_machine;
+ 
+@@ -571,6 +611,7 @@ static void cleanup_thread( struct thread *thread )
+     if (thread->context)
+     {
+         thread->context->status = STATUS_ACCESS_DENIED;
++        stop_signaling( thread->context );
+         signal_sync( thread->context->sync );
+         release_object( thread->context );
+         thread->context = NULL;
+@@ -930,7 +971,7 @@ void stop_thread( struct thread *thread )
+     if (thread->context) return;  /* already suspended, no need for a signal */
+     if (!(thread->context = create_thread_context( thread ))) return;
+     /* can't stop a thread while initialisation is in progress */
+-    if (is_process_init_done(thread->process)) send_thread_signal( thread, SIGUSR1 );
++    if (is_process_init_done(thread->process)) signal_thread_context( thread->context, thread, SIGNAL_AGAIN_MIN );
+ }
+ 
+ /* suspend a thread */
+@@ -1147,6 +1188,7 @@ static int check_wait( struct thread *thread )
+     if ((wait->flags & SELECT_COOPERATIVE_SUSPEND) && thread->context)
+     {
+         thread->context->cooperative = 1;
++        stop_signaling( thread->context );
+         return STATUS_THREAD_WAS_SUSPENDED;
+     }
+ 
+@@ -1983,6 +2025,7 @@ DECL_HANDLER(select)
+         }
+         ctx->status = STATUS_SUCCESS;
+         ctx->cooperative = 0;
++        stop_signaling( ctx );
+         current->suspend_cookie = req->cookie;
+         signal_sync( ctx->sync );
+     }

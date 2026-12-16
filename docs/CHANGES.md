@@ -2,6 +2,26 @@
 
 The [release notes](https://github.com/metalsharp/MetalSharp-Wine/releases) have the full list for each release.
 
+## Unreleased
+
+arm64 build:
+
+- **Suspending a thread no longer hangs with CrossArchitecture** (patch 0371, #293). Apple's emulator could take the signal that suspends a thread without passing it on, when the thread was entering or leaving translated code, and whoever suspended it waited for ever. The server signals such a thread again until it answers. Test `suspend`.
+- **Hardware exceptions are caught with CrossArchitecture** (patch 0372, #293). A program that handled a null read or an illegal instruction went on with the wrong registers, or ended with `STATUS_INVALID_UNWIND_TARGET` (0xc0000029). A guard page violation is no longer turned into an access violation either. Test `unwindregs`.
+- **Rewritten code runs with CrossArchitecture** (patch 0373, #293) where it is mapped twice, once for writing and once for running, as .NET does with the code it generates. The old code kept running. Test `dualmap`.
+- **Programs that map a DLL as data no longer crash with CrossArchitecture** (patch 0374, #293). Phantom Blade Zero crashed that way as it started. Test `datamap`.
+- **Textures shared through NT handles on D3DMetal** (patch 0369, #294 and #295): WFDXCompat's D3D11 frontend is now in front of the arm64 D3DMetal too, for x86_64 programs, and hands out the NT handles D3DMetal doesn't have. Videos played by AVPro Video in Unity games were black: Stella Sora's main menu, for one. Test `sharednt`.
+- **Videos converted to BGRA have the right colours** (patch 0368, #296). Two of FFmpeg's ARM64EC functions used one register for two values, and games that play their videos through Media Foundation showed them in green and yellow stripes.
+- **Programs that lock their code pages while they run** (FEX patch 0150, #289). When another thread locked a page that FEX was reading to translate it, the fault went to the program as one in FEX's own code, and the program hung or went on with damaged state. It now gets the execute fault a processor raises, which names the right page. Tests `codelock` and `execfault`.
+- **A suspended thread keeps its native registers** when its x64 context is read and written back (patch 0367, #290). With FEX, the thread could crash as it went on. Test `ctxroundtrip`.
+- **32-bit programs run with FEX in a prefix the x86_64 build made** (patch 0366, #288).
+
+Both builds:
+
+- **Full screen for games that only have a window with a title bar** (patches 0370 for arm64, 0187 for x86_64, #297 and #298), such as EverQuest. With the Mac Driver option `NativeFullscreenCaptioned`, off by default, such a window goes to native full screen when it is as large as the screen (docs/USAGE.md). Also, a window with a title bar that was given a new size while in full screen no longer comes back too small by the title bar's height.
+- **`Decorated` is read from the Mac Driver's options too**, where CrossOver has it (the same patches).
+- **An optional pipeline cache for D3DMetal** (#292, by tlzxsun in #287), on macOS 26 and later: Metal pipelines are kept from one launch to the next. Off by default, and turned on for one game at a time (docs/USAGE.md).
+
 ## 15.5
 
 arm64 build:

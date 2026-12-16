@@ -3,10 +3,11 @@
  * (RtlUnwindEx with a target IP), as protectors such as Overwatch's loader do with their int3 and int 2c probes.
  *
  * outer() puts known values in the nonvolatile registers (rbx, rsi, rdi, r12-r15, xmm6, xmm7) and calls inner(),
- * which saves them in its prologue (with unwind info), puts other values in them and executes int3 (then int 2c). The
- * vectored handler unwinds to outer's landing point; there, the nonvolatile registers must hold outer's values again,
- * restored by unwinding through the exception dispatcher's frame and inner's prologue, and rax the unwind's return
- * value. Under ARM64EC the dispatcher is native code and the unwind crosses it into x64 frames. Prints "passed" or
+ * which saves them in its prologue (with unwind info), puts other values in them and executes int3 (then int 2c, a read
+ * at address 0 and an illegal instruction). The vectored handler unwinds to outer's landing point; there, the
+ * nonvolatile registers must hold outer's values again, restored by unwinding through the exception dispatcher's frame
+ * and inner's prologue, and rax the unwind's return value. Under ARM64EC the dispatcher is native code and the unwind
+ * crosses it into x64 frames. Prints "passed" or
  * what differed; exits 0 on success. */
 #include <windows.h>
 #include <stdio.h>
@@ -21,7 +22,7 @@ struct regs {
 /* read and written by the assembly below, by name */
 struct regs seen;
 ULONG64 outer_frame;
-static DWORD trap; /* 0: int3, 1: int 2c */
+static DWORD trap; /* 0: int3, 1: int 2c, 2: null read, 3: ud2 */
 static volatile LONG handled;
 
 extern ULONG64 outer(DWORD kind);
@@ -95,12 +96,20 @@ __asm__(
     "  movabsq $0xdead00000000beef, %rbx\n"
     "  movq %rbx, %rsi\n  movq %rbx, %rdi\n  movq %rbx, %r12\n  movq %rbx, %r13\n  movq %rbx, %r14\n  movq %rbx, %r15\n"
     "  movq %rbx, %xmm6\n  movq %rbx, %xmm7\n"
-    "  testl %eax, %eax\n"
-    "  jnz 1f\n"
+    "  cmpl $1, %eax\n"
+    "  je 1f\n"
+    "  cmpl $2, %eax\n"
+    "  je 3f\n"
+    "  cmpl $3, %eax\n"
+    "  je 2f\n"
     "  int3\n"
     "  jmp 2f\n"
     "1:\n"
     "  int $0x2c\n"
+    "  jmp 2f\n"
+    "3:\n"
+    "  xorl %eax, %eax\n"
+    "  movl (%rax), %eax\n"
     "2:\n"
     "  ud2\n"
     "  nop\n"
@@ -109,7 +118,9 @@ __asm__(
 static LONG CALLBACK handler(EXCEPTION_POINTERS *ep) {
   DWORD code = ep->ExceptionRecord->ExceptionCode;
   CONTEXT ctx;
-  if (code != EXCEPTION_BREAKPOINT && code != STATUS_ASSERTION_FAILURE)
+  static const DWORD expected[] = {EXCEPTION_BREAKPOINT, STATUS_ASSERTION_FAILURE, EXCEPTION_ACCESS_VIOLATION,
+                                   EXCEPTION_ILLEGAL_INSTRUCTION};
+  if (code != expected[trap])
     return EXCEPTION_CONTINUE_SEARCH;
   handled++;
   /* RtlUnwindEx takes the context as scratch: the registers it unwinds to are the target's */
@@ -150,15 +161,16 @@ static int check(const char *what) {
 }
 
 int main(void) {
+  static const char *names[] = {"int3", "int 2c", "a null read", "ud2"};
   int failures = 0;
   AddVectoredExceptionHandler(1, handler);
-  for (trap = 0; trap < 2; trap++) {
+  for (trap = 0; trap < 4; trap++) {
     memset(&seen, 0, sizeof(seen));
     outer(trap);
-    failures += check(trap ? "int 2c" : "int3");
+    failures += check(names[trap]);
   }
-  if (handled != 2) {
-    printf("wrong: %ld exceptions handled, expected 2\n", handled);
+  if (handled != 4) {
+    printf("wrong: %ld exceptions handled, expected 4\n", handled);
     failures++;
   }
   if (failures)
