@@ -53,6 +53,7 @@ bool use_precise_scrolling = true;
 bool mac_style_scroll_wheel = false;
 bool scroll_momentum = false;
 bool native_fullscreen = true;
+bool native_fullscreen_captioned = false;
 bool use_gcmouse = true;
 bool disable_controller_gestures = true;
 bool use_notch_area = false;
@@ -386,6 +387,8 @@ static void setup_options(void)
     if (ntdll_get_metalfx_scale() > 1.0) native_fullscreen = false;
     if (!get_config_key(hkey, appkey, "NativeFullscreen", buffer, sizeof(buffer)))
         native_fullscreen = IS_OPTION_TRUE(buffer[0]);
+    if (!get_config_key(hkey, appkey, "NativeFullscreenCaptioned", buffer, sizeof(buffer)))
+        native_fullscreen_captioned = IS_OPTION_TRUE(buffer[0]);
 
     if (!get_config_key(hkey, appkey, "UseGCMouse", buffer, sizeof(buffer)))
         use_gcmouse = IS_OPTION_TRUE(buffer[0]);
