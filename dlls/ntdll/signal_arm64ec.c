@@ -960,6 +960,24 @@ NTSTATUS SYSCALL_API NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE ap
     return status;
 }
 
+/* Keep the registers that an x64 context has no room for (x13, x14, x23, x24, x28 and v16-v31), instead of clearing them.
+ * ARM64EC code doesn't use them, but the emulator does on its way between x64 and native code: a thread suspended there
+ * crashed when its context was read and written back. A context that moves the thread elsewhere has no use for them. */
+static void keep_native_registers( HANDLE handle, ARM64_NT_CONTEXT *arm_ctx )
+{
+    ARM64_NT_CONTEXT cur = { .ContextFlags = CONTEXT_ARM64_FULL };
+
+    if (handle == GetCurrentThread()) return;
+    if (syscall_NtGetContextThread( handle, &cur )) return;
+    if ((arm_ctx->ContextFlags & CONTEXT_ARM64_CONTROL) == CONTEXT_ARM64_CONTROL && arm_ctx->Pc != cur.Pc) return;
+    arm_ctx->X13 = cur.X13;
+    arm_ctx->X14 = cur.X14;
+    arm_ctx->X23 = cur.X23;
+    arm_ctx->X24 = cur.X24;
+    arm_ctx->X28 = cur.X28;
+    memcpy( arm_ctx->V + 16, cur.V + 16, 16 * sizeof(cur.V[0]) );
+}
+
 NTSTATUS SYSCALL_API NtSetContextThread( HANDLE handle, const CONTEXT *context )
 {
     ARM64_NT_CONTEXT arm_ctx;
@@ -967,6 +985,7 @@ NTSTATUS SYSCALL_API NtSetContextThread( HANDLE handle, const CONTEXT *context )
     NTSTATUS status;
 
     context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context );
+    keep_native_registers( handle, &arm_ctx );
     status = syscall_NtSetContextThread( handle, &arm_ctx );
     if (!status) set_debug_registers( handle, context );
     return status;
