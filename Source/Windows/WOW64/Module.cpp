@@ -678,7 +678,12 @@ void BTCpuProcessInit() {
   }
 }
 
-void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {}
+void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {
+  if (!After && CTX) {
+    std::scoped_lock Lock(CTX->GetCodeInvalidationMutex());
+    CTX->FlushAndCloseCodeMap();
+  }
+}
 
 void BTCpuThreadInit() {
   if (CPUFeatures) {

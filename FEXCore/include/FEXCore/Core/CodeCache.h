@@ -22,6 +22,8 @@
 
 namespace FEXCore {
 
+struct HostFeatures;
+
 namespace Core {
   struct InternalThreadState;
 } // namespace Core
@@ -300,6 +302,9 @@ public:
    * Finalize code pages in the given range (see SelectCodePagesToFinalize) for execution.
    */
   virtual void FinalizeCodePages(MappedCodeCacheFile&, std::span<std::byte> CodeRange) = 0;
+
+  virtual uint64_t GetConfigId() const = 0;
+  static uint64_t ComputeConfigId(const HostFeatures& Features, bool Is64BitMode);
 
   void RegisterMappedCodeBuffer(MappedCodeCacheFile&);
   void UnregisterMappedCodeBuffer(MappedCodeCacheFile&);
