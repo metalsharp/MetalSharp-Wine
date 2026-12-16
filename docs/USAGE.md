@@ -86,7 +86,7 @@ METALSHARP_PIPELINE_CACHE=hack
 ```
 
 - Omit `METALSHARP_PIPELINE_CACHE` or set it to `0` to leave the cache off (default).
-- `hack` raises Metal's own shader cache budget from 1 to 8 GiB on supported systems.
+- `hack` raises Metal's own shader cache budget from 1 to 8 GiB by default on supported systems.
   Try it first if a large game keeps evicting shaders. It leaves both archive modes off.
 - `1` caches classic Metal pipelines only, including on GPTK 4. This is the recommended archive mode.
 - `full` also enables Metal 4 archive lookup and capture. It can slow down compilation.
@@ -102,9 +102,13 @@ pipeline archives and does no capture or serialization. Cold builds and recompil
 after OS updates can still take time. Set the switch back to `0` and restart to use
 Metal's normal budget.
 
-The 8 GiB budget applies **separately** to each matching `functions` and `libraries`
-store under `d3dm/<program>/shaders.cache/`. Total disk use can exceed 8 GiB.
-The archive limit below and the size of `archiveUsage.db` are independent.
+The default is **8 GiB per store**. Set `METALSHARP_PIPELINE_CACHE_MAX_MB=4096`
+for 4 GiB each. In `hack` mode this setting applies separately to each matching
+`functions` and `libraries` store under `d3dm/<program>/shaders.cache/`. Total disk
+use can exceed the value you set. Values above 8192 MiB are capped at 8192 for
+this mode. Malformed values and limits of 1024 MiB or less leave Metal's budget
+unchanged. The archive disk space reserve below applies only to archive modes.
+This switch does not resize `archiveUsage.db`.
 
 This uses a private CoreFSCache interface observed by
 [PhantomBladeZeroMacShaderOpt](https://github.com/tlzxsun/PhantomBladeZeroMacShaderOpt).
