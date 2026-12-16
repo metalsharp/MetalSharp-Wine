@@ -74,54 +74,49 @@ Set these before the `$WINE` command, like `WINEPREFIX`.
 * Per game: a `.metalsharp/launch.local.env` file in the game's folder sets environment variables for that game (one `NAME=value` per line). MetalSharp never writes it, so it survives MetalSharp rewriting `launch.env`. An empty `.metalsharp/trace` file there turns on Wine's trace log for that folder's programs.
 * Settings: WINEPREFIX=~/Games/my-prefix $WINE winecfg opens Wine’s settings.
 
-### D3DMetal native shader cache budget (experimental)
-
-If a game's compiled shaders keep falling out of Metal's file cache, try this in the
-game's `.metalsharp/launch.local.env` and restart it. Start with the archive modes off
-so you can measure the effect of the larger native cache on its own.
-
-```ini
-GRAPHICS_BACKEND=d3dmetal
-METALSHARP_SHADER_CACHE_MB=2048
-METALSHARP_PIPELINE_CACHE=0
-```
-
-Metal still owns the cache files, keys, eviction and invalidation. This setting alone
-creates no extra pipeline archives and does no capture or serialization. It can help
-when the working set exceeds 1 GiB. Cold builds and recompilation after an OS update
-can still take time.
-
-- Use a whole number from 1025 to 2048 MiB. Omit the setting or use `0` to restore
-  Metal's usual budget on the next launch. Invalid values have no effect.
-- The budget applies **separately** to each matching `functions` and `libraries` store
-  under `d3dm/<program>/shaders.cache/`. Disk use can exceed the number you set.
-  The archive limit below and the size of `archiveUsage.db` are independent.
-- This uses a private CoreFSCache interface observed by
-  [PhantomBladeZeroMacShaderOpt](https://github.com/tlzxsun/PhantomBladeZeroMacShaderOpt).
-  It only adjusts the recognized 1 GiB configuration on macOS 27.2 through 27.x.
-  Other budgets, backends and unrecognized layouts pass through. OS updates may
-  break compatibility. Look for `metalsharp: shader cache:` on stderr. An open
-  result of `0` confirms the request succeeded, without measuring cache hits.
-
 ### D3DMetal pipeline cache (experimental)
 
-On macOS 26 or later, the native arm64 and x86_64 Wine builds can keep Metal pipelines
-between launches. To try it for one game, put these lines in `.metalsharp/launch.local.env`
+The native arm64 and x86_64 Wine builds can keep compiled shaders between launches.
+To try one mode for a game, put these lines in `.metalsharp/launch.local.env`
 beside the game's executable and restart the game.
 
 ```ini
 GRAPHICS_BACKEND=d3dmetal
-METALSHARP_PIPELINE_CACHE=1
+METALSHARP_PIPELINE_CACHE=hack
 ```
 
 - Omit `METALSHARP_PIPELINE_CACHE` or set it to `0` to leave the cache off (default).
-- `1` caches classic Metal pipelines only, including on GPTK 4. This is the recommended mode.
+- `hack` raises Metal's own shader cache budget from 1 to 8 GiB on supported systems.
+  Try it first if a large game keeps evicting shaders. It leaves both archive modes off.
+- `1` caches classic Metal pipelines only, including on GPTK 4. This is the recommended archive mode.
 - `full` also enables Metal 4 archive lookup and capture. It can slow down compilation.
   Switch back to `1` if the game stalls. Other values leave the cache off.
 
 The switch leaves the CPU emulator alone and does not apply to other graphics backends
-or `-linuxhost`. It requires a full Wine build with the cache library. There is no GPTK or
-CrossOver version check. Only the host Metal API availability matters for the cache.
+or `-linuxhost`. It requires a full Wine build with the cache library.
+
+#### Native shader budget (`hack`)
+
+Metal owns the files, keys, eviction and invalidation. This mode creates no extra
+pipeline archives and does no capture or serialization. Cold builds and recompilation
+after OS updates can still take time. Set the switch back to `0` and restart to use
+Metal's normal budget.
+
+The 8 GiB budget applies **separately** to each matching `functions` and `libraries`
+store under `d3dm/<program>/shaders.cache/`. Total disk use can exceed 8 GiB.
+The archive limit below and the size of `archiveUsage.db` are independent.
+
+This uses a private CoreFSCache interface observed by
+[PhantomBladeZeroMacShaderOpt](https://github.com/tlzxsun/PhantomBladeZeroMacShaderOpt).
+It only adjusts the recognized 1 GiB configuration on macOS 27.2 through 27.x.
+Other budgets and unrecognized layouts pass through. OS updates may break compatibility.
+Check stderr for `metalsharp: shader cache:`. An open result of `0` confirms the request
+succeeded, without measuring cache hits.
+
+#### Pipeline archives (`1` or `full`)
+
+These modes require macOS 26 or later. There is no GPTK or CrossOver version check.
+They leave the native shader budget unchanged.
 
 The first run still compiles pipelines. Check stderr for `metalsharp: pipeline cache:`
 and the directory under `$(getconf DARWIN_USER_CACHE_DIR)metalsharp-wine/pipelines/`.
