@@ -1,0 +1,1715 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/*
+ * MetalSharp's D3DMetal pipeline cache. Modified 2026-12-15 for the native Wine loaders.
+ * Adapted from MacGameFix's fixes/pbz-pipeline-cache/{pipeline_cache,rosetta_pipeline_cache}.mm
+ * https://github.com/MathiasKowoll/MacGameFix/tree/81a09ae4bf5702e5d7c5b2fa7c677bf906fe4544/fixes/pbz-pipeline-cache
+ * Includes tlzxsun's classic mode (#392) and the fixes in #393. The cache originated
+ * in NotProton's experiments/fex-d3dmetal-bridge at 4c8b173.
+ *
+ * D3DMetal caches DXIL translation. This caches the final step from Metal IR to GPU
+ * code. Classic pipelines use one archive per pipeline. Full mode also attaches a
+ * serializer to Metal 4 compilers and looks up the previous two sessions' archives.
+ * The loader entry points at the end of this file opt in when D3DMetal gets a device.
+ *
+ * The folder, under <user cache>/<root>/pipelines/<exe>/, is
+ * <GPU>-macos<major.minor.patch>-d3dm<D3DMetal LC_UUID, 8 hex><IR converter LC_UUID, 8 hex>:
+ * the inputs that change the IR D3DMetal hands to Metal, as in D3DMetal's own
+ * version.bin. It holds manifest.json (what the folder is for, when it was last used),
+ * .inuse (a shared flock for as long as a process uses it), archive-<pid>-<n>.bin (Metal 4)
+ * and classic/. At start the other folders of the same exe go to pipelines/.trash and are
+ * deleted in the background, except the most recently used one for the same GPU and macOS
+ * (two runners used in turn); the folder itself starts over when the macOS build changed.
+ *
+ * METALSHARP_PIPELINE_CACHE=1 keeps the classic calls' cache and leaves Metal 4 alone: no
+ * Metal 4 compiler is probed or hooked, no serializer is made, no Metal 4 archive is loaded
+ * or written (not at the end either) and no older session's archive is removed. The
+ * archive-*.bin files already in the folder stay as they are, and do not count toward the
+ * cap, which nothing in this mode could bring them under. The folder, its manifest (which
+ * names the mode), .inuse, the pruning of the other folders, the cap on the classic
+ * pipelines, the leftovers and the gpuarchiver sweep are as in the full mode.
+ *
+ * It also counts and times every pipeline Metal is asked for, by the call D3DMetal
+ * used, so a run says which path D3DMetal takes and whether the cache helped.
+ */
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <CommonCrypto/CommonDigest.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <unistd.h>
+#include <objc/runtime.h>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <shared_mutex>
+#include <string>
+#include <unordered_map>
+#include <uuid/uuid.h>
+#include <vector>
+#include <dirent.h>
+#include <signal.h>
+#include <sys/file.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <time.h>
+
+/* Not in Metal's headers. Every Wine process loads this library, cache or not, so it is imported
+ * weakly: a macOS without it must not keep Wine from starting. */
+extern "C" NSString *MTLGetShaderCachePath(void) __attribute__((weak_import));
+
+namespace {
+
+/* Every global with a destructor is made with new and never destroyed: at exit
+ * D3DMetal's threads go on calling the hooks while static destructors run, and a
+ * destroyed mutex aborted the process (libc++, "mutex lock failed"). */
+
+/* What manifest.json says wrote the folder. */
+const char *const kCacheVersion = "MetalSharp pipeline cache 2";
+
+enum PipelineCall { kMtl4Render, kMtl4Compute, kRender, kRenderError, kCompute, kComputeFunction, kMesh, kCalls };
+const char *const kCallNames[kCalls] = {
+    "MTL4 render", "MTL4 compute", "render", "render (error only)", "compute", "compute from function", "mesh",
+};
+
+std::atomic<uint64_t> call_count[kCalls], call_ns[kCalls];
+std::atomic<uint64_t> total_calls;
+
+constexpr char log_prefix[] = "metalsharp";
+constexpr char mode_variable[] = "METALSHARP_PIPELINE_CACHE";
+
+bool cache_on;
+/* MetalSharp enables the cache explicitly for the current process. */
+bool writer_on;
+/* METALSHARP_PIPELINE_CACHE=1: the classic calls only; nothing of Metal 4 is touched. */
+bool classic_only;
+NSString *cache_directory;            /* retained */
+NSArray *lookup_archives;             /* retained; read only once set */
+
+/* The D3DMetal build that started the cache, and the IR converter it uses
+ * (identified by the caller of the Metal device API). */
+const struct mach_header *d3dmetal_header;
+std::string &d3dmetal_path = *new std::string;
+std::string &d3dmetal_uuid = *new std::string;   /* "8E9588FC-...", or empty */
+std::string &converter_uuid = *new std::string;  /* the same for libmetalirconverter */
+
+/* Metal 4: what each serializer captured since it was last written.
+ *
+ * Writing a serializer (serializeAsArchiveAndFlushToURL) while another thread compiles
+ * through its compiler faulted inside Metal, in libdispatch's dispatch_data_create_map
+ * from -[_MTLBinaryArchive newArchiverIdWithBinaryKey:...] on
+ * com.apple.MTLCompilerConnectionQueue: 9 of 9 runs of a standalone probe, arm64 and
+ * Rosetta; under Wine a fault on such a thread ends the game (exit 5) or leaves its
+ * compiles waiting. With compiles holding a reader/writer gate shared and the write
+ * holding it exclusive, 4 of 4 runs were clean. So:
+ *
+ * Every write runs on write_queue, one at a time, never on a thread D3DMetal compiles
+ * on: a fault in a Wine thread's unix call returns to Windows code without unwinding
+ * (Unreal catches it in CreatePipelineState and goes on), which would leave a lock taken
+ * for good, and a compile thread waiting for a write would hold whatever D3DMetal and the
+ * game hold around it. Only write_queue takes compile_gate exclusive. A compile holds it
+ * shared for the original call only and takes no other lock in it but, at most,
+ * serializer_mutex (a compiler made inside a compile), a leaf, held only to add to or
+ * copy the list. gate_depth keeps a thread from taking compile_gate twice (a writer
+ * waiting in between would make that a deadlock), and gate_frame finds a hold whose
+ * frames Wine dropped that way: the next compile on that thread starts from a frame
+ * above it, and lets the hold go. A compile that waits kReaderWait for the gate stops
+ * using it, and the writes stop: a write that never ends must not stop the game. */
+struct Slot
+{
+    id serializer;                    /* retained; nil: the compiler only looks up */
+    std::atomic<uint64_t> since{0};   /* captured since its last write; under compile_gate shared */
+};
+char slot_key;                        /* the associated object naming a compiler's slot */
+std::mutex &serializer_mutex = *new std::mutex;
+std::vector<Slot *> &slots = *new std::vector<Slot *>;   /* the ones with a serializer; under serializer_mutex */
+std::shared_timed_mutex &compile_gate = *new std::shared_timed_mutex;
+thread_local int gate_depth;
+thread_local bool gate_owned;         /* the outermost hold on this thread took the gate */
+thread_local uintptr_t gate_frame;    /* the outermost hold's frame */
+std::atomic<bool> gate_dropped_said, gate_off;
+dispatch_queue_t write_queue;
+std::atomic<bool> write_pending;
+std::atomic<uint64_t> captured_since_flush;
+std::atomic<uint64_t> write_at;       /* captured_since_flush that starts the next write */
+std::atomic<uint32_t> archives_written, write_timeouts;
+std::atomic<bool> flushes_stopped;
+std::atomic<uint64_t> mtl4_ours, mtl4_quick, mtl4_flushes;
+/* METALSHARP_PIPELINE_CACHE_FLUSH_EVERY changes it, for a test harness that wants many writes. */
+uint64_t flush_every = 2000;
+std::string &flush_why = *new std::string("2000 pipelines");
+/* How long a write waits for the compiles in progress (every compile waits behind it
+ * meanwhile): one that does not get the gate is tried again flush_every pipelines later,
+ * and after kTimeoutsToStop such waits the writes stop for the session. At the end the
+ * write waits less, and the end waits for the write at most kWriteWaitAtEnd. A compile
+ * waits at most kReaderWait for a write. */
+constexpr double kGateWait = 10, kGateWaitAtEnd = 2, kWriteWaitAtEnd = 30, kReaderWait = 60;
+constexpr uint32_t kTimeoutsToStop = 3;
+
+struct GateShared
+{
+    bool held = false;
+    GateShared()
+    {
+        const uintptr_t frame = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+        if (gate_depth && frame > gate_frame)
+        {
+            /* Above the frame that took the hold: that frame is gone, dropped by Wine on a
+             * fault, and its hold with it. */
+            if (gate_owned) compile_gate.unlock_shared();
+            gate_depth = 0;
+            gate_owned = false;
+            if (!gate_dropped_said.exchange(true))
+                std::fprintf(stderr, "%s: pipeline cache: a compile on this thread ended without returning (a "
+                             "fault caught by the game); its hold on the write lock is let go\n", log_prefix);
+        }
+        if (!gate_depth)
+        {
+            gate_frame = frame;
+            held = !gate_off.load(std::memory_order_relaxed) &&
+                   compile_gate.try_lock_shared_for(std::chrono::duration<double>(kReaderWait));
+            if (!held && !gate_off.exchange(true))
+            {
+                flushes_stopped = true;
+                std::fprintf(stderr, "%s: pipeline cache: a compile waited %.0f s for a Metal 4 write; compiles "
+                             "no longer wait for writes, and none are made again this session\n", log_prefix,
+                             kReaderWait);
+            }
+            gate_owned = held;
+        }
+        ++gate_depth;
+    }
+    ~GateShared()
+    {
+        if (gate_depth) --gate_depth;
+        if (held && gate_owned && !gate_depth)
+        {
+            gate_owned = false;
+            compile_gate.unlock_shared();
+        }
+    }
+    GateShared(const GateShared &) = delete;
+    GateShared &operator=(const GateShared &) = delete;
+};
+
+/* The classic calls' cache: one MTLBinaryArchive per pipeline, found by a key
+ * made from what its functions were made of.
+ *
+ * Metal inflates a classic archive opened from a file into malloc'd memory: one
+ * of 165 MB, 2,000 of PBZ's pipelines, left 3.7 GB of MALLOC_LARGE resident
+ * (6.3 GB at peak), and loading the 36 that two PBZ sessions wrote took a
+ * process to an 80 GB footprint on a 48 GB Mac. So no archive stays open. A
+ * library D3DMetal makes from data or a file is tagged with a hash of its bytes,
+ * a function with its library's tag and its name, and a pipeline's key is a hash
+ * of its functions' tags. A classic call opens only the archives filed under its
+ * key, makes the pipeline with them, and lets them go. A key with no archive is
+ * made as asked, and what it compiled is written to an archive of its own,
+ * classic/<xx>/<key>-<pid>-<n>.bin, off the calling thread from a copy of the
+ * descriptor. (Adding under one lock on the calling thread made 16 pipeline threads
+ * queue: 140 ms a pipeline instead of 17-62.) Two serial queues do the writing, and
+ * past kCaptureBacklog waiting pipelines new ones are dropped (compiled again next
+ * time), so a Metal call that does not come back cannot pile work up without end. The
+ * backlog is long because a burst of compiles outruns two queues (600 small pipelines on
+ * 16 threads in a test harness) and the first version, with no limit, kept all of PBZ's
+ * 65,685 pipelines on 41303 in one start.
+ *
+ * The key leaves out function constants and pipeline state: Metal matches the
+ * whole pipeline inside the archives, so a key shared by several pipelines only
+ * means one more file to open. */
+std::mutex &classic_mutex = *new std::mutex;
+std::unordered_map<std::string, std::vector<std::string>> &classic_index =
+    *new std::unordered_map<std::string, std::vector<std::string>>;   /* key -> files; under classic_mutex */
+NSString *classic_directory;          /* retained */
+dispatch_queue_t capture_queues[2];
+dispatch_group_t capture_group;
+std::atomic<uint32_t> capture_turn;
+std::atomic<int> capture_backlog;
+std::atomic<uint64_t> capture_dropped;
+constexpr int kCaptureBacklog = 4096;
+
+/* Adding a pipeline to an archive makes a gpuarchiver-* folder of about 380 KB in
+ * Metal's shader cache, which serializing reads and nothing ever removes: one PBZ run
+ * of this cache left 67,321 of them, 36 GB. A Metal 4 serializer makes one at each
+ * write. Loading a written archive makes none. As in Mullion, an archive is in flight
+ * from before its add until it is let go, and a sweep removes the folders made before
+ * the oldest archive in flight: at start, every 16 archives let go, after every Metal 4
+ * write, and at the end. An archive in flight for more than kStuckAfter seconds no
+ * longer holds the sweep back: on 41428 one that never came back kept 21,716 folders
+ * (9.4 GB) for the rest of the session. That time is counted on a clock that stops while
+ * the Mac sleeps, so an add the Mac slept through is not taken for one that never ends. What is kept stops at METALSHARP_PIPELINE_CACHE_MAX_MB
+ * (10240 MB), classic/ and the Metal 4 archives together: PBZ's pipelines come to
+ * about 84 KB each. */
+std::mutex &flight_mutex = *new std::mutex;
+struct Flight
+{
+    double wall, up;                  /* start: wall time (folders' birth times), uptime (stuck or not) */
+};
+std::vector<Flight> &in_flight = *new std::vector<Flight>;        /* under flight_mutex */
+std::mutex &sweep_mutex = *new std::mutex;
+std::atomic<uint64_t> swept, let_go, over_cap, stuck_seen;
+std::atomic<uint64_t> classic_kept_bytes, archive_kept_bytes;
+/* Classic-only mode: the Metal 4 archives left in the folder. Not in the cap, as nothing in
+ * this mode loads or removes them; only the manifest's archive_bytes says how big they are. */
+uint64_t left_archive_bytes;
+constexpr double kStuckAfter = 300;
+uint64_t cap_bytes = 10240ull << 20;
+/* What the cache leaves free on its volume: macOS swaps to the same one, and a game that fills
+ * memory with no room left to swap takes the whole Mac down. */
+#ifdef METALSHARP_CACHE_TEST
+constexpr uint64_t kLeaveFree = 0;
+#else
+constexpr uint64_t kLeaveFree = 10240ull << 20;
+#endif
+
+uint64_t kept_bytes()
+{
+    return classic_kept_bytes.load(std::memory_order_relaxed) + archive_kept_bytes.load(std::memory_order_relaxed);
+}
+
+/* An archive is written as <file>.part and renamed into place, so a process killed
+ * while writing (wineserver kills a Wine process a second after it starts to end)
+ * leaves no half archive under a real name; the next start removes the .part. */
+NSURL *part_of(NSString *path)
+{
+    return [NSURL fileURLWithPath:[path stringByAppendingString:@".part"]];
+}
+
+bool put_in_place(NSString *path)
+{
+    return !rename([path stringByAppendingString:@".part"].fileSystemRepresentation, path.fileSystemRepresentation);
+}
+
+uint64_t size_of(NSString *path)
+{
+    struct stat info;
+    return stat(path.fileSystemRepresentation, &info) ? 0 : static_cast<uint64_t>(info.st_size);
+}
+
+double wall_now()
+{
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+double up_now()
+{
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+}
+
+Flight begin_flight()
+{
+    const Flight start = {wall_now(), up_now()};
+    std::lock_guard<std::mutex> lock(flight_mutex);
+    in_flight.push_back(start);
+    return start;
+}
+
+void sweep();
+
+void end_flight(Flight start)
+{
+    {
+        std::lock_guard<std::mutex> lock(flight_mutex);
+        for (auto it = in_flight.begin(); it != in_flight.end(); ++it)
+            if (it->wall == start.wall && it->up == start.up) { in_flight.erase(it); break; }
+    }
+    if (let_go.fetch_add(1) % 16 == 15) sweep();
+}
+
+/* Where Metal makes the gpuarchiver-* folders: its shader cache path, read each time
+ * (D3DMetal sets it itself), and the process's own cache folder,
+ * <user cache>/<bundle id>/com.apple.gpuarchiver. In a Rosetta game under NotProton
+ * every folder went to the second (com.codeweavers.CrossOver.wineloader): 26,386 of
+ * them, 11 GB, in PBZ's first minutes of the cache on 2026-11-01, none in the first. */
+NSArray<NSString *> *archiver_folders()
+{
+    NSMutableArray<NSString *> *folders = [NSMutableArray array];
+    NSString *metal_cache = MTLGetShaderCachePath ? MTLGetShaderCachePath() : nil;
+    if (metal_cache.length) [folders addObject:metal_cache];
+    char user_cache[PATH_MAX];
+    NSString *bundle = [[NSBundle mainBundle] bundleIdentifier];
+    if (bundle.length && confstr(_CS_DARWIN_USER_CACHE_DIR, user_cache, sizeof(user_cache)))
+        [folders addObject:[NSString pathWithComponents:@[@(user_cache), bundle, @"com.apple.gpuarchiver"]]];
+    return folders;
+}
+
+/* An archive's folder is made after it is put in flight, so a folder older than the
+ * cutoff, taken with the list held, is not one an archive in flight still needs. Both
+ * folders can be shared with other processes, whose archives in flight this one does
+ * not know: the bundle's folder by every Wine process of the launcher, Metal's shader
+ * cache path by processes of the same exe. A folder goes only when it is a minute older
+ * than the cutoff too, and an add or a write takes seconds. */
+void sweep()
+{
+#ifdef METALSHARP_CACHE_TEST
+    return;  // Keep device probes out of the user's gpuarchiver folders.
+#endif
+    std::unique_lock<std::mutex> busy(sweep_mutex, std::try_to_lock);
+    if (!busy.owns_lock()) return;
+    @autoreleasepool
+    {
+        double cutoff;
+        uint64_t stuck = 0;
+        {
+            std::lock_guard<std::mutex> lock(flight_mutex);
+            const double up = up_now();
+            cutoff = wall_now();
+            for (const Flight &start : in_flight)
+            {
+                if (up - start.up > kStuckAfter) ++stuck;
+                else cutoff = std::min(cutoff, start.wall);
+            }
+        }
+        if (stuck && !stuck_seen.exchange(stuck))
+            std::fprintf(stderr, "%s: pipeline cache: %llu pipelines have been in Metal's hands for over %.0f s; "
+                         "the gpuarchiver sweep no longer waits for them\n", log_prefix,
+                         static_cast<unsigned long long>(stuck), kStuckAfter);
+        cutoff = std::min(cutoff, wall_now() - 60);
+        for (NSString *metal_cache in archiver_folders())
+        {
+            DIR *folder = opendir(metal_cache.fileSystemRepresentation);
+            uint64_t removed = 0;
+            while (folder)
+            {
+                struct dirent *entry = readdir(folder);
+                if (!entry) break;
+                if (std::strncmp(entry->d_name, "gpuarchiver-", 12)) continue;
+                NSString *path = [metal_cache stringByAppendingPathComponent:@(entry->d_name)];
+                struct stat info;
+                if (lstat(path.fileSystemRepresentation, &info) || !S_ISDIR(info.st_mode) ||
+                    info.st_birthtimespec.tv_sec + info.st_birthtimespec.tv_nsec / 1e9 >= cutoff)
+                    continue;
+                if ([[NSFileManager defaultManager] removeItemAtPath:path error:nil]) ++removed;
+            }
+            if (folder) closedir(folder);
+            if (removed && !swept.fetch_add(removed))
+                std::fprintf(stderr, "%s: pipeline cache: removed %llu gpuarchiver folders Metal left in %s\n", log_prefix,
+                             static_cast<unsigned long long>(removed), metal_cache.UTF8String);
+        }
+    }
+}
+std::atomic<uint32_t> classic_written;
+std::atomic<uint64_t> classic_hits, classic_misses, classic_kept, classic_failed, classic_unkeyed, classic_opened,
+    classic_most;
+char tag_key;                         /* the associated object holding a tag */
+IMP original_library_data, original_library_file, original_function_name, original_function_constants,
+    original_function_descriptor;
+Class library_class;
+id<MTLDevice> cache_device;           /* retained */
+
+IMP original_new_compiler, original_mtl4_render, original_mtl4_compute;
+IMP original_render, original_render_error, original_compute, original_compute_function, original_mesh;
+
+struct CallTimer
+{
+    PipelineCall call;
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    explicit CallTimer(PipelineCall which) : call(which) {}
+    ~CallTimer()
+    {
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        call_count[call].fetch_add(1, std::memory_order_relaxed);
+        call_ns[call].fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count(),
+                                std::memory_order_relaxed);
+        const uint64_t total = total_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (total % 5000 == 0) pbz_report_pipeline_calls();
+    }
+    static void pbz_report_pipeline_calls();
+};
+
+void CallTimer::pbz_report_pipeline_calls()
+{
+    for (int i = 0; i < kCalls; ++i)
+    {
+        const uint64_t count = call_count[i].load(std::memory_order_relaxed);
+        if (!count) continue;
+        std::fprintf(stderr, "%s: pipelines %s: %llu, %.2f ms each\n", log_prefix, kCallNames[i],
+                     static_cast<unsigned long long>(count),
+                     call_ns[i].load(std::memory_order_relaxed) / 1e6 / count);
+    }
+}
+
+double seconds_since(std::chrono::steady_clock::time_point start)
+{
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
+
+/* Writes what each serializer captured since its last write into a new archive, once
+ * at_least pipelines were captured; a serializer that captured nothing is left alone
+ * (Metal says "Nothing to serialize"). Runs on write_queue only, so one write at a time,
+ * and it checks the count again there, so a threshold crossed by several threads at once
+ * is written once. */
+void flush_serializers(const char *why, uint64_t at_least, double wait) API_AVAILABLE(macos(26.0))
+{
+    if (captured_since_flush.load() < at_least) return;
+    if (at_least > 1 && flushes_stopped.load()) return;
+    if (gate_off.load()) return;
+    std::vector<Slot *> list;
+    {
+        std::lock_guard<std::mutex> lock(serializer_mutex);
+        list = slots;
+    }
+    const auto waited = std::chrono::steady_clock::now();
+    if (!compile_gate.try_lock_for(std::chrono::duration<double>(wait)))
+    {
+        const uint32_t timeouts = write_timeouts.fetch_add(1) + 1;
+        const bool stop = at_least > 1 && timeouts >= kTimeoutsToStop;
+        if (stop) flushes_stopped = true;
+        else if (at_least > 1) write_at = captured_since_flush.load() + flush_every;
+        std::fprintf(stderr, "%s: pipeline cache: a compile did not end within %.1f s (%u times); %s\n", log_prefix,
+                     seconds_since(waited), timeouts,
+                     at_least == 1 ? "what was captured since the last write is not written now"
+                     : stop        ? "Metal 4 pipelines are not written again this session"
+                                   : "the write is tried again later");
+        return;
+    }
+    ++gate_depth;
+    captured_since_flush = 0;
+    write_at = flush_every;
+    @autoreleasepool
+    {
+        for (Slot *slot : list)
+        {
+            const uint64_t captured = slot->since.exchange(0);
+            if (!captured) continue;
+            NSString *name = [NSString stringWithFormat:@"archive-%d-%u.bin", getpid(),
+                                       archives_written.fetch_add(1)];
+            NSString *path = [cache_directory stringByAppendingPathComponent:name];
+            NSError *error = nil;
+            const auto began = std::chrono::steady_clock::now();
+            const bool written = [slot->serializer serializeAsArchiveAndFlushToURL:part_of(path) error:&error] &&
+                                 put_in_place(path);
+            const double took = seconds_since(began);
+            if (!written)
+                std::fprintf(stderr, "%s: pipeline cache: writing %s failed (%s, %llu pipelines, %.2f s): %s\n",
+                             log_prefix, name.UTF8String, why, static_cast<unsigned long long>(captured), took,
+                             error.localizedDescription.UTF8String ?: "unknown");
+            else
+            {
+                const uint64_t bytes = size_of(path);
+                archive_kept_bytes.fetch_add(bytes, std::memory_order_relaxed);
+                mtl4_flushes.fetch_add(1, std::memory_order_relaxed);
+                std::fprintf(stderr, "%s: pipeline cache: wrote %s (%s, %llu pipelines, %.1f MB, %.2f s; "
+                             "compiles held for %.2f s so far)\n", log_prefix, name.UTF8String, why,
+                             static_cast<unsigned long long>(captured), bytes / 1e6, took, seconds_since(waited));
+            }
+        }
+    }
+    --gate_depth;
+    compile_gate.unlock();
+    /* Not on write_queue: a sweep can have thousands of folders to remove. */
+    if (at_least > 1) dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ sweep(); });
+}
+
+/* The slot of a compiler this cache gave a serializer or archives, or null. */
+Slot *slot_of(id compiler)
+{
+    NSValue *value = compiler ? objc_getAssociatedObject(compiler, &slot_key) : nil;
+    return value ? static_cast<Slot *>(value.pointerValue) : nullptr;
+}
+
+/* Whether D3DMetal made the call, from the address it returns to: Metal's
+ * driver makes its own pipelines through the same calls (its acceleration
+ * structure kernels), and adding those to an archive made Metal's compiler
+ * call a NULL pointer. MetalFX makes Metal 4 compilers in the game's process too.
+ * Only D3DMetal's are cached. */
+bool called_by_d3dmetal(const void *return_address, const char *what, std::atomic<int> &said)
+{
+    Dl_info info;
+    const bool known = dladdr(return_address, &info) && info.dli_fname;
+    if (known && std::strstr(info.dli_fname, "/D3DMetal")) return true;
+    if (said.fetch_add(1) < 4)
+        std::fprintf(stderr, "%s: pipeline cache: not caching %s made from %s\n", log_prefix, what,
+                     known ? info.dli_fname : "an unknown image");
+    return false;
+}
+
+std::atomic<int> said_pipeline, said_compiler;
+
+id hook_new_compiler(id self, SEL cmd, MTL4CompilerDescriptor *descriptor, NSError **error) API_AVAILABLE(macos(26.0))
+{
+    using Fn = id (*)(id, SEL, MTL4CompilerDescriptor *, NSError **);
+    if (!cache_on || (descriptor && descriptor.pipelineDataSetSerializer) ||
+        !called_by_d3dmetal(__builtin_return_address(0), "a Metal 4 compiler", said_compiler))
+        return reinterpret_cast<Fn>(original_new_compiler)(self, cmd, descriptor, error);
+    Slot *slot = new Slot;
+    MTL4CompilerDescriptor *mine = nil;
+    if (writer_on && kept_bytes() < cap_bytes)
+    {
+        MTL4PipelineDataSetSerializerDescriptor *serializer_descriptor =
+            [[MTL4PipelineDataSetSerializerDescriptor alloc] init];
+        serializer_descriptor.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
+        slot->serializer =
+            [static_cast<id<MTLDevice>>(self) newPipelineDataSetSerializerWithDescriptor:serializer_descriptor];
+        [serializer_descriptor release];
+        if (slot->serializer)
+        {
+            mine = descriptor ? [descriptor copy] : [[MTL4CompilerDescriptor alloc] init];
+            mine.pipelineDataSetSerializer = slot->serializer;
+        }
+    }
+    else if (writer_on && !over_cap.fetch_add(1))
+        std::fprintf(stderr, "%s: pipeline cache: %llu MB kept, the cap; later pipelines are not kept\n",
+                     log_prefix, static_cast<unsigned long long>(cap_bytes >> 20));
+    id compiler = reinterpret_cast<Fn>(original_new_compiler)(self, cmd, mine ?: descriptor, error);
+    [mine release];
+    if (!compiler)
+    {
+        [slot->serializer release];
+        delete slot;
+        return compiler;
+    }
+    /* The slot is never freed: a compiler D3DMetal lets go of may still have captured
+     * pipelines for the next write. */
+    objc_setAssociatedObject(compiler, &slot_key, [NSValue valueWithPointer:slot], OBJC_ASSOCIATION_RETAIN);
+    if (slot->serializer)
+    {
+        std::lock_guard<std::mutex> lock(serializer_mutex);
+        slots.push_back(slot);
+    }
+    return compiler;
+}
+
+/* The task options with the previous runs' archives to look compiled code up in. */
+MTL4CompilerTaskOptions *with_archives(MTL4CompilerTaskOptions *options) API_AVAILABLE(macos(26.0))
+{
+    if (!lookup_archives.count) return nil;
+    MTL4CompilerTaskOptions *mine = options ? [options copy] : [[MTL4CompilerTaskOptions alloc] init];
+    NSArray *existing = options.lookupArchives;
+    mine.lookupArchives = existing.count ? [existing arrayByAddingObjectsFromArray:lookup_archives] : lookup_archives;
+    return mine;
+}
+
+/* After a Metal 4 compile through one of this cache's compilers: counts it, and has the
+ * serializers written on write_queue once flush_every pipelines were captured. The
+ * compiling thread only asks, at most one write waits, and nothing here takes a lock. */
+void after_mtl4(Slot *slot, std::chrono::steady_clock::time_point began) API_AVAILABLE(macos(26.0))
+{
+    mtl4_ours.fetch_add(1, std::memory_order_relaxed);
+    if (seconds_since(began) < 0.002) mtl4_quick.fetch_add(1, std::memory_order_relaxed);
+    if (!slot->serializer || flushes_stopped.load(std::memory_order_relaxed) ||
+        captured_since_flush.load(std::memory_order_relaxed) < write_at.load(std::memory_order_relaxed) ||
+        write_pending.exchange(true))
+        return;
+    dispatch_async(write_queue, ^{
+        flush_serializers(flush_why.c_str(), flush_every, kGateWait);
+        write_pending = false;
+    });
+}
+
+/* The original call holds compile_gate shared and nothing more; a serializer's count goes
+ * up inside it, so a write (which holds the gate exclusive) sees every pipeline it writes
+ * counted and no other. */
+id hook_mtl4_render(id self, SEL cmd, MTL4PipelineDescriptor *descriptor, MTL4CompilerTaskOptions *options,
+                    NSError **error) API_AVAILABLE(macos(26.0))
+{
+    using Fn = id (*)(id, SEL, MTL4PipelineDescriptor *, MTL4CompilerTaskOptions *, NSError **);
+    CallTimer timer(kMtl4Render);
+    if (!cache_on) return reinterpret_cast<Fn>(original_mtl4_render)(self, cmd, descriptor, options, error);
+    Slot *slot = slot_of(self);
+    MTL4CompilerTaskOptions *mine = slot ? with_archives(options) : nil;
+    id state;
+    {
+        GateShared gate;
+        state = reinterpret_cast<Fn>(original_mtl4_render)(self, cmd, descriptor, mine ?: options, error);
+        if (state && slot && slot->serializer)
+        {
+            slot->since.fetch_add(1, std::memory_order_relaxed);
+            captured_since_flush.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    [mine release];
+    if (state && slot) after_mtl4(slot, timer.start);
+    return state;
+}
+
+id hook_mtl4_compute(id self, SEL cmd, MTL4ComputePipelineDescriptor *descriptor, MTL4CompilerTaskOptions *options,
+                     NSError **error) API_AVAILABLE(macos(26.0))
+{
+    using Fn = id (*)(id, SEL, MTL4ComputePipelineDescriptor *, MTL4CompilerTaskOptions *, NSError **);
+    CallTimer timer(kMtl4Compute);
+    if (!cache_on) return reinterpret_cast<Fn>(original_mtl4_compute)(self, cmd, descriptor, options, error);
+    Slot *slot = slot_of(self);
+    MTL4CompilerTaskOptions *mine = slot ? with_archives(options) : nil;
+    id state;
+    {
+        GateShared gate;
+        state = reinterpret_cast<Fn>(original_mtl4_compute)(self, cmd, descriptor, mine ?: options, error);
+        if (state && slot && slot->serializer)
+        {
+            slot->since.fetch_add(1, std::memory_order_relaxed);
+            captured_since_flush.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    [mine release];
+    if (state && slot) after_mtl4(slot, timer.start);
+    return state;
+}
+
+/* The first 16 bytes of a SHA-256, as 32 hex digits. */
+std::string hex_of(const unsigned char *digest)
+{
+    static const char digits[] = "0123456789abcdef";
+    std::string text(32, '0');
+    for (int i = 0; i < 16; ++i)
+    {
+        text[2 * i] = digits[digest[i] >> 4];
+        text[2 * i + 1] = digits[digest[i] & 15];
+    }
+    return text;
+}
+
+void set_tag(id object, const unsigned char *digest)
+{
+    NSData *tag = [[NSData alloc] initWithBytes:digest length:CC_SHA256_DIGEST_LENGTH];
+    objc_setAssociatedObject(object, &tag_key, tag, OBJC_ASSOCIATION_RETAIN);
+    [tag release];
+}
+
+NSData *tag_of(id object)
+{
+    return object ? objc_getAssociatedObject(object, &tag_key) : nil;
+}
+
+/* A function's tag: its library's, a kind, and the names it was made from. */
+void tag_function(id function, id library, unsigned char kind, NSString *name, NSString *specialized)
+{
+    NSData *library_tag = tag_of(library);
+    if (!function || !library_tag) return;
+    CC_SHA256_CTX context;
+    CC_SHA256_Init(&context);
+    CC_SHA256_Update(&context, library_tag.bytes, static_cast<CC_LONG>(library_tag.length));
+    CC_SHA256_Update(&context, &kind, 1);
+    const char *text = name.UTF8String ?: "";
+    CC_SHA256_Update(&context, text, static_cast<CC_LONG>(std::strlen(text) + 1));
+    text = specialized.UTF8String ?: "";
+    CC_SHA256_Update(&context, text, static_cast<CC_LONG>(std::strlen(text) + 1));
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &context);
+    set_tag(function, digest);
+}
+
+id hook_function_name(id self, SEL cmd, NSString *name)
+{
+    id function = reinterpret_cast<id (*)(id, SEL, NSString *)>(original_function_name)(self, cmd, name);
+    tag_function(function, self, 0, name, nil);
+    return function;
+}
+
+id hook_function_constants(id self, SEL cmd, NSString *name, MTLFunctionConstantValues *values, NSError **error)
+{
+    id function = reinterpret_cast<id (*)(id, SEL, NSString *, MTLFunctionConstantValues *, NSError **)>(
+        original_function_constants)(self, cmd, name, values, error);
+    tag_function(function, self, 1, name, nil);
+    return function;
+}
+
+id hook_function_descriptor(id self, SEL cmd, MTLFunctionDescriptor *descriptor, NSError **error)
+{
+    id function = reinterpret_cast<id (*)(id, SEL, MTLFunctionDescriptor *, NSError **)>(
+        original_function_descriptor)(self, cmd, descriptor, error);
+    tag_function(function, self, 2, descriptor.name, descriptor.specializedName);
+    return function;
+}
+
+IMP replace(Class cls, const char *selector, IMP replacement, IMP *original);
+
+/* Tags a library, and the first time hooks its class's function calls. Libraries
+ * of another class keep no tag, so their pipelines are made without the cache. */
+void tag_library(id library, const unsigned char *digest)
+{
+    {
+        std::lock_guard<std::mutex> lock(classic_mutex);
+        if (!library_class)
+        {
+            library_class = object_getClass(library);
+            replace(library_class, "newFunctionWithName:",
+                                             reinterpret_cast<IMP>(hook_function_name), &original_function_name);
+            replace(library_class, "newFunctionWithName:constantValues:error:",
+                                                  reinterpret_cast<IMP>(hook_function_constants), &original_function_constants);
+            replace(library_class, "newFunctionWithDescriptor:error:",
+                                                   reinterpret_cast<IMP>(hook_function_descriptor), &original_function_descriptor);
+        }
+        if (object_getClass(library) != library_class || !original_function_name || !original_function_constants ||
+            !original_function_descriptor)
+            return;
+    }
+    set_tag(library, digest);
+}
+
+id hook_library_data(id self, SEL cmd, dispatch_data_t data, NSError **error)
+{
+    id library = reinterpret_cast<id (*)(id, SEL, dispatch_data_t, NSError **)>(original_library_data)(
+        self, cmd, data, error);
+    if (!library || !data) return library;
+    __block CC_SHA256_CTX context;
+    CC_SHA256_Init(&context);
+    dispatch_data_apply(data, ^bool(dispatch_data_t, size_t, const void *bytes, size_t size) {
+        CC_SHA256_Update(&context, bytes, static_cast<CC_LONG>(size));
+        return true;
+    });
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &context);
+    tag_library(library, digest);
+    return library;
+}
+
+id hook_library_file(id self, SEL cmd, NSString *path, NSError **error)
+{
+    id library = reinterpret_cast<id (*)(id, SEL, NSString *, NSError **)>(original_library_file)(
+        self, cmd, path, error);
+    if (!library || !path) return library;
+    @autoreleasepool
+    {
+        NSData *bytes = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
+        if (!bytes) return library;
+        unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(bytes.bytes, static_cast<CC_LONG>(bytes.length), digest);
+        tag_library(library, digest);
+    }
+    return library;
+}
+
+/* A pipeline's key from its functions' tags; empty when one has none. */
+std::string key_of(MTLRenderPipelineDescriptor *descriptor)
+{
+    NSData *vertex = tag_of(descriptor.vertexFunction), *fragment = tag_of(descriptor.fragmentFunction);
+    if ((descriptor.vertexFunction && !vertex) || (descriptor.fragmentFunction && !fragment) || (!vertex && !fragment))
+        return {};
+    CC_SHA256_CTX context;
+    CC_SHA256_Init(&context);
+    const unsigned char kind[3] = {'r', static_cast<unsigned char>(vertex ? 'v' : '-'), static_cast<unsigned char>(fragment ? 'f' : '-')};
+    CC_SHA256_Update(&context, kind, sizeof(kind));
+    if (vertex) CC_SHA256_Update(&context, vertex.bytes, static_cast<CC_LONG>(vertex.length));
+    if (fragment) CC_SHA256_Update(&context, fragment.bytes, static_cast<CC_LONG>(fragment.length));
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &context);
+    return hex_of(digest);
+}
+
+std::string key_of(MTLComputePipelineDescriptor *descriptor)
+{
+    NSData *compute = tag_of(descriptor.computeFunction);
+    if (!compute) return {};
+    CC_SHA256_CTX context;
+    CC_SHA256_Init(&context);
+    const unsigned char kind = 'c';
+    CC_SHA256_Update(&context, &kind, 1);
+    CC_SHA256_Update(&context, compute.bytes, static_cast<CC_LONG>(compute.length));
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &context);
+    return hex_of(digest);
+}
+
+NSString *classic_folder(const std::string &key)
+{
+    return [classic_directory stringByAppendingPathComponent:[NSString stringWithFormat:@"%.2s", key.c_str()]];
+}
+
+/* Writes what a classic call compiled to an archive of its own, off the calling thread. */
+template <typename Descriptor> void classic_capture_later(Descriptor *descriptor, std::string key, bool render)
+{
+    if (!writer_on) return;
+    if (kept_bytes() >= cap_bytes)
+    {
+        if (!over_cap.fetch_add(1))
+            std::fprintf(stderr, "%s: pipeline cache: %llu MB kept, the cap; later pipelines are not kept\n",
+                         log_prefix, static_cast<unsigned long long>(cap_bytes >> 20));
+        return;
+    }
+    if (capture_backlog.fetch_add(1) >= kCaptureBacklog)
+    {
+        capture_backlog.fetch_sub(1);
+        if (!capture_dropped.fetch_add(1))
+            std::fprintf(stderr, "%s: pipeline cache: %d pipelines wait to be kept; later ones are dropped until "
+                         "they are\n", log_prefix, kCaptureBacklog);
+        return;
+    }
+    /* A block copies a C++ object it names, not one it reaches through a reference.
+     * The descriptor is copied here, on the calling thread: D3DMetal goes on using
+     * its own and changes it for the next pipeline while this one is being kept, and
+     * reading it from the other thread then corrupted the heap (Rosetta, in-process). */
+    descriptor = [descriptor copy];
+    dispatch_group_async(capture_group, capture_queues[capture_turn.fetch_add(1) & 1], ^{
+        const Flight flight = begin_flight();
+        @autoreleasepool
+        {
+            MTLBinaryArchiveDescriptor *empty = [[MTLBinaryArchiveDescriptor alloc] init];
+            id<MTLBinaryArchive> archive = [cache_device newBinaryArchiveWithDescriptor:empty error:nil];
+            [empty release];
+            NSError *error = nil;
+            BOOL added = archive && (render
+                ? [archive addRenderPipelineFunctionsWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                                               error:&error]
+                : [archive addComputePipelineFunctionsWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                                                                error:&error]);
+            NSString *folder = classic_folder(key);
+            NSString *name = [NSString stringWithFormat:@"%s-%d-%u.bin", key.c_str(), getpid(),
+                                       classic_written.fetch_add(1)];
+            NSString *path = [folder stringByAppendingPathComponent:name];
+            if (added)
+            {
+                [[NSFileManager defaultManager] createDirectoryAtPath:folder withIntermediateDirectories:YES
+                                                           attributes:nil error:nil];
+                added = [archive serializeToURL:part_of(path) error:&error] && put_in_place(path);
+            }
+            if (!added && classic_failed.fetch_add(1) < 5)
+                std::fprintf(stderr, "%s: pipeline cache: keeping a pipeline failed: %s\n", log_prefix,
+                             error.localizedDescription.UTF8String ?: "unknown");
+            if (added)
+            {
+                classic_kept_bytes.fetch_add(size_of(path), std::memory_order_relaxed);
+                classic_kept.fetch_add(1, std::memory_order_relaxed);
+                std::lock_guard<std::mutex> lock(classic_mutex);
+                classic_index[key].push_back(path.UTF8String);
+            }
+            [archive release];
+        }
+        end_flight(flight);
+        [descriptor release];
+        capture_backlog.fetch_sub(1);
+    });
+}
+
+/* A classic call through the cache: looked up first, compiled and kept on a miss. */
+template <typename Descriptor> id classic_call(IMP original, id self, SEL cmd, Descriptor *descriptor,
+                                               NSUInteger options, id *reflection, NSError **error, bool cached,
+                                               bool render)
+{
+    using Fn = id (*)(id, SEL, id, NSUInteger, id *, NSError **);
+    if (!cached || !classic_directory || !descriptor)
+        return reinterpret_cast<Fn>(original)(self, cmd, descriptor, options, reflection, error);
+    const std::string key = key_of(descriptor);
+    if (key.empty())
+    {
+        classic_unkeyed.fetch_add(1, std::memory_order_relaxed);
+        return reinterpret_cast<Fn>(original)(self, cmd, descriptor, options, reflection, error);
+    }
+    std::vector<std::string> files;
+    {
+        std::lock_guard<std::mutex> lock(classic_mutex);
+        auto found = classic_index.find(key);
+        if (found != classic_index.end()) files = found->second;
+    }
+    if (!files.empty())
+    {
+        /* The call itself stays out of any autorelease pool of this code: the
+         * reflection it hands back is autoreleased, and a pool drained here freed it
+         * under D3DMetal, which released it again. */
+        id state = nil;
+        bool archives_tried = false;
+        NSMutableArray *archives = [[NSMutableArray alloc] initWithCapacity:files.size()];
+        @autoreleasepool
+        {
+            for (const std::string &file : files)
+            {
+                MTLBinaryArchiveDescriptor *source = [[MTLBinaryArchiveDescriptor alloc] init];
+                source.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:file.c_str()]];
+                id<MTLBinaryArchive> archive = [static_cast<id<MTLDevice>>(self) newBinaryArchiveWithDescriptor:source
+                                                                                                         error:nil];
+                [source release];
+                if (!archive) continue;
+                [archives addObject:archive];
+                [archive release];
+            }
+        }
+        classic_opened.fetch_add(archives.count, std::memory_order_relaxed);
+        uint64_t most = classic_most.load(std::memory_order_relaxed);
+        while (archives.count > most && !classic_most.compare_exchange_weak(most, archives.count)) {}
+        archives_tried = archives.count != 0;
+        if (archives.count)
+        {
+            Descriptor *mine = [descriptor copy];
+            NSArray *existing = descriptor.binaryArchives;
+            NSArray *all = existing.count ? [existing arrayByAddingObjectsFromArray:archives] : nil;
+            mine.binaryArchives = all ?: archives;
+            /* No MTLPipelineOptionFailOnBinaryArchiveMiss: with it, in a Rosetta game
+             * with D3DMetal in-process, 6 warm runs in 31 of the cache probe ended in
+             * malloc's heap-corruption abort on the main thread; without it 1 in 32,
+             * as the probe does with no cache at all (1 in 20). Metal uses the
+             * archives when they hold the pipeline and compiles it otherwise, so a
+             * key shared by two pipelines costs the second a compile it is not kept
+             * for. */
+            state = reinterpret_cast<Fn>(original)(self, cmd, mine, options, reflection, error);
+            [mine release];
+        }
+        [archives release];
+        if (state)
+        {
+            classic_hits.fetch_add(1, std::memory_order_relaxed);
+            return state;
+        }
+        if (archives_tried)
+        {
+            /* Compiled with the archives and failed: the same call without them would too. */
+            return state;
+        }
+    }
+    id state = reinterpret_cast<Fn>(original)(self, cmd, descriptor, options, reflection, error);
+    if (state)
+    {
+        classic_misses.fetch_add(1, std::memory_order_relaxed);
+        classic_capture_later(descriptor, key, render);
+    }
+    return state;
+}
+
+/* The classic calls are counted and timed; D3DMetal's render and compute descriptors are cached. */
+id hook_render(id self, SEL cmd, MTLRenderPipelineDescriptor *descriptor, NSUInteger options, id *reflection,
+               NSError **error)
+{
+    CallTimer timer(kRender);
+    const bool cached = called_by_d3dmetal(__builtin_return_address(0), "a pipeline", said_pipeline);
+    return classic_call(original_render, self, cmd, descriptor, options, reflection, error, cached, true);
+}
+
+id hook_render_error(id self, SEL cmd, id descriptor, NSError **error)
+{
+    CallTimer timer(kRenderError);
+    return reinterpret_cast<id (*)(id, SEL, id, NSError **)>(original_render_error)(self, cmd, descriptor, error);
+}
+
+id hook_compute(id self, SEL cmd, MTLComputePipelineDescriptor *descriptor, NSUInteger options, id *reflection,
+                NSError **error)
+{
+    CallTimer timer(kCompute);
+    const bool cached = called_by_d3dmetal(__builtin_return_address(0), "a pipeline", said_pipeline);
+    return classic_call(original_compute, self, cmd, descriptor, options, reflection, error, cached, false);
+}
+
+id hook_compute_function(id self, SEL cmd, id function, NSError **error)
+{
+    CallTimer timer(kComputeFunction);
+    return reinterpret_cast<id (*)(id, SEL, id, NSError **)>(original_compute_function)(self, cmd, function, error);
+}
+
+id hook_mesh(id self, SEL cmd, id descriptor, NSUInteger options, id *reflection, NSError **error)
+{
+    CallTimer timer(kMesh);
+    return reinterpret_cast<id (*)(id, SEL, id, NSUInteger, id *, NSError **)>(original_mesh)(
+        self, cmd, descriptor, options, reflection, error);
+}
+
+/* The original is stored before the hook goes in: another thread may call the
+ * method the moment it does (D3DMetal makes functions on 16 threads while the
+ * library class is hooked), and found it NULL when it was stored after. */
+IMP replace(Class cls, const char *selector, IMP replacement, IMP *original)
+{
+    Method method = class_getInstanceMethod(cls, sel_registerName(selector));
+    if (!method)
+    {
+        std::fprintf(stderr, "%s: pipeline cache: %s has no %s\n", log_prefix, class_getName(cls), selector);
+        *original = nullptr;
+        return nullptr;
+    }
+    __atomic_store_n(original, method_getImplementation(method), __ATOMIC_RELEASE);
+    method_setImplementation(method, replacement);
+    return *original;
+}
+
+NSString *sanitized(NSString *text)
+{
+    NSCharacterSet *bad = [[NSCharacterSet alphanumericCharacterSet] invertedSet];
+    return [[text componentsSeparatedByCharactersInSet:bad] componentsJoinedByString:@"_"];
+}
+
+/* Every session captures every pipeline it compiled or found in an archive, so
+ * its archives hold all it used: the two most recent sessions' are kept, the
+ * older ones go. Archives are named archive-<pid>-<n>.bin. */
+void prune_sessions()
+{
+    NSFileManager *files = [NSFileManager defaultManager];
+    NSMutableDictionary *newest = [NSMutableDictionary dictionary];   /* session -> its newest time */
+    NSArray *names = [files contentsOfDirectoryAtPath:cache_directory error:nil];
+    for (NSString *file in names)
+    {
+        NSArray *parts = [file componentsSeparatedByString:@"-"];
+        if (![file hasPrefix:@"archive-"] || ![file hasSuffix:@".bin"] || parts.count != 3) continue;
+        NSDate *date = [[files attributesOfItemAtPath:[cache_directory stringByAppendingPathComponent:file] error:nil]
+                        fileModificationDate];
+        NSDate *seen = newest[parts[1]];
+        if (date && (!seen || [date compare:seen] == NSOrderedDescending)) newest[parts[1]] = date;
+    }
+    NSArray *sessions = [newest keysSortedByValueUsingComparator:^NSComparisonResult(NSDate *a, NSDate *b) {
+        return [b compare:a];
+    }];
+    if (sessions.count <= 2) return;
+    NSSet *kept = [NSSet setWithArray:[sessions subarrayWithRange:NSMakeRange(0, 2)]];
+    for (NSString *file in names)
+    {
+        NSArray *parts = [file componentsSeparatedByString:@"-"];
+        if (![file hasPrefix:@"archive-"] || ![file hasSuffix:@".bin"] || parts.count != 3 ||
+            [kept containsObject:parts[1]]) continue;
+        [files removeItemAtPath:[cache_directory stringByAppendingPathComponent:file] error:nil];
+        std::fprintf(stderr, "%s: pipeline cache: removed %s, from an older session\n", log_prefix,
+                     file.UTF8String);
+    }
+}
+
+/* An image's LC_UUID, upper case with dashes; empty when it has none. */
+std::string uuid_of(const struct mach_header *header)
+{
+    if (!header || (header->magic != MH_MAGIC_64 && header->magic != MH_MAGIC)) return {};
+    const char *command = reinterpret_cast<const char *>(header) +
+                          (header->magic == MH_MAGIC_64 ? sizeof(struct mach_header_64) : sizeof(struct mach_header));
+    for (uint32_t i = 0; i < header->ncmds; ++i)
+    {
+        const struct load_command *load = reinterpret_cast<const struct load_command *>(command);
+        if (load->cmd == LC_UUID)
+        {
+            char text[37];
+            uuid_unparse_upper(reinterpret_cast<const struct uuid_command *>(load)->uuid, text);
+            return text;
+        }
+        command += load->cmdsize;
+    }
+    return {};
+}
+
+/* The first 8 hex digits of a UUID, lower case; 00000000 when there is none. */
+std::string short_uuid(const std::string &uuid)
+{
+    if (uuid.size() < 8) return "00000000";
+    std::string text = uuid.substr(0, 8);
+    for (char &c : text)
+        if (c >= 'A' && c <= 'F') c = static_cast<char>(c - 'A' + 'a');
+    return text;
+}
+
+/* D3DMetal's own cache keys on its image's LC_UUID and on that of the image holding
+ * IRCompilerSetTargetTriple (libmetalirconverter), so these are found the same way. */
+void identify_images()
+{
+    if (!d3dmetal_header)
+        for (uint32_t i = 0, count = _dyld_image_count(); i < count; ++i)
+        {
+            const char *name = _dyld_get_image_name(i);
+            if (!name || !std::strstr(name, "/D3DMetal")) continue;
+            d3dmetal_header = _dyld_get_image_header(i);
+            d3dmetal_path = name;
+            break;
+        }
+    d3dmetal_uuid = uuid_of(d3dmetal_header);
+    Dl_info info;
+    void *triple = dlsym(RTLD_DEFAULT, "_Z25IRCompilerSetTargetTripleP10IRCompilerPKc");
+    if (triple && dladdr(triple, &info) && info.dli_fbase)
+        converter_uuid = uuid_of(static_cast<const struct mach_header *>(info.dli_fbase));
+}
+
+NSString *os_version()
+{
+    const NSOperatingSystemVersion v = [[NSProcessInfo processInfo] operatingSystemVersion];
+    return [NSString stringWithFormat:@"%ld.%ld.%ld", static_cast<long>(v.majorVersion),
+                                      static_cast<long>(v.minorVersion), static_cast<long>(v.patchVersion)];
+}
+
+NSString *os_build()
+{
+    char build[64] = {0};
+    size_t size = sizeof(build) - 1;
+    return sysctlbyname("kern.osversion", build, &size, nullptr, 0) ? @"" : @(build);
+}
+
+NSDictionary *manifest_of(NSString *folder)
+{
+    NSData *data = [NSData dataWithContentsOfFile:[folder stringByAppendingPathComponent:@"manifest.json"]];
+    id manifest = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    return [manifest isKindOfClass:[NSDictionary class]] ? manifest : nil;
+}
+
+NSString *manifest_text(NSDictionary *manifest, NSString *key)
+{
+    id value = manifest[key];
+    return [value isKindOfClass:[NSString class]] ? value : nil;
+}
+
+double manifest_number(NSDictionary *manifest, NSString *key)
+{
+    id value = manifest[key];
+    return [value isKindOfClass:[NSNumber class]] ? [value doubleValue] : 0;
+}
+
+/* What the cache folder is for and when it was last used, written as manifest.json.tmp-<pid>
+ * and renamed over the old one, so a reader never sees half of it. */
+NSString *manifest_game, *manifest_gpu;   /* retained */
+double manifest_created;
+
+void write_manifest()
+{
+    @autoreleasepool
+    {
+        const double now = wall_now();
+        NSDictionary *manifest = @{
+            @"schema" : @1,
+            @"plugin" : @(kCacheVersion),
+            @"exe" : manifest_game ?: @"",
+            @"gpu" : manifest_gpu ?: @"",
+            @"macos_version" : os_version(),
+            @"macos_build" : os_build(),
+            @"d3dmetal_path" : @(d3dmetal_path.c_str()),
+            @"d3dmetal_uuid" : @(d3dmetal_uuid.c_str()),
+            @"ir_converter_uuid" : @(converter_uuid.c_str()),
+#if defined(__x86_64__)
+            @"arch" : @"x86_64",
+#else
+            @"arch" : @"arm64",
+#endif
+            @"mode" : classic_only ? @"classic only" : @"full",
+            @"created" : @(static_cast<long long>(manifest_created ? manifest_created : now)),
+            @"last_used" : @(static_cast<long long>(now)),
+            @"classic_bytes" : @(classic_kept_bytes.load()),
+            @"archive_bytes" : @(classic_only ? left_archive_bytes : archive_kept_bytes.load()),
+        };
+        NSData *data = [NSJSONSerialization dataWithJSONObject:manifest
+                                                       options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys
+                                                         error:nil];
+        NSString *path = [cache_directory stringByAppendingPathComponent:@"manifest.json"];
+        NSString *temporary = [path stringByAppendingFormat:@".tmp-%d", getpid()];
+        if (!data || ![data writeToFile:temporary atomically:NO] ||
+            rename(temporary.fileSystemRepresentation, path.fileSystemRepresentation))
+        {
+            unlink(temporary.fileSystemRepresentation);
+            std::fprintf(stderr, "%s: pipeline cache: writing %s failed\n", log_prefix, path.UTF8String);
+        }
+    }
+}
+
+/* A process using a folder holds a shared flock on its .inuse for as long as it lives
+ * (the descriptor is never closed; the kernel lets go when the process ends). A pruner
+ * moves a folder only with an exclusive lock on it, so a folder a running game uses is
+ * never moved; and if a folder moved while this took its lock, the lock is taken again
+ * on a new one. Returns false when no lock could be had. */
+bool hold_in_use(NSString *folder, bool create)
+{
+    NSString *path = [folder stringByAppendingPathComponent:@".inuse"];
+    for (int attempt = 0; attempt < 3; ++attempt)
+    {
+        if (create)
+            [[NSFileManager defaultManager] createDirectoryAtPath:folder withIntermediateDirectories:YES
+                                                       attributes:nil error:nil];
+        const int fd = open(path.fileSystemRepresentation, (create ? O_RDWR | O_CREAT : O_RDONLY) | O_CLOEXEC, 0644);
+        if (fd < 0) return false;
+        if (flock(fd, LOCK_SH))
+        {
+            close(fd);
+            return false;
+        }
+        struct stat held, there;
+        if (!fstat(fd, &held) && !stat(path.fileSystemRepresentation, &there) && held.st_dev == there.st_dev &&
+            held.st_ino == there.st_ino)
+            return true;
+        close(fd);
+        if (!create) return false;
+    }
+    return false;
+}
+
+/* Moves a folder of pipelines/<exe>/ into pipelines/.trash/ if no process uses it. */
+bool to_trash(NSString *pipelines, NSString *game, NSString *name)
+{
+    NSString *folder = [[pipelines stringByAppendingPathComponent:game] stringByAppendingPathComponent:name];
+    const int fd = open([folder stringByAppendingPathComponent:@".inuse"].fileSystemRepresentation,
+                        O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) return false;
+    if (flock(fd, LOCK_EX | LOCK_NB))
+    {
+        close(fd);
+        std::fprintf(stderr, "%s: pipeline cache: %s/%s is in use by another process; left where it is\n", log_prefix,
+                     game.UTF8String, name.UTF8String);
+        return false;
+    }
+    NSDictionary *manifest = manifest_of(folder);
+    NSString *trash = [pipelines stringByAppendingPathComponent:@".trash"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:trash withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *target = [trash stringByAppendingPathComponent:[NSString stringWithFormat:@"%@-%@-%d-%lld", game, name,
+                                                                       getpid(), static_cast<long long>(wall_now())]];
+    const bool moved = !rename(folder.fileSystemRepresentation, target.fileSystemRepresentation);
+    close(fd);
+    if (!moved) return false;
+    if (manifest)
+        std::fprintf(stderr, "%s: pipeline cache: %s/%s to the trash (%.1f MB by its manifest)\n", log_prefix,
+                     game.UTF8String, name.UTF8String,
+                     (manifest_number(manifest, @"classic_bytes") + manifest_number(manifest, @"archive_bytes")) / 1e6);
+    else
+        std::fprintf(stderr, "%s: pipeline cache: %s/%s to the trash (no manifest; its size is counted as it goes)\n",
+                     log_prefix, game.UTF8String, name.UTF8String);
+    return true;
+}
+
+/* The other folders of this exe: the one most recently used for the same GPU and macOS
+ * within 30 days is kept, for a second runner used in turn with this one; every other
+ * one, a folder of the first cache with no manifest too, goes to the trash. One process
+ * at a time does this for an exe (.prune.lock). Nothing outside pipelines/<exe>/ is
+ * looked at. */
+void prune_others(NSString *pipelines, NSString *game, NSString *current)
+{
+    NSString *folder = [pipelines stringByAppendingPathComponent:game];
+    const int lock = open([folder stringByAppendingPathComponent:@".prune.lock"].fileSystemRepresentation,
+                          O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (lock < 0) return;
+    if (flock(lock, LOCK_EX | LOCK_NB))
+    {
+        close(lock);
+        return;
+    }
+    const double now = wall_now();
+    NSString *kept = nil;
+    double kept_used = 0;
+    NSMutableArray<NSString *> *others = [NSMutableArray array];
+    for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:folder error:nil])
+    {
+        if ([name hasPrefix:@"."] || [name isEqualToString:current]) continue;
+        struct stat info;
+        if (lstat([folder stringByAppendingPathComponent:name].fileSystemRepresentation, &info) || !S_ISDIR(info.st_mode))
+            continue;
+        [others addObject:name];
+        NSDictionary *manifest = manifest_of([folder stringByAppendingPathComponent:name]);
+        const double used = manifest_number(manifest, @"last_used");
+        if (manifest && [manifest_text(manifest, @"gpu") isEqualToString:manifest_gpu] &&
+            [manifest_text(manifest, @"macos_version") isEqualToString:os_version()] && used >= now - 30 * 86400 &&
+            used > kept_used)
+        {
+            kept = name;
+            kept_used = used;
+        }
+    }
+    for (NSString *name in others)
+        if (![name isEqualToString:kept]) to_trash(pipelines, game, name);
+    if (kept)
+        std::fprintf(stderr, "%s: pipeline cache: kept %s/%s too, used %.1f days ago\n", log_prefix, game.UTF8String,
+                     kept.UTF8String, (now - kept_used) / 86400);
+    close(lock);
+}
+
+/* Empties pipelines/.trash, on a background thread after the cache is set up; what a
+ * process ending cuts off is deleted by the next start. */
+void empty_trash_later(NSString *pipelines)
+{
+    NSString *trash = [[pipelines stringByAppendingPathComponent:@".trash"] retain];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{
+        @autoreleasepool
+        {
+            NSFileManager *files = [NSFileManager defaultManager];
+            for (NSString *name in [files contentsOfDirectoryAtPath:trash error:nil])
+            {
+                NSString *path = [trash stringByAppendingPathComponent:name];
+                uint64_t bytes = 0;
+                NSDirectoryEnumerator *walk = [files enumeratorAtPath:path];
+                for (NSString *relative in walk)
+                {
+                    (void)relative;
+                    bytes += walk.fileAttributes.fileSize;
+                }
+                if ([files removeItemAtPath:path error:nil])
+                    std::fprintf(stderr, "%s: pipeline cache: deleted %s from the trash (%.1f MB)\n", log_prefix,
+                                 name.UTF8String, bytes / 1e6);
+            }
+        }
+        [trash release];
+    });
+}
+
+/* Whether a file a writer leaves while it writes is a leftover: archive-<pid>-<n>.bin.part,
+ * <key>-<pid>-<n>.bin.part and manifest.json.tmp-<pid> name their process, and are left while
+ * it lives (another process of the same exe can be writing in the same folder); Metal's
+ * <UUID>.metallib names none, and is a leftover once it is 10 minutes old. */
+bool leftover(NSString *path)
+{
+    NSString *file = path.lastPathComponent;
+    NSArray<NSString *> *parts = [file componentsSeparatedByString:@"-"];
+    pid_t writer = 0;
+    if ([file hasSuffix:@".part"] && parts.count == 3) writer = static_cast<pid_t>(parts[1].intValue);
+    else if ([file hasPrefix:@"manifest.json.tmp-"] && parts.count == 2) writer = static_cast<pid_t>(parts[1].intValue);
+    else if ([file hasSuffix:@".metallib"])
+    {
+        struct stat info;
+        return !stat(path.fileSystemRepresentation, &info) && info.st_mtime < time(nullptr) - 600;
+    }
+    else if (![file hasSuffix:@".part"]) return false;
+    if (writer <= 0 || writer == getpid()) return true;
+    return kill(writer, 0) && errno != EPERM;
+}
+
+void start_cache(const char *game, const char *cache_root)
+{
+    @autoreleasepool
+    {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        if (!device) return;
+        Class device_class = object_getClass(device);
+        Class compiler_class = nil;
+
+        /* Everything the hooks read is set up first; the hooks go in last. */
+        if (@available(macOS 26.0, *))
+        {
+            cache_on = true;
+            /* In classic-only mode not even a probe: Metal 4's compilers stay as D3DMetal makes them. */
+            if (!classic_only)
+            {
+                MTL4CompilerDescriptor *probe_descriptor = [[MTL4CompilerDescriptor alloc] init];
+                id<MTL4Compiler> probe = [device newCompilerWithDescriptor:probe_descriptor error:nil];
+                [probe_descriptor release];
+                if (!probe)
+                {
+                    std::fprintf(stderr, "%s: pipeline cache: no Metal 4 compiler\n", log_prefix);
+                    cache_on = false;
+                }
+                else
+                {
+                    compiler_class = object_getClass(probe);
+                    [probe release];
+                }
+            }
+
+            if (cache_on)
+            {
+                identify_images();
+                writer_on = cache_on;
+
+                char base[PATH_MAX] = {0};
+                if (cache_root[0] == '/')
+                    std::snprintf(base, sizeof(base), "%s", cache_root);
+                else
+                {
+                    if (!confstr(_CS_DARWIN_USER_CACHE_DIR, base, sizeof(base)) || base[0] != '/') return;
+                    strlcat(base, "/", sizeof(base));
+                    strlcat(base, cache_root, sizeof(base));
+                }
+                NSString *root = [NSString stringWithUTF8String:base];
+                NSString *pipelines = [root stringByAppendingPathComponent:@"pipelines"];
+                manifest_gpu = [device.name copy];
+                manifest_game = [[NSString alloc] initWithUTF8String:game && *game ? game : "unknown"];
+                NSString *name = sanitized(manifest_game);
+                NSString *key = [NSString stringWithFormat:@"%@-macos%@-d3dm%s%s", sanitized(device.name), os_version(),
+                                          short_uuid(d3dmetal_uuid).c_str(), short_uuid(converter_uuid).c_str()];
+                cache_directory = [[[pipelines stringByAppendingPathComponent:name] stringByAppendingPathComponent:key]
+                                      retain];
+                NSFileManager *files = [NSFileManager defaultManager];
+                if (writer_on)
+                {
+                    /* The folder's key has the macOS version, as D3DMetal's has, but the GPU
+                     * compiler that made the code can change with the build alone (a beta):
+                     * a folder written on another build starts over. */
+                    NSString *built = manifest_text(manifest_of(cache_directory), @"macos_build");
+                    if (built.length && os_build().length && ![built isEqualToString:os_build()])
+                    {
+                        std::fprintf(stderr, "%s: pipeline cache: %s was written on macOS build %s, this is %s; "
+                                     "it starts over\n", log_prefix, key.UTF8String, built.UTF8String,
+                                     os_build().UTF8String);
+                        to_trash(pipelines, name, key);
+                    }
+                    if (!hold_in_use(cache_directory, true))
+                        std::fprintf(stderr, "%s: pipeline cache: no lock on %s/.inuse\n", log_prefix,
+                                     cache_directory.UTF8String);
+                    /* Spotlight indexed the thousands of archives a first PBZ run writes,
+                     * mds_stores at 87% of a core beside the game. */
+                    [files createFileAtPath:[root stringByAppendingPathComponent:@".metadata_never_index"] contents:nil
+                                 attributes:nil];
+                    manifest_created = manifest_number(manifest_of(cache_directory), @"created");
+                    prune_others(pipelines, name, key);
+                    /* Removes Metal 4 archives: not in classic-only mode, which leaves them as they are. */
+                    if (!classic_only) prune_sessions();
+                    /* Metal writes an archive through a <UUID>.metallib beside it; a process
+                     * killed while writing leaves that, empty, and this code's .part. */
+                    for (NSString *relative in [files enumeratorAtPath:cache_directory])
+                    {
+                        NSString *path = [cache_directory stringByAppendingPathComponent:relative];
+                        if (leftover(path)) [files removeItemAtPath:path error:nil];
+                    }
+                }
+                else
+                    hold_in_use(cache_directory, false);
+
+                NSMutableArray *archives = [NSMutableArray array];
+                uint64_t bytes = 0, left_files = 0;
+                for (NSString *file in [files contentsOfDirectoryAtPath:cache_directory error:nil])
+                {
+                    if (![file hasPrefix:@"archive-"] || ![file hasSuffix:@".bin"]) continue;
+                    NSString *path = [cache_directory stringByAppendingPathComponent:file];
+                    /* Classic-only: not opened, only counted for the manifest and the log. They
+                     * are not in the cap: nothing in this mode lowers them, so counted they could
+                     * keep every classic pipeline out until the folder changes. */
+                    if (classic_only)
+                    {
+                        bytes += size_of(path);
+                        ++left_files;
+                        continue;
+                    }
+                    NSError *error = nil;
+                    id<MTL4Archive> archive = [device newArchiveWithURL:[NSURL fileURLWithPath:path] error:&error];
+                    if (!archive)
+                    {
+                        std::fprintf(stderr, "%s: pipeline cache: %s does not load (%s)\n", log_prefix,
+                                     file.UTF8String, error.localizedDescription.UTF8String ?: "unknown");
+                        continue;
+                    }
+                    [archives addObject:archive];
+                    [archive release];
+                    bytes += size_of(path);
+                }
+                lookup_archives = [archives copy];
+
+                uint64_t classic_bytes = 0, classic_files = 0;
+                classic_directory = [[cache_directory stringByAppendingPathComponent:@"classic"] retain];
+                NSDirectoryEnumerator *walk = [files enumeratorAtPath:classic_directory];
+                for (NSString *relative in walk)
+                {
+                    NSString *file = relative.lastPathComponent;
+                    if (![file hasSuffix:@".bin"] || file.length < 33) continue;
+                    classic_index[std::string(file.UTF8String, 32)].push_back(
+                        [classic_directory stringByAppendingPathComponent:relative].UTF8String);
+                    classic_bytes += walk.fileAttributes.fileSize;
+                    ++classic_files;
+                }
+                classic_kept_bytes = classic_bytes;
+                archive_kept_bytes = classic_only ? 0 : bytes;
+                left_archive_bytes = classic_only ? bytes : 0;
+                const char *cap = std::getenv("METALSHARP_PIPELINE_CACHE_MAX_MB");
+                if (cap && std::atoll(cap) > 0) cap_bytes = static_cast<uint64_t>(std::atoll(cap)) << 20;
+                struct statfs volume;
+                if (!statfs(cache_directory.fileSystemRepresentation, &volume))
+                {
+                    const uint64_t available = static_cast<uint64_t>(volume.f_bavail) * volume.f_bsize;
+                    const uint64_t room = kept_bytes() + (available > kLeaveFree ? available - kLeaveFree : 0);
+                    if (room < cap_bytes)
+                    {
+                        std::fprintf(stderr, "%s: pipeline cache: %.1f GB free on its disk; it keeps at most %llu MB "
+                                     "this session, not %llu\n", log_prefix, available / 1e9,
+                                     static_cast<unsigned long long>(room >> 20),
+                                     static_cast<unsigned long long>(cap_bytes >> 20));
+                        cap_bytes = room;
+                    }
+                }
+                const char *every = std::getenv("METALSHARP_PIPELINE_CACHE_FLUSH_EVERY");
+                if (every && std::atoll(every) > 0)
+                {
+                    flush_every = static_cast<uint64_t>(std::atoll(every));
+                    flush_why = std::to_string(flush_every) + " pipelines";
+                }
+                write_at = flush_every;
+                /* Metal 4 writes only: none in classic-only mode, which has no queue for them. */
+                if (!classic_only)
+                    write_queue = dispatch_queue_create("pipeline cache write", dispatch_queue_attr_make_with_qos_class(
+                                                            DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+                cache_device = [device retain];
+                capture_queues[0] = dispatch_queue_create("pipeline cache capture 1", dispatch_queue_attr_make_with_qos_class(
+                                                              DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+                capture_queues[1] = dispatch_queue_create("pipeline cache capture 2", dispatch_queue_attr_make_with_qos_class(
+                                                              DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+                capture_group = dispatch_group_create();
+                if (writer_on)
+                {
+                    write_manifest();
+                    sweep();
+                }
+                if (classic_only)
+                    std::fprintf(stderr, "%s: pipeline cache: classic only (Metal 4 archives disabled), as %s=1; "
+                                 "%llu Metal 4 archives (%.1f MB) in the folder are left as they are, not loaded\n",
+                                 log_prefix, mode_variable, static_cast<unsigned long long>(left_files), bytes / 1e6);
+                std::fprintf(stderr, "%s: pipeline cache: %lu Metal 4 archives (%.1f MB) and %llu "
+                             "classic pipelines in %zu keys (%.1f MB) in %s; D3DMetal %s, IR converter %s\n", log_prefix,
+                             static_cast<unsigned long>(lookup_archives.count), classic_only ? 0.0 : bytes / 1e6,
+                             static_cast<unsigned long long>(classic_files), classic_index.size(), classic_bytes / 1e6,
+                             cache_directory.UTF8String, d3dmetal_uuid.empty() ? "unknown" : d3dmetal_uuid.c_str(),
+                             converter_uuid.empty() ? "not found" : converter_uuid.c_str());
+                if (writer_on) empty_trash_later(pipelines);
+            }
+        }
+
+        replace(device_class, "newRenderPipelineStateWithDescriptor:options:reflection:error:",
+                                  reinterpret_cast<IMP>(hook_render), &original_render);
+        replace(device_class, "newRenderPipelineStateWithDescriptor:error:",
+                                        reinterpret_cast<IMP>(hook_render_error), &original_render_error);
+        replace(device_class, "newComputePipelineStateWithDescriptor:options:reflection:error:",
+                                   reinterpret_cast<IMP>(hook_compute), &original_compute);
+        replace(device_class, "newComputePipelineStateWithFunction:error:",
+                                            reinterpret_cast<IMP>(hook_compute_function), &original_compute_function);
+        replace(device_class, "newRenderPipelineStateWithMeshDescriptor:options:reflection:error:",
+                                reinterpret_cast<IMP>(hook_mesh), &original_mesh);
+        if (@available(macOS 26.0, *))
+        {
+            /* No compiler class in classic-only mode (no probe), so none of the three goes in. */
+            if (compiler_class && !classic_only)
+            {
+                replace(compiler_class, "newRenderPipelineStateWithDescriptor:compilerTaskOptions:error:",
+                                               reinterpret_cast<IMP>(hook_mtl4_render), &original_mtl4_render);
+                replace(compiler_class, "newComputePipelineStateWithDescriptor:compilerTaskOptions:error:",
+                                                reinterpret_cast<IMP>(hook_mtl4_compute), &original_mtl4_compute);
+            }
+            /* A compiler made before the compile hooks were in would go through them with
+             * its serializer all the same, so the compiler hook goes in after them. */
+            if (cache_on && !classic_only && original_mtl4_render && original_mtl4_compute)
+                replace(device_class, "newCompilerWithDescriptor:error:",
+                                                reinterpret_cast<IMP>(hook_new_compiler), &original_new_compiler);
+            if (cache_on)
+            {
+                replace(device_class, "newLibraryWithData:error:",
+                                                reinterpret_cast<IMP>(hook_library_data), &original_library_data);
+                replace(device_class, "newLibraryWithFile:error:",
+                                                reinterpret_cast<IMP>(hook_library_file), &original_library_file);
+            }
+        }
+        [device release];
+    }
+}
+
+/* Writes what was captured since the last archive, and says what Metal was asked for. One at a
+ * time: the end can come while a pause is being written. */
+std::timed_mutex &finish_mutex = *new std::timed_mutex;
+
+void finish_cache(const char *why, double seconds)
+{
+    std::unique_lock<std::timed_mutex> one(finish_mutex, std::chrono::duration<double>(seconds));
+    if (!one.owns_lock()) return;
+    /* On write_queue, after any write still going, so the end waits for it at most
+     * kWriteWaitAtEnd and never takes the write lock on the thread that ends the game. */
+    if (@available(macOS 26.0, *))
+        if (cache_on && writer_on && !classic_only && write_queue)
+        {
+            const std::string reason(why ? why : "the end");
+            dispatch_semaphore_t done = dispatch_semaphore_create(0);
+            dispatch_async(write_queue, ^{
+                flush_serializers(reason.c_str(), 1, kGateWaitAtEnd);
+                dispatch_semaphore_signal(done);
+            });
+            if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kWriteWaitAtEnd * NSEC_PER_SEC))))
+                std::fprintf(stderr, "%s: pipeline cache: still writing after %.0f s; the rest is left\n", log_prefix,
+                             kWriteWaitAtEnd);
+            dispatch_release(done);
+        }
+    if (cache_on && capture_group)
+    {
+        if (dispatch_group_wait(capture_group, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC))))
+            std::fprintf(stderr, "%s: pipeline cache: pipelines still being kept after %.1f s, left to the next start\n",
+                         log_prefix, seconds);
+        if (writer_on)
+        {
+            sweep();
+            write_manifest();
+        }
+        std::fprintf(stderr, "%s: pipeline cache: classic %llu made with archives, %llu compiled (%llu of them kept, "
+                     "%llu not for a backlog), %llu not keyed; %llu archives opened, at most %llu for one pipeline; "
+                     "Metal 4 %llu compiled through this cache, %llu of them in under 2 ms, %llu archives written; "
+                     "%.1f MB kept of a %llu MB cap, %llu not kept over it; %llu gpuarchiver folders removed\n",
+                     log_prefix, static_cast<unsigned long long>(classic_hits.load()),
+                     static_cast<unsigned long long>(classic_misses.load()),
+                     static_cast<unsigned long long>(classic_kept.load()),
+                     static_cast<unsigned long long>(capture_dropped.load()),
+                     static_cast<unsigned long long>(classic_unkeyed.load()),
+                     static_cast<unsigned long long>(classic_opened.load()),
+                     static_cast<unsigned long long>(classic_most.load()),
+                     static_cast<unsigned long long>(mtl4_ours.load()),
+                     static_cast<unsigned long long>(mtl4_quick.load()),
+                     static_cast<unsigned long long>(mtl4_flushes.load()), kept_bytes() / 1e6,
+                     static_cast<unsigned long long>(cap_bytes >> 20),
+                     static_cast<unsigned long long>(over_cap.load()),
+                     static_cast<unsigned long long>(swept.load()));
+    }
+    CallTimer::pbz_report_pipeline_calls();
+}
+
+// Wine sets the Unix environment and program name after starting its inner loader.
+// Check both only when D3DMetal has obtained a device.
+std::atomic<bool> started;
+
+void finish_at_exit()
+{
+    // The wineserver allows little time for the last writes.
+    finish_cache("the game ended", 0.3);
+}
+
+/* Wine ends a process that used Direct3D with _exit, which runs no exit handler, and a game can
+ * crash or be killed. So the same is done whenever the game stops making pipelines for kPause
+ * seconds (a level has loaded), once for each such pause; finish_at_exit is for the programs
+ * that do end with exit. */
+#ifdef METALSHARP_CACHE_TEST
+constexpr double kPause = 1;
+#else
+constexpr double kPause = 10;
+#endif
+dispatch_source_t pause_timer;        /* never released */
+
+void finish_at_pauses()
+{
+    dispatch_queue_t queue = dispatch_queue_create("pipeline cache pause", dispatch_queue_attr_make_with_qos_class(
+                                                       DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    pause_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+    dispatch_source_set_timer(pause_timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kPause * NSEC_PER_SEC)),
+                              (uint64_t)(kPause * NSEC_PER_SEC), NSEC_PER_SEC / 10);
+    __block uint64_t seen = 0, written = 0;
+    dispatch_source_set_event_handler(pause_timer, ^{
+        const uint64_t total = total_calls.load(std::memory_order_relaxed);
+        if (total == seen && total != written)
+        {
+            written = total;
+            finish_cache("a pause", 5);
+        }
+        seen = total;
+    });
+    dispatch_resume(pause_timer);
+}
+
+void start_for(const void *caller)
+{
+    if (started.load()) return;
+    // The upstream archive setup uses the macOS 26 Metal APIs.
+    if (!__builtin_available(macOS 26.0, *)) return;
+    const char *lane = std::getenv("GRAPHICS_BACKEND");
+    const char *mode = std::getenv(mode_variable);
+    if (!lane || strcasecmp(lane, "d3dmetal") || !mode) return;
+    const bool classic = !std::strcmp(mode, "1");
+    if (!classic && std::strcmp(mode, "full")) return;
+
+    Dl_info info;
+    if (!dladdr(caller, &info) || !info.dli_fname) return;
+    const char *name = std::strrchr(info.dli_fname, '/');
+    if (!name || std::strcmp(name, "/D3DMetal") || started.exchange(true)) return;
+
+    // Keep the default path private to MetalSharp. Never take a deletion root from launch.env.
+    const char *root = "metalsharp-wine";
+#ifdef METALSHARP_CACHE_TEST
+    root = std::getenv("METALSHARP_CACHE_TEST_ROOT");
+    if (!root || *root != '/') std::abort();
+#endif
+    d3dmetal_header = static_cast<const struct mach_header *>(info.dli_fbase);
+    d3dmetal_path = info.dli_fname;
+    classic_only = classic;
+    start_cache(getprogname(), root);
+    if (!cache_on) return;
+    std::atexit(finish_at_exit);
+    finish_at_pauses();
+}
+
+id<MTLDevice> interposed_create_device(void)
+{
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (device) start_for(__builtin_return_address(0));
+    return device;
+}
+
+NSArray<id<MTLDevice>> *interposed_copy_devices(void)
+{
+    NSArray<id<MTLDevice>> *devices = MTLCopyAllDevices();
+    if (devices.count) start_for(__builtin_return_address(0));
+    return devices;
+}
+
+} // namespace
+
+/* dyld's interposing: every other image's calls come here; this image's own go to Metal. */
+__attribute__((used, section("__DATA,__interpose"))) static const struct
+{
+    const void *replacement;
+    const void *original;
+} interposers[] = {
+    {reinterpret_cast<const void *>(interposed_create_device), reinterpret_cast<const void *>(MTLCreateSystemDefaultDevice)},
+    {reinterpret_cast<const void *>(interposed_copy_devices), reinterpret_cast<const void *>(MTLCopyAllDevices)},
+};
