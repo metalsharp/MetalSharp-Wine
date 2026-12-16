@@ -6,6 +6,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <ctime>
+#include <cerrno>
 #include <cstring>
 #include <dirent.h>
 #include <limits.h>
@@ -82,6 +83,29 @@ std::string archiveProgramKey(bool& hasInstanceHash) {
     std::snprintf(hex, sizeof(hex), "-%012llx", static_cast<unsigned long long>(hash & 0xffffffffffffull));
     hasInstanceHash = true;
     return name + hex;
+}
+
+// A save's private folder in the cache folder (PipelineArchive::save).
+constexpr char kSavePrefix[] = ".saving-";
+
+// "<UUID>.metallib": the file Metal writes an archive to before it moves it
+// into place, beside the file it was asked for.
+bool isMetalTemporary(const std::string& name) {
+    if (name.size() != 36 + 9 || name.compare(36, 9, ".metallib") != 0) return false;
+    for (size_t i = 0; i < 36; ++i) {
+        const bool dash = i == 8 || i == 13 || i == 18 || i == 23;
+        if (dash ? name[i] != '-' : !std::isxdigit(static_cast<unsigned char>(name[i]))) return false;
+    }
+    return true;
+}
+
+void removeSaveFolder(const std::string& folder) {
+    if (DIR* d = ::opendir(folder.c_str())) {
+        while (dirent* e = ::readdir(d))
+            if (std::strcmp(e->d_name, ".") && std::strcmp(e->d_name, "..")) ::unlink((folder + "/" + e->d_name).c_str());
+        ::closedir(d);
+    }
+    ::rmdir(folder.c_str());
 }
 
 // The render and compute pipelines of a program, compiled, in a Metal binary
@@ -242,7 +266,8 @@ private:
         return archive;
     }
 
-    // Cleans stale temporary files (>1h), and in the default cache directory
+    // Cleans stale temporary files and save folders (>1h: newer ones can be
+    // another process's save under way), and in the default cache directory
     // (or when WINEMETALGL_PIPELINE_CACHE_MAX_MB is set) removes archives from
     // previous macOS builds, superseded WineMetalGL builds of this JVM instance
     // on the same GPU, and least recently used archives past kMaxDirectoryBytes.
@@ -265,10 +290,21 @@ private:
             const std::string name = e->d_name;
             const std::string full = dir_ + "/" + name;
             struct stat st;
-            if (::stat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+            if (::lstat(full.c_str(), &st) != 0) continue;
+            const bool stale = now - st.st_mtimespec.tv_sec > 3600;
+            if (S_ISDIR(st.st_mode) && name.rfind(kSavePrefix, 0) == 0) {
+                if (stale) removeSaveFolder(full);
+                continue;
+            }
+            if (!S_ISREG(st.st_mode)) continue;
             if (name.size() >= 4 && name.compare(name.size() - 4, 4, ".tmp") == 0 &&
                 name.find(".metallib.") != std::string::npos) {
-                if (now - st.st_mtimespec.tv_sec > 3600) ::unlink(full.c_str());
+                if (stale) ::unlink(full.c_str());
+                continue;
+            }
+            // (Earlier versions save in this folder itself.)
+            if (isMetalTemporary(name)) {
+                if (pruneArchives && stale) ::unlink(full.c_str());
                 continue;
             }
             if (!pruneArchives || name.size() <= 9 || name.compare(name.size() - 9, 9, ".metallib") != 0 ||
@@ -372,14 +408,30 @@ private:
     // pack ... gpuarchiver", a different pipeline each time in DOOM (2016));
     // the same archive saves on a later try, which comes a few seconds on.
     // `last`: no try follows (a failure is a warning). False on failure.
+    //
+    // The temporary file is in a folder of this save's own. Metal writes
+    // <UUID>.metallib beside the file it is asked for and moves it into place
+    // on a thread of its own; when that move fails, it retains the move's
+    // error after that thread's autorelease pool has freed it, and the process
+    // crashes (issue #163; seen on macOS 26.2 to 27.3). Nothing else touches
+    // the folder, so another process cleaning the cache cannot make it fail.
     bool save(bool last = false) {
         @autoreleasepool {
             saveScheduled_ = false;
             if (!unsaved_) return true;
-            const std::string temporary = path_ + "." + std::to_string(getpid()) + ".tmp";
+            std::string folder = dir_ + "/" + kSavePrefix + std::to_string(getpid()) + "-XXXXXX";
+            if (!::mkdtemp(folder.data())) {
+                WMGL_WARN(Pipeline, "pipeline cache: %d new pipelines not saved (no folder in %s: %s)", unsaved_, dir_.c_str(),
+                          std::strerror(errno));
+                unsaved_ = 0;  // (still in writing_, for the save after the next new pipelines)
+                return false;
+            }
+            const std::string temporary = folder + "/archive.metallib";
             NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:temporary.c_str()]];
             NSError* error = nil;
-            if ([writing_ serializeToURL:url error:&error] && ::rename(temporary.c_str(), path_.c_str()) == 0) {
+            const bool saved = [writing_ serializeToURL:url error:&error] && ::rename(temporary.c_str(), path_.c_str()) == 0;
+            removeSaveFolder(folder);
+            if (saved) {
                 WMGL_INFO(Pipeline, "pipeline cache: saved %d new pipelines", unsaved_);
                 unsaved_ = 0;
                 failures_ = 0;
@@ -390,7 +442,6 @@ private:
                 }
                 return true;
             }
-            ::unlink(temporary.c_str());
             // Metal had none of the additions to write (they were in the
             // archive already): nothing is lost, and trying again finds the same.
             const char* reason = error.localizedDescription.UTF8String;

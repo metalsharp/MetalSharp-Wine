@@ -8,8 +8,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstdlib>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "gpu.h"
@@ -399,6 +401,17 @@ TEST(gpu_pipeline_archive_compute_and_naming) {
         writeDummyFile(superseded, 64, now - 10);
         writeDummyFile(lruOld, 600 * 1024, now - 3600);
         writeDummyFile(lruRecent, 600 * 1024, now - 5);
+        // Saves under way in other processes (issue #163), and ones that were cut short.
+        const std::string savingFile = cacheDir + "/12F1AE23-44B7-4675-A62D-47E6C1CDFA89.metallib";
+        const std::string staleFile = cacheDir + "/2B0BE73A-D1B4-42CC-A4E3-663C99D58910.metallib";
+        const std::string savingFolder = cacheDir + "/.saving-1-fresh", staleFolder = cacheDir + "/.saving-1-stale";
+        writeDummyFile(savingFile, 64, now - 10);
+        writeDummyFile(staleFile, 64, now - 7200);
+        ::mkdir(savingFolder.c_str(), 0700);
+        ::mkdir(staleFolder.c_str(), 0700);
+        writeDummyFile(staleFolder + "/archive.metallib", 64, now - 7200);
+        const timeval old[2] = {{now - 7200, 0}, {now - 7200, 0}};
+        ::utimes(staleFolder.c_str(), old);
 
         // Warm run hits the compute PSO, removes stale-OS and same-GPU superseded files,
         // trims lruOld under a 1 MB cap, and leaves non-WMGL and other-GPU files intact.
@@ -411,6 +424,12 @@ TEST(gpu_pipeline_archive_compute_and_naming) {
         CHECK(::stat(lruOld.c_str(), &st) != 0);
         CHECK(::stat(lruRecent.c_str(), &st) == 0);
         CHECK(::stat((cacheDir + "/" + first[0]).c_str(), &st) == 0);
+        CHECK(::stat(savingFile.c_str(), &st) == 0);
+        CHECK(::stat(staleFile.c_str(), &st) != 0);
+        CHECK(::stat(savingFolder.c_str(), &st) == 0);
+        CHECK(::stat(staleFolder.c_str(), &st) != 0);
+        ::unlink(savingFile.c_str());
+        ::rmdir(savingFolder.c_str());
         ::unlink(nonWmgl.c_str());
         ::unlink(otherGpu.c_str());
         ::unlink(lruRecent.c_str());
@@ -423,6 +442,40 @@ TEST(gpu_pipeline_archive_compute_and_naming) {
     removeTree(cacheDir);
     removeTree(dirA);
     removeTree(dirB);
+    ::rmdir(root.c_str());
+}
+
+// Another process's cleanup takes the files Metal is saving an archive
+// through out of the cache folder: the save neither crashes nor fails (issue #163).
+TEST(gpu_pipeline_archive_save_survives_cleanup) {
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    std::string exe(size, '\0');
+    CHECK_EQ(_NSGetExecutablePath(exe.data(), &size), 0);
+    exe.resize(std::strlen(exe.c_str()));
+
+    char tmpTemplate[] = "/tmp/wmgl-pipe-archive-XXXXXX";
+    const char* rootPtr = ::mkdtemp(tmpTemplate);
+    CHECK(rootPtr != nullptr);
+    if (!rootPtr) return;
+    const std::string root = rootPtr, cacheDir = root + "/cache", dir = root + "/instance";
+    ::mkdir(cacheDir.c_str(), 0755);
+    ::mkdir(dir.c_str(), 0755);
+
+    std::atomic<bool> stop{false};
+    std::thread cleaner([&] {
+        while (!stop) {
+            for (const std::string& name : listArchives(cacheDir))
+                if (name.rfind("java-", 0) != 0) ::unlink((cacheDir + "/" + name).c_str());
+        }
+    });
+    CHECK_EQ(spawnArchiveChild(exe, cacheDir, "cold", dir), 0);
+    stop = true;
+    cleaner.join();
+    CHECK_EQ(listArchives(cacheDir).size(), size_t(1));
+
+    removeTree(cacheDir);
+    removeTree(dir);
     ::rmdir(root.c_str());
 }
 #endif
