@@ -111,3 +111,13 @@ Each step is also its own script:
 **`smoke-steam.sh <app> [Steam folder]`** starts Steam, logged out, in a new prefix three times and waits for its window. It reads an installed Windows Steam from `STEAM_DIR`, without its login, games or settings. `build-all.sh` needs `STEAM_DIR` when `SIGN_IDENTITY` is set, and skips the step for an ad hoc build without it.
 
 **`smoke-linuxhost.sh <app>`** (build-all.sh's `smoke-linuxhost` step) checks `wine -linuxhost` on the signed app, in a prefix of its own: the Linux Wine starts, and the programs in `tests/linuxhost` render and present a window through each route: Direct3D 11 and 12 through Neptune (on Mullion, and on D3DMetal on macOS 27 and later), OpenGL 4.6 through WineMetalGL, Vulkan through Venus, Direct3D 11 through DXVK and Direct3D 12 through VKD3D-Proton, plus a 32-bit program. Its first run unpacks the Debian root and makes the prefix (a few minutes).
+
+## Testing the D3DMetal pipeline cache
+
+The cache ([options](OPTIONS.md#pipeline-cache)) needs a full Wine build with its library. To check it with a local Game Porting Toolkit 4.0 beta 4 installation:
+
+```bash
+bash scripts/test-d3dmetal-cache.sh /absolute/path/to/D3DMetal.framework/Versions/A/D3DMetal
+```
+
+Pass `x86_64` as the second argument to test the x86_64 slice. There is no check for a toolkit or CrossOver version: only the Metal API of the Mac it runs on matters. The cache separates executable names, GPUs, macOS versions and D3DMetal builds. Classic mode (`1`) leaves Metal 4 archives alone and does not count them in its size limit. Its GPLv3 license, source and build files ship in `share/licenses/d3dmetal-cache`.
