@@ -11,10 +11,11 @@ loader/wine: $(cache_lib)
 # Weak: without the library (a loader copied or run from elsewhere) Wine still starts, uncached.
 loader/wine: LDFLAGS += -Wl,-weak_library,$(cache_lib),-rpath,@loader_path/ -Wl,-rpath,@loader_path/../..
 
+# CoreFSCache has no public SDK stub. Allow just this weak import to resolve at launch.
 $(cache_lib): $(cache_src)pipeline_cache.mm $(cache_src)cache.mk
 	/usr/bin/clang++ -arch $(CACHE_ARCH) -std=c++17 -mmacosx-version-min=15.0 -O2 \
 	  $(cache_test_flags) -Wall -Wextra -Werror -dynamiclib -framework Metal -framework Foundation \
-	  -install_name @rpath/$(@F) $< -o $@
+	  -Wl,-U,_fscache_open_with_key -install_name @rpath/$(@F) $< -o $@
 
 .PHONY: install-cache
 install-cache: $(cache_lib)

@@ -64,6 +64,7 @@
 /* Not in Metal's headers. Every Wine process loads this library, cache or not, so it is imported
  * weakly: a macOS without it must not keep Wine from starting. */
 extern "C" NSString *MTLGetShaderCachePath(void) __attribute__((weak_import));
+extern "C" int fscache_open_with_key(const char *, const void *, void *, const void *) __attribute__((weak_import));
 
 namespace {
 
@@ -1688,6 +1689,61 @@ void start_for(const void *caller)
     finish_at_pauses();
 }
 
+/* Independent of the archive modes above. D3DMetal can open its native caches during
+ * device creation, before start_for(). See tlzxsun/PhantomBladeZeroMacShaderOpt for
+ * the original CoreFSCache observation. This private ABI may change across OS releases. */
+const char *shader_store(const char *path)
+{
+    // GPTK 4b4 sometimes uses a double slash before the device or compiler ID.
+    const char *exe = getprogname();
+    if (!path || !exe || !*exe || std::strchr(exe, '/')) return nullptr;
+    const char *p = std::strstr(path, "/d3dm/");
+    if (!p) return nullptr;
+    p += sizeof("/d3dm/") - 1;
+    const size_t len = std::strlen(exe);
+    if (std::strncmp(p, exe, len) || std::strncmp(p + len, "/shaders.cache/", sizeof("/shaders.cache/") - 1))
+        return nullptr;
+    p += len + sizeof("/shaders.cache/") - 1;
+    while (*p == '/') ++p;
+    if (*p < '0' || *p > '9') return nullptr;
+    p += std::strspn(p, "0123456789_");
+    if (std::strcmp(p, "/functions") && std::strcmp(p, "/libraries")) return nullptr;
+    return p + 1;
+}
+
+int requested_shader_mib()
+{
+    const char *mb = std::getenv("METALSHARP_SHADER_CACHE_MB");
+    if (!mb || std::strspn(mb, "0123456789") != 4 || mb[4]) return 0;
+    const int size = std::atoi(mb);
+    if (size <= 1024 || size > 2048) return 0;
+    const char *lane = std::getenv("GRAPHICS_BACKEND");
+    if (!lane || strcasecmp(lane, "d3dmetal")) return 0;
+    if (!__builtin_available(macOS 27.2, *)) return 0;
+    if (__builtin_available(macOS 28.0, *)) return 0;
+    return size;
+}
+
+int interposed_cache_open(const char *path, const void *options, void *out, const void *key)
+{
+    const int size = requested_shader_mib();
+    const char *store = size && options && out ? shader_store(path) : nullptr;
+    if (!store) return fscache_open_with_key(path, options, out, key);
+
+    // Two 64-bit words observed on 27.3. Preserve all flags and the caller's memory.
+    // Only expand the known 1 GiB configuration. Leave other layouts and limits alone.
+    alignas(16) uint64_t copy[2];
+    std::memcpy(copy, options, sizeof(copy));
+    if (copy[0] != (1ULL << 30) || copy[1] != 0x01b6000100200002ULL)
+        return fscache_open_with_key(path, options, out, key);
+
+    copy[0] = static_cast<uint64_t>(size) << 20;
+    const int result = fscache_open_with_key(path, copy, out, key);
+    std::fprintf(stderr, "metalsharp: shader cache: %s 1024 -> %d MiB, open returned %d\n",
+                 store, size, result);
+    return result;
+}
+
 id<MTLDevice> interposed_create_device(void)
 {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -1710,6 +1766,7 @@ __attribute__((used, section("__DATA,__interpose"))) static const struct
     const void *replacement;
     const void *original;
 } interposers[] = {
+    {reinterpret_cast<const void *>(interposed_cache_open), reinterpret_cast<const void *>(fscache_open_with_key)},
     {reinterpret_cast<const void *>(interposed_create_device), reinterpret_cast<const void *>(MTLCreateSystemDefaultDevice)},
     {reinterpret_cast<const void *>(interposed_copy_devices), reinterpret_cast<const void *>(MTLCopyAllDevices)},
 };
