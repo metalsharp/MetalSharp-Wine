@@ -60,6 +60,8 @@ static NTSTATUS (WINAPI *pThreadInit)(void);
 static void     (WINAPI *pThreadTerm)(HANDLE,LONG);
 static void     (WINAPI *pUpdateProcessorInformation)(SYSTEM_CPU_INFORMATION*);
 
+BOOL arm64ec_crossarchitecture = FALSE;  /* the emulator is Apple's CrossArchitecture */
+
 static BOOLEAN emulated_processor_features[PROCESSOR_FEATURE_MAX];
 static BYTE KiUserExceptionDispatcher_orig[16]; /* to detect patching */
 extern void KiUserExceptionDispatcher_thunk(void) asm("EXP+#KiUserExceptionDispatcher");
@@ -95,6 +97,33 @@ static inline void leave_syscall_callback(void)
     {
         RtlCaptureContext( &ctx );
         if (*cpu_area->SuspendDoorbell) NtContinue( &ctx, FALSE );
+    }
+}
+
+/**********************************************************************
+ *           flush_instruction_cache
+ */
+static void flush_instruction_cache( const void *addr, SIZE_T size )
+{
+    const char *ptr = addr, *end = ptr + size;
+    MEMORY_BASIC_INFORMATION info;
+
+    if (pBTCpu64FlushInstructionCache) pBTCpu64FlushInstructionCache( addr, size );
+
+    /* CrossArchitecture doesn't flush code in pages that can't be written to. Code in a section that is mapped a second
+     * time, writable, changes there all the same (.NET writes all its code that way), and the old code kept running.
+     * It does look at the pages again when their protection is set, even to what it was. */
+    if (!arm64ec_crossarchitecture || !pNotifyMemoryProtect) return;
+    while (ptr < end && !NtQueryVirtualMemory( GetCurrentProcess(), ptr, MemoryBasicInformation, &info, sizeof(info), NULL ))
+    {
+        const char *next = min( (const char *)info.BaseAddress + info.RegionSize, end );
+
+        if (info.Type == MEM_MAPPED && (info.Protect == PAGE_EXECUTE || info.Protect == PAGE_EXECUTE_READ))
+        {
+            pNotifyMemoryProtect( (void *)ptr, next - ptr, info.Protect, FALSE, 0 );
+            pNotifyMemoryProtect( (void *)ptr, next - ptr, info.Protect, TRUE, STATUS_SUCCESS );
+        }
+        ptr = next;
     }
 }
 
@@ -734,8 +763,8 @@ NTSTATUS SYSCALL_API NtFlushInstructionCache( HANDLE process, const void *addr, 
     {
         if (!RtlIsCurrentProcess( process ))
             send_cross_process_notification( process, CrossProcessFlushCache, addr, size, 0 );
-        else if (pBTCpu64FlushInstructionCache)
-            pBTCpu64FlushInstructionCache( addr, size );
+        else
+            flush_instruction_cache( addr, size );
         leave_syscall_callback();
     }
     return status;
@@ -840,9 +869,11 @@ static void notify_map_view_of_section( HANDLE handle, void *addr, SIZE_T size, 
             pNotifyMemoryAlloc( addr, size, MEM_COMMIT, protect, FALSE, 0 );
             pNotifyMemoryAlloc( addr, size, MEM_COMMIT, protect, TRUE, STATUS_SUCCESS );
         }
-        /* MetalSharp: every view of a data section, with its section and offset, so the emulator sees when code it
-         * translated from one view is rewritten through another view of the same section */
-        pNotifyMapViewOfSection( handle, addr, (void *)(ULONG_PTR)(offset ? offset->QuadPart : 0), size, alloc, protect );
+        /* MetalSharp: every view of a data section, with its section and offset, so FEX sees when code it translated
+         * from one view is rewritten through another view of the same section. Only FEX knows such calls: they are for
+         * images otherwise, and CrossArchitecture took a DLL that was mapped as data for a loaded one and crashed. */
+        if (!arm64ec_crossarchitecture)
+            pNotifyMapViewOfSection( handle, addr, (void *)(ULONG_PTR)(offset ? offset->QuadPart : 0), size, alloc, protect );
         return;
     }
     if (!NtCurrentTeb()->Tib.ArbitraryUserPointer) return;
@@ -1156,8 +1187,7 @@ void WINAPI ProcessPendingCrossProcessEmulatorWork(void)
                                   entry->id == CrossProcessPostVirtualProtect, entry->args[1] );
             break;
         case CrossProcessFlushCache:
-            if (!pBTCpu64FlushInstructionCache) break;
-            pBTCpu64FlushInstructionCache( (void *)entry->addr, entry->size );
+            flush_instruction_cache( (void *)entry->addr, entry->size );
             break;
         case CrossProcessFlushCacheHeavy:
             if (!pFlushInstructionCacheHeavy) break;
@@ -1452,9 +1482,23 @@ static void dispatch_syscall( ARM64_NT_CONTEXT *context )
 
 static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD *rec, ARM64EC_NT_CONTEXT *context, ARM64_NT_CONTEXT *arm_ctx )
 {
-    if (rec->ExceptionCode == STATUS_EMULATION_SYSCALL) dispatch_syscall( arm_ctx );
+    NTSTATUS code = rec->ExceptionCode;
+
+    if (code == STATUS_EMULATION_SYSCALL) dispatch_syscall( arm_ctx );
     context_arm_to_x64( context, arm_ctx );
     if (pResetToConsistentState) pResetToConsistentState( rec, &context->AMD64_Context, arm_ctx );
+    /* CrossArchitecture makes an access violation of the first access to a guard page, which is no guard page anymore */
+    if (code == STATUS_GUARD_PAGE_VIOLATION && rec->ExceptionCode == STATUS_ACCESS_VIOLATION) rec->ExceptionCode = code;
+    /* The unwinder goes on from arm_ctx, through .seh_context. An emulator that only puts the x64 context right
+     * (Apple's CrossArchitecture) leaves it with the address in its translated code, where unwinding gets lost: the
+     * function's unwind info was not found and its caller's nonvolatile registers not restored. */
+    if (arm_ctx->Pc != context->Pc)
+    {
+        ULONG flags = arm_ctx->ContextFlags;
+
+        context_x64_to_arm( arm_ctx, context );
+        arm_ctx->ContextFlags = flags;
+    }
     /* call x64 dispatcher if the thunk or the function pointer was modified */
     if (pWow64PrepareForException || memcmp( KiUserExceptionDispatcher_thunk, KiUserExceptionDispatcher_orig,
                                              sizeof(KiUserExceptionDispatcher_orig) ))
