@@ -626,6 +626,7 @@ void BTCpuProcessInit() {
     FEX_CONFIG_OPT(TSOEnabled, TSOENABLED);
     if (TSOEnabled() && FEX::Windows::UnixLib::TryEnableHardwareTSO()) {
       HostFeatures.SupportsHardwareTSO = true;
+      LogMan::Msg::IFmt("FEX: Hardware TSO enabled!");
     }
     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
   }
@@ -683,6 +684,9 @@ void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {}
 void BTCpuThreadInit() {
   if (CPUFeatures) {
     CPUFeatures->EnableAPFLGForCurrentThread();
+  }
+  if (CTX && CTX->IsHardwareTSOSupported() && !FEX::Windows::UnixLib::TryEnableHardwareTSO()) {
+    ERROR_AND_DIE_FMT("FEX: Failed to enable hardware TSO on guest thread");
   }
 
   static constexpr size_t DefaultWow64CS {4};
