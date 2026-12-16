@@ -1,0 +1,34 @@
+From a1a657871dc9c109d0b7feb5adb0c73d65e3b2e9 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Tue, 15 Dec 2026 15:05:06 -0700
+Subject: [PATCH 374/374] ntdll: Only tell FEX about views of data sections.
+
+The emulator's NotifyMapViewOfSection is for images. Views of data sections are
+passed to it too, for FEX, which finds code that is rewritten through another
+view that way. CrossArchitecture took them for images: a program that mapped a
+DLL as data, such as to check its signature, crashed in it when an address in
+the headers led somewhere else in the file than in the loaded image. Phantom
+Blade Zero crashed that way with libvorbis_64.dll as it started.
+---
+ dlls/ntdll/signal_arm64ec.c | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+index 6e23de0095e..d0ee9764642 100644
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -869,9 +869,11 @@ static void notify_map_view_of_section( HANDLE handle, void *addr, SIZE_T size,
+             pNotifyMemoryAlloc( addr, size, MEM_COMMIT, protect, FALSE, 0 );
+             pNotifyMemoryAlloc( addr, size, MEM_COMMIT, protect, TRUE, STATUS_SUCCESS );
+         }
+-        /* MetalSharp: every view of a data section, with its section and offset, so the emulator sees when code it
+-         * translated from one view is rewritten through another view of the same section */
+-        pNotifyMapViewOfSection( handle, addr, (void *)(ULONG_PTR)(offset ? offset->QuadPart : 0), size, alloc, protect );
++        /* MetalSharp: every view of a data section, with its section and offset, so FEX sees when code it translated
++         * from one view is rewritten through another view of the same section. Only FEX knows such calls: they are for
++         * images otherwise, and CrossArchitecture took a DLL that was mapped as data for a loaded one and crashed. */
++        if (!arm64ec_crossarchitecture)
++            pNotifyMapViewOfSection( handle, addr, (void *)(ULONG_PTR)(offset ? offset->QuadPart : 0), size, alloc, protect );
+         return;
+     }
+     if (!NtCurrentTeb()->Tib.ArbitraryUserPointer) return;
