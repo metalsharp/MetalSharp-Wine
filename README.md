@@ -23,13 +23,15 @@ The open-source Wine behind [MetalSharp](https://github.com/metalsharp/MetalShar
 
 We attempt to cover graphics from the lowest available options to the highest available options: 
 
-**MetalVulkan**: Translates Vkd3d-Proton, Dxvk, & D7vk on a single lane using Metalsharps universal modified MoltenVK. D3D12 -> D3D3 graphics on a single lane. 
+**[MetalVulkan](https://github.com/metalsharp/MetalVulkan)**: Translates Vkd3d-Proton, Dxvk, & D7vk on a single lane using Metalsharps universal modified MoltenVK. D3D12 -> D3D3 graphics on a single lane. 
 
-**WineMetalGL**: Supports running games on OpenGL 1.0 -> 4.6, translated to Metal. 
+**[WineMetalGL](https://github.com/metalsharp/WineMetalGL)**: Supports running games on OpenGL 1.0 -> 4.6, translated to Metal. 
 
-**Mullion**: A DXMT fork that supports D3D12/11/10 x86/x64 to Metal, on x86_64 and Arm64. 
+**[Mullion](https://github.com/dttdrv/mullion)**: A DXMT fork that supports D3D12/11/10 x86/x64 to Metal, on x86_64 and Arm64. 
 
 **D3DMetal**: Supports D3D12/11/10 x64 to Metal, on Arm64/x86_64. Includes Apple's `crossarchitecure.framework` as a toggle-on option. 
+
+___
 
 _MetalSharp Wine is a heavily developed research project meant to cover as much as possible that other Wine projects usually fail to cover / miss. The goal is to support the entire ecosystem of Windows programs._
 
