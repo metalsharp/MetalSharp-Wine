@@ -258,7 +258,7 @@ public:
   void RemoveForceTSOInformation(uint64_t Address, uint64_t Size) override;
 
   void MarkMonoDetected() override {
-    MonoDetected = true;
+    MonoDetected.store(true, std::memory_order_release);
   }
 
   void MarkMonoBackpatcherBlock(uint64_t BlockEntry) override;
@@ -496,7 +496,7 @@ public:
   }
 
   bool AreMonoHacksActive() const {
-    return Config.MonoHacks && MonoDetected;
+    return Config.MonoHacks && MonoDetected.load(std::memory_order_acquire);
   }
 
   bool RequiresRelocatableConstants() const;
@@ -545,7 +545,7 @@ private:
   fextl::set<uint64_t> ForceTSOInstructions;
   IntervalList<uint64_t> TSODisabledRanges; // Ranges where integer accesses need no TSO, without per-instruction data
 
-  bool MonoDetected = false;
+  std::atomic<bool> MonoDetected {false};
   std::atomic<uint64_t> MonoBackpatcherBlock;
 
   std::mutex CodeBufferListLock;

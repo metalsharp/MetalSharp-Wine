@@ -8,7 +8,9 @@
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Debug/InternalThreadState.h>
+#include <FEXCore/Utils/GuestCodeRead.h>
 #include "InvalidationTracker.h"
+#include <array>
 #include <windef.h>
 #include <winternl.h>
 
@@ -160,6 +162,39 @@ void InvalidationTracker::HandleProcessExecuteFlagsChange(ULONG Flags) {
   InvalidateIntervalInternalLocked(0, std::numeric_limits<uint64_t>::max());
 }
 
+static bool EqualsIgnoreCaseASCII(std::string_view A, std::string_view B) {
+  if (A.size() != B.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < A.size(); ++i) {
+    const auto CA = static_cast<unsigned char>(A[i]);
+    const auto CB = static_cast<unsigned char>(B[i]);
+    const auto LA = (CA >= 'A' && CA <= 'Z') ? static_cast<unsigned char>(CA + ('a' - 'A')) : CA;
+    const auto LB = (CB >= 'A' && CB <= 'Z') ? static_cast<unsigned char>(CB + ('a' - 'A')) : CB;
+    if (LA != LB) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool IsMonoRuntimeImage(std::string_view Name) {
+  static constexpr std::array<std::string_view, 6> MonoImages {
+    "mono-2.0-bdwgc.dll",
+    "mono.dll",
+    "libmono-2.0-x86_64.dll",
+    "libmono-2.0-x86.dll",
+    "libmono-2.0.dll",
+    "mono-2.0.dll",
+  };
+  for (const auto Candidate : MonoImages) {
+    if (EqualsIgnoreCaseASCII(Name, Candidate)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void InvalidationTracker::HandleImageMap(std::string_view Name, uint64_t Address) {
   auto* Nt = RtlImageNtHeader(reinterpret_cast<HMODULE>(Address));
   auto* SectionsBegin = IMAGE_FIRST_SECTION(Nt);
@@ -188,15 +223,17 @@ void InvalidationTracker::HandleImageMap(std::string_view Name, uint64_t Address
   }
 
   FEX_CONFIG_OPT(MonoHacks, MONOHACKS);
-  if (MonoHacks && (Name == "mono-2.0-bdwgc.dll" || Name == "mono.dll")) {
+  if (MonoHacks && IsMonoRuntimeImage(Name)) {
     FEX_CONFIG_OPT(MaxInst, MAXINST);
     FEX_CONFIG_OPT(Multiblock, MULTIBLOCK);
     if (Multiblock && MaxInst() >= 500) {
       // Require these settings to ensure we can safely hook all SMC sites in a single block
-      CTX.MarkMonoDetected();
-      MonoBackpatcherDetectionPending = true;
+      std::scoped_lock CodeLock(CTX.GetCodeInvalidationMutex());
+      std::unique_lock Lock(IntervalsLock);
       MonoBase = Address;
       MonoEnd = LastExecutableSectionEnd;
+      MonoBackpatcherDetectionPending = true;
+      CTX.MarkMonoDetected();
     } else {
       LogMan::Msg::IFmt("Not applying mono hacks, Multiblock with MaxInst >= 500 required");
     }
@@ -601,7 +638,16 @@ void InvalidationTracker::HandleDataSectionUnmap(uint64_t Address) {
 }
 
 void InvalidationTracker::DetectMonoBackpatcherBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPc) {
-  if (!MonoBackpatcherDetectionPending) {
+  bool Pending = false;
+  uint64_t Base = 0;
+  uint64_t End = 0;
+  {
+    std::shared_lock Lock(IntervalsLock);
+    Pending = MonoBackpatcherDetectionPending;
+    Base = MonoBase;
+    End = MonoEnd;
+  }
+  if (!Pending) {
     return;
   }
 
@@ -610,13 +656,23 @@ void InvalidationTracker::DetectMonoBackpatcherBlock(FEXCore::Core::InternalThre
   }
 
   uint64_t RIP = CTX.RestoreRIPFromHostPC(Thread, HostPc);
-  if (!RIP || RIP < MonoBase || RIP >= MonoEnd) {
+  if (!RIP || RIP < Base || RIP >= End) {
     return;
   }
 
   static constexpr uint8_t XChgOp = 0x87;
-  if (*reinterpret_cast<uint8_t*>(RIP) != XChgOp && *reinterpret_cast<uint8_t*>(RIP + 1) != XChgOp) {
+  uint8_t Bytes[2] {};
+  if (!FEXCore::GuestCodeRead::Read(Bytes, reinterpret_cast<const void*>(RIP), sizeof(Bytes)) ||
+      (Bytes[0] != XChgOp && Bytes[1] != XChgOp)) {
     return;
+  }
+
+  {
+    std::unique_lock Lock(IntervalsLock);
+    if (!MonoBackpatcherDetectionPending) {
+      return;
+    }
+    MonoBackpatcherDetectionPending = false;
   }
 
   uint64_t BlockEntry = CTX.GetGuestBlockEntry(Thread, HostPc);
