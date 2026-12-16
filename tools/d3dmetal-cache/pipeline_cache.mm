@@ -85,6 +85,7 @@ std::atomic<uint64_t> total_calls;
 
 constexpr char log_prefix[] = "metalsharp";
 constexpr char mode_variable[] = "METALSHARP_PIPELINE_CACHE";
+constexpr char limit_variable[] = "METALSHARP_PIPELINE_CACHE_MAX_MB";
 
 bool cache_on;
 /* MetalSharp enables the cache explicitly for the current process. */
@@ -1473,7 +1474,7 @@ void start_cache(const char *game, const char *cache_root)
                 classic_kept_bytes = classic_bytes;
                 archive_kept_bytes = classic_only ? 0 : bytes;
                 left_archive_bytes = classic_only ? bytes : 0;
-                const char *cap = std::getenv("METALSHARP_PIPELINE_CACHE_MAX_MB");
+                const char *cap = std::getenv(limit_variable);
                 if (cap && std::atoll(cap) > 0) cap_bytes = static_cast<uint64_t>(std::atoll(cap)) << 20;
                 struct statfs volume;
                 if (!statfs(cache_directory.fileSystemRepresentation, &volume))
@@ -1711,20 +1712,33 @@ const char *shader_store(const char *path)
     return p + 1;
 }
 
-bool native_budget_enabled()
+unsigned native_budget_mib()
 {
     const char *mode = std::getenv(mode_variable);
-    if (!mode || std::strcmp(mode, "hack")) return false;
+    if (!mode || std::strcmp(mode, "hack")) return 0;
     const char *lane = std::getenv("GRAPHICS_BACKEND");
-    if (!lane || strcasecmp(lane, "d3dmetal")) return false;
-    if (!__builtin_available(macOS 27.2, *)) return false;
-    if (__builtin_available(macOS 28.0, *)) return false;
-    return true;
+    if (!lane || strcasecmp(lane, "d3dmetal")) return 0;
+    if (!__builtin_available(macOS 27.2, *)) return 0;
+    if (__builtin_available(macOS 28.0, *)) return 0;
+
+    // The archive limit is per folder. Here each store gets its own budget.
+    constexpr unsigned maximum = 8192;
+    const char *limit = std::getenv(limit_variable);
+    if (!limit || !*limit) return maximum;
+    unsigned size = 0;
+    for (; *limit; ++limit)
+    {
+        if (*limit < '0' || *limit > '9') return 0;
+        if (size < maximum) size = size * 10 + (*limit - '0');
+    }
+    if (size <= 1024) return 0;
+    return size < maximum ? size : maximum;
 }
 
 int interposed_cache_open(const char *path, const void *options, void *out, const void *key)
 {
-    const char *store = options && out && native_budget_enabled() ? shader_store(path) : nullptr;
+    const unsigned size = native_budget_mib();
+    const char *store = size && options && out ? shader_store(path) : nullptr;
     if (!store) return fscache_open_with_key(path, options, out, key);
 
     // Two 64-bit words observed on 27.3. Preserve all flags and the caller's memory.
@@ -1734,10 +1748,10 @@ int interposed_cache_open(const char *path, const void *options, void *out, cons
     if (copy[0] != (1ULL << 30) || copy[1] != 0x01b6000100200002ULL)
         return fscache_open_with_key(path, options, out, key);
 
-    copy[0] = 8ULL << 30;
+    copy[0] = static_cast<uint64_t>(size) << 20;
     const int result = fscache_open_with_key(path, copy, out, key);
-    std::fprintf(stderr, "metalsharp: shader cache: %s 1024 -> 8192 MiB, open returned %d\n",
-                 store, result);
+    std::fprintf(stderr, "metalsharp: shader cache: %s 1024 -> %u MiB, open returned %d\n",
+                 store, size, result);
     return result;
 }
 
