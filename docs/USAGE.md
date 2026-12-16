@@ -1,140 +1,110 @@
-# Using MetalSharp Wine
+# Run a program
 
-The [README](../README.md) has the commands to install the app, make a prefix and run a program on a graphics lane. This page has the rest.
+How to run a Windows program from Terminal. For a store's games, start with its page in the [README](../README.md#play-games-from-a-store).
 
-## Running a program
+These commands need `WINE` and `WINEPREFIX` set first, as in [Install](INSTALL.md#use-it-on-its-own):
 
 ```bash
 export WINE=/Applications/MetalSharp-Wine.app/Contents/MacOS/wine
+export WINEPREFIX=~/Games/my-prefix
 ```
+
+## Run an installer
 
 ```bash
-WINEPREFIX=~/Games/my-prefix $WINE ~/Downloads/setup.exe
+"$WINE" ~/Downloads/setup.exe
 ```
+
+For an `.msi`:
 
 ```bash
-WINEPREFIX=~/Games/my-prefix $WINE "C:\\Program Files\\MyGame\\Game.exe"
+"$WINE" msiexec /i ~/Downloads/setup.msi
 ```
 
-Running from inside the game's folder also works, and helps some games find their files:
+## Run an installed program
+
+Start it from its own folder, which helps it find its files:
 
 ```bash
-cd ~/Games/my-prefix/drive_c/Program\ Files/MyGame && WINEPREFIX=~/Games/my-prefix $WINE Game.exe
+cd "$WINEPREFIX/drive_c/Program Files/MyGame" && "$WINE" Game.exe
 ```
 
-A new prefix (`wineboot -i`) takes a minute the first time. It comes with Wine Mono (.NET), Gecko and the core fonts already set up, and x86 programs run through FEX automatically.
-
-## The Linux engine (`-linuxhost`)
-
-Some games' anti-cheat runs only on Windows or Linux, not under Wine on macOS: Easy Anti-Cheat in Rocket League is one. `-linuxhost` runs such a game on MetalSharp Wine's Linux engine instead, a Wine built for x86-64 Linux that runs in native macOS processes, with no virtual machine. The anti-cheat then takes its Linux path, as under Proton.
+A Windows path works too. Keep it in single quotes:
 
 ```bash
-WINEPREFIX=~/Games/rl-linux $WINE -linuxhost ~/Games/RocketLeague/Binaries/Win64/RocketLeague.exe
+"$WINE" 'C:\Program Files\MyGame\Game.exe'
 ```
 
-- It is the same app: `wine -linuxhost <program>`, a Wine named `wine-linuxhost` (`Contents/MacOS/wine-linuxhost`, for launchers that take only a Wine's path, like legendary's `--wine`), or `WINE_LINUXHOST=1`. Without them nothing changes.
-- **A prefix belongs to one side.** The Linux engine makes its own prefixes, and refuses one the arm64 side made (and the arm64 side's Wine must not be used on a Linux engine prefix). Use a separate `WINEPREFIX` for `-linuxhost`.
-- The first start unpacks the Linux root into `~/.metalsharp/linuxhost` (about a minute), and a new prefix takes another minute.
-- Graphics: `GRAPHICS_BACKEND=neptune` (the default: Direct3D 11 and 12 on Mullion), `d3dmetal` (Direct3D 11 and 12 on Apple's D3DMetal, on macOS 27 and later), `dxvk` (Direct3D 8 to 11 on Vulkan) or `vkd3d` (and Direct3D 12 through VKD3D-Proton). OpenGL is WineMetalGL, Vulkan is Venus on MoltenVK.
-- Wine's own commands work through it: `$WINE -linuxhost winecfg`, `regedit`, `reg`, `wineboot -u`, `wineserver -k`.
-- `WINEDEBUG`, `WINEDLLOVERRIDES` (merged with the engine's own; a DLL you name wins), `LC_ALL` and the `DXVK_*`, `VKD3D_*` and `MESA_*` variables reach the game. Each session's log is in `~/.metalsharp/logs/linuxhost` (`LINUXHOST_LOG`).
+Options for the program go at the end, for example `"$WINE" Game.exe -windowed`.
 
-### Steam games on the Linux engine
+## Graphics lanes
 
-A Steam game on the Linux engine uses the Windows Steam you already run on the arm64 side: it is your account's, it goes online, and Steam shows it running.
-
-1. Start Steam as usual, with the arm64 Wine, and sign in. Leave it running: with Steam closed the game is refused.
-2. Start the game with `-linuxhost`, and give it the game's Steam app id:
+A lane is the graphics engine a program runs on. Set `GRAPHICS_BACKEND` on the command to pick one:
 
 ```bash
-WINEPREFIX=<Steam's prefix> LINUXHOST_TWIN_PREFIX=1 LINUXHOST_STEAM_APPID=1245620 LINUXHOST_EAC=1 \
-  $WINE -linuxhost "<library>/steamapps/common/ELDEN RING/Game/eldenring.exe"
+GRAPHICS_BACKEND=vkd3d "$WINE" Game.exe
 ```
 
-- `LINUXHOST_STEAM_APPID` is the number in the game's store page address. The engine writes `steam_appid.txt` beside the game and carries the game's Steam connection to your Steam.
-- `LINUXHOST_TWIN_PREFIX=1` lets you name Steam's own prefix: the game runs in its twin, `<prefix>-linuxhost`, which the engine makes on first use. Saves in `Documents`, `Saved Games` and `AppData` are the same folders as the arm64 prefix's. Without it, use a separate Linux engine prefix and name Steam's with `LINUXHOST_STEAM_PREFIX`.
-- `LINUXHOST_EAC=1` starts the game through its anti-cheat launcher (`start_protected_game.exe`) when it has one.
-- Steam's Stop button ends the game. Wait a minute before starting a game again after force-quitting it: some games' servers refuse the new session until the old one has timed out.
+| `GRAPHICS_BACKEND` | Lane | Runs |
+|---|---|---|
+| `dxmt` | Mullion | Direct3D 10, 11 and 12 |
+| `vkd3d` | VKD3D-Proton, with DXVK | Direct3D 12, and Direct3D 3 to 11 |
+| `dxvk` | DXVK | Direct3D 3 to 11 |
+| `d3dmetal` | Apple's D3DMetal | Direct3D 10, 11 and 12, in 64-bit programs |
+| `wine` | Wine's own Direct3D | Direct3D 1 to 11, on WineMetalGL |
 
-In the MetalSharp app this is one switch: Game Settings > Runtime > EAC.
+- **Without `GRAPHICS_BACKEND`,** the arm64 app uses `dxmt` and the x86_64 app uses `wine`. On the x86_64 app, always set a lane for games.
+- **OpenGL games** use WineMetalGL (OpenGL 1.0 to 4.6) on any lane.
+- **Where to start:** `dxmt` for a newer game, and `vkd3d` for a Direct3D 9 or older one. If a game does not start or draws wrongly, try the others.
 
-## Switches
+### The x86_64 app below macOS 27
 
-Set these before the `$WINE` command, like `WINEPREFIX`.
+D3DMetal and Mullion need these settings on macOS 15 and 26. MetalSharp sets them itself; on its own, run this first:
 
-* Direct3D: Mullion on Metal is the default. For x86_64 games, GRAPHICS_BACKEND=dxvk uses DXVK-macOS (D3D9/10/11 on MoltenVK) and GRAPHICS_BACKEND=vkd3d uses VKD3D-Proton (D3D12 on MoltenVK). GRAPHICS_BACKEND=wine uses Wine’s own wined3d.
-* VKD3D-Proton: run it with WINEDEBUG=-all. With Wine's default debug channels, device creation can fail ("Lacking support for single texel alignment").
-* OpenGL: WineMetalGL 4.6 is the default. OPENGL_BACKEND=wine switches back to Wine’s own.
-* Sync: msync is on by default and is much faster than going through the wineserver. WINEMSYNC=0 turns it off.
-* Memory ordering: FEX runs x86 code with its TSO emulation off by default, which games that hand data between threads with plain stores need (Red Dead Redemption 2 hangs without it). FEX_TSOENABLED=1 turns it on, which is slower for programs that don't need it.
-* x87: 32-bit programs run x87 floating point in double precision by default, as under Rosetta; full 80-bit emulation is much slower (it made Ori's FMOD audio stutter). FEX_X87REDUCEDPRECISION=0 restores full precision for a program that needs it.
-* Mouse: setting UseGCMouse to N (in HKCU\Software\Wine\Mac Driver) goes back to the old mouse input path if GCMouse raw input misbehaves in a game.
-* Full screen for a game that only has a window with a title bar (EverQuest, for one): set NativeFullscreenCaptioned to y in HKCU\Software\Wine\Mac Driver, or in HKCU\Software\Wine\AppDefaults\game.exe\Mac Driver for that game only. When its window is as large as the screen, it goes to native full screen without its title bar. It is off by default.
-* Cursor: a fullscreen game started by Steam or MetalSharp keeps the cursor inside its window. Windowed programs, launchers among them, leave it free. Cmd+left click in a window locks the cursor in it or frees it. METALSHARP_CONFINE_CURSOR=0 turns off the fullscreen default.
-* Per game: a `.metalsharp/launch.local.env` file in the game's folder sets environment variables for that game (one `NAME=value` per line). MetalSharp never writes it, so it survives MetalSharp rewriting `launch.env`. An empty `.metalsharp/trace` file there turns on Wine's trace log for that folder's programs.
-* Settings: WINEPREFIX=~/Games/my-prefix $WINE winecfg opens Wine’s settings.
-
-### D3DMetal pipeline cache (experimental)
-
-The native arm64 and x86_64 Wine builds can keep compiled shaders between launches.
-To try one mode for a game, put these lines in `.metalsharp/launch.local.env`
-beside the game's executable and restart the game.
-
-```ini
-GRAPHICS_BACKEND=d3dmetal
-METALSHARP_PIPELINE_CACHE=hack
+```bash
+export D3DMETAL_RUNTIME_DIR="${WINE%/MacOS/wine}/share/metalsharp/runtime/d3dmetal-gptk3"
+export MULLION_CONFIG="mullion.shaderMetalVersion=320"
+export DXVK_CONFIG="d3d9.shaderModel = 3"
 ```
 
-- Omit `METALSHARP_PIPELINE_CACHE` or set it to `0` to leave the cache off (default).
-- `hack` raises Metal's own shader cache budget from 1 to 8 GiB by default on supported systems.
-  Try it first if a large game keeps evicting shaders. It leaves both archive modes off.
-- `1` caches classic Metal pipelines only, including on GPTK 4. This is the recommended archive mode.
-- `full` also enables Metal 4 archive lookup and capture. It can slow down compilation.
-  Switch back to `1` if the game stalls. Other values leave the cache off.
+## Keep settings with a game
 
-The switch leaves the CPU emulator alone and does not apply to other graphics backends
-or `-linuxhost`. It requires a full Wine build with the cache library.
+To give one game its own lane and options, however it is started, put them in a file beside it. See [Settings for one game](OPTIONS.md#settings-for-one-game).
 
-#### Native shader budget (`hack`)
+## Quit everything
 
-Metal owns the files, keys, eviction and invalidation. This mode creates no extra
-pipeline archives and does no capture or serialization. Cold builds and recompilation
-after OS updates can still take time. Set the switch back to `0` and restart to use
-Metal's normal budget.
+This closes every program in the prefix. Anything not saved is lost:
 
-The default is **8 GiB per store**. Set `METALSHARP_PIPELINE_CACHE_MAX_MB=4096`
-for 4 GiB each. In `hack` mode this setting applies separately to each matching
-`functions` and `libraries` store under `d3dm/<program>/shaders.cache/`. Total disk
-use can exceed the value you set. Values above 8192 MiB are capped at 8192 for
-this mode. Malformed values and limits of 1024 MiB or less leave Metal's budget
-unchanged. The archive disk space reserve below applies only to archive modes.
-This switch does not resize `archiveUsage.db`.
+```bash
+"${WINE%/wine}/wineserver" -k
+```
 
-This uses a private CoreFSCache interface observed by
-[PhantomBladeZeroMacShaderOpt](https://github.com/tlzxsun/PhantomBladeZeroMacShaderOpt).
-It only adjusts the recognized 1 GiB configuration on macOS 27.2 through 27.x.
-Other budgets and unrecognized layouts pass through. OS updates may break compatibility.
-Check stderr for `metalsharp: shader cache:`. An open result of `0` confirms the request
-succeeded, without measuring cache hits.
+## Wine's tools
 
-#### Pipeline archives (`1` or `full`)
+| Command | What it opens |
+|---|---|
+| `"$WINE" winecfg` | Wine's settings: Windows version, drives, DLL overrides |
+| `"$WINE" regedit` | The registry |
+| `"$WINE" uninstaller` | The programs you can uninstall |
+| `"$WINE" taskmgr` | The running programs |
+| `"$WINE" --version` | Nothing: it prints the version |
 
-These modes require macOS 26 or later. There is no GPTK or CrossOver version check.
-They leave the native shader budget unchanged.
+## Where files are
 
-The first run still compiles pipelines. Check stderr for `metalsharp: pipeline cache:`
-and the directory under `$(getconf DARWIN_USER_CACHE_DIR)metalsharp-wine/pipelines/`.
-The cache separates executable names, GPUs, OS versions and D3DMetal builds.
-`METALSHARP_PIPELINE_CACHE_MAX_MB` sets the write limit per active folder (default 10240 MiB).
-Classic mode leaves Metal 4 archives alone and excludes them from that limit. Whatever the limit,
-the cache leaves at least 10 GB free on its disk and says so when that lowers it.
-Pipelines are saved while the game runs, whenever it stops making them for about 10 seconds, so a
-game that crashes or is force quit keeps them. Each save prints a summary to stderr.
-Disabling the cache leaves existing files in place.
+| In Windows | On your Mac |
+|---|---|
+| `C:\` | `drive_c` in the prefix folder |
+| `Z:\` | Your whole Mac, so `Z:\Volumes` has your external drives |
+| Documents, Desktop, Downloads, Music, Pictures, Videos | The same folders in your home folder |
 
-The [bundled source](../tools/d3dmetal-cache/pipeline_cache.mm) is adapted from
-[MacGameFix #393](https://github.com/MathiasKowoll/MacGameFix/pull/393),
-including [#392](https://github.com/MathiasKowoll/MacGameFix/pull/392). Its GPLv3 license,
-source and build files ship in `share/licenses/d3dmetal-cache`. To check with a local GPTK
-4.0 beta 4 installation, run `bash scripts/test-d3dmetal-cache.sh /absolute/path/to/D3DMetal.framework/Versions/A/D3DMetal`.
-Pass `x86_64` as the second argument to test the x86_64 slice.
+To give a folder or drive its own letter:
+
+```bash
+ln -s /Volumes/MyDrive "$WINEPREFIX/dosdevices/y:"
+```
+
+## See also
+
+- [Options and environment variables](OPTIONS.md)
+- [Easy Anti-Cheat games](ANTI-CHEAT.md)
+- [Report a problem](REPORTING.md)

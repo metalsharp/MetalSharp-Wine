@@ -49,7 +49,7 @@ build from stale pins or from submodule checkouts that aren't at them.
 
 ## Building and testing
 
-[README: Building](README.md#building) has the steps:
+[Building](docs/BUILDING.md) has the steps:
 
 ```sh
 git clone --recurse-submodules https://github.com/metalsharp/MetalSharp-Wine.git

@@ -3,7 +3,7 @@
 # All dependency references become @rpath, absolute rpaths are removed, binaries are re-signed.
 set -e
 source ${0:A:h}/env.sh
-NAME=${1:-metalsharp-wine-15.5-arm64}
+NAME=${1:-metalsharp-wine-16.0-arm64}
 D=$ROOT/dist/$NAME
 # build-wine.sh install puts Wine's own opengl32.dll back in lib/wine: WineMetalGL's forwarder has to be there, and
 # Wine's in lib/wine-opengl, or OpenGL programs get Apple's OpenGL 2.1 and 4.1
@@ -155,7 +155,7 @@ for p in $(ls $ROOT/deps/src); do
   [[ $p == freetype ]] && cp $s/docs/FTL.TXT $s/docs/GPLv2.TXT $LIC/$p/ 2>/dev/null
 done
 cp $ROOT/README.md $D/README.md 2>/dev/null
-mkdir -p $D/share/doc/metalsharp && cp $ROOT/docs/*.md $D/share/doc/metalsharp/ 2>/dev/null
+mkdir -p $D/share/doc/metalsharp && cp -R $ROOT/docs/*.md $ROOT/docs/stores $D/share/doc/metalsharp/ 2>/dev/null
 
 # Release archive + checksum (single-threaded xz, many minutes; NO_TARBALL=1 skips it when only the app is needed)
 [[ ${NO_TARBALL:-0} == 1 ]] && exit 0
