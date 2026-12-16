@@ -9,7 +9,7 @@
 <a href="https://discord.gg/H3YrTQ9ZJU"><img src="https://img.shields.io/badge/Discord-Join%20Chat-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord"></a>
 <a href="https://github.com/metalsharp/MetalSharp-Wine/releases"><img src="https://img.shields.io/github/downloads/metalsharp/MetalSharp-Wine/total?style=for-the-badge" alt="Downloads"></a>
 
-**Run Windows games and programs on Apple silicon Macs.**
+**Run Windows games and programs on Apple Silicon**
 
 The open-source Wine behind [MetalSharp](https://github.com/metalsharp/MetalSharp). Also used in [LeviLauncher](https://github.com/LiteLDev/LeviLauncher), [Blockintosh](https://www.blockintosh.org) and [PearSilicon](https://github.com/denizomer10/PearSilicon).
 
