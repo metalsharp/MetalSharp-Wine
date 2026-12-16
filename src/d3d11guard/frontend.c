@@ -1,6 +1,7 @@
 /*
- * MetalSharp D3D11 frontend for D3DMetal: GenerateMips with the D3D11 runtime's checks, and shared
- * handles for resources shared within the process (see emulated_get_shared_handle).
+ * MetalSharp D3D11 frontend for D3DMetal: GenerateMips with the D3D11 runtime's checks, shared
+ * handles for resources shared within the process (see emulated_get_shared_handle), and NT handles
+ * for shared textures (see create_shared_nt_handle).
  *
  * The D3D11 runtime only generates mips for a view of a resource created with
  * D3D11_RESOURCE_MISC_GENERATE_MIPS and D3D11_BIND_RENDER_TARGET, and ignores the call
@@ -18,6 +19,7 @@
 #define COBJMACROS
 #include <windows.h>
 #include <d3d11_4.h>
+#include <dxgi1_2.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
@@ -234,7 +236,8 @@ static struct shared_entry *shared_entries;
 static unsigned int shared_count, shared_capacity;
 static ULONG_PTR next_shared_handle = 0x40000000;
 static struct hook shared_handle_hooks[16], open_shared_hooks[16];
-static LONG shared_logged;
+static struct hook texqi_hooks[16], open_shared1_hooks[16], open_shared_name_hooks[16];
+static LONG shared_logged, nt_logged;
 
 struct shared_tracker
 {
@@ -381,6 +384,10 @@ static HRESULT STDMETHODCALLTYPE emulated_get_shared_handle(IDXGIResource *iface
     HRESULT hr;
 
     if (!handle) return E_INVALIDARG;
+#ifdef __arm64ec__
+    /* the arm64 D3DMetal (Game Porting Toolkit 4.0 beta 4 on) has shared handles of its own */
+    if (original && SUCCEEDED(hr = original(iface, handle)) && *handle) return hr;
+#endif
     if (!(resource = resource_from_dxgi(iface)))
         return original ? original(iface, handle) : E_NOTIMPL;
     if (!(resource_misc_flags(resource) & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)))
@@ -474,11 +481,273 @@ static HRESULT STDMETHODCALLTYPE emulated_open_shared_resource(void *device, HAN
     return original ? original(device, handle, iid, out) : E_INVALIDARG;
 }
 
+/* D3DMetal has no NT handles for textures: it creates one with D3D11_RESOURCE_MISC_SHARED_NTHANDLE
+ * unshared, and its resources have no IDXGIResource1. AVPro Video, which many Unity games play their
+ * videos with, shares each video's texture that way between its own device and the game's, and the
+ * video was black (Stella Sora's main menu). Such a texture is created here with a legacy shared
+ * handle, which D3DMetal does have, or emulated_get_shared_handle does, and the NT handle is a
+ * section that holds the legacy one. An NT handle here doesn't keep the texture alive. */
+#define NT_HANDLE_MAGIC 0x3148544e58444657ull  /* "WFDXNTH1" */
+
+struct nt_handle_data
+{
+    ULONGLONG magic;
+    ULONGLONG handle;
+    DWORD process;  /* that the handle is emulated in, or 0 */
+};
+
+static BOOL is_emulated_handle(HANDLE handle)
+{
+    unsigned int i;
+    BOOL found = FALSE;
+
+    AcquireSRWLockShared(&shared_lock);
+    for (i = 0; i < shared_count && !found; ++i) found = shared_entries[i].handle == handle;
+    ReleaseSRWLockShared(&shared_lock);
+    return found;
+}
+
+static HRESULT create_shared_nt_handle(IDXGIResource *resource, const SECURITY_ATTRIBUTES *attributes,
+        const WCHAR *name, HANDLE *out)
+{
+    struct nt_handle_data *data;
+    HANDLE legacy = NULL, section;
+    HRESULT hr;
+
+    if (!out) return E_INVALIDARG;
+    *out = NULL;
+    if (FAILED(hr = IDXGIResource_GetSharedHandle(resource, &legacy))) return hr;
+    if (!legacy) return E_INVALIDARG;
+
+    section = CreateFileMappingW(INVALID_HANDLE_VALUE, (SECURITY_ATTRIBUTES *)attributes, PAGE_READWRITE,
+            0, sizeof(*data), name);
+    if (!section) return HRESULT_FROM_WIN32(GetLastError());
+    if (GetLastError() == ERROR_ALREADY_EXISTS)
+    {
+        CloseHandle(section);
+        return DXGI_ERROR_NAME_ALREADY_EXISTS;
+    }
+    if (!(data = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, sizeof(*data))))
+    {
+        hr = HRESULT_FROM_WIN32(GetLastError());
+        CloseHandle(section);
+        return hr;
+    }
+    data->handle = (ULONG_PTR)legacy;
+    data->process = is_emulated_handle(legacy) ? GetCurrentProcessId() : 0;
+    data->magic = NT_HANDLE_MAGIC;
+    UnmapViewOfFile(data);
+    *out = section;
+    if (InterlockedIncrement(&nt_logged) == 1)
+        OutputDebugStringA("d3d11 frontend: sharing textures through NT handles\n");
+    return S_OK;
+}
+
+/* the legacy handle an NT handle holds, or NULL if it isn't one of ours */
+static HANDLE legacy_from_nt_handle(HANDLE handle)
+{
+    struct nt_handle_data *data;
+    HANDLE legacy = NULL;
+
+    if (!(data = MapViewOfFile(handle, FILE_MAP_READ, 0, 0, sizeof(*data)))) return NULL;
+    if (data->magic == NT_HANDLE_MAGIC && (!data->process || data->process == GetCurrentProcessId()))
+        legacy = (HANDLE)(ULONG_PTR)data->handle;
+    UnmapViewOfFile(data);
+    return legacy;
+}
+
+typedef HRESULT (STDMETHODCALLTYPE *open_shared_name_fn)(void *, const WCHAR *, DWORD, REFIID, void **);
+
+static HRESULT STDMETHODCALLTYPE emulated_open_shared_resource1(void *device, HANDLE handle, REFIID iid, void **out)
+{
+    open_shared_fn original = find_original(open_shared1_hooks, device);
+    HANDLE legacy;
+
+    if (!out) return E_INVALIDARG;
+    *out = NULL;
+    if ((legacy = legacy_from_nt_handle(handle)))
+        return ID3D11Device_OpenSharedResource((ID3D11Device *)device, legacy, iid, out);
+    return original ? original(device, handle, iid, out) : E_INVALIDARG;
+}
+
+static HRESULT STDMETHODCALLTYPE emulated_open_shared_resource_by_name(void *device, const WCHAR *name,
+        DWORD access, REFIID iid, void **out)
+{
+    open_shared_name_fn original = find_original(open_shared_name_hooks, device);
+    HANDLE section, legacy = NULL;
+
+    if (!out) return E_INVALIDARG;
+    *out = NULL;
+    if (name && (section = OpenFileMappingW(FILE_MAP_READ, FALSE, name)))
+    {
+        legacy = legacy_from_nt_handle(section);
+        CloseHandle(section);
+    }
+    if (legacy) return ID3D11Device_OpenSharedResource((ID3D11Device *)device, legacy, iid, out);
+    return original ? original(device, name, access, iid, out) : E_INVALIDARG;
+}
+
+/* IDXGIResource1 for D3DMetal's textures: CreateSharedHandle, and the texture's own IDXGIResource */
+struct dxgi_resource1
+{
+    IDXGIResource1 IDXGIResource1_iface;
+    LONG refcount;
+    IDXGIResource *resource;
+    IUnknown *texture;
+};
+
+static struct dxgi_resource1 *impl_from_resource1(IDXGIResource1 *iface)
+{
+    return CONTAINING_RECORD(iface, struct dxgi_resource1, IDXGIResource1_iface);
+}
+
+static HRESULT STDMETHODCALLTYPE resource1_QueryInterface(IDXGIResource1 *iface, REFIID iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualGUID(iid, &IID_IDXGIResource1) || IsEqualGUID(iid, &IID_IDXGIResource) ||
+        IsEqualGUID(iid, &IID_IDXGIDeviceSubObject) || IsEqualGUID(iid, &IID_IDXGIObject))
+    {
+        IDXGIResource1_AddRef(iface);
+        *out = iface;
+        return S_OK;
+    }
+    return IUnknown_QueryInterface(impl_from_resource1(iface)->texture, iid, out);
+}
+
+static ULONG STDMETHODCALLTYPE resource1_AddRef(IDXGIResource1 *iface)
+{
+    return InterlockedIncrement(&impl_from_resource1(iface)->refcount);
+}
+
+static ULONG STDMETHODCALLTYPE resource1_Release(IDXGIResource1 *iface)
+{
+    struct dxgi_resource1 *impl = impl_from_resource1(iface);
+    ULONG refcount = InterlockedDecrement(&impl->refcount);
+
+    if (!refcount)
+    {
+        IDXGIResource_Release(impl->resource);
+        IUnknown_Release(impl->texture);
+        HeapFree(GetProcessHeap(), 0, impl);
+    }
+    return refcount;
+}
+
+static HRESULT STDMETHODCALLTYPE resource1_SetPrivateData(IDXGIResource1 *iface, REFGUID guid, UINT size, const void *data)
+{
+    return IDXGIResource_SetPrivateData(impl_from_resource1(iface)->resource, guid, size, data);
+}
+
+static HRESULT STDMETHODCALLTYPE resource1_SetPrivateDataInterface(IDXGIResource1 *iface, REFGUID guid, const IUnknown *object)
+{
+    return IDXGIResource_SetPrivateDataInterface(impl_from_resource1(iface)->resource, guid, object);
+}
+
+static HRESULT STDMETHODCALLTYPE resource1_GetPrivateData(IDXGIResource1 *iface, REFGUID guid, UINT *size, void *data)
+{
+    return IDXGIResource_GetPrivateData(impl_from_resource1(iface)->resource, guid, size, data);
+}
+
+static HRESULT STDMETHODCALLTYPE resource1_GetParent(IDXGIResource1 *iface, REFIID iid, void **out)
+{
+    return IDXGIResource_GetParent(impl_from_resource1(iface)->resource, iid, out);
+}
+
+static HRESULT STDMETHODCALLTYPE resource1_GetDevice(IDXGIResource1 *iface, REFIID iid, void **out)
+{
+    return IDXGIResource_GetDevice(impl_from_resource1(iface)->resource, iid, out);
+}
+
+static HRESULT STDMETHODCALLTYPE resource1_GetSharedHandle(IDXGIResource1 *iface, HANDLE *handle)
+{
+    return IDXGIResource_GetSharedHandle(impl_from_resource1(iface)->resource, handle);
+}
+
+static HRESULT STDMETHODCALLTYPE resource1_GetUsage(IDXGIResource1 *iface, DXGI_USAGE *usage)
+{
+    return IDXGIResource_GetUsage(impl_from_resource1(iface)->resource, usage);
+}
+
+static HRESULT STDMETHODCALLTYPE resource1_SetEvictionPriority(IDXGIResource1 *iface, UINT priority)
+{
+    return IDXGIResource_SetEvictionPriority(impl_from_resource1(iface)->resource, priority);
+}
+
+static HRESULT STDMETHODCALLTYPE resource1_GetEvictionPriority(IDXGIResource1 *iface, UINT *priority)
+{
+    return IDXGIResource_GetEvictionPriority(impl_from_resource1(iface)->resource, priority);
+}
+
+static HRESULT STDMETHODCALLTYPE resource1_CreateSubresourceSurface(IDXGIResource1 *iface, UINT index, IDXGISurface2 **surface)
+{
+    (void)iface;
+    (void)index;
+    if (surface) *surface = NULL;
+    return DXGI_ERROR_UNSUPPORTED;
+}
+
+static HRESULT STDMETHODCALLTYPE resource1_CreateSharedHandle(IDXGIResource1 *iface,
+        const SECURITY_ATTRIBUTES *attributes, DWORD access, const WCHAR *name, HANDLE *handle)
+{
+    (void)access;
+    return create_shared_nt_handle(impl_from_resource1(iface)->resource, attributes, name, handle);
+}
+
+static IDXGIResource1Vtbl resource1_vtbl =
+{
+    resource1_QueryInterface,
+    resource1_AddRef,
+    resource1_Release,
+    resource1_SetPrivateData,
+    resource1_SetPrivateDataInterface,
+    resource1_GetPrivateData,
+    resource1_GetParent,
+    resource1_GetDevice,
+    resource1_GetSharedHandle,
+    resource1_GetUsage,
+    resource1_SetEvictionPriority,
+    resource1_GetEvictionPriority,
+    resource1_CreateSubresourceSurface,
+    resource1_CreateSharedHandle,
+};
+
+static HRESULT STDMETHODCALLTYPE guarded_texture_qi(IUnknown *iface, REFIID iid, void **out)
+{
+    qi_fn original = find_original(texqi_hooks, iface);
+    struct dxgi_resource1 *impl;
+    IDXGIResource *resource;
+    HRESULT hr = original ? original(iface, iid, out) : E_NOINTERFACE;
+
+    if (SUCCEEDED(hr) || !out || !IsEqualGUID(iid, &IID_IDXGIResource1)) return hr;
+    if (FAILED(IUnknown_QueryInterface(iface, &IID_IDXGIResource, (void **)&resource))) return hr;
+    if (!(impl = HeapAlloc(GetProcessHeap(), 0, sizeof(*impl))))
+    {
+        IDXGIResource_Release(resource);
+        return E_OUTOFMEMORY;
+    }
+    impl->IDXGIResource1_iface.lpVtbl = &resource1_vtbl;
+    impl->refcount = 1;
+    impl->resource = resource;
+    impl->texture = iface;
+    IUnknown_AddRef(iface);
+    *out = &impl->IDXGIResource1_iface;
+    return S_OK;
+}
+
+/* what D3DMetal is asked for in place of a texture with an NT handle */
+static UINT legacy_shared_flags(UINT misc)
+{
+    if (!(misc & D3D11_RESOURCE_MISC_SHARED_NTHANDLE) ||
+        !(misc & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX))) return misc;
+    return misc & ~D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+}
+
 static void wrap_shared_resource(void *texture, UINT misc)
 {
     IDXGIResource *resource;
 
     if (!texture || !(misc & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX))) return;
+    patch(texqi_hooks, texture, SLOT(ID3D11Texture2DVtbl, QueryInterface), guarded_texture_qi);
     if (FAILED(IUnknown_QueryInterface((IUnknown *)texture, &IID_IDXGIResource, (void **)&resource))) return;
     patch(shared_handle_hooks, resource, SLOT(IDXGIResourceVtbl, GetSharedHandle), emulated_get_shared_handle);
     IDXGIResource_Release(resource);
@@ -501,8 +770,16 @@ static HRESULT STDMETHODCALLTYPE guarded_create_texture2d(void *device, const D3
         const D3D11_SUBRESOURCE_DATA *data, void **texture)
 {
     create_tex_fn original = find_original(tex2d_hooks, device);
+    D3D11_TEXTURE2D_DESC legacy;
     HRESULT hr;
+
     if (desc && invalid_bc_usage(desc->Format, desc->BindFlags, desc->MiscFlags)) return E_INVALIDARG;
+    if (desc && legacy_shared_flags(desc->MiscFlags) != desc->MiscFlags)
+    {
+        legacy = *desc;
+        legacy.MiscFlags = legacy_shared_flags(desc->MiscFlags);
+        desc = &legacy;
+    }
     hr = original ? original(device, desc, data, texture) : E_FAIL;
     if (hr == S_OK && desc && texture) wrap_shared_resource(*texture, desc->MiscFlags);
     return hr;
@@ -523,8 +800,16 @@ static HRESULT STDMETHODCALLTYPE guarded_create_texture2d1(void *device, const D
         const D3D11_SUBRESOURCE_DATA *data, void **texture)
 {
     create_tex_fn original = find_original(tex2d1_hooks, device);
+    D3D11_TEXTURE2D_DESC1 legacy;
     HRESULT hr;
+
     if (desc && invalid_bc_usage(desc->Format, desc->BindFlags, desc->MiscFlags)) return E_INVALIDARG;
+    if (desc && legacy_shared_flags(desc->MiscFlags) != desc->MiscFlags)
+    {
+        legacy = *desc;
+        legacy.MiscFlags = legacy_shared_flags(desc->MiscFlags);
+        desc = &legacy;
+    }
     hr = original ? original(device, desc, data, texture) : E_FAIL;
     if (hr == S_OK && desc && texture) wrap_shared_resource(*texture, desc->MiscFlags);
     return hr;
@@ -552,6 +837,18 @@ static void wrap_device(ID3D11Device *device, ID3D11DeviceContext *immediate)
     patch(tex3d_hooks, device, SLOT(ID3D11DeviceVtbl, CreateTexture3D), guarded_create_texture3d);
     patch(open_shared_hooks, device, SLOT(ID3D11DeviceVtbl, OpenSharedResource), emulated_open_shared_resource);
     {
+        ID3D11Device1 *device1;
+        if (SUCCEEDED(ID3D11Device_QueryInterface(device, &IID_ID3D11Device1, (void **)&device1)))
+        {
+            patch(tex2d_hooks, device1, SLOT(ID3D11Device1Vtbl, CreateTexture2D), guarded_create_texture2d);
+            patch(open_shared_hooks, device1, SLOT(ID3D11Device1Vtbl, OpenSharedResource), emulated_open_shared_resource);
+            patch(open_shared1_hooks, device1, SLOT(ID3D11Device1Vtbl, OpenSharedResource1), emulated_open_shared_resource1);
+            patch(open_shared_name_hooks, device1, SLOT(ID3D11Device1Vtbl, OpenSharedResourceByName),
+                  emulated_open_shared_resource_by_name);
+            ID3D11Device1_Release(device1);
+        }
+    }
+    {
         ID3D11Device3 *device3;
         if (SUCCEEDED(ID3D11Device_QueryInterface(device, &IID_ID3D11Device3, (void **)&device3)))
         {
@@ -562,6 +859,9 @@ static void wrap_device(ID3D11Device *device, ID3D11DeviceContext *immediate)
             patch(tex2d1_hooks, device3, SLOT(ID3D11Device3Vtbl, CreateTexture2D1), guarded_create_texture2d1);
             patch(tex3d1_hooks, device3, SLOT(ID3D11Device3Vtbl, CreateTexture3D1), guarded_create_texture3d1);
             patch(open_shared_hooks, device3, SLOT(ID3D11Device3Vtbl, OpenSharedResource), emulated_open_shared_resource);
+            patch(open_shared1_hooks, device3, SLOT(ID3D11Device3Vtbl, OpenSharedResource1), emulated_open_shared_resource1);
+            patch(open_shared_name_hooks, device3, SLOT(ID3D11Device3Vtbl, OpenSharedResourceByName),
+                  emulated_open_shared_resource_by_name);
             ID3D11Device3_Release(device3);
         }
     }
@@ -574,15 +874,21 @@ static void wrap_device(ID3D11Device *device, ID3D11DeviceContext *immediate)
 /* The backend is D3DMetal's d3d11 under a private name, which Wine's loader maps when it loads a
  * Wine placeholder with that name. The placeholder ships next to this frontend, so prefixes need
  * no copy of it; one in system32 is used first. */
-static HMODULE load_backend_module(void)
+#ifdef __arm64ec__
+#define BACKEND_PATH L"\\aarch64-windows\\wfdxbackend-d3d11.dll"
+#define APP_RUNTIME_DIR L"\\lib\\wfdxcompat"
+#else
+#define BACKEND_PATH L"\\x86_64-windows\\wfdxbackend-d3d11.dll"
+#define APP_RUNTIME_DIR L"\\share\\metalsharp\\runtime\\wfdxcompat"
+#endif
+
+/* from the WFDXCompat runtime the environment names */
+static HMODULE load_backend_from_runtime_dir(void)
 {
     char unix_dir[MAX_PATH], *slash;
     WCHAR *dos_dir, path[MAX_PATH];
     WCHAR *(CDECL *get_dos_file_name)(const char *);
-    HMODULE module;
     DWORD len;
-
-    if ((module = LoadLibraryA("wfdxbackend-d3d11.dll"))) return module;
 
     len = GetEnvironmentVariableA("WFDXCOMPAT_RUNTIME_DIR", unix_dir, sizeof(unix_dir));
     if (!len || len >= sizeof(unix_dir))
@@ -592,14 +898,48 @@ static HMODULE load_backend_module(void)
         if (!len || len >= sizeof(unix_dir) - 16) return NULL;
         while (len > 1 && unix_dir[len - 1] == '/') unix_dir[--len] = 0;
         if (!(slash = strrchr(unix_dir, '/')) || slash == unix_dir) return NULL;
-        strcpy(slash, "/wfdxcompat");
+        strcpy(slash + 1, "wfdxcompat");
     }
     get_dos_file_name = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "wine_get_dos_file_name");
     if (!get_dos_file_name || !(dos_dir = get_dos_file_name(unix_dir))) return NULL;
-    _snwprintf(path, ARRAYSIZE(path), L"%s\\x86_64-windows\\wfdxbackend-d3d11.dll", dos_dir);
+    _snwprintf(path, ARRAYSIZE(path), L"%s" BACKEND_PATH, dos_dir);
     path[ARRAYSIZE(path) - 1] = 0;
     HeapFree(GetProcessHeap(), 0, dos_dir);
     return LoadLibraryW(path);
+}
+
+/* from the one in Wine's own app. Wine sets WINEDATADIR, the app's share/wine, in every process, while a
+ * program started with an environment of its launcher's making can lack the others. */
+static HMODULE load_backend_from_app(void)
+{
+    WCHAR dir[MAX_PATH], path[MAX_PATH], *start = dir, *slash;
+    DWORD i, len = GetEnvironmentVariableW(L"WINEDATADIR", dir, ARRAYSIZE(dir));
+
+    if (!len || len >= ARRAYSIZE(dir)) return NULL;
+    if (!wcsncmp(dir, L"\\??\\", 4))
+    {
+        if (dir[4] && dir[5] == ':') start = dir + 4;
+        else dir[1] = '\\';  /* \\?\unix\... */
+    }
+    for (i = 0; i < 2; ++i)
+    {
+        if (!(slash = wcsrchr(start, '\\'))) return NULL;
+        *slash = 0;
+    }
+    _snwprintf(path, ARRAYSIZE(path), L"%s" APP_RUNTIME_DIR BACKEND_PATH, start);
+    path[ARRAYSIZE(path) - 1] = 0;
+    return LoadLibraryW(path);
+}
+
+static HMODULE load_backend_module(void)
+{
+    HMODULE module;
+
+    if ((module = LoadLibraryA("wfdxbackend-d3d11.dll"))) return module;
+    if ((module = load_backend_from_runtime_dir())) return module;
+    if ((module = load_backend_from_app())) return module;
+    OutputDebugStringA("d3d11 frontend: wfdxbackend-d3d11.dll was not found, so there is no D3D11\n");
+    return NULL;
 }
 
 static BOOL load_backend(void)
