@@ -21,7 +21,7 @@ The open-source Wine behind [MetalSharp](https://github.com/metalsharp/MetalShar
 
 **Metalsharp Wine** has two versions: Arm64 Wine with FEX for MacOS 27+, and x86_64 Wine For MacOS 15+. They are both Wine 12.0-Rc1, heavily modified with many improvements to cover a large surface of applications. 
 
-We attempt to cover graphics from the lowest available options to the highest available options: 
+> We attempt to cover graphics from the lowest available options to the highest available options: 
 
 **[MetalVulkan](https://github.com/metalsharp/MetalVulkan)**: Translates Vkd3d-Proton, Dxvk, & D7vk on a single lane using Metalsharps universal modified MoltenVK. D3D12 -> D3D3 graphics on a single lane. 
 
