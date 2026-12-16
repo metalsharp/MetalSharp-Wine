@@ -20,6 +20,7 @@ $end_info$
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Utils/Allocator.h>
+#include <FEXCore/Utils/GuestCodeRead.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/Threads.h>
 #include <FEXCore/Utils/Profiler.h>
@@ -1123,6 +1124,15 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
     // unsetting InSimulation a brk #0xCAFE instruction will be raised that we can handle here.
     NativeContext->Pc = reinterpret_cast<uintptr_t>(&ExitFunctionSuspendResumePoint); // Jump to the suspend resume point.
     *CPUArea.Area->SuspendDoorbell = 0;
+    return true;
+  }
+
+  // MetalSharp: a page of code another thread locked or freed while this one was translating it. The translator takes it
+  // as not executable, and the program gets the execute fault it would have had. Passed on, the program's handler ran on
+  // top of the translation in progress, on its stack and with its locks held, for a read fault at a RIP in this DLL.
+  // Before the lock-taking checks below: this thread already holds the code invalidation lock.
+  if ((Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION || Exception->ExceptionCode == EXCEPTION_IN_PAGE_ERROR) &&
+      FEXCore::GuestCodeRead::HandleFault(&NativeContext->Pc)) {
     return true;
   }
 

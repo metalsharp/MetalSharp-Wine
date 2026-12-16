@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+#include <FEXCore/Utils/GuestCodeRead.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
 #include <FEXCore/Utils/TypeDefines.h>
@@ -405,9 +406,29 @@ bool InvalidationTracker::BeginUntrackedWriteLocked(uint64_t Address, uint64_t S
 }
 
 uint64_t InvalidationTracker::ExecuteFaultAddress(uint64_t Rip) {
-  std::shared_lock Lock(IntervalsLock);
-  const auto XResult = XIntervals.Query(Rip);
-  return XResult.Enclosed ? XResult.Interval.End : Rip;
+  constexpr uint64_t MaxInstSize = 15;
+  {
+    std::shared_lock Lock(IntervalsLock);
+    const auto XResult = XIntervals.Query(Rip);
+    if (!XResult.Enclosed) {
+      return Rip;
+    }
+    if (XResult.Interval.End - Rip < MaxInstSize) {
+      return XResult.Interval.End;
+    }
+  }
+
+  // All of the instruction is executable by now. Either another thread unlocked its page after this one faulted, and the
+  // fault was at RIP (not at the end of the executable range, a page that has nothing to do with it), or another thread is
+  // just locking its page, which the intervals don't show until that is done: name the page that can't be read.
+  // The lock isn't held for this, as the read can fault.
+  uint8_t Byte;
+  const uint64_t LastPage = (Rip + MaxInstSize - 1) & FEXCore::Utils::FEX_PAGE_MASK;
+  if (LastPage > Rip && FEXCore::GuestCodeRead::Read(&Byte, reinterpret_cast<const void*>(Rip), 1) &&
+      !FEXCore::GuestCodeRead::Read(&Byte, reinterpret_cast<const void*>(LastPage), 1)) {
+    return LastPage;
+  }
+  return Rip;
 }
 
 FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint64_t Address) {
