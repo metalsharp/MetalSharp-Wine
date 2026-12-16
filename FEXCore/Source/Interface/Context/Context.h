@@ -92,6 +92,8 @@ public:
 
   void FinalizeCodePages(MappedCodeCacheFile&, std::span<std::byte> CodeRange) override;
 
+  uint64_t GetConfigId() const override;
+
   /**
    * Performs expensive extra validation on the loaded code cache data.
    *

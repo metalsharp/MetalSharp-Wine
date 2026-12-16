@@ -1095,7 +1095,12 @@ NTSTATUS ProcessInit() {
   return STATUS_SUCCESS;
 }
 
-void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {}
+void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {
+  if (!After && CTX) {
+    std::scoped_lock Lock(CTX->GetCodeInvalidationMutex());
+    CTX->FlushAndCloseCodeMap();
+  }
+}
 
 class ScopedCallbackDisable {
 private:

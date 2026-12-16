@@ -15,6 +15,7 @@
 #include <FEXCore/Core/HostFeatures.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SourcecodeResolver.h>
+#include <FEXCore/Utils/AllocatorHooks.h>
 
 #include <Common/ArgumentLoader.h>
 #include <Common/Config.h>
@@ -38,6 +39,7 @@
 #include <sys/mman.h>
 #else
 #include <Common/CPUFeatures.h>
+#include <Common/FEXUnixLib.h>
 #include <Common/Handle.h>
 #include <Common/ImageTracker.h>
 #include <Common/InvalidationTracker.h>
@@ -429,18 +431,41 @@ static std::optional<std::string> GenerateSingleCache(FEXCore::ExecutableFileInf
   const bool Is64Bit = Is64BitCompiler;
 #endif
   FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, Is64Bit ? "1" : "0");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_ENABLECODECACHINGWIP, "1");
+#ifdef _WIN32
+  if (!Is64Bit && !getenv("FEX_X87REDUCEDPRECISION")) {
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_X87REDUCEDPRECISION, "1");
+  }
+#endif
 
   // Load HostFeatures
 #ifndef _WIN32
   auto HostFeatures = FEX::FetchHostFeatures();
 #else
   const auto NtDll = GetModuleHandleW(L"ntdll.dll");
-  const bool IsWine = !!GetProcAddress(NtDll, "wine_get_version");
+  const bool IsWine = GetProcAddress(NtDll, "metalsharp_get_version") || GetProcAddress(NtDll, "wine_get_version");
+  if (!FEX::Windows::UnixLib::Available()) {
+    FEX::Windows::UnixLib::Init(NtDll);
+  }
+  if (FEX::Windows::UnixLib::Available()) {
+    const char* NoMapJit = getenv("METALSHARP_NO_MAPJIT");
+    if (!(NoMapJit && *NoMapJit == '1') && FEX::Windows::UnixLib::TryEnableMapJit()) {
+      FEXCore::Allocator::JITWriteProtect = FEX::Windows::UnixLib::JITWriteProtect;
+    }
+  }
   auto HostFeatures = FEX::Windows::CPUFeatures::FetchHostFeatures(
-    IsWine, Is64Bit ? FEXCore::HostFeatures::HostTypeEnum::Arm64ec : FEXCore::HostFeatures::HostTypeEnum::Wow64, 0);
+    IsWine, Is64Bit ? FEXCore::HostFeatures::HostTypeEnum::Arm64ec : FEXCore::HostFeatures::HostTypeEnum::Wow64,
+    FEX::Windows::UnixLib::GetPID());
+  {
+    FEX_CONFIG_OPT(TSOEnabled, TSOENABLED);
+    if (TSOEnabled() && FEX::Windows::UnixLib::TryEnableHardwareTSO()) {
+      HostFeatures.SupportsHardwareTSO = true;
+    }
+  }
 #endif
 
   auto CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
+  CodeCacheConfigId = CTX->GetCodeCache().GetConfigId();
   CTX->GetCodeCache().InitiateCacheGeneration();
 
 #ifdef _WIN32
@@ -629,12 +654,17 @@ static int GenerateCache(int argc, const char** argv) {
   std::filesystem::create_directories(OutDir);
 
   const auto PortableInfo = FEX::ReadPortabilityInformation();
-  char* envp[] = {nullptr};
+#ifdef _WIN32
+  char** EnvPtr = _environ;
+#else
+  char* EmptyEnv[] = {nullptr};
+  char** EnvPtr = EmptyEnv;
+#endif
   FEXCore::Config::Shutdown();
-  FEX::Config::LoadConfig("", envp, PortableInfo);
+  FEX::Config::LoadConfig("", EnvPtr, PortableInfo);
 
   auto NumBlocks = Data.at(ProgramName).size();
-  auto GeneratedCache = GenerateSingleCache(ProgramName, 0 /* TODO: Config id */, Data.at(ProgramName), OutDir);
+  auto GeneratedCache = GenerateSingleCache(ProgramName, 0, Data.at(ProgramName), OutDir);
   if (GeneratedCache) {
     fmt::print("Successfully populated cache {} ({} blocks) via {}\n\n", GeneratedCache.value(), NumBlocks,
                std::filesystem::path {CodeMapPath}.filename().string());
@@ -775,7 +805,10 @@ static void AggregateCodeMaps(const std::string& NewCodeMapDirectory, const std:
 }
 
 static int ProcessAll() {
-  const auto CacheDirectory = FEX::Config::GetCacheDirectory();
+  auto CacheDirectory = FEX::Config::GetCacheDirectory();
+  if (!CacheDirectory.empty() && CacheDirectory.back() != '/' && CacheDirectory.back() != '\\') {
+    CacheDirectory.push_back('/');
+  }
   const std::string NewCodeMapDirectory = fmt::format("{}codemap/new", CacheDirectory);
   const std::string ReadyCodeMapDirectory = fmt::format("{}codemap/ready", CacheDirectory);
 
@@ -810,8 +843,42 @@ static int ProcessAll() {
 
     fmt::println("\nChecking caches for executable {}", ExecutableIt->second.Filename);
 
-    // TODO: Compute the cache config id from the active FEX configuration
+    const bool Is64Bit = ExecutableIt->second.ExecutableBitness.value() == 64;
     uint64_t CodeCacheConfigId = 0;
+    {
+      const auto PortableInfo = FEX::ReadPortabilityInformation();
+      FEXCore::Config::Shutdown();
+#ifdef _WIN32
+      FEX::Config::LoadConfig("", _environ, PortableInfo);
+      FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, Is64Bit ? "1" : "0");
+      FEXCore::Config::Set(FEXCore::Config::CONFIG_ENABLECODECACHINGWIP, "1");
+      if (!Is64Bit && !getenv("FEX_X87REDUCEDPRECISION")) {
+        FEXCore::Config::Set(FEXCore::Config::CONFIG_X87REDUCEDPRECISION, "1");
+      }
+      const auto NtDll = GetModuleHandleW(L"ntdll.dll");
+      const bool IsWine = GetProcAddress(NtDll, "metalsharp_get_version") || GetProcAddress(NtDll, "wine_get_version");
+      if (!FEX::Windows::UnixLib::Available()) {
+        FEX::Windows::UnixLib::Init(NtDll);
+      }
+      auto HostFeatures = FEX::Windows::CPUFeatures::FetchHostFeatures(
+        IsWine, Is64Bit ? FEXCore::HostFeatures::HostTypeEnum::Arm64ec : FEXCore::HostFeatures::HostTypeEnum::Wow64,
+        FEX::Windows::UnixLib::GetPID());
+      {
+        FEX_CONFIG_OPT(TSOEnabled, TSOENABLED);
+        if (TSOEnabled() && FEX::Windows::UnixLib::TryEnableHardwareTSO()) {
+          HostFeatures.SupportsHardwareTSO = true;
+        }
+      }
+      CodeCacheConfigId = FEXCore::AbstractCodeCache::ComputeConfigId(HostFeatures, Is64Bit);
+#else
+      char* EmptyEnv[] = {nullptr};
+      FEX::Config::LoadConfig("", EmptyEnv, PortableInfo);
+      FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, Is64Bit ? "1" : "0");
+      FEXCore::Config::Set(FEXCore::Config::CONFIG_ENABLECODECACHINGWIP, "1");
+      auto HostFeatures = FEX::FetchHostFeatures();
+      CodeCacheConfigId = FEXCore::AbstractCodeCache::ComputeConfigId(HostFeatures, Is64Bit);
+#endif
+    }
 
     auto GetCacheFilename = [&](const FEXCore::ExecutableFileInfo& File) {
       return fmt::format("{}{}-{:016x}", OutDir, FEXCore::CodeMap::GetBaseFilename(File, false), CodeCacheConfigId);
@@ -879,8 +946,7 @@ int main(int argc, char** argv) {
   {
     // Logging reads its options, so the configuration has to be loaded first.
     const auto PortableInfo = FEX::ReadPortabilityInformation();
-    char* envp[] = {nullptr};
-    FEX::Config::LoadConfig("", envp, PortableInfo);
+    FEX::Config::LoadConfig("", _environ, PortableInfo);
   }
   FEX::Windows::Logging::Init();
 #endif

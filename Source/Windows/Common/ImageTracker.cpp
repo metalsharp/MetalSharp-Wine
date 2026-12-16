@@ -35,6 +35,19 @@ static fextl::string ToLower(std::string_view String) {
   return Res;
 }
 
+static fextl::string GetNormalizedCacheDir() {
+  fextl::string Dir = FEX::Config::GetCacheDirectory();
+  for (char& C : Dir) {
+    if (C == '/') {
+      C = '\\';
+    }
+  }
+  if (!Dir.empty() && Dir.back() != '\\') {
+    Dir.push_back('\\');
+  }
+  return Dir;
+}
+
 FEXCore::CodeMapFileId ComputeCodeMapId(std::string_view FileName, uint32_t TimeDateStamp, uint32_t SizeOfImage) {
   const auto Norm {ToLower(FileName)};
   return XXH3_64bits(Norm.data(), Norm.size()) ^ (static_cast<uint64_t>(SizeOfImage) << 32 | TimeDateStamp);
@@ -155,7 +168,7 @@ FEXCore::ExecutableFileSectionInfo ImageTracker::HandleImageMap(std::string_view
     if (MainImage) {
       LARGE_INTEGER Time;
       NtQuerySystemTime(&Time);
-      const auto CodeMapDir = fmt::format("{}codemap\\new\\", FEX::Config::GetCacheDirectory());
+      const auto CodeMapDir = fmt::format("{}codemap\\new\\", GetNormalizedCacheDir());
       std::error_code ec;
       if (!std::filesystem::exists(CodeMapDir, ec)) {
         std::filesystem::create_directories(CodeMapDir, ec);
@@ -214,7 +227,18 @@ void ImageTracker::HandleImageUnmap(uint64_t Address, uint64_t Size) {
   CTX.RemoveForceTSOInformation(Address, Size);
 
   std::unique_lock Lk {ImagesLock};
-  MappedImages.erase(Address);
+  if (auto It = MappedImages.find(Address); It != MappedImages.end()) {
+    const auto ID = FEXCore::CodeMap::GetBaseFilename(It->second.Info, false);
+    if (auto AOTIt = AOTImages.find(ID); AOTIt != AOTImages.end() && AOTIt->second.CacheFile &&
+        AOTIt->second.CacheFile->GuestBase == Address) {
+      void* MappedFileBase = AOTIt->second.CacheFile->MappedFile.data();
+      AOTImages.erase(AOTIt);
+      if (MappedFileBase) {
+        NtUnmapViewOfSection(NtCurrentProcess(), MappedFileBase);
+      }
+    }
+    MappedImages.erase(It);
+  }
 }
 
 std::optional<FEXCore::ExecutableFileSectionInfo> ImageTracker::LookupExecutableFileSection(uint64_t Address) {
@@ -242,8 +266,8 @@ void ImageTracker::LoadAOTImages(MappedImageInfo& ImageInfo) {
   }
 
   auto ID = FEXCore::CodeMap::GetBaseFilename(ImageInfo.Info, false);
-  const uint64_t CodeCacheConfigId = 0; // TODO
-  const auto AnsiPath = fmt::format("\\??\\{}cache\\{}-{:016x}", FEX::Config::GetCacheDirectory(), ID, CodeCacheConfigId);
+  const uint64_t CodeCacheConfigId = CTX.GetCodeCache().GetConfigId();
+  const auto AnsiPath = fmt::format("\\??\\{}cache\\{}-{:016x}", GetNormalizedCacheDir(), ID, CodeCacheConfigId);
 
   IO_STATUS_BLOCK IOSB;
   ScopedUnicodeString CurrentFileName(AnsiPath.c_str());
@@ -254,17 +278,11 @@ void ImageTracker::LoadAOTImages(MappedImageInfo& ImageInfo) {
   ScopedHandle FileHandle;
   if (NT_SUCCESS(NtOpenFile(&*FileHandle, GENERIC_READ | SYNCHRONIZE, &FileAttr, &IOSB, FILE_SHARE_READ, FILE_SYNCHRONOUS_IO_NONALERT))) {
     ScopedHandle SectionHandle;
-    if (NT_SUCCESS(NtCreateSection(&*SectionHandle, SECTION_MAP_EXECUTE | SECTION_MAP_READ, nullptr, nullptr, PAGE_EXECUTE_READ, SEC_COMMIT,
-                                   *FileHandle))) {
+    if (NT_SUCCESS(NtCreateSection(&*SectionHandle, SECTION_MAP_READ, nullptr, nullptr, PAGE_READONLY, SEC_COMMIT, *FileHandle))) {
       void* LoadAddress = nullptr;
       SIZE_T MappedSize = 0;
-      // TODO: Consider NtMapViewOfSectionEx with MEM_EXTENDED_PARAMETER_EC_CODE;
-      //       instead, we're eagerly copying all cache data to a dedicated buffer currently
-      // MEM_EXTENDED_PARAMETER ECParam {};
-      // ECParam.Type = MemExtendedParameterAttributeFlags;
-      // ECParam.ULong64 = MEM_EXTENDED_PARAMETER_EC_CODE;
       if (NT_SUCCESS(NtMapViewOfSection(*SectionHandle, NtCurrentProcess(), &LoadAddress, 0, 0, nullptr, &MappedSize, ViewUnmap,
-                                        MEM_RESERVE | MEM_TOP_DOWN, PAGE_EXECUTE_READ))) {
+                                        MEM_TOP_DOWN, PAGE_READONLY))) {
 
         auto CacheSpan = std::span {static_cast<std::byte*>(LoadAddress), MappedSize};
         auto MappedCache = CTX.GetCodeCache().LoadCache(CacheSpan, ImageInfo.Info, ImageInfo.SectionInfo.FileStartVA);

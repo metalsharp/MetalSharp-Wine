@@ -16,6 +16,8 @@
 #include <Interface/Core/OpcodeDispatcher.h>
 #include <Interface/IR/PassManager.h>
 
+#include <FEXCore/Config/Config.h>
+#include <FEXCore/Core/HostFeatures.h>
 #include <FEXCore/Core/Thunks.h>
 #include <FEXCore/HLE/SourcecodeResolver.h>
 #include <FEXCore/HLE/SyscallHandler.h>
@@ -86,6 +88,29 @@ uintptr_t AbstractCodeCache::FindBlockHeaderInMappedCodeBuffer(uintptr_t Address
     }
   }
   return 0;
+}
+
+uint64_t AbstractCodeCache::ComputeConfigId(const HostFeatures& Features, bool Is64BitMode) {
+  const auto SerializedConfig = FEXCore::Config::SerializeForCache();
+  const auto FeatureHash = Features.HashForCaching();
+
+  struct __attribute__((packed)) {
+    uint64_t HostFeaturesHash;
+    uint32_t HostType;
+    uint8_t Is64Bit;
+  } Header = {
+    FeatureHash.HostFeaturesHash,
+    FEXCore::ToUnderlying(FeatureHash.HostType),
+    static_cast<uint8_t>(Is64BitMode ? 1 : 0),
+  };
+
+  XXH3_state_t* State = XXH3_createState();
+  XXH3_64bits_reset(State);
+  XXH3_64bits_update(State, &Header, sizeof(Header));
+  XXH3_64bits_update(State, SerializedConfig.data(), SerializedConfig.size());
+  const uint64_t Digest = XXH3_64bits_digest(State);
+  XXH3_freeState(State);
+  return Digest;
 }
 
 fextl::string CodeMap::GetBaseFilename(const ExecutableFileInfo& MainExecutable, bool AddNombSuffix) {
@@ -282,6 +307,10 @@ namespace FEXCore::Context {
 CodeCache::CodeCache(ContextImpl& CTX_)
   : CTX(CTX_) {}
 CodeCache::~CodeCache() = default;
+
+uint64_t CodeCache::GetConfigId() const {
+  return ComputeConfigId(CTX.HostFeatures, CTX.Config.Is64BitMode());
+}
 
 struct CodeCacheHeader {
   std::array<char, 4> Magic = ExpectedMagic;
@@ -1068,6 +1097,7 @@ void CodeCache::FinalizeCodePages(MappedCodeCacheFile& Code, std::span<std::byte
 #endif
 
   ARMEmitter::Emitter::ClearICache(CodeRange.data(), Size);
+  Allocator::FlushCodeWrites(CodeRange.data(), Size);
 }
 
 } // namespace FEXCore::Context
