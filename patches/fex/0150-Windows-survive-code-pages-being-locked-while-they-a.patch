@@ -1,0 +1,458 @@
+From 834cae340cc9589edfa7d457588a17029d62924b Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Tue, 15 Dec 2026 08:38:59 -0700
+Subject: [PATCH 150/150] Windows: survive code pages being locked while they are
+ translated
+
+Programs that decrypt their code as it runs lock a page (no access) while other threads run it. When that happened while
+FEX was reading the page to translate it, the read fault in FEX's own code went to the program: its handler got a read
+fault at a RIP inside FEX's DLL instead of an execute fault at its own instruction, and ran on the emulator stack on top
+of the translation in progress, with the code invalidation lock held. The program then hung, or went on with damaged
+state.
+
+Guest code is now read through GuestCodeRead::Read, which the frontends make return false when it faults. The decoder
+treats that like memory that isn't executable, so the program gets the execute fault a processor raises. The disk cache
+and the inline code checks read through it as well.
+
+Also name the right page in execute faults:
+- When another thread unlocked the page before the fault was reported, the fault named the end of the whole executable
+  range, an unrelated page. It names RIP now.
+- 32-bit programs got the instruction's own page when it ran into a locked one, so a handler that unlocks the page named
+  never got any further. x64 was fixed before (6c03e59e8ca); one of the two 32-bit paths was missed.
+---
+ FEXCore/Source/CMakeLists.txt                 |  1 +
+ FEXCore/Source/Interface/Core/Core.cpp        | 10 ++-
+ FEXCore/Source/Interface/Core/DiskCache.cpp   | 47 ++++++++++---
+ FEXCore/Source/Interface/Core/Frontend.cpp    | 10 +--
+ FEXCore/Source/Utils/GuestCodeRead.cpp        | 66 +++++++++++++++++++
+ FEXCore/include/FEXCore/Utils/GuestCodeRead.h | 19 ++++++
+ Source/Windows/ARM64EC/Module.cpp             | 10 +++
+ Source/Windows/Common/InvalidationTracker.cpp | 27 +++++++-
+ Source/Windows/WOW64/Module.cpp               | 22 +++++--
+ 9 files changed, 190 insertions(+), 22 deletions(-)
+ create mode 100644 FEXCore/Source/Utils/GuestCodeRead.cpp
+ create mode 100644 FEXCore/include/FEXCore/Utils/GuestCodeRead.h
+
+diff --git a/FEXCore/Source/CMakeLists.txt b/FEXCore/Source/CMakeLists.txt
+index b983ff2c885..117cc8ba470 100644
+--- a/FEXCore/Source/CMakeLists.txt
++++ b/FEXCore/Source/CMakeLists.txt
+@@ -69,6 +69,7 @@ set(SRCS
+   Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+   Interface/IR/Passes/RegisterAllocationPass.cpp
+   Interface/IR/Passes/x87StackOptimizationPass.cpp
++  Utils/GuestCodeRead.cpp
+   Utils/LongJump.cpp
+   Utils/Telemetry.cpp
+   Utils/Threads.cpp
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 09e1f6b7098..9af344a7188 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -50,6 +50,7 @@ desc: Glues Frontend, OpDispatcher and IR Opts & Compilation, LookupCache, Dispa
+ #include <FEXCore/Utils/Allocator.h>
+ #include <FEXCore/Utils/Event.h>
+ #include <FEXCore/Utils/File.h>
++#include <FEXCore/Utils/GuestCodeRead.h>
+ #include <FEXCore/Utils/LogManager.h>
+ #include "FEXCore/Utils/SignalScopeGuards.h"
+ #include <FEXCore/Utils/Threads.h>
+@@ -733,7 +734,14 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+           auto ExistingCodePtr = reinterpret_cast<uint8_t*>(Block.Entry + BlockInstructionsLength);
+           auto InstAddressReg = Thread->OpDispatcher->_EntrypointOffset(GPRSize, InstAddress - GuestRIP);
+ 
+-          auto Value = FEXCore::Utils::crc32(ExistingCodePtr, DecodedInfo->InstSize);
++          // If the code can't be read any more, the check is given a value it won't match and the block is translated again.
++          uint8_t ExistingCode[15] {}; // The longest x86 instruction
++          LOGMAN_THROW_A_FMT(DecodedInfo->InstSize <= sizeof(ExistingCode), "Instruction too long");
++          const bool Readable = GuestCodeRead::Read(ExistingCode, ExistingCodePtr, DecodedInfo->InstSize);
++          auto Value = FEXCore::Utils::crc32(ExistingCode, DecodedInfo->InstSize);
++          if (!Readable) {
++            Value = ~Value;
++          }
+           auto CRC = WantsDiskCachePatching ?
+                        Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, Value, (int64_t)ExistingCodePtr, DecodedInfo->InstSize) :
+                        Thread->OpDispatcher->Constant(Value);
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.cpp b/FEXCore/Source/Interface/Core/DiskCache.cpp
+index b3fd3f14fb8..ecffb303baf 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.cpp
++++ b/FEXCore/Source/Interface/Core/DiskCache.cpp
+@@ -13,6 +13,7 @@
+ #include <FEXCore/HLE/SyscallHandler.h>
+ #include <FEXCore/Utils/File.h>
+ #include <FEXCore/Utils/FileUtils.h>
++#include <FEXCore/Utils/GuestCodeRead.h>
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Utils/Profiler.h>
+ #include <FEXCore/Utils/TypeDefines.h>
+@@ -571,6 +572,22 @@ namespace DiskCache {
+     }
+   };
+ 
++  // Feeds guest code to a hash. False if another thread made it unreadable meanwhile.
++  template<typename TUpdate>
++  static bool HashGuestCode(uint64_t Address, uint64_t Size, TUpdate&& Update) {
++    uint8_t Buffer[1024];
++    while (Size) {
++      const size_t Chunk = std::min<uint64_t>(Size, sizeof(Buffer));
++      if (!GuestCodeRead::Read(Buffer, reinterpret_cast<const void*>(Address), Chunk)) {
++        return false;
++      }
++      Update(Buffer, Chunk);
++      Address += Chunk;
++      Size -= Chunk;
++    }
++    return true;
++  }
++
+   std::optional<CodeHitData> DiskCache::Lookup(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region,
+                                                uint64_t GuestRIP, std::optional<uint64_t>& GuestCodeKey) {
+     if (!IsReadingDiskCache()) {
+@@ -591,6 +608,9 @@ namespace DiskCache {
+ 
+       XXH3_state_t HashState;
+       XXH3_64bits_reset(&HashState);
++      const auto Update = [&](const uint8_t* Data, size_t Size) {
++        XXH3_64bits_update(&HashState, Data, Size);
++      };
+       for (auto& SubBlock : BlockInfo->Blocks) {
+         if (SubBlock.BlockStatus != Frontend::Decoder::DecodedBlockStatus::SUCCESS) {
+           return std::nullopt;
+@@ -598,11 +618,15 @@ namespace DiskCache {
+         uint64_t HashStart = SubBlock.Entry;
+         // skip over masked in-block data and data/etc gaps between blocks
+         for (auto& DataMask : SubBlock.DataMasks) {
+-          XXH3_64bits_update(&HashState, reinterpret_cast<const uint8_t*>(HashStart), DataMask.FieldAddress - HashStart);
++          if (!HashGuestCode(HashStart, DataMask.FieldAddress - HashStart, Update)) {
++            return std::nullopt;
++          }
+           HashStart = DataMask.FieldAddress + DataMask.ValueSize;
+         }
+         if (HashStart != SubBlock.Entry + SubBlock.Size) {
+-          XXH3_64bits_update(&HashState, reinterpret_cast<const uint8_t*>(HashStart), SubBlock.Size - (HashStart - SubBlock.Entry));
++          if (!HashGuestCode(HashStart, SubBlock.Size - (HashStart - SubBlock.Entry), Update)) {
++            return std::nullopt;
++          }
+         }
+       }
+       GuestCodeKey = XXH3_64bits_digest(&HashState);
+@@ -726,7 +750,10 @@ namespace DiskCache {
+           XXH3_state_t HashState;
+           XXH3_128bits_reset(&HashState);
+           for (uint32_t i = 0; i < Entry.GuestExtents.size(); i += 2) {
+-            XXH3_128bits_update(&HashState, reinterpret_cast<uint8_t*>(GuestRIP) + Entry.GuestExtents[i], Entry.GuestExtents[i + 1]);
++            if (!HashGuestCode(GuestRIP + Entry.GuestExtents[i], Entry.GuestExtents[i + 1],
++                               [&](const uint8_t* Data, size_t Size) { XXH3_128bits_update(&HashState, Data, Size); })) {
++              return std::nullopt;
++            }
+           }
+           LiveGuestHash = XXH3_128bits_digest(&HashState);
+           LastFootprintHashed = CurrentFootprint;
+@@ -738,9 +765,10 @@ namespace DiskCache {
+           break;
+         } else if (Validation) {
+           fextl::vector<uint8_t> GuestCode(Entry.GuestSize);
+-          if (Entry.Size >= Entry.GuestSize && Entry.DB && Entry.DB->ReadCacheBlob(Entry.Offset + Entry.Size - Entry.GuestSize, GuestCode)) {
++          fextl::vector<uint8_t> LiveGuestCode(Entry.GuestSize);
++          if (GuestCodeRead::Read(LiveGuestCode.data(), reinterpret_cast<const void*>(GuestRIP), Entry.GuestSize) && Entry.Size >= Entry.GuestSize && Entry.DB && Entry.DB->ReadCacheBlob(Entry.Offset + Entry.Size - Entry.GuestSize, GuestCode)) {
+             const uint8_t* CachedGuest = GuestCode.data();
+-            const uint8_t* LiveGuest = reinterpret_cast<const uint8_t*>(GuestRIP);
++            const uint8_t* LiveGuest = LiveGuestCode.data();
+             uint64_t DiffCount = 0;
+             uint64_t DiffOffset = 0;
+             for (uint32_t i = 0; i < Entry.GuestExtents.size(); i += 2) {
+@@ -1058,6 +1086,11 @@ namespace DiskCache {
+     Blob.resize(TotalSize);
+     uint8_t* BlobData = Blob.data();
+ 
++    // Everything below uses this copy: the code itself can become unreadable at any time.
++    if (!GuestCodeRead::Read(BlobData + GuestCodeOffset, GuestCode.data(), GuestCode.size())) {
++      return false;
++    }
++
+     BlobFixedHeader Header {
+       .GuestSize = (uint32_t)GuestCode.size(),
+       .HostSize = (uint32_t)CompiledCode.Size,
+@@ -1231,7 +1264,7 @@ namespace DiskCache {
+       XXH3_state_t HashState;
+       XXH3_128bits_reset(&HashState);
+       for (uint32_t i = 0; i < ExactGuestCodeExtents.size(); i += 2) {
+-        XXH3_128bits_update(&HashState, GuestCode.data() + ExactGuestCodeExtents[i], ExactGuestCodeExtents[i + 1]);
++        XXH3_128bits_update(&HashState, BlobData + GuestCodeOffset + ExactGuestCodeExtents[i], ExactGuestCodeExtents[i + 1]);
+       }
+       Header.GuestHash = XXH3_128bits_digest(&HashState);
+     }
+@@ -1276,8 +1309,6 @@ namespace DiskCache {
+       }
+     }
+ 
+-    memcpy(BlobData + GuestCodeOffset, GuestCode.data(), GuestCode.size());
+-
+     MesaFOZ::foz_payload_key Key = {};
+     {
+       XXH3_state_t HashState;
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index dc0139f8d54..ab5068750cd 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -19,6 +19,7 @@ desc: Extracts instruction & block meta info, frontend multiblock logic
+ #include <FEXCore/Core/X86Enums.h>
+ #include <FEXCore/HLE/SyscallHandler.h>
+ #include <FEXCore/Utils/Allocator.h>
++#include <FEXCore/Utils/GuestCodeRead.h>
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Utils/Profiler.h>
+ #include <FEXCore/Utils/Telemetry.h>
+@@ -133,8 +134,9 @@ uint8_t Decoder::ReadByte() {
+ 
+ std::optional<uint8_t> Decoder::PeekByte(uint8_t Offset) {
+   uint64_t ByteAddress = reinterpret_cast<uint64_t>(InstStream.InstStream + InstructionSize + Offset);
+-  if (CheckRangeExecutable(ByteAddress, 1)) {
+-    return InstStream.AdjustedInstStream[InstructionSize + Offset];
++  uint8_t Byte;
++  if (CheckRangeExecutable(ByteAddress, 1) && GuestCodeRead::Read(&Byte, &InstStream.AdjustedInstStream[InstructionSize + Offset], 1)) {
++    return Byte;
+   } else {
+     return std::nullopt;
+   }
+@@ -147,9 +149,7 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
+   uint64_t Address = reinterpret_cast<uint64_t>(InstStream.InstStream + InstructionSize);
+   LastFieldReadOffset = (uint8_t)InstructionSize;
+   LastFieldReadSize = Size;
+-  if (CheckRangeExecutable(Address, Size)) {
+-    std::memcpy(&Res, &InstStream.AdjustedInstStream[InstructionSize], Size);
+-  } else {
++  if (!CheckRangeExecutable(Address, Size) || !GuestCodeRead::Read(&Res, &InstStream.AdjustedInstStream[InstructionSize], Size)) {
+     HitNonExecutableRange = true;
+     // See PeekByte, this specific case may cause some executable memory to read as 0 but it doesn't matter as the entire instruction will be rolled back anyway.
+     Res = 0;
+diff --git a/FEXCore/Source/Utils/GuestCodeRead.cpp b/FEXCore/Source/Utils/GuestCodeRead.cpp
+new file mode 100644
+index 00000000000..baa2ace3c7c
+--- /dev/null
++++ b/FEXCore/Source/Utils/GuestCodeRead.cpp
+@@ -0,0 +1,66 @@
++// SPDX-License-Identifier: MIT
++#include <FEXCore/Utils/GuestCodeRead.h>
++
++#include <cstring>
++
++namespace FEXCore::GuestCodeRead {
++#if defined(ARCHITECTURE_arm64)
++#ifdef __arm64ec__
++#pragma clang diagnostic ignored "-Winline-asm"
++#endif
++extern "C" {
++// Positions inside Read, not functions.
++extern const char FEXGuestCodeReadBegin[] __attribute__((visibility("hidden")));
++extern const char FEXGuestCodeReadFault[] __attribute__((visibility("hidden")));
++}
++
++// No stack use and x30 untouched throughout, so that HandleFault only has to move the PC.
++// Only registers that ARM64EC code may use freely.
++FEX_DEFAULT_VISIBILITY FEX_NAKED bool Read(void* Dst, const void* Src, size_t Size) {
++  __asm volatile(R"(
++    .globl FEXGuestCodeReadBegin;
++    .globl FEXGuestCodeReadFault;
++    FEXGuestCodeReadBegin:
++      subs x2, x2, #16;
++      b.lo 2f;
++    1:
++      ldp x4, x5, [x1], #16;
++      stp x4, x5, [x0], #16;
++      subs x2, x2, #16;
++      b.hs 1b;
++    2:
++      adds x2, x2, #16;
++      b.eq 4f;
++    3:
++      ldrb w4, [x1], #1;
++      strb w4, [x0], #1;
++      subs x2, x2, #1;
++      b.ne 3b;
++    4:
++      mov w0, #1;
++      ret;
++    FEXGuestCodeReadFault:
++      mov w0, #0;
++      ret;
++    )" ::
++                   : "memory");
++}
++
++bool HandleFault(uint64_t* PC) {
++  if (*PC < reinterpret_cast<uint64_t>(FEXGuestCodeReadBegin) || *PC >= reinterpret_cast<uint64_t>(FEXGuestCodeReadFault)) {
++    return false;
++  }
++  *PC = reinterpret_cast<uint64_t>(FEXGuestCodeReadFault);
++  return true;
++}
++#else
++bool Read(void* Dst, const void* Src, size_t Size) {
++  memcpy(Dst, Src, Size);
++  return true;
++}
++
++bool HandleFault(uint64_t* PC) {
++  return false;
++}
++#endif
++} // namespace FEXCore::GuestCodeRead
+diff --git a/FEXCore/include/FEXCore/Utils/GuestCodeRead.h b/FEXCore/include/FEXCore/Utils/GuestCodeRead.h
+new file mode 100644
+index 00000000000..f4d130fe462
+--- /dev/null
++++ b/FEXCore/include/FEXCore/Utils/GuestCodeRead.h
+@@ -0,0 +1,19 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <FEXCore/Utils/CompilerDefs.h>
++
++#include <cstddef>
++#include <cstdint>
++
++namespace FEXCore::GuestCodeRead {
++// Copies guest code for the translator. Another thread can take the page away at any moment, also between the check that
++// it is executable and the read: programs that decrypt their code as it runs lock pages while other threads run them.
++// Returns false if the code can't be read (any more); Dst then holds part of it or nothing.
++//
++// The fault itself is turned into that result by the frontend, with HandleFault. Where a frontend doesn't do so, an
++// unreadable page faults like a plain read would.
++[[nodiscard]] FEX_DEFAULT_VISIBILITY bool Read(void* Dst, const void* Src, size_t Size);
++
++// If PC is the read above, moves it to where Read returns false and returns true.
++[[nodiscard]] FEX_DEFAULT_VISIBILITY bool HandleFault(uint64_t* PC);
++} // namespace FEXCore::GuestCodeRead
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index a8f5f356c18..d7397b26f36 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -20,6 +20,7 @@ desc: Implements the ARM64EC BT module API using FEXCore
+ #include <FEXCore/HLE/SyscallHandler.h>
+ #include <FEXCore/Config/Config.h>
+ #include <FEXCore/Utils/Allocator.h>
++#include <FEXCore/Utils/GuestCodeRead.h>
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Utils/Threads.h>
+ #include <FEXCore/Utils/Profiler.h>
+@@ -1126,6 +1127,15 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+     return true;
+   }
+ 
++  // MetalSharp: a page of code another thread locked or freed while this one was translating it. The translator takes it
++  // as not executable, and the program gets the execute fault it would have had. Passed on, the program's handler ran on
++  // top of the translation in progress, on its stack and with its locks held, for a read fault at a RIP in this DLL.
++  // Before the lock-taking checks below: this thread already holds the code invalidation lock.
++  if ((Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION || Exception->ExceptionCode == EXCEPTION_IN_PAGE_ERROR) &&
++      FEXCore::GuestCodeRead::HandleFault(&NativeContext->Pc)) {
++    return true;
++  }
++
+   if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+     const auto FaultAddress = static_cast<uint64_t>(Exception->ExceptionInformation[1]);
+ 
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 08ef93ff4c6..24d95521a23 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ 
++#include <FEXCore/Utils/GuestCodeRead.h>
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Utils/MathUtils.h>
+ #include <FEXCore/Utils/TypeDefines.h>
+@@ -405,9 +406,29 @@ bool InvalidationTracker::BeginUntrackedWriteLocked(uint64_t Address, uint64_t S
+ }
+ 
+ uint64_t InvalidationTracker::ExecuteFaultAddress(uint64_t Rip) {
+-  std::shared_lock Lock(IntervalsLock);
+-  const auto XResult = XIntervals.Query(Rip);
+-  return XResult.Enclosed ? XResult.Interval.End : Rip;
++  constexpr uint64_t MaxInstSize = 15;
++  {
++    std::shared_lock Lock(IntervalsLock);
++    const auto XResult = XIntervals.Query(Rip);
++    if (!XResult.Enclosed) {
++      return Rip;
++    }
++    if (XResult.Interval.End - Rip < MaxInstSize) {
++      return XResult.Interval.End;
++    }
++  }
++
++  // All of the instruction is executable by now. Either another thread unlocked its page after this one faulted, and the
++  // fault was at RIP (not at the end of the executable range, a page that has nothing to do with it), or another thread is
++  // just locking its page, which the intervals don't show until that is done: name the page that can't be read.
++  // The lock isn't held for this, as the read can fault.
++  uint8_t Byte;
++  const uint64_t LastPage = (Rip + MaxInstSize - 1) & FEXCore::Utils::FEX_PAGE_MASK;
++  if (LastPage > Rip && FEXCore::GuestCodeRead::Read(&Byte, reinterpret_cast<const void*>(Rip), 1) &&
++      !FEXCore::GuestCodeRead::Read(&Byte, reinterpret_cast<const void*>(LastPage), 1)) {
++    return LastPage;
++  }
++  return Rip;
+ }
+ 
+ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint64_t Address) {
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 4f58d426bed..0d259ffb8f8 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -18,6 +18,7 @@ desc: Implements the WOW64 BT module API using FEXCore
+ #include <FEXCore/HLE/SyscallHandler.h>
+ #include <FEXCore/Config/Config.h>
+ #include <FEXCore/Utils/Allocator.h>
++#include <FEXCore/Utils/GuestCodeRead.h>
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Utils/Threads.h>
+ #include <FEXCore/Utils/Profiler.h>
+@@ -420,6 +421,14 @@ bool HandleSuspendInterrupt(CONTEXT* Context) {
+ } // namespace Context
+ 
+ namespace Exception {
++// MetalSharp: report the first byte of the instruction that can't be executed, as for x64 (see the ARM64EC frontend).
++static void ReportExecuteFaultAddress(EXCEPTION_RECORD& Rec, uint32_t Eip) {
++  if (Rec.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && Rec.NumberParameters >= 2 &&
++      Rec.ExceptionInformation[0] == EXCEPTION_EXECUTE_FAULT && Rec.ExceptionInformation[1] == Eip) {
++    Rec.ExceptionInformation[1] = InvalidationTracker->ExecuteFaultAddress(Eip);
++  }
++}
++
+ static void RaiseException(FEXCore::Core::InternalThreadState* Thread, const PEXCEPTION_RECORD Rec, WOW64_CONTEXT* GuestContext,
+                            FEXCore::Core::CpuStateFrame::SynchronousFaultDataStruct& Fault) {
+   auto FrontendData = GetFrontendThreadData(Thread);
+@@ -427,6 +436,7 @@ static void RaiseException(FEXCore::Core::InternalThreadState* Thread, const PEX
+ 
+   // Needs to be stored in not a stack-variable otherwise WINE can overwrite it on NtRaiseException.
+   FrontendData->TmpRecord = FEX::Windows::HandleGuestException(Fault, *Rec, GuestContext->Eip, GuestContext->Eax, GuestContext->Ecx, FirstChance);
++  ReportExecuteFaultAddress(FrontendData->TmpRecord, GuestContext->Eip);
+   if (Rec->ExceptionCode == EXCEPTION_SINGLE_STEP) {
+     GuestContext->EFlags &= ~(1 << FEXCore::X86State::RFLAG_TF_RAW_LOC);
+   }
+@@ -849,6 +859,12 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+ 
+   FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedSignalTime);
+ 
++  // MetalSharp: a page of code another thread locked or freed while this one was translating it (see the ARM64EC frontend).
++  if ((Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION || Exception->ExceptionCode == EXCEPTION_IN_PAGE_ERROR) &&
++      FEXCore::GuestCodeRead::HandleFault(&Context->Pc)) {
++    return true;
++  }
++
+   if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+     const auto FaultAddress = static_cast<uint64_t>(Exception->ExceptionInformation[1]);
+ 
+@@ -912,11 +928,7 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+   BOOL FirstChance = TRUE;
+   EXCEPTION_RECORD GuestException =
+     FEX::Windows::HandleGuestException(Fault, *Exception, WowContext->Eip, WowContext->Eax, WowContext->Ecx, FirstChance);
+-  if (GuestException.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && GuestException.NumberParameters >= 2 &&
+-      GuestException.ExceptionInformation[0] == EXCEPTION_EXECUTE_FAULT && GuestException.ExceptionInformation[1] == WowContext->Eip) {
+-    // MetalSharp: report the first non-executable byte, as for x64 (see the ARM64EC frontend).
+-    GuestException.ExceptionInformation[1] = InvalidationTracker->ExecuteFaultAddress(WowContext->Eip);
+-  }
++  Exception::ReportExecuteFaultAddress(GuestException, WowContext->Eip);
+   if (GuestException.ExceptionCode == EXCEPTION_SINGLE_STEP) {
+     WowContext->EFlags &= ~(1 << FEXCore::X86State::RFLAG_TF_RAW_LOC);
+   }

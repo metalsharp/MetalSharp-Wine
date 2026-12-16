@@ -1,0 +1,110 @@
+From e6949e88186e7d43674f992f760735b4c0b9dda6 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Tue, 15 Dec 2026 14:40:01 -0700
+Subject: [PATCH 373/373] ntdll: Flush code that is mapped twice with
+ CrossArchitecture.
+
+It ignores a flush of pages that can't be written to. Where a section is mapped
+a second time for writing, as .NET does with all code it generates, the old
+code kept running. Set the protection such pages already have, which it does
+act on.
+---
+ dlls/ntdll/loader.c         |  2 ++
+ dlls/ntdll/ntdll_misc.h     |  1 +
+ dlls/ntdll/signal_arm64ec.c | 36 ++++++++++++++++++++++++++++++++----
+ 3 files changed, 35 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index c0d99992eb2..35cc832ef0d 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -4711,7 +4711,9 @@ static void load_arm64ec_module(void)
+     if (load_crossarchitecture_module( &wm ))
+     {
+         /* it fails before it has set anything up where its Unix side doesn't load (before macOS 27) */
++        arm64ec_crossarchitecture = TRUE;
+         if (!(status = arm64ec_process_init( wm->ldr.DllBase ))) return;
++        arm64ec_crossarchitecture = FALSE;
+         ERR( "could not start CrossArchitecture, status %lx, using the default emulator\n", status );
+     }
+ 
+diff --git a/dlls/ntdll/ntdll_misc.h b/dlls/ntdll/ntdll_misc.h
+index 8ecba6e48ca..ecc7980a5ba 100644
+--- a/dlls/ntdll/ntdll_misc.h
++++ b/dlls/ntdll/ntdll_misc.h
+@@ -163,6 +163,7 @@ extern void heap_thread_detach(void);
+ 
+ #ifdef __arm64ec__
+ 
++extern BOOL arm64ec_crossarchitecture;
+ extern NTSTATUS arm64ec_process_init( HMODULE module );
+ extern NTSTATUS arm64ec_thread_init(void);
+ extern IMAGE_ARM64EC_METADATA *arm64ec_get_module_metadata( HMODULE module );
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+index be74c7e7747..6e23de0095e 100644
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -60,6 +60,8 @@ static NTSTATUS (WINAPI *pThreadInit)(void);
+ static void     (WINAPI *pThreadTerm)(HANDLE,LONG);
+ static void     (WINAPI *pUpdateProcessorInformation)(SYSTEM_CPU_INFORMATION*);
+ 
++BOOL arm64ec_crossarchitecture = FALSE;  /* the emulator is Apple's CrossArchitecture */
++
+ static BOOLEAN emulated_processor_features[PROCESSOR_FEATURE_MAX];
+ static BYTE KiUserExceptionDispatcher_orig[16]; /* to detect patching */
+ extern void KiUserExceptionDispatcher_thunk(void) asm("EXP+#KiUserExceptionDispatcher");
+@@ -98,6 +100,33 @@ static inline void leave_syscall_callback(void)
+     }
+ }
+ 
++/**********************************************************************
++ *           flush_instruction_cache
++ */
++static void flush_instruction_cache( const void *addr, SIZE_T size )
++{
++    const char *ptr = addr, *end = ptr + size;
++    MEMORY_BASIC_INFORMATION info;
++
++    if (pBTCpu64FlushInstructionCache) pBTCpu64FlushInstructionCache( addr, size );
++
++    /* CrossArchitecture doesn't flush code in pages that can't be written to. Code in a section that is mapped a second
++     * time, writable, changes there all the same (.NET writes all its code that way), and the old code kept running.
++     * It does look at the pages again when their protection is set, even to what it was. */
++    if (!arm64ec_crossarchitecture || !pNotifyMemoryProtect) return;
++    while (ptr < end && !NtQueryVirtualMemory( GetCurrentProcess(), ptr, MemoryBasicInformation, &info, sizeof(info), NULL ))
++    {
++        const char *next = min( (const char *)info.BaseAddress + info.RegionSize, end );
++
++        if (info.Type == MEM_MAPPED && (info.Protect == PAGE_EXECUTE || info.Protect == PAGE_EXECUTE_READ))
++        {
++            pNotifyMemoryProtect( (void *)ptr, next - ptr, info.Protect, FALSE, 0 );
++            pNotifyMemoryProtect( (void *)ptr, next - ptr, info.Protect, TRUE, STATUS_SUCCESS );
++        }
++        ptr = next;
++    }
++}
++
+ /**********************************************************************
+  *           create_cross_process_work_list
+  */
+@@ -734,8 +763,8 @@ NTSTATUS SYSCALL_API NtFlushInstructionCache( HANDLE process, const void *addr,
+     {
+         if (!RtlIsCurrentProcess( process ))
+             send_cross_process_notification( process, CrossProcessFlushCache, addr, size, 0 );
+-        else if (pBTCpu64FlushInstructionCache)
+-            pBTCpu64FlushInstructionCache( addr, size );
++        else
++            flush_instruction_cache( addr, size );
+         leave_syscall_callback();
+     }
+     return status;
+@@ -1137,8 +1166,7 @@ void WINAPI ProcessPendingCrossProcessEmulatorWork(void)
+                                   entry->id == CrossProcessPostVirtualProtect, entry->args[1] );
+             break;
+         case CrossProcessFlushCache:
+-            if (!pBTCpu64FlushInstructionCache) break;
+-            pBTCpu64FlushInstructionCache( (void *)entry->addr, entry->size );
++            flush_instruction_cache( (void *)entry->addr, entry->size );
+             break;
+         case CrossProcessFlushCacheHeavy:
+             if (!pFlushInstructionCacheHeavy) break;
