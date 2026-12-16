@@ -72,3 +72,40 @@ Set these before the `$WINE` command, like `WINEPREFIX`.
 * Cursor: a fullscreen game started by Steam or MetalSharp keeps the cursor inside its window. Windowed programs, launchers among them, leave it free. Cmd+left click in a window locks the cursor in it or frees it. METALSHARP_CONFINE_CURSOR=0 turns off the fullscreen default.
 * Per game: a `.metalsharp/launch.local.env` file in the game's folder sets environment variables for that game (one `NAME=value` per line). MetalSharp never writes it, so it survives MetalSharp rewriting `launch.env`. An empty `.metalsharp/trace` file there turns on Wine's trace log for that folder's programs.
 * Settings: WINEPREFIX=~/Games/my-prefix $WINE winecfg opens Wine’s settings.
+
+### D3DMetal pipeline cache (experimental)
+
+On macOS 26 or later, the native arm64 and x86_64 Wine builds can keep Metal pipelines
+between launches. To try it for one game, put these lines in `.metalsharp/launch.local.env`
+beside the game's executable and restart the game.
+
+```ini
+GRAPHICS_BACKEND=d3dmetal
+METALSHARP_PIPELINE_CACHE=1
+```
+
+- Omit `METALSHARP_PIPELINE_CACHE` or set it to `0` to leave the cache off (default).
+- `1` caches classic Metal pipelines only, including on GPTK 4. This is the recommended mode.
+- `full` also enables Metal 4 archive lookup and capture. It can slow down compilation.
+  Switch back to `1` if the game stalls. Other values leave the cache off.
+
+The switch leaves the CPU emulator alone and does not apply to other graphics backends
+or `-linuxhost`. It requires a full Wine build with the cache library. There is no GPTK or
+CrossOver version check. Only the host Metal API availability matters for the cache.
+
+The first run still compiles pipelines. Check stderr for `metalsharp: pipeline cache:`
+and the directory under `$(getconf DARWIN_USER_CACHE_DIR)metalsharp-wine/pipelines/`.
+The cache separates executable names, GPUs, OS versions and D3DMetal builds.
+`METALSHARP_PIPELINE_CACHE_MAX_MB` sets the write limit per active folder (default 10240 MiB).
+Classic mode leaves Metal 4 archives alone and excludes them from that limit. Whatever the limit,
+the cache leaves at least 10 GB free on its disk and says so when that lowers it.
+Pipelines are saved while the game runs, whenever it stops making them for about 10 seconds, so a
+game that crashes or is force quit keeps them. Each save prints a summary to stderr.
+Disabling the cache leaves existing files in place.
+
+The [bundled source](../tools/d3dmetal-cache/pipeline_cache.mm) is adapted from
+[MacGameFix #393](https://github.com/MathiasKowoll/MacGameFix/pull/393),
+including [#392](https://github.com/MathiasKowoll/MacGameFix/pull/392). Its GPLv3 license,
+source and build files ship in `share/licenses/d3dmetal-cache`. To check with a local GPTK
+4.0 beta 4 installation, run `bash scripts/test-d3dmetal-cache.sh /absolute/path/to/D3DMetal.framework/Versions/A/D3DMetal`.
+Pass `x86_64` as the second argument to test the x86_64 slice.

@@ -142,6 +142,10 @@ if [ -n "${WINE_INSTALL:-}" ]; then
   rm -rf "$C/share/wine/fonts" "$C/share/wine/nls" "$C/include/wine"
   cp -Rp "$WINE_INSTALL/lib/wine/." "$C/lib/wine/"
   cp -Rp "$WINE_INSTALL/share/wine/." "$C/share/wine/"
+  if [ -f "$WINE_INSTALL/lib/wine/x86_64-unix/libmetalsharp-cache.dylib" ]; then
+    mkdir -p "$C/share/licenses"
+    cp -Rp "$WINE_INSTALL/share/licenses/d3dmetal-cache" "$C/share/licenses/"
+  fi
   mkdir -p "$C/include" && cp -Rp "$WINE_INSTALL/include/wine" "$C/include/"
 elif [ -n "${WINE_BUILD:-}" ]; then
   for m in ${WINE_MODULES:-}; do
