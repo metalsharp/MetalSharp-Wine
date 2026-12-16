@@ -325,24 +325,35 @@ D3DMetal is Apple's. Use the [Metal HUD](#metal-hud) to check performance. `MULL
 
 | Variable | Values | What it does |
 |---|---|---|
-| `METALSHARP_PIPELINE_CACHE` | `1` on, `0` off (default), `full` | Keeps the game's Metal pipelines from one launch to the next. |
-| `METALSHARP_PIPELINE_CACHE_MAX_MB` | A size in MB, default `10240` | The most the cache may take for one game. |
+| `METALSHARP_PIPELINE_CACHE` | `0` off (default), `1`, `full`, `hack` | Selects one [cache mode](#pipeline-cache) for the game. |
+| `METALSHARP_PIPELINE_CACHE_MAX_MB` | MiB | Limits each archive folder (default `10240`) or each native store in `hack` mode (default `8192`). |
 
 ### Pipeline cache
 
-The cache cuts the stutter of compiling the same pipelines at every launch. It is experimental, needs macOS 26 or later, and works in both apps. To try it for one game, put this in [its settings file](#settings-for-one-game):
+If the same stutter comes back at every launch, try classic pipeline archives first. Put these lines in [the game's settings file](#settings-for-one-game) and restart the game.
 
 ```ini
 GRAPHICS_BACKEND=d3dmetal
 METALSHARP_PIPELINE_CACHE=1
 ```
 
-- The first run still compiles everything.
-- `1` keeps classic Metal pipelines, and is the one to use. `full` also keeps Metal 4's, which can make compiling slower. Go back to `1` if the game stalls.
-- Pipelines are saved while the game runs, whenever it stops making them for about 10 seconds. A game that crashes or is force quit keeps them.
-- It always leaves at least 10 GB free on the disk.
-- It does not work with other lanes, or with `-linuxhost`.
-- To check it, look for `metalsharp: pipeline cache:` in what Wine prints. The files are in `$(getconf DARWIN_USER_CACHE_DIR)metalsharp-wine/pipelines/`. Turning the cache off leaves them there.
+These experimental modes work in both native Wine apps with the cache library. They have no effect on other graphics lanes or with `-linuxhost`. The first run and the first start after an OS update can still take time. Set the switch to `0` or remove it to turn the feature off. Unrecognized values also leave it off.
+
+#### Pipeline archives (`1` or `full`)
+
+- On macOS 26 or later, `1` keeps classic Metal pipelines. `full` also keeps Metal 4 pipelines, which can make compiling slower. Go back to `1` if the game stalls. Both modes leave Metal's own shader budget unchanged.
+- Wine saves pipelines after the game stops making them for about 10 seconds. Saved pipelines survive a crash or a forced quit.
+- The limit applies to each folder under `$(getconf DARWIN_USER_CACHE_DIR)metalsharp-wine/pipelines/`. Wine separates games, GPUs, OS versions and D3DMetal builds. Classic mode excludes Metal 4 archives from its limit. Both modes leave at least 10 GB free on the disk.
+- Look for `metalsharp: pipeline cache:` in Wine's output. Turning off the cache leaves the files in place.
+
+#### Native shader budget (`hack`)
+
+If a large game keeps evicting compiled shaders, change the switch to `METALSHARP_PIPELINE_CACHE=hack`. This raises Metal's own budget from 1 to 8 GiB per store and turns off both archive writers. Metal manages the files, cache keys, eviction and invalidation.
+
+- The limit applies separately to the `functions` and `libraries` stores under `d3dm/<program>/shaders.cache/`. For example, `METALSHARP_PIPELINE_CACHE_MAX_MB=4096` requests 4 GiB for each matching store. Total disk use can exceed this setting. The archive modes' free-space reserve does not apply.
+- Values above 8192 MiB are capped at 8192. Invalid sizes and values of 1024 MiB or less leave the budget unchanged. This mode does not resize `archiveUsage.db`.
+- This uses a private CoreFSCache interface described by [PhantomBladeZeroMacShaderOpt](https://github.com/tlzxsun/PhantomBladeZeroMacShaderOpt). It only changes the recognized 1 GiB configuration on macOS 27.2 through 27.x. Other configurations pass through unchanged. OS updates may break compatibility.
+- Look for `metalsharp: shader cache:` in Wine's output. An open result of `0` confirms that the store opened successfully. It does not measure cache hits.
 
 The [source](../tools/d3dmetal-cache/pipeline_cache.mm) is adapted from [MacGameFix #393](https://github.com/MathiasKowoll/MacGameFix/pull/393), including [#392](https://github.com/MathiasKowoll/MacGameFix/pull/392), under GPL-3.0. [Building](BUILDING.md#testing-the-d3dmetal-pipeline-cache) has how to test it.
 
