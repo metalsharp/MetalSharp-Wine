@@ -2428,16 +2428,16 @@ static void fkeys_apply(void)
                 }
                 else
                 {
-                    if (CGEventGetIntegerValueField(cgevent, kCGScrollWheelEventIsContinuous))
+                    if ([theEvent hasPreciseScrollingDeltas])
                     {
                         continuous = TRUE;
 
                         /* Continuous scroll wheel events come from high-precision scrolling
-                           hardware like Apple's Magic Mouse, Mighty Mouse, and trackpads.
-                           For these, we can get more precise data from the CGEvent API. */
-                        /* Axis 1 is vertical, axis 2 is horizontal. */
-                        x = CGEventGetDoubleValueField(cgevent, kCGScrollWheelEventPointDeltaAxis2);
-                        y = CGEventGetDoubleValueField(cgevent, kCGScrollWheelEventPointDeltaAxis1);
+                           hardware like Apple's Magic Mouse and trackpads.  AppKit's
+                           scrollingDeltaX/Y return sub-point CGFloat deltas in points, unlike
+                           kCGScrollWheelEventPointDeltaAxis1/2 which are integer-quantized. */
+                        x = [theEvent scrollingDeltaX];
+                        y = [theEvent scrollingDeltaY];
                     }
                     else
                     {
@@ -2460,25 +2460,41 @@ static void fkeys_apply(void)
                        So, negate the X scroll value to translate. */
                     x = -x;
 
-                    /* The x,y values so far are in pixels.  Win32 expects to receive some
-                       fraction of WHEEL_DELTA == 120.  By my estimation, that's roughly
-                       6 times the pixel value. */
-                    x *= 6;
-                    y *= 6;
+                    /* Win32 WHEEL_DELTA == 120 scrolls ~3 lines (~60-100px in modern browsers/Qt).
+                     * Continuous trackpads deliver smooth high-frequency point deltas, so 4x keeps
+                     * scroll speed proportional instead of overshooting. */
+                    double scale = continuous ? 4.0 : 6.0;
+                    x *= scale;
+                    y *= scale;
 
                     if (use_precise_scrolling)
                     {
-                        event->mouse_scroll.x_scroll = x;
-                        event->mouse_scroll.y_scroll = y;
-
-                        if (!continuous)
+                        if (continuous)
                         {
-                            /* For non-continuous "clicky" wheels, if there was any motion, make
-                               sure there was at least WHEEL_DELTA motion.  This is so, at slow
-                               speeds where the system's acceleration curve is actually reducing the
-                               scroll distance, the user is sure to get some action out of each click.
-                               For example, this is important for rotating though weapons in a
-                               first-person shooter. */
+                            if ([theEvent timestamp] - lastScrollTime > 0.25)
+                                accumScrollX = accumScrollY = 0;
+                            else
+                            {
+                                if (accumScrollX * x < 0) accumScrollX = 0;
+                                if (accumScrollY * y < 0) accumScrollY = 0;
+                            }
+                            lastScrollTime = [theEvent timestamp];
+
+                            accumScrollX += x;
+                            accumScrollY += y;
+
+                            event->mouse_scroll.x_scroll = (int)trunc(accumScrollX);
+                            event->mouse_scroll.y_scroll = (int)trunc(accumScrollY);
+
+                            accumScrollX -= event->mouse_scroll.x_scroll;
+                            accumScrollY -= event->mouse_scroll.y_scroll;
+                        }
+                        else
+                        {
+                            event->mouse_scroll.x_scroll = x;
+                            event->mouse_scroll.y_scroll = y;
+
+                            /* For non-continuous "clicky" wheels, ensure at least one WHEEL_DELTA per click. */
                             if (0 < event->mouse_scroll.x_scroll && event->mouse_scroll.x_scroll < 120)
                                 event->mouse_scroll.x_scroll = 120;
                             else if (-120 < event->mouse_scroll.x_scroll && event->mouse_scroll.x_scroll < 0)
