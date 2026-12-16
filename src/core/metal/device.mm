@@ -119,6 +119,7 @@ Device::Device() {
     // A device that recommends nothing (the iOS simulator) is taken to have
     // half the memory there is, so no program is told the GPU has none.
     if (!caps_.workingSetBytes) caps_.workingSetBytes = NSProcessInfo.processInfo.physicalMemory / 2;
+    caps_.maxBufferLength = device_.maxBufferLength;
     for (uint32_t samples : {1u, 2u, 4u, 8u}) {
         caps_.sampleCountSupported[samples] = [device_ supportsTextureSampleCount:samples];
         if (caps_.sampleCountSupported[samples]) caps_.maxSamples = samples;

@@ -1592,6 +1592,7 @@ struct Declarations {
         uint32_t type, storage, initializer;
     };
     std::map<uint32_t, Variable> variables;  // module-scope variables
+    uint32_t vertexEntry = 0, vertexEntryCount = 0;
     size_t firstFunction = 0;
 
     bool read(const std::vector<uint32_t>& spirv) {
@@ -1603,6 +1604,9 @@ struct Declarations {
             if (op == spv::OpFunction) {
                 if (!firstFunction) firstFunction = i;
             } else if (firstFunction) {
+            } else if (op == spv::OpEntryPoint && count >= 3 && w[1] == spv::ExecutionModelVertex) {
+                vertexEntry = w[2];
+                ++vertexEntryCount;
             } else if (op == spv::OpName && count >= 3) {
                 const char* name = reinterpret_cast<const char*>(w + 2);
                 names[w[1]] = std::string(name, strnlen(name, (count - 2) * 4));
@@ -1679,6 +1683,8 @@ struct ControlFlow {
         std::vector<int> successors;    // -1: the function's exit
         std::vector<int> predecessors;
         std::vector<int> controlledBy;  // blocks whose branch decides whether this one runs
+        size_t begin = 0, end = 0;
+        bool returns = false;
     };
     std::vector<Block> blocks;
     std::map<uint32_t, int> index;  // label -> block
@@ -1866,8 +1872,10 @@ FlatSources flatVaryingSources(const std::vector<uint32_t>& vertex, const std::v
             } else if (op == spv::OpVariable && count >= 4) {
                 root[w[2]] = w[2];  // a function's variable
             } else if (op == spv::OpLabel && count >= 2 && flow) {
+                if (block) block->end = i;
                 flow->index[w[1]] = static_cast<int>(flow->blocks.size());
                 flow->blocks.emplace_back();
+                flow->blocks.back().begin = i + count;
             } else if (op == spv::OpBranch && count >= 2 && block) {
                 block->targets = {w[1]};
             } else if (op == spv::OpBranchConditional && count >= 4 && block) {
@@ -1878,7 +1886,10 @@ FlatSources flatVaryingSources(const std::vector<uint32_t>& vertex, const std::v
                 block->condition = w[1];
                 block->targets = {w[2]};
                 for (uint32_t k = 4; k < count; k += 2) block->targets.push_back(w[k]);
+            } else if ((op == spv::OpReturn || op == spv::OpReturnValue) && block) {
+                block->returns = true;
             } else if (op == spv::OpFunctionEnd && flow) {
+                if (block) block->end = i;
                 if (!flow->analyze()) return varies;
                 flow = nullptr;
             }
@@ -2047,8 +2058,102 @@ FlatSources flatVaryingSources(const std::vector<uint32_t>& vertex, const std::v
             i += count;
         }
     }
+    // Refine flat outputs flow-sensitively so unconditional whole-variable
+    // overwrites (including across helper calls) kill dead earlier stores.
+    // kKeep marks whether a caller's incoming value of an output can survive to
+    // function exit; a direct whole-variable store clears it.
     uint64_t bits = 0;
-    for (uint32_t id : outputs) bits |= get(content, id);
+    if (!outputs.empty() && vs.vertexEntryCount == 1) {
+        constexpr uint64_t kKeep = uint64_t{1} << 62;
+        const std::vector<uint32_t> outList(outputs.begin(), outputs.end());
+        const size_t nOut = outList.size();
+        std::map<uint32_t, size_t> outIndex;
+        std::vector<uint64_t> fallback(nOut);
+        for (size_t o = 0; o < nOut; ++o) {
+            outIndex[outList[o]] = o;
+            fallback[o] = kKeep | get(content, outList[o]);
+        }
+        std::map<uint32_t, std::vector<uint64_t>> summaries;
+        std::set<uint32_t> visiting;
+        std::function<const std::vector<uint64_t>&(uint32_t)> summarize = [&](uint32_t fn) -> const std::vector<uint64_t>& {
+            if (auto it = summaries.find(fn); it != summaries.end()) return it->second;
+            auto flIt = flows.find(fn);
+            if (visiting.count(fn) || flIt == flows.end() || flIt->second.blocks.empty() || flIt->second.everywhere ||
+                !flIt->second.blocks[0].predecessors.empty())
+                return fallback;
+            visiting.insert(fn);
+            const ControlFlow& fl = flIt->second;
+            const size_t nBlocks = fl.blocks.size();
+            std::vector<bool> vis(nBlocks, false);
+            std::vector<int> stack = {0};
+            vis[0] = true;
+            while (!stack.empty()) {
+                const int b = stack.back();
+                stack.pop_back();
+                for (int s : fl.blocks[static_cast<size_t>(b)].successors)
+                    if (s >= 0 && !vis[static_cast<size_t>(s)]) vis[static_cast<size_t>(s)] = true, stack.push_back(s);
+            }
+            std::vector<std::vector<uint64_t>> outTaint(nBlocks, std::vector<uint64_t>(nOut, 0));
+            for (int bPass = 0;; ++bPass) {
+                if (bPass == 64) {
+                    visiting.erase(fn);
+                    return fallback;
+                }
+                bool blockChanged = false;
+                for (size_t b = 0; b < nBlocks; ++b) {
+                    if (!vis[b]) continue;
+                    std::vector<uint64_t> cur(nOut, b == 0 ? kKeep : 0);
+                    if (b != 0)
+                        for (int p : fl.blocks[b].predecessors)
+                            if (p >= 0 && vis[static_cast<size_t>(p)])
+                                for (size_t o = 0; o < nOut; ++o) cur[o] |= outTaint[static_cast<size_t>(p)][o];
+                    uint64_t control = get(called, fn);
+                    for (int c : fl.blocks[b].controlledBy) control |= get(value, fl.blocks[static_cast<size_t>(c)].condition);
+                    for (size_t i = fl.blocks[b].begin; i < fl.blocks[b].end; i += vertex[i] >> 16) {
+                        const uint32_t count = vertex[i] >> 16, op = vertex[i] & 0xffff;
+                        const uint32_t* w = &vertex[i];
+                        if ((op == spv::OpStore || op == spv::OpCopyMemory) && count >= 3) {
+                            if (auto it = outIndex.find(rootOf(w[1])); it != outIndex.end()) {
+                                const uint64_t src = op == spv::OpStore ? get(value, w[2])
+                                                                        : get(content, rootOf(w[2])) | get(address, w[2]);
+                                if (w[1] == outList[it->second]) cur[it->second] = src | control;
+                                else cur[it->second] |= src | get(address, w[1]) | control;
+                            }
+                        } else if (op == spv::OpFunctionCall && count >= 4) {
+                            const std::vector<uint64_t>& sub = summarize(w[3]);
+                            std::vector<uint8_t> passed(nOut, 0);
+                            for (uint32_t k = 4; k < count; ++k)
+                                if (isPointer(w[k]))
+                                    if (auto it = outIndex.find(rootOf(w[k])); it != outIndex.end())
+                                        passed[it->second] = 1, cur[it->second] |= get(content, outList[it->second]) | control;
+                            for (size_t o = 0; o < nOut; ++o)
+                                if (!passed[o])
+                                    cur[o] = ((sub[o] & kKeep) ? cur[o] : 0) | (sub[o] & ~kKeep) | (sub[o] != kKeep ? control : 0);
+                        } else if (op == spv::OpExtInst && count >= 5) {
+                            for (uint32_t k = 5; k < count; ++k)
+                                if (isPointer(w[k]))
+                                    if (auto it = outIndex.find(rootOf(w[k])); it != outIndex.end())
+                                        cur[it->second] |= get(content, outList[it->second]) | control;
+                        }
+                    }
+                    if (cur != outTaint[b]) outTaint[b] = std::move(cur), blockChanged = true;
+                }
+                if (!blockChanged) break;
+            }
+            std::vector<uint64_t> fnOut(nOut, 0);
+            bool hasReturn = false;
+            for (size_t b = 0; b < nBlocks; ++b)
+                if (vis[b] && fl.blocks[b].returns) {
+                    hasReturn = true;
+                    for (size_t o = 0; o < nOut; ++o) fnOut[o] |= outTaint[b][o];
+                }
+            visiting.erase(fn);
+            return summaries[fn] = hasReturn ? std::move(fnOut) : fallback;
+        };
+        for (uint64_t s : summarize(vs.vertexEntry)) bits |= s & ~kKeep;
+    } else {
+        for (uint32_t id : outputs) bits |= get(content, id);
+    }
     if (bits & kVaries) return varies;
     return {false, static_cast<uint32_t>(bits)};
 }

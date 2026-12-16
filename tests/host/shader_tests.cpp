@@ -1847,3 +1847,54 @@ TEST(variable_group_size_comments) {
     CHECK(!b.computeVariableGroupSize);
     CHECK_EQ(b.computeLocalSize[0], 8);
 }
+
+// Flat-input provoking-vertex analysis kills dead earlier stores when a flat
+// output is unconditionally overwritten (including across helper calls), while
+// keeping per-vertex sources on partial, conditional, early-return, loop, or RMW paths.
+TEST(flat_varying_overwrite) {
+    const std::string fs = "#version 460 core\nflat in ivec2 vFlat;\nout vec4 o;\n"
+                           "void main() { o = vec4(vec2(vFlat), 0.0, 1.0); }\n";
+    struct Case {
+        const char* body;
+        uint32_t expectedAttribs;
+    };
+    const Case cases[] = {
+        // Direct overwrite in main kills earlier attribute store.
+        {"void main() { vFlat = ivec2(aOverlay); vFlat = instOverlay[gl_BaseInstance + gl_InstanceID]; gl_Position = vec4(aPos, 0.0, 1.0); }\n", 0u},
+        // Interprocedural overwrite: layout helper writes attribute, instance helper overwrites, material helper leaves it alone.
+        {"void layoutV() { vFlat = ivec2(aOverlay); }\nvoid instV(ivec2 ov) { vFlat = ov; }\nvoid matV() {}\n"
+         "void helper(ivec2 ov) { layoutV(); instV(ov); matV(); gl_Position = vec4(aPos, 0.0, 1.0); }\n"
+         "void main() { helper(instOverlay[gl_BaseInstance + gl_InstanceID]); }\n", 0u},
+        // Helper without overwrite keeps the attribute dependency.
+        {"void layoutV() { vFlat = ivec2(aOverlay); }\nvoid instV() { gl_Position = vec4(aPos, 0.0, 1.0); }\n"
+         "void main() { layoutV(); instV(); }\n", 1u << 3},
+        // Conditional overwrite on one branch keeps the earlier attribute store.
+        {"void main() { vFlat = ivec2(aOverlay); if (uFlag != 0) vFlat = instOverlay[gl_InstanceID]; gl_Position = vec4(aPos, 0.0, 1.0); }\n", 1u << 3},
+        // Overwrite on both branches under a uniform condition kills the earlier store.
+        {"void main() { vFlat = ivec2(aOverlay); if (uFlag != 0) vFlat = ivec2(1, 2); else vFlat = ivec2(3, 4); gl_Position = vec4(aPos, 0.0, 1.0); }\n", 0u},
+        // Overwrite on both branches under a per-vertex condition keeps the condition's attribute.
+        {"void main() { vFlat = ivec2(aOverlay); if (aPos.x > 0.0) vFlat = ivec2(1, 2); else vFlat = ivec2(3, 4); gl_Position = vec4(aPos, 0.0, 1.0); }\n", 1u << 0},
+        // Helper with early return does not unconditionally overwrite.
+        {"void maybeSet() { if (uFlag != 0) return; vFlat = ivec2(0); }\n"
+         "void main() { vFlat = ivec2(aOverlay); maybeSet(); gl_Position = vec4(aPos, 0.0, 1.0); }\n", 1u << 3},
+        // Partial component overwrite keeps the earlier store.
+        {"void main() { vFlat = ivec2(aOverlay); vFlat.x = 0; gl_Position = vec4(aPos, 0.0, 1.0); }\n", 1u << 3},
+        // Read-modify-write overwrite still depends on the earlier store.
+        {"void main() { vFlat = ivec2(aOverlay); vFlat = vFlat + ivec2(1); gl_Position = vec4(aPos, 0.0, 1.0); }\n", 1u << 3},
+        // Loop that may run zero times does not kill the earlier store.
+        {"void main() { vFlat = ivec2(aOverlay); for (int i = 0; i < uFlag; ++i) vFlat = ivec2(0); gl_Position = vec4(aPos, 0.0, 1.0); }\n", 1u << 3},
+    };
+    for (const Case& c : cases) {
+        LinkInput in;
+        in.shaders = {{Stage::Vertex, std::string("#version 460 core\nlayout(location = 0) in vec2 aPos;\n"
+                                                  "layout(location = 3) in vec2 aOverlay;\n"
+                                                  "layout(std430, binding = 0) readonly buffer Inst { ivec2 instOverlay[]; };\n"
+                                                  "uniform int uFlag;\nflat out ivec2 vFlat;\n") + c.body},
+                      {Stage::Fragment, fs}};
+        const LinkResult r = link(in);
+        if (!r.ok) std::fprintf(stderr, "%s\n", r.log.c_str());
+        CHECK(r.ok);
+        CHECK(!r.flatPerVertex);
+        CHECK_EQ(r.flatAttribs, c.expectedAttribs);
+    }
+}
