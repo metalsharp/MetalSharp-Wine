@@ -2059,7 +2059,11 @@ static inline BOOL stage_manager_enabled(void)
 
                 if (!enteringFullScreen &&
                     [[NSProcessInfo processInfo] systemUptime] - enteredFullScreenTime > 1.0)
-                    nonFullscreenFrame = frame;
+                {
+                    /* MetalSharp: the frame for after full screen, where the window has its title bar again */
+                    nonFullscreenFrame = [[self class] frameRectForContentRect:contentRect
+                                                                     styleMask:[self styleMask] & ~NSWindowStyleMaskFullScreen];
+                }
 
                 [self updateFullscreen];
 
@@ -2851,6 +2855,9 @@ static inline BOOL stage_manager_enabled(void)
         query->window = [self retain];
         [self.queue query:query timeout:0.5];
         macdrv_release_query(query);
+
+        /* MetalSharp: a window that is to cover the screen takes all of it, also one of a fixed size */
+        if (macdrv_cocoa_fullscreen_managed(self)) return proposedSize;
 
         NSSize size = [self contentMaxSize];
         if (proposedSize.width < size.width)
