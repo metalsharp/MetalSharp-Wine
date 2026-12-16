@@ -15,6 +15,7 @@ arm64 build:
 - **Programs that lock their code pages while they run** (FEX patch 0150, #289). When another thread locked a page that FEX was reading to translate it, the fault went to the program as one in FEX's own code, and the program hung or went on with damaged state. It now gets the execute fault a processor raises, which names the right page. Tests `codelock` and `execfault`.
 - **A suspended thread keeps its native registers** when its x64 context is read and written back (patch 0367, #290). With FEX, the thread could crash as it went on. Test `ctxroundtrip`.
 - **32-bit programs run with FEX in a prefix the x86_64 build made** (patch 0366, #288).
+- **[mtld3d](https://github.com/athei/mtld3d) can attach to windows** (#267, by catalinb13). It and DXMT look up the Mac Driver's `macdrv_functions` table, which winemac.so exports (`dlls/winemac.drv/d3dmetal.c`). mtld3d is not included.
 
 Both builds:
 
