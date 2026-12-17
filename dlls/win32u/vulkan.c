@@ -491,6 +491,18 @@ static VkResult convert_instance_create_info( struct mempool *pool, VkInstanceCr
     return VK_SUCCESS;
 }
 
+/* Keyed mutexes are timeline semaphores shared as file descriptors. MoltenVK shares only binary ones. */
+static BOOL can_export_timeline_semaphores( struct vulkan_instance *instance, VkPhysicalDevice host_physical_device )
+{
+    VkSemaphoreTypeCreateInfo type = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
+    VkPhysicalDeviceExternalSemaphoreInfo info = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO, .pNext = &type,
+                                                  .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT};
+    VkExternalSemaphoreProperties props = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES};
+
+    instance->p_vkGetPhysicalDeviceExternalSemaphorePropertiesKHR( host_physical_device, &info, &props );
+    return !!(props.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT);
+}
+
 static VkResult init_physical_device( struct vulkan_physical_device *physical_device, VkPhysicalDevice host_physical_device,
                                       VkPhysicalDevice client_physical_device, struct vulkan_instance *instance )
 {
@@ -562,7 +574,8 @@ static VkResult init_physical_device( struct vulkan_physical_device *physical_de
         extensions.has_VK_KHR_external_memory_win32 = 0;
     }
     extensions.has_VK_KHR_win32_keyed_mutex = extensions.has_VK_KHR_timeline_semaphore &&
-                                              extensions.has_VK_KHR_external_semaphore_fd;
+                                              extensions.has_VK_KHR_external_semaphore_fd &&
+                                              can_export_timeline_semaphores( instance, host_physical_device );
 
     /* filter out unsupported client device extensions */
 #define USE_VK_EXT(x) client_physical_device->extensions.has_ ## x = extensions.has_ ## x;
