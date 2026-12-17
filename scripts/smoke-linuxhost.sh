@@ -10,7 +10,8 @@
 #   - Vulkan with a window through Venus (MetalSharp's MoltenVK),
 #   - Direct3D 11 through DXVK and Direct3D 12 through VKD3D-Proton (GRAPHICS_BACKEND=dxvk, vkd3d),
 #   - and a 32-bit program (new WoW64).
-# Each graphics program checks a pixel it rendered and presents frames to a window for about 3 s (tests/linuxhost).
+# Each graphics program checks a pixel it rendered and presents frames to a window for about 3 s (tests/linuxhost),
+# whose driver the Metal HUD has to name.
 # The first run unpacks the Debian root (~/.metalsharp/linuxhost) and creates the prefix: a few minutes. Any failure
 # stops the build (build-all.sh's smoke step).
 set -e
@@ -44,29 +45,30 @@ version=$(timeout 300 $WINE -linuxhost --version 2>/dev/null) || true
 
 failures=()
 passed=()
-route() {  # <name> <backend> <program> <pattern of success in its session log>
-  local name=$1 backend=$2 program=$3 pattern=$4 log
+route() {  # <name> <backend> <program> <pattern of success in its session log> [<driver wsd names in the Metal HUD>]
+  local name=$1 backend=$2 program=$3 pattern=$4 driver=${5-} log
   GRAPHICS_BACKEND=$backend METALSHARP_APP_NAME="smoke-$name" timeout 600 $WINE -linuxhost $program >/dev/null 2>&1 || true
   local logs=($LINUXHOST_LOG/*.log(Nom))   # newest first
   logs=(${logs:#*-boot.log})
   log=${logs[1]-}
-  if [[ -n $log ]] && grep -aq -- "$pattern" $log; then passed+=($name)
+  if [[ -n $log ]] && grep -aq -- "$pattern" $log &&
+     { [[ -z $driver ]] || grep -aqE "wsd: .* is drawn by $driver" $log }; then passed+=($name)
   else
     mkdir -p $ROOT/logs/smoke-linuxhost
     [[ -n $log ]] && cp $log $ROOT/logs/smoke-linuxhost/$name.log
     failures+=("$name (logs/smoke-linuxhost/$name.log)")
   fi
 }
-route d3d11-neptune neptune $BIN/d3dtest.exe 'd3dtest: PASS'
-route d3d12-neptune neptune $BIN/d3d12test.exe 'd3d12test: PASS'
+route d3d11-neptune neptune $BIN/d3dtest.exe 'd3dtest: PASS' 'Mullion [0-9a-f]{8}'
+route d3d12-neptune neptune $BIN/d3d12test.exe 'd3d12test: PASS' 'Mullion [0-9a-f]{8}'
 if [[ -d $APP/Contents/share/metalsharp/runtime/d3dmetal-gptk4-beta4 ]] && (( $(sw_vers -productVersion | cut -d. -f1) >= 27 )); then
-  route d3d11-d3dmetal d3dmetal $BIN/d3dtest.exe 'd3dtest: PASS'
-  route d3d12-d3dmetal d3dmetal $BIN/d3d12test.exe 'd3d12test: PASS'
+  route d3d11-d3dmetal d3dmetal $BIN/d3dtest.exe 'd3dtest: PASS' 'D3DMetal [0-9]'
+  route d3d12-d3dmetal d3dmetal $BIN/d3d12test.exe 'd3d12test: PASS' 'D3DMetal [0-9]'
 fi
-route gl46 neptune $BIN/gltest.exe 'gltest: PASS'
-route vulkan-venus neptune $BIN/vkwin.exe 'vkwin: PASS'
-route d3d11-dxvk dxvk $BIN/d3dtest.exe 'd3dtest: PASS'
-route d3d12-vkd3d vkd3d $BIN/d3d12test.exe 'd3d12test: PASS'
+route gl46 neptune $BIN/gltest.exe 'gltest: PASS' 'WineMetalGL [0-9]'
+route vulkan-venus neptune $BIN/vkwin.exe 'vkwin: PASS' 'Vulkan MoltenVK'
+route d3d11-dxvk dxvk $BIN/d3dtest.exe 'd3dtest: PASS' 'DXVK [0-9]'
+route d3d12-vkd3d vkd3d $BIN/d3d12test.exe 'd3d12test: PASS' 'VKD3D-Proton [0-9]'
 route wow64 neptune $ROOT/tests/bin/hello-i686.exe 'sizeof(void\*)=4'
 if (( $#failures )); then
   echo "smoke-linuxhost: failed: ${(j:, :)failures}" >&2

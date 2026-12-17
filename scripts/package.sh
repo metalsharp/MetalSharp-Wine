@@ -49,19 +49,9 @@ if [[ -f $DXBC/libdxbcconverter.dylib ]]; then
   lipo $DXBC/libdxbcconverter.dylib -thin arm64 -output $D/lib/libdxbcconverter.dylib 2>/dev/null || cp $DXBC/libdxbcconverter.dylib $D/lib/
   mkdir -p $D/share/licenses/dxc; cp $DXBC/LICENSE.dxc.txt $D/share/licenses/dxc/LICENSE.dxilconv.txt
 fi
-# MetalCL (OpenCL 3.1 on Metal; scripts/stage-metalcl.sh): its module beside Wine's, and its opencl.dll in lib/metalcl,
-# which scripts/metalcl-prefix.sh puts in a prefix. Wine's own opencl.dll stays the builtin one.
-MCL=$ROOT/deps/metalcl/arm64/wine-arm64
-if [[ -d $MCL ]]; then
-  for d in aarch64-windows i386-windows; do
-    cp $MCL/$d/metalcl.dll $D/lib/wine/$d/
-    mkdir -p $D/lib/metalcl/$d; cp $MCL/$d/opencl.dll $D/lib/metalcl/$d/
-  done
-  cp $MCL/aarch64-unix/{metalcl.so,libMetalCL.dylib,libMetalCLCompiler.dylib} $D/lib/wine/aarch64-unix/
-  rm -rf $D/share/licenses/metalcl; mkdir -p $D/share/licenses
-  cp -R $ROOT/deps/metalcl/arm64/LICENSES $D/share/licenses/metalcl
-  cp $ROOT/deps/metalcl/arm64/LICENSE $ROOT/deps/metalcl/arm64/VERSION $D/share/licenses/metalcl/
-fi
+# MetalCL (OpenCL 3.1 on Metal; scripts/stage-metalcl.sh) is the default OpenCL, so a package without it is an error
+# (SKIP=metalcl leaves Wine's own OpenCL)
+[[ " $SKIP " == *" metalcl "* ]] || bash ${0:A:h}/install-metalcl.sh $D/lib $ROOT/deps/metalcl/arm64 $D/share/licenses
 # innoextract (scripts/build-innoextract.sh), for unpacking Inno Setup installers
 if [[ -x $ROOT/deps/innoextract/innoextract ]]; then
   cp $ROOT/deps/innoextract/innoextract $D/bin/

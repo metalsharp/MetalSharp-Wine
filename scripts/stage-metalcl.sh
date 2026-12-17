@@ -1,7 +1,7 @@
 #!/bin/zsh
 # MetalCL (OpenCL 3.1 on Metal, metalsharp/MetalCL) for both Wines: downloads its release's Wine packages, checks them
 # against the SHA-256s below, and unpacks them into deps/metalcl/{arm64,x86_64}, where package.sh and
-# package-x86_64.sh (METALCL=deps/metalcl/x86_64) take it from. scripts/metalcl-prefix.sh makes it a prefix's OpenCL.
+# package-x86_64.sh take it from and make it the app's OpenCL (scripts/install-metalcl.sh).
 #   stage-metalcl.sh
 set -e
 source ${0:A:h}/env.sh

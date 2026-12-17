@@ -21,6 +21,7 @@ This page covers MetalSharp Wine 16.0. Options can change between releases.
 - [VKD3D / DXVK](#vkd3d--dxvk)
 - [D3DMetal](#d3dmetal)
 - [OpenGL](#opengl)
+- [OpenCL](#opencl)
 - [MetalVR](#metalvr)
 - [FEX](#fex)
 - [Metal HUD](#metal-hud)
@@ -378,6 +379,14 @@ OpenGL games use WineMetalGL on every lane.
 
 The full list is in [WineMetalGL's environment table](https://github.com/metalsharp/WineMetalGL/blob/main/docs/building.md#environment).
 
+## OpenCL
+
+[MetalCL](https://github.com/metalsharp/MetalCL) (OpenCL 3.1 on Metal) is the default, for 64-bit and 32-bit programs.
+
+| Variable | Values | What it does |
+|---|---|---|
+| `OPENCL_BACKEND` | `wine` | Uses Wine's own OpenCL, which is Apple's OpenCL 1.2, instead of MetalCL. 64-bit programs only. |
+
 ## MetalVR
 
 VR games render with [Mullion](#mullion), so its variables work here too. Setting up a headset is done in the MetalSharp app.
@@ -420,6 +429,8 @@ MetalSharp Wine already sets the best-tested values. Change them only for a game
 |---|---|---|
 | `MTL_HUD_ENABLED` | `1` on, `0` off | Shows Apple's performance HUD over the game, on any lane. In the x86_64 app, 32-bit games on `vkd3d` and `dxvk` start without it. |
 | `MTL_HUD_LOG_ENABLED` | `1` on | Also prints frame times each second. |
+
+Its last line names what draws the game: Mullion, VKD3D-Proton, DXVK, D3DMetal or WineMetalGL. Use it to check that a game runs on the lane you chose.
 
 ## Logs
 

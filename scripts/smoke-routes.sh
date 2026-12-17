@@ -7,6 +7,8 @@
 #   - be shown the NVIDIA GPU (an RTX 4080, vendor 10de), so games offer DLSS,
 #   - load NVAPI (NvAPI_Initialize returns 0),
 #   - and, on Mullion, run Mullion (its log, with NVIDIA's extension on),
+# 64-bit and 32-bit programs must get MetalCL as their OpenCL, in a new prefix and as a game Steam starts, and
+# OPENCL_BACKEND=wine must give a 64-bit one Wine's own. The lanes are checked
 # both when Wine starts it and when another Windows program starts it (cmd.exe here, Steam for games). The x86_64
 # app's lanes are Mullion, D3DMetal and VKD3D / DXVK, and so are the FEX app's where it carries D3DMetal (macOS 27
 # and later, as MetalSharp offers it). There a program must also run in Apple's CrossArchitecture, the x86_64 emulator
@@ -21,6 +23,7 @@ WINE=$APP/Contents/MacOS/wine
 [[ -x $WINE ]] || { echo "smoke-routes: no $WINE" >&2; exit 1; }
 BIN=$ROOT/tests/bin
 if [[ ! -f $BIN/d3d11info-x86_64.exe || ! -f $BIN/nvapiprobe-x86_64.exe || ! -f $BIN/cpuident-x86_64.exe ||
+      ! -f $BIN/clinfo-x86_64.exe || ! -f $BIN/clinfo-i686.exe || $BIN/clinfo-x86_64.exe -ot $ROOT/tests/src/clinfo.c ||
       $BIN/d3d11info-x86_64.exe -ot $ROOT/tests/src/d3d11info.c || $BIN/nvapiprobe-x86_64.exe -ot $ROOT/tests/src/nvapiprobe.c ]]; then
   zsh $S/build-tests.sh >/dev/null 2>&1 || { echo "smoke-routes: building tests/ failed (zsh scripts/build-tests.sh)" >&2; exit 1; }
 fi
@@ -77,6 +80,22 @@ MULLION_LOG_PATH=$dir/logs/" > $dir/.metalsharp/launch.env
     else failures+=("dxmt: Mullion wrote no log (MULLION_LOG_PATH)"); fi
   fi
 done
+
+if [[ " $SKIP " != *" metalcl "* ]]; then
+  dir=$WORK/opencl
+  mkdir -p $dir
+  for arch in x86_64 i686; do
+    (cd $dir && timeout 180 $WINE $BIN/clinfo-$arch.exe > $dir/$arch.txt 2>&1) || true
+    (cd $dir && SteamGameId=480 SteamAppId=480 timeout 180 $WINE $BIN/clinfo-$arch.exe > $dir/$arch-steam.txt 2>&1) || true
+    for out in $arch $arch-steam; do
+      check "OpenCL, $out" $dir/$out.txt '^platform: MetalCL'
+      check "OpenCL, $out" $dir/$out.txt '^kernel: ok'
+    done
+  done
+  (cd $dir && OPENCL_BACKEND=wine timeout 180 $WINE $BIN/clinfo-x86_64.exe > $dir/wine.txt 2>&1) || true
+  check "OpenCL, OPENCL_BACKEND=wine" $dir/wine.txt '^platform: Apple'
+  lanes+=(opencl)
+fi
 
 crossarch=($d3dmetal/external/CrossArchitecture.framework(N/))
 if [[ ${APP:t} != *x86_64* && $lanes = *d3dmetal* ]] && (( $#crossarch )); then

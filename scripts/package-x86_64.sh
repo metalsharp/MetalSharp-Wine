@@ -46,7 +46,7 @@
 #   [or, for a Wine of the bundle's version only: WINE_BUILD=<the x86_64 Wine's build tree> WINE_MODULES="ntdll win32u
 #   ..." (modules rebuilt there, which replace the bundle's; server for the wineserver)]
 #   [WFDX_SRC=<src/wfdxcompat>: WFDXCompat's license, by default the submodule]
-#   [METALCL=<deps/metalcl/x86_64>: MetalCL, OpenCL 3.1 on Metal (scripts/stage-metalcl.sh)]
+#   [METALCL=<deps/metalcl/x86_64, the default>: MetalCL, OpenCL 3.1 on Metal (scripts/stage-metalcl.sh)]
 #   WINEMETALGL=<install-x86_64/winemetalgl> VCRUN_X64=<Microsoft's x64 VC++ runtime DLLs> DEPS_SRC=<deps/src-x86_64:deps/src> LICENSES_EXTRA=<dir of license folders> (share/licenses)
 #   PREFIX_FILES=<install/ of build-all.sh's fonts, shader-compilers and addons steps> (default: install/): what wine.inf
 #   copies into every prefix (Liberation as arial/times/cour .ttf, Microsoft's x64 and x86 shader compilers), the
@@ -90,6 +90,8 @@ for f in x64/d3dcompiler_47.dll x64/dxcompiler.dll x64/dxil.dll x86/dxcompiler.d
   need "$PREFIX_FILES/share/wine/shadercompilers/$f"
 done
 need "$HERE/../resources/appcompat.env"
+METALCL=${METALCL:-$HERE/../deps/metalcl/x86_64}
+need "$METALCL/wine-x86_64/x86_64-windows/opencl.dll"  # zsh scripts/stage-metalcl.sh
 need "$MOLTENVK/libMoltenVK.dylib"
 need "$NGX/nvngx.dll"
 need "$D3DMETAL/external/D3DMetal.framework"
@@ -356,18 +358,8 @@ if [ -n "${WINEMETALGL:-}" ]; then
   rm -rf "$C/lib/winemetalgl"; cp -Rp "$WINEMETALGL/lib" "$C/lib/winemetalgl"
 fi
 
-# MetalCL (OpenCL 3.1 on Metal; METALCL: scripts/stage-metalcl.sh's deps/metalcl/x86_64): its module beside Wine's,
-# and its opencl.dll in lib/metalcl, which scripts/metalcl-prefix.sh puts in a prefix. Wine's own opencl.dll stays.
-if [ -n "${METALCL:-}" ]; then
-  for d in x86_64-windows i386-windows; do
-    cp -p "$METALCL/wine-x86_64/$d/metalcl.dll" "$C/lib/wine/$d/"
-    mkdir -p "$C/lib/metalcl/$d"; cp -p "$METALCL/wine-x86_64/$d/opencl.dll" "$C/lib/metalcl/$d/"
-  done
-  for f in metalcl.so libMetalCL.dylib libMetalCLCompiler.dylib; do cp -p "$METALCL/wine-x86_64/x86_64-unix/$f" "$C/lib/wine/x86_64-unix/"; done
-  rm -rf "$C/share/licenses/metalcl"; mkdir -p "$C/share/licenses"
-  cp -Rp "$METALCL/LICENSES" "$C/share/licenses/metalcl"
-  cp -p "$METALCL/LICENSE" "$METALCL/VERSION" "$C/share/licenses/metalcl/"
-fi
+# MetalCL (OpenCL 3.1 on Metal), the default OpenCL as on MetalSharp Wine
+bash "$HERE/install-metalcl.sh" "$C/lib" "$METALCL" "$C/share/licenses"
 
 # MetalVR (METALVR: MetalSharp Wine's install/ after build-metalvr.sh), as on MetalSharp Wine: the OpenXR runtime and
 # OpenComposite in lib/metalvr, x86_64 Windows code this Wine runs as it is, and metalvrd, which is arm64 like the

@@ -77,6 +77,8 @@ Some steps take what this repository does not build:
 
 WineMetalGL's `opengl32.dll` is installed as the builtin `opengl32` (`lib/wine`), as Mullion's DLLs are, so a prefix's System32 copy is WineMetalGL's. Wine's own is in `lib/wine-opengl`, for `OPENGL_BACKEND=wine`. Run `build-winemetalgl.sh` again after `build-wine.sh install`, which puts Wine's back.
 
+MetalCL's `opencl.dll` is the builtin `opencl` in the same way, with Wine's own in `lib/wine-opencl` for `OPENCL_BACKEND=wine`. `stage-metalcl.sh` downloads MetalCL's release for both Wines, and `package.sh` and `package-x86_64.sh` put it in the app (`install-metalcl.sh`). They stop when it is missing; `SKIP=metalcl` builds the arm64 app without it.
+
 Each step is also its own script:
 - `build-deps.sh`, `build-wine.sh` and `build-fex.sh`
 - `build-llvm23.sh` (which `build-mullion.sh` and `build-mullion-x86_64.sh` run when needed; it fetches LLVM 23.1.7's sources) and `build-mullion.sh`
@@ -106,7 +108,7 @@ Each step is also its own script:
 
 `sign-app.sh` builds `MetalSharp-Wine.app` with the hardened runtime and compiles the icon (`actool`, from Xcode). It needs a Developer ID certificate and a provisioning profile with the cross-architecture entitlement.
 
-**`smoke-routes.sh <app>`** runs last, on the signed app (build-all.sh's `smoke` step; `package-x86_64.sh` runs it on the x86_64 app). For each graphics lane (Mullion, VKD3D / DXVK, and D3DMetal where the app carries it, on macOS 27 and later for the arm64 one) it starts the D3D11 probe and NVAPI probe from a folder with a `.metalsharp/launch.env` and DLSS, both directly and from `cmd.exe` as Steam starts games, and fails unless they get the launch environment (`GRAPHICS_BACKEND`, `MTL_HUD_ENABLED`), the NVIDIA GPU (RTX 4080), NVAPI and, on Mullion, Mullion's log. It needs the Mac's GPU, so it runs where the apps are built, not in CI; an app it fails is not released.
+**`smoke-routes.sh <app>`** runs last, on the signed app (build-all.sh's `smoke` step; `package-x86_64.sh` runs it on the x86_64 app). For each graphics lane (Mullion, VKD3D / DXVK, and D3DMetal where the app carries it, on macOS 27 and later for the arm64 one) it starts the D3D11 probe and NVAPI probe from a folder with a `.metalsharp/launch.env` and DLSS, both directly and from `cmd.exe` as Steam starts games, and fails unless they get the launch environment (`GRAPHICS_BACKEND`, `MTL_HUD_ENABLED`), the NVIDIA GPU (RTX 4080), NVAPI and, on Mullion, Mullion's log. It also fails when a program's OpenCL is not MetalCL. It needs the Mac's GPU, so it runs where the apps are built, not in CI; an app it fails is not released.
 
 **`smoke-steam.sh <app> [Steam folder]`** starts Steam, logged out, in a new prefix three times and waits for its window. It reads an installed Windows Steam from `STEAM_DIR`, without its login, games or settings. `build-all.sh` needs `STEAM_DIR` when `SIGN_IDENTITY` is set, and skips the step for an ad hoc build without it.
 
