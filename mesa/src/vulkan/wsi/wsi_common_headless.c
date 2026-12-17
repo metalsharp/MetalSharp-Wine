@@ -26,6 +26,7 @@
 #include "util/macros.h"
 #include "util/timespec.h"
 #include "vk_util.h"
+#include "vk_device.h"
 #include "vk_instance.h"
 #include "vk_physical_device.h"
 #include "wsi_common_entrypoints.h"
@@ -60,7 +61,7 @@ struct wsi_headless_surface {
 };
 
 /* wsd_protocol.h (voile-lkd), the parts used here */
-enum { WSD_BUFFER_ATTACH = 9, WSD_BUFFER_DETACH = 10, WSD_PRESENT_REGION = 18 };
+enum { WSD_BUFFER_ATTACH = 9, WSD_BUFFER_DETACH = 10, WSD_PRESENT_REGION = 18, WSD_WINDOW_DRIVER = 36 };
 enum { WSD_FMT_BGRA8 = 1, WSD_FMT_RGBA8 = 2 };
 struct wsd_buffer { uint32_t buffer_id; };
 struct wsd_buffer_attach {
@@ -189,6 +190,27 @@ wsd_chain_destroy(struct wsd_chain_state *w)
    pthread_mutex_unlock(&wsd_lock);
    wsd_free_buffers(w);
    free(w);
+}
+
+/* Names the driver that draws the window in wsd's Metal HUD, from what the Vulkan instance says of itself: DXVK and
+ * VKD3D-Proton give their name and version as the engine's. Any other program draws with Vulkan itself, which is
+ * MoltenVK's on the host. */
+static void
+wsd_name_driver(struct wsd_chain_state *w, const struct vk_app_info *app)
+{
+   struct { uint32_t window_id; char name[96]; } msg = { .window_id = w->window_id };
+   const char *engine = app->engine_name ? app->engine_name : "", *name = NULL;
+   uint32_t v = app->engine_version;
+   int len;
+
+   if (!strcmp(engine, "DXVK")) name = "DXVK";
+   else if (!strcmp(engine, "vkd3d") || !strcmp(engine, "VKD3D-Proton")) name = "VKD3D-Proton";
+   if (name && v)
+      len = snprintf(msg.name, sizeof(msg.name), "%s %u.%u.%u", name, VK_API_VERSION_MAJOR(v), VK_API_VERSION_MINOR(v),
+                     VK_API_VERSION_PATCH(v));
+   else
+      len = snprintf(msg.name, sizeof(msg.name), "%s", name ? name : "Vulkan MoltenVK");
+   wsd_send(WSD_WINDOW_DRIVER, &msg, sizeof(msg.window_id) + len, -1);
 }
 
 static uint64_t
@@ -731,6 +753,7 @@ wsi_headless_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
       result = VK_ERROR_SURFACE_LOST_KHR;
       goto fail;
    }
+   if (wsd) wsd_name_driver(chain->wsd, &vk_device_from_handle(device)->physical->instance->app_info);
 #endif
    *swapchain_out = &chain->base;
 
