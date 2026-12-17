@@ -8,9 +8,11 @@ Both builds:
 
 - **OpenCL 3.1 on Metal with [MetalCL](https://github.com/metalsharp/MetalCL) 1.3.1**, for 64-bit and 32-bit programs. Wine's own OpenCL passes Apple's OpenCL 1.2 through; MetalCL has all of OpenCL 3.1 that is required, with images, half precision, sub-groups and SPIR-V, as well as double precision, the optional features of OpenCL C 2.0, command buffers, 64-bit atomics, cooperative matrices and sharing with Direct3D 10 and 11 and OpenGL, and is as fast or faster. The app carries it (`scripts/stage-metalcl.sh`, which checks the release's SHA-256s), and `scripts/metalcl-prefix.sh WINE_ROOT PREFIX` makes it a prefix's OpenCL (`--off` gives the prefix Wine's own again). Wine's own opencl.dll stays the builtin one, so a prefix uses MetalCL only once the script has run.
 - **WineMetalGL `f2595b68`** (from `5aa7c4ec`, #314): MetalCL can use OpenGL buffers and textures without copies (metalsharp/WineMetalGL#166). A crash while the pipeline cache saved its files is fixed (metalsharp/WineMetalGL#163, metalsharp/WineMetalGL#164), and an abort in another program's signal handler is no longer reported as a WineMetalGL crash (metalsharp/WineMetalGL#165, by pparanoiidd).
+- **`NativeFullscreenCaptioned` works with `Decorated=N` set too** (patches 0378 for arm64, 0190 for x86_64, #318 and #319). It was ignored then, as macOS has to draw the title bar of a window it takes to full screen. It now does when the option is on (#306).
 
 arm64 build:
 
+- **32-bit programs no longer get a wrong integer from a float** (FEX patch 0153, #317). With reduced x87 precision, their default, storing a float as a 64-bit integer looked at the unused half of the register as well, and what was left there could turn a good number into 0x8000000000000000. Programs from older Microsoft compilers convert every float that way and read it as 0. 15.0, 15.5 and 16.0 have the bug. Found while looking into EverQuest's crash at character select (#306).
 - **Steam games on the Linux engine start again after Steam updates itself.** Their prefix kept the Steam libraries it was made with, which can't talk to a newer client: Rocket League closed with an error as it called Steam. `linuxhost` now renews them at each launch.
 
 ## 16.0

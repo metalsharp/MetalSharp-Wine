@@ -113,7 +113,7 @@ The values are `y` and `n`.
 |---|---|---|
 | `RetinaMode` | `n` | Shows programs the display's full resolution. Sharper, and slower in games. For the whole prefix only. |
 | `NativeFullscreen` | `y` | Gives fullscreen games a macOS full screen Space of their own. |
-| `NativeFullscreenCaptioned` | `n` | The same for a game that only has a window with a title bar, such as EverQuest. Its window has to be as large as the screen. |
+| `NativeFullscreenCaptioned` | `n` | The same for a game that only has a window with a title bar, such as EverQuest. Its window has to be as large as the screen. macOS then draws the title bar, even with `Decorated=n`. |
 | `UseNotchArea` | `n` | Uses the strip beside the camera on a MacBook's screen. For the whole prefix only. |
 | `CaptureDisplaysForFullscreen` | `n` | Blacks out the other displays in full screen. |
 | `AllowVerticalSync` | `y` | Lets OpenGL programs use VSync. |
