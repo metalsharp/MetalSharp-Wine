@@ -10,6 +10,13 @@ Both builds:
 - **WineMetalGL `e1e54efe`** (from `5aa7c4ec`, #314 and #327): MetalCL can use OpenGL buffers and textures without copies (metalsharp/WineMetalGL#166). A crash while the pipeline cache saved its files is fixed (metalsharp/WineMetalGL#163, metalsharp/WineMetalGL#164), and an abort in another program's signal handler is no longer reported as a WineMetalGL crash (metalsharp/WineMetalGL#165, by pparanoiidd).
 - **The Metal HUD names WineMetalGL** and its version (metalsharp/WineMetalGL#167), as it does Mullion, DXVK and VKD3D-Proton.
 - **A third mode for the D3DMetal cache, `METALSHARP_PIPELINE_CACHE=hack`** (#304, by tlzxsun), on macOS 27.2 and later. It gives Metal's own shader cache 8 GB for each store instead of 1, so a large game loses fewer of its compiled shaders between launches, and writes no pipeline archives. Off by default (docs/OPTIONS.md).
+- **MetalVulkan `3cf49e6b`** (from `12a93c53`, metalsharp/MetalVulkan#80), for path traced games:
+  - [RTX Remix](https://github.com/NVIDIAGameWorks/rtx-remix)'s shaders build: 64-bit atomics in ray tracing stages, and ray payloads with arrays of packed vectors (216 of its 217 ray tracing shaders, from 164).
+  - Portal with RTX's textures load: RTX IO unpacks them on the GPU, and its decompressor waited for ever on a lost event, did not compile, and ran every lane's code.
+  - DLSS Super Resolution and Ray Reconstruction for Vulkan programs, on MetalFX, with `METALSHARP_VULKAN_DLSS=1`. RTX Remix games use Ray Reconstruction for their upscaling and denoising, and `METALSHARP_DLSS_SCALE=ultra_performance` renders them at a third of the width: about half the frame time in a test room seen through glass.
+  - Quake II RTX starts: it asks for pipeline statistics queries, which Apple GPUs don't have, and never uses them.
+- **Windows' I/O rings** (patches 0381 for arm64, 0192 for x86_64, #329 and #330). NVIDIA's RTX IO reads Portal with RTX's texture packages through them. They run in user mode, as Windows' own do where the kernel has none. Tests in `kernelbase/tests/file.c`.
+- **DLSS for Vulkan programs** (patches 0382 for arm64, 0193 for x86_64, #331 and #332). With `METALSHARP_VULKAN_DLSS=1`, Wine has MetalVulkan's NGX core register itself as a program makes its Vulkan instance, so NVIDIA's NGX library finds it. On the arm64 build, native arm64 programs (Remix's renderer is one) now get the VKD3D lane's `nvngx.dll` too. Tried with Remix on the arm64 build; the x86_64 build's was only compiled.
 - **`NativeFullscreenCaptioned` works with `Decorated=N` set too** (patches 0378 for arm64, 0190 for x86_64, #318 and #319). It was ignored then, as macOS has to draw the title bar of a window it takes to full screen. It now does when the option is on (#306).
 
 arm64 build:

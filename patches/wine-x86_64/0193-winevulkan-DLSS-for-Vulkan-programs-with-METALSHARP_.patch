@@ -1,0 +1,60 @@
+From bcf44734f8d1703e14232083563e73651d3a3ad2 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Thu, 17 Dec 2026 14:19:10 -0700
+Subject: [PATCH 193/193] winevulkan: DLSS for Vulkan programs with
+ METALSHARP_VULKAN_DLSS=1.
+
+NVIDIA's NGX library, which RTX Remix has linked in, finds the NGX core by
+registry values and a signature it trusts. winevulkan has MetalVulkan's core
+write them when the program makes its Vulkan instance.
+---
+ dlls/winevulkan/loader.c | 29 +++++++++++++++++++++++++++++
+ 1 file changed, 29 insertions(+)
+
+diff --git a/dlls/winevulkan/loader.c b/dlls/winevulkan/loader.c
+index d9aa0ae32d3..521fc085c9f 100644
+--- a/dlls/winevulkan/loader.c
++++ b/dlls/winevulkan/loader.c
+@@ -436,6 +436,28 @@ static BOOL is_device_extension_supported(VkPhysicalDevice physical_device, cons
+     return FALSE;
+ }
+ 
++#ifdef _WIN64
++/* METALSHARP_VULKAN_DLSS=1: DLSS for Vulkan programs, on MetalFX. NVIDIA's NGX library, linked into the program, looks
++ * for the driver's NGX core by registry values that NVIDIA's installer writes, and for a signature it trusts; the
++ * core (MetalVulkan's nvngx.dll) writes both into the prefix itself, before the program can ask. */
++static BOOL CALLBACK register_vulkan_ngx(INIT_ONCE *once, void *param, void **context)
++{
++    BOOL (WINAPI *register_ngx)(void);
++    char value[4];
++    HMODULE ngx;
++
++    if (GetEnvironmentVariableA("METALSHARP_VULKAN_DLSS", value, sizeof(value)) != 1 || value[0] != '1')
++        return TRUE;
++    if (!(ngx = LoadLibraryW(L"nvngx.dll")))
++        WARN("No NGX core, error %lu.\n", GetLastError());
++    else if (!(register_ngx = (void *)GetProcAddress(ngx, "MetalSharpRegisterVulkanNGX")))
++        WARN("The NGX core has no Vulkan DLSS.\n");
++    else if (!register_ngx())
++        WARN("The NGX core could not register itself.\n");
++    return TRUE;
++}
++#endif
++
+ VkResult WINAPI vkCreateInstance(const VkInstanceCreateInfo *create_info,
+         const VkAllocationCallbacks *allocator, VkInstance *ret)
+ {
+@@ -450,6 +472,13 @@ VkResult WINAPI vkCreateInstance(const VkInstanceCreateInfo *create_info,
+     if (!wine_vk_init_once())
+         return VK_ERROR_INITIALIZATION_FAILED;
+ 
++#ifdef _WIN64
++    {
++        static INIT_ONCE ngx_once = INIT_ONCE_STATIC_INIT;
++        InitOnceExecuteOnce(&ngx_once, register_vulkan_ngx, NULL, NULL);
++    }
++#endif
++
+     if ((app_info = create_info->pApplicationInfo))
+     {
+         TRACE("Application name %s, application version %#x.\n", debugstr_a(app_info->pApplicationName), app_info->applicationVersion);

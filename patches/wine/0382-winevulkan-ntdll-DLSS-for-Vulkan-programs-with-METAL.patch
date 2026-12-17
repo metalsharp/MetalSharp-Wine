@@ -1,0 +1,102 @@
+From 0bf60d11b4efde0ac378690b19a36e99d7676c89 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Thu, 17 Dec 2026 14:19:10 -0700
+Subject: [PATCH 382/382] winevulkan, ntdll: DLSS for Vulkan programs with
+ METALSHARP_VULKAN_DLSS=1.
+
+NVIDIA's NGX library, which RTX Remix has linked in, finds the NGX core by
+registry values and a signature it trusts. winevulkan has MetalVulkan's core
+write them when the program makes its Vulkan instance, and ntdll loads that core
+for native arm64 programs too, which Remix's renderer is, where they got
+Mullion's before.
+---
+ dlls/ntdll/unix/loader.c | 15 ++++++++++-----
+ dlls/winevulkan/loader.c | 29 +++++++++++++++++++++++++++++
+ 2 files changed, 39 insertions(+), 5 deletions(-)
+
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index 84142bf37b8..1a2b737d896 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -1521,16 +1521,21 @@ BOOL vkd3d_runtime_available(void)
+ 
+ /* D3D12 and DXGI from VKD3D-Proton, and D3D10/11 when it has them (the DXVK that its DXGI belongs to, which also
+  * makes D3D11 devices on D3D12 ones: D3D11On12CreateDevice); otherwise DXVK's, from resolve_dxvk_pe_path(). The lane's
+- * own NGX core and NVAPI too, where it has them (DLSS on MetalFX), in place of Mullion's builtins of those names. */
+-static char *resolve_vkd3d_pe_path( const char *module )
++ * own NGX core and NVAPI too, where it has them (DLSS on MetalFX), in place of Mullion's builtins of those names.
++ * With METALSHARP_VULKAN_DLSS=1 Vulkan programs use the NGX core as well, native arm64 ones included (RTX Remix's
++ * renderer), whatever their D3D backend is: the file is ARM64X, so it suits them all. */
++static char *resolve_vkd3d_pe_path( const char *module, USHORT machine )
+ {
+     static const char *const names[] = { "d3d12.dll", "d3d12core.dll", "dxgi.dll", "d3d11.dll", "d3d10core.dll",
+                                          "nvngx.dll", "nvapi64.dll" };
+-    const char *name = strrchr( module, '/' );
++    const char *name = strrchr( module, '/' ), *vulkan_dlss = getenv( "METALSHARP_VULKAN_DLSS" );
+     unsigned int i;
+ 
+-    if (!vkd3d_graphics_backend_enabled()) return NULL;
+     name = name ? name + 1 : module;
++    if (vulkan_dlss && !strcmp( vulkan_dlss, "1" ) && !strcasecmp( name, "nvngx.dll" ) &&
++        (machine == IMAGE_FILE_MACHINE_AMD64 || machine == IMAGE_FILE_MACHINE_ARM64))
++        return vkd3d_pe_path( "nvngx.dll" );
++    if (!vkd3d_graphics_backend_enabled()) return NULL;
+     for (i = 0; i < ARRAY_SIZE(names); i++)
+         if (!strcasecmp( name, names[i] )) return vkd3d_pe_path( names[i] );
+     return NULL;
+@@ -1696,7 +1701,7 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
+     /* VKD3D-Proton and DXVK (GRAPHICS_BACKEND=vkd3d or dxvk; VKD3D-Proton for x86_64 programs, DXVK for x86_64
+      * and 32-bit ones): PE only, no unix side */
+     {
+-        char *dxvk_pe = resolve_vkd3d_pe_path( file + pos + 1 );
++        char *dxvk_pe = resolve_vkd3d_pe_path( file + pos + 1, search_machine );
+ 
+         if (!dxvk_pe && !is_d7vk_proxy_file( nt_name ))
+             dxvk_pe = resolve_dxvk_pe_path( file + pos + 1, search_machine );
+diff --git a/dlls/winevulkan/loader.c b/dlls/winevulkan/loader.c
+index d9aa0ae32d3..521fc085c9f 100644
+--- a/dlls/winevulkan/loader.c
++++ b/dlls/winevulkan/loader.c
+@@ -436,6 +436,28 @@ static BOOL is_device_extension_supported(VkPhysicalDevice physical_device, cons
+     return FALSE;
+ }
+ 
++#ifdef _WIN64
++/* METALSHARP_VULKAN_DLSS=1: DLSS for Vulkan programs, on MetalFX. NVIDIA's NGX library, linked into the program, looks
++ * for the driver's NGX core by registry values that NVIDIA's installer writes, and for a signature it trusts; the
++ * core (MetalVulkan's nvngx.dll) writes both into the prefix itself, before the program can ask. */
++static BOOL CALLBACK register_vulkan_ngx(INIT_ONCE *once, void *param, void **context)
++{
++    BOOL (WINAPI *register_ngx)(void);
++    char value[4];
++    HMODULE ngx;
++
++    if (GetEnvironmentVariableA("METALSHARP_VULKAN_DLSS", value, sizeof(value)) != 1 || value[0] != '1')
++        return TRUE;
++    if (!(ngx = LoadLibraryW(L"nvngx.dll")))
++        WARN("No NGX core, error %lu.\n", GetLastError());
++    else if (!(register_ngx = (void *)GetProcAddress(ngx, "MetalSharpRegisterVulkanNGX")))
++        WARN("The NGX core has no Vulkan DLSS.\n");
++    else if (!register_ngx())
++        WARN("The NGX core could not register itself.\n");
++    return TRUE;
++}
++#endif
++
+ VkResult WINAPI vkCreateInstance(const VkInstanceCreateInfo *create_info,
+         const VkAllocationCallbacks *allocator, VkInstance *ret)
+ {
+@@ -450,6 +472,13 @@ VkResult WINAPI vkCreateInstance(const VkInstanceCreateInfo *create_info,
+     if (!wine_vk_init_once())
+         return VK_ERROR_INITIALIZATION_FAILED;
+ 
++#ifdef _WIN64
++    {
++        static INIT_ONCE ngx_once = INIT_ONCE_STATIC_INIT;
++        InitOnceExecuteOnce(&ngx_once, register_vulkan_ngx, NULL, NULL);
++    }
++#endif
++
+     if ((app_info = create_info->pApplicationInfo))
+     {
+         TRACE("Application name %s, application version %#x.\n", debugstr_a(app_info->pApplicationName), app_info->applicationVersion);
