@@ -30,6 +30,7 @@ struct wsd_host
     void *surface;
     int width, height;      /* the surface's */
     uint32_t window_id;     /* its top-level window's wsd window */
+    uint32_t named_window;  /* the one that was told the driver's name */
     uint32_t index;         /* in hosts[], for buffer ids */
     uint32_t stride, buffer_width, buffer_height;
     size_t size;
@@ -217,6 +218,21 @@ void wmgl_wsd_forget_surface( void *surface )
     pthread_mutex_unlock( &lock );
 }
 
+/* Names WineMetalGL in wsd's Metal HUD, which is the one the frames are shown with: the core's own line
+ * (core/metal/hud.mm) is for a layer in its process. Under lock. */
+static void name_driver( struct wsd_host *host )
+{
+    struct { struct wsd_window window; char name[64]; } msg;
+    int major = 0, minor = 0, patch = 0, len;
+    if (host->named_window == host->window_id) return;
+    host->named_window = host->window_id;
+    if (wmgl.version) wmgl.version( &major, &minor, &patch );
+    len = major ? snprintf( msg.name, sizeof(msg.name), "WineMetalGL %d.%d.%d", major, minor, patch )
+                : snprintf( msg.name, sizeof(msg.name), "WineMetalGL" );
+    msg.window.window_id = host->window_id;
+    p_send( WSD_WINDOW_DRIVER, &msg, sizeof(msg.window) + len, -1 );
+}
+
 /* Buffers for the surface's size, attached to its window. Under lock. */
 static BOOL ensure_buffers( struct wsd_host *host )
 {
@@ -285,6 +301,7 @@ BOOL wmgl_wsd_present( void *surface, int *presented )
         pthread_mutex_unlock( &lock );
         return TRUE;
     }
+    name_driver( host );
     /* A free buffer, waiting at most 100 ms for wsd to give one back (a frame it never took is then reused). */
     clock_gettime( CLOCK_REALTIME, &deadline );
     deadline.tv_nsec += 100000000;

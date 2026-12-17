@@ -13,6 +13,7 @@
 
 #include "core/context.h"
 #include "core/metal/device.h"
+#include "core/metal/hud.h"
 #include "core/util/settings.h"
 #include "core/proc_table.h"
 #include "core/stats.h"
@@ -196,6 +197,7 @@ WMGL_EXPORT wmgl_surface* wmgl_surface_create_window(void* layer, int format, in
     CallPool pool;  // see CallPool (context.h)
     auto* surface = new Surface((__bridge CAMetalLayer*)layer, format, width, height);
     surface->retain();
+    if (layer) showNameInMetalHud();
     WMGL_INFO(Driver, "surface %p: window %dx%d, pixel format %d", surface, width, height, format);
     return reinterpret_cast<wmgl_surface*>(surface);
 }
