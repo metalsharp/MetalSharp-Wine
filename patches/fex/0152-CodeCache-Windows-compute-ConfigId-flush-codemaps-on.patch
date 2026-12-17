@@ -1,0 +1,397 @@
+From 11557e54162713312685723e7d5d80d4e4cca07e Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Jos=C3=A9=20Luis=20Huertas?= <jhuertas@ingsw.com>
+Date: Wed, 16 Dec 2026 15:52:16 -0300
+Subject: [PATCH 152/152] CodeCache/Windows: compute ConfigId, flush codemaps on exit,
+ and fix AOT mapping (#309)
+
+- Implement AbstractCodeCache::ComputeConfigId() hashing HostFeatures
+  and FEXCore::Config::SerializeForCache() with XXH3, and use it in both
+  ImageTracker::LoadAOTImages() and FEXOfflineCompiler::ProcessAll().
+- Call Allocator::FlushCodeWrites() in CodeCache::FinalizeCodePages().
+- Flush and close active codemaps in ARM64EC ProcessTerm() and WoW64
+  BTCpuProcessTerm().
+- Normalize cache directory separators, map AOT cache files PAGE_READONLY
+  (LoadCache copies into JIT buffers), and cleanly unmap AOT sections on
+  HandleImageUnmap().
+- Load _environ and initialize UnixLib/MAP_JIT/TSO detection in
+  FEXOfflineCompiler on Windows/Wine so offline-compiled caches match the
+  runtime ConfigId.
+---
+ FEXCore/Source/Interface/Context/Context.h  |  2 +
+ FEXCore/Source/Interface/Core/CodeCache.cpp | 30 ++++++++
+ FEXCore/include/FEXCore/Core/CodeCache.h    |  5 ++
+ Source/Tools/FEXOfflineCompiler/Main.cpp    | 84 ++++++++++++++++++---
+ Source/Windows/ARM64EC/Module.cpp           |  7 +-
+ Source/Windows/Common/ImageTracker.cpp      | 42 ++++++++---
+ Source/Windows/WOW64/Module.cpp             |  7 +-
+ 7 files changed, 154 insertions(+), 23 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index fc08405dad2..fecf76e1dfb 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -92,6 +92,8 @@ class CodeCache : public AbstractCodeCache {
+ 
+   void FinalizeCodePages(MappedCodeCacheFile&, std::span<std::byte> CodeRange) override;
+ 
++  uint64_t GetConfigId() const override;
++
+   /**
+    * Performs expensive extra validation on the loaded code cache data.
+    *
+diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
+index dc76d8509c4..a9f71598ae5 100644
+--- a/FEXCore/Source/Interface/Core/CodeCache.cpp
++++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
+@@ -16,6 +16,8 @@
+ #include <Interface/Core/OpcodeDispatcher.h>
+ #include <Interface/IR/PassManager.h>
+ 
++#include <FEXCore/Config/Config.h>
++#include <FEXCore/Core/HostFeatures.h>
+ #include <FEXCore/Core/Thunks.h>
+ #include <FEXCore/HLE/SourcecodeResolver.h>
+ #include <FEXCore/HLE/SyscallHandler.h>
+@@ -88,6 +90,29 @@ uintptr_t AbstractCodeCache::FindBlockHeaderInMappedCodeBuffer(uintptr_t Address
+   return 0;
+ }
+ 
++uint64_t AbstractCodeCache::ComputeConfigId(const HostFeatures& Features, bool Is64BitMode) {
++  const auto SerializedConfig = FEXCore::Config::SerializeForCache();
++  const auto FeatureHash = Features.HashForCaching();
++
++  struct __attribute__((packed)) {
++    uint64_t HostFeaturesHash;
++    uint32_t HostType;
++    uint8_t Is64Bit;
++  } Header = {
++    FeatureHash.HostFeaturesHash,
++    FEXCore::ToUnderlying(FeatureHash.HostType),
++    static_cast<uint8_t>(Is64BitMode ? 1 : 0),
++  };
++
++  XXH3_state_t* State = XXH3_createState();
++  XXH3_64bits_reset(State);
++  XXH3_64bits_update(State, &Header, sizeof(Header));
++  XXH3_64bits_update(State, SerializedConfig.data(), SerializedConfig.size());
++  const uint64_t Digest = XXH3_64bits_digest(State);
++  XXH3_freeState(State);
++  return Digest;
++}
++
+ fextl::string CodeMap::GetBaseFilename(const ExecutableFileInfo& MainExecutable, bool AddNombSuffix) {
+   auto FileId = MainExecutable.FileId;
+ 
+@@ -283,6 +308,10 @@ CodeCache::CodeCache(ContextImpl& CTX_)
+   : CTX(CTX_) {}
+ CodeCache::~CodeCache() = default;
+ 
++uint64_t CodeCache::GetConfigId() const {
++  return ComputeConfigId(CTX.HostFeatures, CTX.Config.Is64BitMode());
++}
++
+ struct CodeCacheHeader {
+   std::array<char, 4> Magic = ExpectedMagic;
+   // Version history:
+@@ -1068,6 +1097,7 @@ void CodeCache::FinalizeCodePages(MappedCodeCacheFile& Code, std::span<std::byte
+ #endif
+ 
+   ARMEmitter::Emitter::ClearICache(CodeRange.data(), Size);
++  Allocator::FlushCodeWrites(CodeRange.data(), Size);
+ }
+ 
+ } // namespace FEXCore::Context
+diff --git a/FEXCore/include/FEXCore/Core/CodeCache.h b/FEXCore/include/FEXCore/Core/CodeCache.h
+index 418d31ce468..44444ffc3d8 100644
+--- a/FEXCore/include/FEXCore/Core/CodeCache.h
++++ b/FEXCore/include/FEXCore/Core/CodeCache.h
+@@ -22,6 +22,8 @@
+ 
+ namespace FEXCore {
+ 
++struct HostFeatures;
++
+ namespace Core {
+   struct InternalThreadState;
+ } // namespace Core
+@@ -301,6 +303,9 @@ class AbstractCodeCache {
+    */
+   virtual void FinalizeCodePages(MappedCodeCacheFile&, std::span<std::byte> CodeRange) = 0;
+ 
++  virtual uint64_t GetConfigId() const = 0;
++  static uint64_t ComputeConfigId(const HostFeatures& Features, bool Is64BitMode);
++
+   void RegisterMappedCodeBuffer(MappedCodeCacheFile&);
+   void UnregisterMappedCodeBuffer(MappedCodeCacheFile&);
+   bool IsAddressInMappedCodeBuffer(uintptr_t Address) const;
+diff --git a/Source/Tools/FEXOfflineCompiler/Main.cpp b/Source/Tools/FEXOfflineCompiler/Main.cpp
+index 621a27d5cfb..06bbd8d037b 100644
+--- a/Source/Tools/FEXOfflineCompiler/Main.cpp
++++ b/Source/Tools/FEXOfflineCompiler/Main.cpp
+@@ -15,6 +15,7 @@
+ #include <FEXCore/Core/HostFeatures.h>
+ #include <FEXCore/Debug/InternalThreadState.h>
+ #include <FEXCore/HLE/SourcecodeResolver.h>
++#include <FEXCore/Utils/AllocatorHooks.h>
+ 
+ #include <Common/ArgumentLoader.h>
+ #include <Common/Config.h>
+@@ -38,6 +39,7 @@
+ #include <sys/mman.h>
+ #else
+ #include <Common/CPUFeatures.h>
++#include <Common/FEXUnixLib.h>
+ #include <Common/Handle.h>
+ #include <Common/ImageTracker.h>
+ #include <Common/InvalidationTracker.h>
+@@ -429,18 +431,41 @@ static std::optional<std::string> GenerateSingleCache(FEXCore::ExecutableFileInf
+   const bool Is64Bit = Is64BitCompiler;
+ #endif
+   FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, Is64Bit ? "1" : "0");
++  FEXCore::Config::Set(FEXCore::Config::CONFIG_ENABLECODECACHINGWIP, "1");
++#ifdef _WIN32
++  if (!Is64Bit && !getenv("FEX_X87REDUCEDPRECISION")) {
++    FEXCore::Config::Set(FEXCore::Config::CONFIG_X87REDUCEDPRECISION, "1");
++  }
++#endif
+ 
+   // Load HostFeatures
+ #ifndef _WIN32
+   auto HostFeatures = FEX::FetchHostFeatures();
+ #else
+   const auto NtDll = GetModuleHandleW(L"ntdll.dll");
+-  const bool IsWine = !!GetProcAddress(NtDll, "wine_get_version");
++  const bool IsWine = GetProcAddress(NtDll, "metalsharp_get_version") || GetProcAddress(NtDll, "wine_get_version");
++  if (!FEX::Windows::UnixLib::Available()) {
++    FEX::Windows::UnixLib::Init(NtDll);
++  }
++  if (FEX::Windows::UnixLib::Available()) {
++    const char* NoMapJit = getenv("METALSHARP_NO_MAPJIT");
++    if (!(NoMapJit && *NoMapJit == '1') && FEX::Windows::UnixLib::TryEnableMapJit()) {
++      FEXCore::Allocator::JITWriteProtect = FEX::Windows::UnixLib::JITWriteProtect;
++    }
++  }
+   auto HostFeatures = FEX::Windows::CPUFeatures::FetchHostFeatures(
+-    IsWine, Is64Bit ? FEXCore::HostFeatures::HostTypeEnum::Arm64ec : FEXCore::HostFeatures::HostTypeEnum::Wow64, 0);
++    IsWine, Is64Bit ? FEXCore::HostFeatures::HostTypeEnum::Arm64ec : FEXCore::HostFeatures::HostTypeEnum::Wow64,
++    FEX::Windows::UnixLib::GetPID());
++  {
++    FEX_CONFIG_OPT(TSOEnabled, TSOENABLED);
++    if (TSOEnabled() && FEX::Windows::UnixLib::TryEnableHardwareTSO()) {
++      HostFeatures.SupportsHardwareTSO = true;
++    }
++  }
+ #endif
+ 
+   auto CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
++  CodeCacheConfigId = CTX->GetCodeCache().GetConfigId();
+   CTX->GetCodeCache().InitiateCacheGeneration();
+ 
+ #ifdef _WIN32
+@@ -629,12 +654,17 @@ static int GenerateCache(int argc, const char** argv) {
+   std::filesystem::create_directories(OutDir);
+ 
+   const auto PortableInfo = FEX::ReadPortabilityInformation();
+-  char* envp[] = {nullptr};
++#ifdef _WIN32
++  char** EnvPtr = _environ;
++#else
++  char* EmptyEnv[] = {nullptr};
++  char** EnvPtr = EmptyEnv;
++#endif
+   FEXCore::Config::Shutdown();
+-  FEX::Config::LoadConfig("", envp, PortableInfo);
++  FEX::Config::LoadConfig("", EnvPtr, PortableInfo);
+ 
+   auto NumBlocks = Data.at(ProgramName).size();
+-  auto GeneratedCache = GenerateSingleCache(ProgramName, 0 /* TODO: Config id */, Data.at(ProgramName), OutDir);
++  auto GeneratedCache = GenerateSingleCache(ProgramName, 0, Data.at(ProgramName), OutDir);
+   if (GeneratedCache) {
+     fmt::print("Successfully populated cache {} ({} blocks) via {}\n\n", GeneratedCache.value(), NumBlocks,
+                std::filesystem::path {CodeMapPath}.filename().string());
+@@ -775,7 +805,10 @@ static void AggregateCodeMaps(const std::string& NewCodeMapDirectory, const std:
+ }
+ 
+ static int ProcessAll() {
+-  const auto CacheDirectory = FEX::Config::GetCacheDirectory();
++  auto CacheDirectory = FEX::Config::GetCacheDirectory();
++  if (!CacheDirectory.empty() && CacheDirectory.back() != '/' && CacheDirectory.back() != '\\') {
++    CacheDirectory.push_back('/');
++  }
+   const std::string NewCodeMapDirectory = fmt::format("{}codemap/new", CacheDirectory);
+   const std::string ReadyCodeMapDirectory = fmt::format("{}codemap/ready", CacheDirectory);
+ 
+@@ -810,8 +843,42 @@ static int ProcessAll() {
+ 
+     fmt::println("\nChecking caches for executable {}", ExecutableIt->second.Filename);
+ 
+-    // TODO: Compute the cache config id from the active FEX configuration
++    const bool Is64Bit = ExecutableIt->second.ExecutableBitness.value() == 64;
+     uint64_t CodeCacheConfigId = 0;
++    {
++      const auto PortableInfo = FEX::ReadPortabilityInformation();
++      FEXCore::Config::Shutdown();
++#ifdef _WIN32
++      FEX::Config::LoadConfig("", _environ, PortableInfo);
++      FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, Is64Bit ? "1" : "0");
++      FEXCore::Config::Set(FEXCore::Config::CONFIG_ENABLECODECACHINGWIP, "1");
++      if (!Is64Bit && !getenv("FEX_X87REDUCEDPRECISION")) {
++        FEXCore::Config::Set(FEXCore::Config::CONFIG_X87REDUCEDPRECISION, "1");
++      }
++      const auto NtDll = GetModuleHandleW(L"ntdll.dll");
++      const bool IsWine = GetProcAddress(NtDll, "metalsharp_get_version") || GetProcAddress(NtDll, "wine_get_version");
++      if (!FEX::Windows::UnixLib::Available()) {
++        FEX::Windows::UnixLib::Init(NtDll);
++      }
++      auto HostFeatures = FEX::Windows::CPUFeatures::FetchHostFeatures(
++        IsWine, Is64Bit ? FEXCore::HostFeatures::HostTypeEnum::Arm64ec : FEXCore::HostFeatures::HostTypeEnum::Wow64,
++        FEX::Windows::UnixLib::GetPID());
++      {
++        FEX_CONFIG_OPT(TSOEnabled, TSOENABLED);
++        if (TSOEnabled() && FEX::Windows::UnixLib::TryEnableHardwareTSO()) {
++          HostFeatures.SupportsHardwareTSO = true;
++        }
++      }
++      CodeCacheConfigId = FEXCore::AbstractCodeCache::ComputeConfigId(HostFeatures, Is64Bit);
++#else
++      char* EmptyEnv[] = {nullptr};
++      FEX::Config::LoadConfig("", EmptyEnv, PortableInfo);
++      FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, Is64Bit ? "1" : "0");
++      FEXCore::Config::Set(FEXCore::Config::CONFIG_ENABLECODECACHINGWIP, "1");
++      auto HostFeatures = FEX::FetchHostFeatures();
++      CodeCacheConfigId = FEXCore::AbstractCodeCache::ComputeConfigId(HostFeatures, Is64Bit);
++#endif
++    }
+ 
+     auto GetCacheFilename = [&](const FEXCore::ExecutableFileInfo& File) {
+       return fmt::format("{}{}-{:016x}", OutDir, FEXCore::CodeMap::GetBaseFilename(File, false), CodeCacheConfigId);
+@@ -879,8 +946,7 @@ int main(int argc, char** argv) {
+   {
+     // Logging reads its options, so the configuration has to be loaded first.
+     const auto PortableInfo = FEX::ReadPortabilityInformation();
+-    char* envp[] = {nullptr};
+-    FEX::Config::LoadConfig("", envp, PortableInfo);
++    FEX::Config::LoadConfig("", _environ, PortableInfo);
+   }
+   FEX::Windows::Logging::Init();
+ #endif
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 154300826c5..64ba841513f 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1095,7 +1095,12 @@ NTSTATUS ProcessInit() {
+   return STATUS_SUCCESS;
+ }
+ 
+-void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {}
++void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {
++  if (!After && CTX) {
++    std::scoped_lock Lock(CTX->GetCodeInvalidationMutex());
++    CTX->FlushAndCloseCodeMap();
++  }
++}
+ 
+ class ScopedCallbackDisable {
+ private:
+diff --git a/Source/Windows/Common/ImageTracker.cpp b/Source/Windows/Common/ImageTracker.cpp
+index 02e8886db7c..95587b03cbb 100644
+--- a/Source/Windows/Common/ImageTracker.cpp
++++ b/Source/Windows/Common/ImageTracker.cpp
+@@ -35,6 +35,19 @@ static fextl::string ToLower(std::string_view String) {
+   return Res;
+ }
+ 
++static fextl::string GetNormalizedCacheDir() {
++  fextl::string Dir = FEX::Config::GetCacheDirectory();
++  for (char& C : Dir) {
++    if (C == '/') {
++      C = '\\';
++    }
++  }
++  if (!Dir.empty() && Dir.back() != '\\') {
++    Dir.push_back('\\');
++  }
++  return Dir;
++}
++
+ FEXCore::CodeMapFileId ComputeCodeMapId(std::string_view FileName, uint32_t TimeDateStamp, uint32_t SizeOfImage) {
+   const auto Norm {ToLower(FileName)};
+   return XXH3_64bits(Norm.data(), Norm.size()) ^ (static_cast<uint64_t>(SizeOfImage) << 32 | TimeDateStamp);
+@@ -155,7 +168,7 @@ FEXCore::ExecutableFileSectionInfo ImageTracker::HandleImageMap(std::string_view
+     if (MainImage) {
+       LARGE_INTEGER Time;
+       NtQuerySystemTime(&Time);
+-      const auto CodeMapDir = fmt::format("{}codemap\\new\\", FEX::Config::GetCacheDirectory());
++      const auto CodeMapDir = fmt::format("{}codemap\\new\\", GetNormalizedCacheDir());
+       std::error_code ec;
+       if (!std::filesystem::exists(CodeMapDir, ec)) {
+         std::filesystem::create_directories(CodeMapDir, ec);
+@@ -214,7 +227,18 @@ void ImageTracker::HandleImageUnmap(uint64_t Address, uint64_t Size) {
+   CTX.RemoveForceTSOInformation(Address, Size);
+ 
+   std::unique_lock Lk {ImagesLock};
+-  MappedImages.erase(Address);
++  if (auto It = MappedImages.find(Address); It != MappedImages.end()) {
++    const auto ID = FEXCore::CodeMap::GetBaseFilename(It->second.Info, false);
++    if (auto AOTIt = AOTImages.find(ID); AOTIt != AOTImages.end() && AOTIt->second.CacheFile &&
++        AOTIt->second.CacheFile->GuestBase == Address) {
++      void* MappedFileBase = AOTIt->second.CacheFile->MappedFile.data();
++      AOTImages.erase(AOTIt);
++      if (MappedFileBase) {
++        NtUnmapViewOfSection(NtCurrentProcess(), MappedFileBase);
++      }
++    }
++    MappedImages.erase(It);
++  }
+ }
+ 
+ std::optional<FEXCore::ExecutableFileSectionInfo> ImageTracker::LookupExecutableFileSection(uint64_t Address) {
+@@ -242,8 +266,8 @@ void ImageTracker::LoadAOTImages(MappedImageInfo& ImageInfo) {
+   }
+ 
+   auto ID = FEXCore::CodeMap::GetBaseFilename(ImageInfo.Info, false);
+-  const uint64_t CodeCacheConfigId = 0; // TODO
+-  const auto AnsiPath = fmt::format("\\??\\{}cache\\{}-{:016x}", FEX::Config::GetCacheDirectory(), ID, CodeCacheConfigId);
++  const uint64_t CodeCacheConfigId = CTX.GetCodeCache().GetConfigId();
++  const auto AnsiPath = fmt::format("\\??\\{}cache\\{}-{:016x}", GetNormalizedCacheDir(), ID, CodeCacheConfigId);
+ 
+   IO_STATUS_BLOCK IOSB;
+   ScopedUnicodeString CurrentFileName(AnsiPath.c_str());
+@@ -254,17 +278,11 @@ void ImageTracker::LoadAOTImages(MappedImageInfo& ImageInfo) {
+   ScopedHandle FileHandle;
+   if (NT_SUCCESS(NtOpenFile(&*FileHandle, GENERIC_READ | SYNCHRONIZE, &FileAttr, &IOSB, FILE_SHARE_READ, FILE_SYNCHRONOUS_IO_NONALERT))) {
+     ScopedHandle SectionHandle;
+-    if (NT_SUCCESS(NtCreateSection(&*SectionHandle, SECTION_MAP_EXECUTE | SECTION_MAP_READ, nullptr, nullptr, PAGE_EXECUTE_READ, SEC_COMMIT,
+-                                   *FileHandle))) {
++    if (NT_SUCCESS(NtCreateSection(&*SectionHandle, SECTION_MAP_READ, nullptr, nullptr, PAGE_READONLY, SEC_COMMIT, *FileHandle))) {
+       void* LoadAddress = nullptr;
+       SIZE_T MappedSize = 0;
+-      // TODO: Consider NtMapViewOfSectionEx with MEM_EXTENDED_PARAMETER_EC_CODE;
+-      //       instead, we're eagerly copying all cache data to a dedicated buffer currently
+-      // MEM_EXTENDED_PARAMETER ECParam {};
+-      // ECParam.Type = MemExtendedParameterAttributeFlags;
+-      // ECParam.ULong64 = MEM_EXTENDED_PARAMETER_EC_CODE;
+       if (NT_SUCCESS(NtMapViewOfSection(*SectionHandle, NtCurrentProcess(), &LoadAddress, 0, 0, nullptr, &MappedSize, ViewUnmap,
+-                                        MEM_RESERVE | MEM_TOP_DOWN, PAGE_EXECUTE_READ))) {
++                                        MEM_TOP_DOWN, PAGE_READONLY))) {
+ 
+         auto CacheSpan = std::span {static_cast<std::byte*>(LoadAddress), MappedSize};
+         auto MappedCache = CTX.GetCodeCache().LoadCache(CacheSpan, ImageInfo.Info, ImageInfo.SectionInfo.FileStartVA);
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index a91c767e1ba..bdc6dcfcc85 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -679,7 +679,12 @@ void BTCpuProcessInit() {
+   }
+ }
+ 
+-void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {}
++void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {
++  if (!After && CTX) {
++    std::scoped_lock Lock(CTX->GetCodeInvalidationMutex());
++    CTX->FlushAndCloseCodeMap();
++  }
++}
+ 
+ void BTCpuThreadInit() {
+   if (CPUFeatures) {

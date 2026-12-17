@@ -1,0 +1,32 @@
+From bf3be6f74d4d0ad01771cb318ec1b68a8579711f Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Jos=C3=A9=20Luis=20Huertas?= <jhuertas@ingsw.com>
+Date: Wed, 16 Dec 2026 15:50:52 -0300
+Subject: [PATCH 376/376] server: zero-initialize inflight_ports instead of calling
+ thread_clear_mach_ports (#307)
+
+init_thread_structure() runs on a newly allocated struct thread from
+alloc_object() (mem_alloc, uninitialized memory). Calling
+thread_clear_mach_ports() there reads uninitialized
+thread->inflight_ports[i].server entries and passes garbage port names to
+mach_port_deallocate().
+
+Zero-initialize thread->inflight_ports with memset() in
+init_thread_structure(), leaving thread_clear_mach_ports() for thread
+teardown in cleanup_thread().
+---
+ server/thread.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/server/thread.c b/server/thread.c
+index 2e6d85c9fac..a678d92a73b 100644
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -396,7 +396,7 @@ static inline void init_thread_structure( struct thread *thread )
+ 
+     for (i = 0; i < MAX_INFLIGHT_FDS; i++)
+         thread->inflight[i].server = thread->inflight[i].client = -1;
+-    thread_clear_mach_ports( thread );
++    memset( thread->inflight_ports, 0, sizeof(thread->inflight_ports) );
+ }
+ 
+ static inline int is_thread_suspended( struct thread *thread )
