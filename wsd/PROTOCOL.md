@@ -58,6 +58,7 @@ rules that the header cannot express.
 | 33 | SCREEN_SAVER | `wsd_window_flag` (window ignored) | 0: the display does not sleep on its own (`PreventUserIdleDisplaySleep`) until 1 or the client leaves |
 | 34 | AUDIO_OPEN_INPUT | `wsd_audio_open` + 1 fd | like the audio output open (type 20, see `wsd_protocol.h`), for the default microphone: wsd fills the shared ring, the client reads it and publishes `read_frames`. The frames arrive in the open request's rate, channels and sample format (CoreAudio converts them). START, STOP and CLOSE as for output; RESET is refused with `-EINVAL`, the client resets the ring itself. macOS asks the user for microphone access when the first stream starts |
 | 35 | SET_DISPLAY_MODE | `wsd_display_mode` | the client's game switched the display to width x height pixels (`ChangeDisplaySettings`, a Direct3D mode switch): the screen the clients see takes that size, as under a lower render percent (see Display mode). A side of the native screen or more is not lowered, 0x0 gives the native screen back; so does the client that asked going away. Every client hears `EV_DISPLAY` when the screen changes, and the one that asked always hears it, even when nothing changed. A server from before it answers `EV_ERROR` `-ENOSYS` |
+| 36 | WINDOW_DRIVER | `wsd_window` + UTF-8 (at most 95 bytes) | the graphics driver whose frames the window shows, such as `DXVK 3.2.1`: a line of the Metal HUD (see Metal HUD). Sent by the driver's own present code before its first frame in the window. A server from before it answers `EV_ERROR` `-ENOSYS` |
 | 18 | PRESENT_REGION | `wsd_present_region` | like PRESENT, but into an overlay plane (a `CAMetalLayer` sublayer) placed at x,y width x height window pixels; used for a D3D swapchain in the client area while the base plane keeps the GDI surface (frame, title). 0x0 removes the plane. `EV_PRESENTED`/`EV_RELEASE` as for PRESENT |
 | 17 | WINDOW_SET_FRAME | `wsd_window_frame` | moves (`WSD_FRAME_MOVE`: content top-left at x,y screen pixels, origin top-left of the screen with the menu bar) and/or resizes (`WSD_FRAME_SIZE`: content width x height pixels, 1..16384). A size change sends exactly one `EV_RESIZE`. When AppKit places the window elsewhere (a title bar is kept below the menu bar and on screen), an `EV_FRAME` gives the frame it got. Rejected with `-EINVAL` while fullscreen |
 
@@ -133,6 +134,13 @@ The mode belongs to the client that set it: it ends with the connection, or with
 (the restore a Wine process makes when it ends), or 0x0. A window that is not fullscreen keeps its size and place in
 pixels when the scale changes (it takes other points); the client hears `EV_RESIZE` for fullscreen windows, whose
 points do not change, as the scale changes.
+
+## Metal HUD
+
+`MTL_HUD_ENABLED=1` turns Apple's performance HUD on in the server, whose layers it measures: the frames per second are
+those the window shows. The drivers run in other processes, where they can't reach that HUD, so a client names them with
+`WINDOW_DRIVER` and the server adds the name below the HUD's graph. The HUD has one such line for the whole server: it
+shows the driver named last, and that of the window that becomes key.
 
 ## Levels
 

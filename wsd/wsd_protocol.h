@@ -58,6 +58,7 @@ enum {
   WSD_SCREEN_SAVER = 33,   /* wsd_window_flag (window ignored, value: 1 the display may sleep, 0 it stays on) */
   WSD_AUDIO_OPEN_INPUT = 34, /* wsd_audio_open + 1 fd: an input stream (the default microphone) writing a shared ring */
   WSD_SET_DISPLAY_MODE = 35, /* wsd_display_mode: the size the client's game switched the display to, see PROTOCOL.md */
+  WSD_WINDOW_DRIVER = 36,  /* wsd_window + UTF-8: the graphics driver drawing the window, for the Metal HUD */
 };
 
 /* server -> client */
