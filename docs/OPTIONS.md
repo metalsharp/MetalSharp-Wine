@@ -311,6 +311,7 @@ These work for both halves of the lane.
 | Variable | Values | What it does |
 |---|---|---|
 | `MVK_CONFIG_ENABLE_EXPERIMENTAL_RAY_TRACING` | `1` on, `0` off | Ray tracing. |
+| `METALSHARP_VULKAN_DLSS` | `1` on | DLSS Super Resolution and Ray Reconstruction on MetalFX for Vulkan programs, such as RTX Remix games. MetalSharp sets it for those. `METALSHARP_DLSS_SCALE` above sets their render scale too. |
 | `MVK_CONFIG_MAXIMUM_PRESENT_FRAME_RATE` | A number | Shows at most this many frames a second. The result is the display's refresh rate divided by a whole number: on 120 Hz, `50` gives 40. |
 | `MVK_CONFIG_MAX_VRAM_SIZE_MB` | Megabytes | The most video memory the game is told about, for games that pick settings the Mac cannot hold. |
 | `MVK_CONFIG_MEMORY_BUDGET_FACTOR` | `0.25` to `1`, default `0.7` | The share of GPU memory the game is told it can use. |
