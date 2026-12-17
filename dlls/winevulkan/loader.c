@@ -436,6 +436,28 @@ static BOOL is_device_extension_supported(VkPhysicalDevice physical_device, cons
     return FALSE;
 }
 
+#ifdef _WIN64
+/* METALSHARP_VULKAN_DLSS=1: DLSS for Vulkan programs, on MetalFX. NVIDIA's NGX library, linked into the program, looks
+ * for the driver's NGX core by registry values that NVIDIA's installer writes, and for a signature it trusts; the
+ * core (MetalVulkan's nvngx.dll) writes both into the prefix itself, before the program can ask. */
+static BOOL CALLBACK register_vulkan_ngx(INIT_ONCE *once, void *param, void **context)
+{
+    BOOL (WINAPI *register_ngx)(void);
+    char value[4];
+    HMODULE ngx;
+
+    if (GetEnvironmentVariableA("METALSHARP_VULKAN_DLSS", value, sizeof(value)) != 1 || value[0] != '1')
+        return TRUE;
+    if (!(ngx = LoadLibraryW(L"nvngx.dll")))
+        WARN("No NGX core, error %lu.\n", GetLastError());
+    else if (!(register_ngx = (void *)GetProcAddress(ngx, "MetalSharpRegisterVulkanNGX")))
+        WARN("The NGX core has no Vulkan DLSS.\n");
+    else if (!register_ngx())
+        WARN("The NGX core could not register itself.\n");
+    return TRUE;
+}
+#endif
+
 VkResult WINAPI vkCreateInstance(const VkInstanceCreateInfo *create_info,
         const VkAllocationCallbacks *allocator, VkInstance *ret)
 {
@@ -449,6 +471,13 @@ VkResult WINAPI vkCreateInstance(const VkInstanceCreateInfo *create_info,
 
     if (!wine_vk_init_once())
         return VK_ERROR_INITIALIZATION_FAILED;
+
+#ifdef _WIN64
+    {
+        static INIT_ONCE ngx_once = INIT_ONCE_STATIC_INIT;
+        InitOnceExecuteOnce(&ngx_once, register_vulkan_ngx, NULL, NULL);
+    }
+#endif
 
     if ((app_info = create_info->pApplicationInfo))
     {
