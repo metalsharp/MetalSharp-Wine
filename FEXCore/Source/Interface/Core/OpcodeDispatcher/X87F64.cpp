@@ -115,10 +115,12 @@ void OpDispatchBuilder::FISTF64(OpcodeArgs, bool Truncate) {
   bool CanUseFloatReg = Size == OpSize::i64Bit;
   if (CanUseFloatReg) {
     // If possible, it's faster to keep the data in an FPR than doing a GPR transfer.
+    // Scalar: the upper half of the register can hold anything (scalar operations keep what was there with AFP.NEP),
+    // and converting it too would raise FPSR.IOC for a value that isn't being stored.
     if (Truncate) {
-      data = _Vector_FToZS(OpSize::i128Bit, OpSize::i64Bit, data);
+      data = _Vector_FToZS(OpSize::i64Bit, OpSize::i64Bit, data);
     } else {
-      data = _Vector_FToS(OpSize::i128Bit, OpSize::i64Bit, data);
+      data = _Vector_FToS(OpSize::i64Bit, OpSize::i64Bit, data);
     }
 
     // Check FPSR.IOC for NaN/overflow and set X87 invalid op flag from it.
@@ -126,14 +128,12 @@ void OpDispatchBuilder::FISTF64(OpcodeArgs, bool Truncate) {
     Ref InvalidFlag = _Bfe(OpSize::i32Bit, 1, 0, FPSR);
     SetRFLAG<FEXCore::X86State::X87FLAG_IE_LOC>(InvalidFlag);
 
-    // On non-truncate invalid op, write the integer indefinite value.
-    if (!Truncate) {
-      Ref MaxI = LoadAndCacheNamedVectorConstant(OpSize::i128Bit, NAMED_VECTOR_CVTMAX_I64);
+    // On invalid op, write the integer indefinite value.
+    Ref MaxI = LoadAndCacheNamedVectorConstant(OpSize::i128Bit, NAMED_VECTOR_CVTMAX_I64);
 
-      SaveNZCV();
-      _TestZ(OpSize::i64Bit, InvalidFlag, Constant(0x1));
-      data = _NZCVSelectV(OpSize::i64Bit, CondClass::EQ, data, MaxI);
-    }
+    SaveNZCV();
+    _TestZ(OpSize::i64Bit, InvalidFlag, Constant(0x1));
+    data = _NZCVSelectV(OpSize::i64Bit, CondClass::EQ, data, MaxI);
 
     StoreResultFPR_WithOpSize(Op, Op->Dest, data, OpSize::i64Bit, OpSize::i8Bit);
   } else {
@@ -171,11 +171,9 @@ void OpDispatchBuilder::FISTF64(OpcodeArgs, bool Truncate) {
       SetRFLAG<FEXCore::X86State::X87FLAG_IE_LOC>(InvalidFlag);
     }
 
-    // On non-truncate invalid op, write the integer indefinite value.
-    if (!Truncate) {
-      Ref MaxI = Size == OpSize::i16Bit ? Constant(0x8000) : Constant(0x80000000);
-      data = _Select(Size, OpSize::i32Bit, CondClass::EQ, Constant(0), InvalidFlag, data, MaxI);
-    }
+    // On invalid op, write the integer indefinite value.
+    Ref MaxI = Size == OpSize::i16Bit ? Constant(0x8000) : Constant(0x80000000);
+    data = _Select(Size, OpSize::i32Bit, CondClass::EQ, Constant(0), InvalidFlag, data, MaxI);
 
     StoreResultGPR_WithOpSize(Op, Op->Dest, data, Size, OpSize::i8Bit,
                               CTX->IsVectorAtomicTSOEnabled() ? MemoryAccessType::DEFAULT : MemoryAccessType::NONTSO);
