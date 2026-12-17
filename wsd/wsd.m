@@ -15,6 +15,8 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <Carbon/Carbon.h> /* kVK_* */
+#import <objc/message.h>
+#import <objc/runtime.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -221,6 +223,7 @@ static void probe_frame(WsdBuffer *b, uint64_t client_ns, uint64_t rx_ns) {
 /* the overlay plane was removed and the base plane has shown no frame since (-pointerScale) */
 @property BOOL overlayGone;
 @property NSRect overlayPx;
+@property(copy) NSString *driver; /* WINDOW_DRIVER, nil until a driver names itself */
 @property NSRect savedFrame;
 @property NSWindowStyleMask savedStyle;
 /* WINDOW_MINIMIZE ordered it out (no minimize button, so not in the Dock): it shows again when restored */
@@ -723,6 +726,40 @@ static NSWindowStyleMask style_mask(uint32_t style) {
   return mask;
 }
 
+/* ---------------------------------------------------------------- Metal HUD */
+
+/* The driver's line in the Metal HUD (PROTOCOL.md, "Metal HUD"). The HUD has no public interface for text: QuartzCore's
+ * _CADeveloperHUDProperties takes labels, and from macOS 27 on the HUD's own MTLHUDService takes metrics, which show a
+ * text in the same place (as Mullion's winemetal does it). MTLHUDService exists only while the HUD is on. The methods
+ * are looked up before they are called: a macOS that changes them shows no line. */
+static void show_driver_in_hud(NSString *driver) {
+  static NSString *shown;
+  static id hud;
+  static SEL update;
+  NSString *const label = @"com.github.metalsharp.wsd-driver";
+  if (!driver.length || [driver isEqualToString:shown]) return;
+  if (!hud) {
+    BOOL metrics = NSProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27;
+    Class service = objc_lookUpClass(metrics ? "MTLHUDService" : "_CADeveloperHUDProperties");
+    SEL instance = sel_registerName("instance");
+    SEL add = sel_registerName(metrics ? "insertMetric:after:name:unit:nameColor:valueColor:visualType:options:"
+                                       : "addLabel:after:");
+    NSString *after = @"com.apple.hud-graph.default";
+    update = sel_registerName("updateLabel:value:");
+    if (!service || ![service respondsToSelector:instance]) return;
+    id found = ((id(*)(id, SEL))objc_msgSend)(service, instance);
+    if (![found respondsToSelector:add] || ![found respondsToSelector:update]) return;
+    if (metrics)
+      ((BOOL(*)(id, SEL, id, id, id, id, uint32_t, uint32_t, uint32_t, uint64_t))objc_msgSend)(
+          found, add, label, after, @"", @"", UINT32_MAX, UINT32_MAX, 1, 0);
+    else
+      ((BOOL(*)(id, SEL, id, id))objc_msgSend)(found, add, label, after);
+    hud = found;
+  }
+  ((void (*)(id, SEL, id, id))objc_msgSend)(hud, update, label, driver);
+  shown = driver;
+}
+
 /* ---------------------------------------------------------------- view and input */
 
 static CAMetalLayer *make_metal_layer(void) {
@@ -969,6 +1006,7 @@ static CAMetalLayer *make_metal_layer(void) {
   }
   struct wsd_window_flag f = {self.windowId, 1};
   [self sendEvent:WSD_EV_FOCUS payload:&f len:sizeof(f) extra:nil];
+  show_driver_in_hud(self.driver);
   [self pressHeldModifiers];
   [self syncCapsLock:(NSEvent.modifierFlags & NSEventModifierFlagCapsLock) != 0];
   reassert_cursor_hide();
@@ -2081,6 +2119,18 @@ static CGPoint warp_point(WsdClient *c, int32_t x, int32_t y) {
     if (w)
       w.window.title = [[NSString alloc] initWithBytes:d + sizeof(*m) length:n - sizeof(*m)
                                               encoding:NSUTF8StringEncoding] ?: @"";
+    break;
+  }
+  case WSD_WINDOW_DRIVER: {
+    NEED(wsd_window);
+    WsdWindow *w = [self win:m->window_id req:type];
+    if (!w) break;
+    NSString *name = [[NSString alloc] initWithBytes:d + sizeof(*m) length:MIN(n - sizeof(*m), 95)
+                                            encoding:NSUTF8StringEncoding];
+    if (!name.length) { [self error:type code:-EINVAL]; break; }
+    if (![name isEqualToString:w.driver]) LOG("client %d: window %u is drawn by %s", self.pid, m->window_id, name.UTF8String);
+    w.driver = name;
+    show_driver_in_hud(name);
     break;
   }
   case WSD_SET_FRAME_RATE: {
