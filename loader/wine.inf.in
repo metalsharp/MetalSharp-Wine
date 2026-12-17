@@ -600,6 +600,8 @@ HKLM,%MciExtStr%,"wvx",,"MPEGVideo"
 
 [Misc]
 HKLM,Software\Borland\Database Engine\Settings\SYSTEM\INIT,SHAREDMEMLOCATION,,9000
+; MetalSharp: MetalCL as an OpenCL driver, for programs that bring the Khronos loader as their own OpenCL.dll
+HKLM,Software\Khronos\OpenCL\Vendors,"metalcl.dll",0x10001,0
 HKLM,Software\Clients,,16
 HKLM,Software\Clients\Mail,,2,"Native Mail Client"
 HKLM,Software\Clients\Mail\Native Mail Client,,2,"Native Mail Client"

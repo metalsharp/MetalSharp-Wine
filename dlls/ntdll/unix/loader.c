@@ -1555,6 +1555,24 @@ static char *winemetalgl_opengl32_path( USHORT machine )
     return NULL;
 }
 
+/* MetalSharp: MetalCL (OpenCL 3.1 on Metal) is the default OpenCL, as on MetalSharp Wine: its opencl.dll, a forwarder
+ * to the builtin metalcl.dll, is the builtin opencl.dll in <dll_dir>, and Wine's own is in <dll_dir>/../wine-opencl.
+ * OPENCL_BACKEND=wine selects Wine's, which passes macOS's OpenCL 1.2 through. */
+static char *wine_opencl_path( USHORT machine )
+{
+    const char *backend = getenv( "OPENCL_BACKEND" ), *pe_dir;
+    char *path;
+
+    if (!backend || strcmp( backend, "wine" )) return NULL;
+    if (machine == IMAGE_FILE_MACHINE_AMD64) pe_dir = "x86_64-windows";
+    else if (machine == IMAGE_FILE_MACHINE_I386) pe_dir = "i386-windows";
+    else return NULL;
+    if (!dll_dir || asprintf( &path, "%s/../wine-opencl/%s/opencl.dll", dll_dir, pe_dir ) == -1) return NULL;
+    if (!access( path, R_OK )) return path;
+    free( path );
+    return NULL;
+}
+
 /* MetalSharp: SharpGL_Switch=1 has Mesa's Zink (OpenGL on Vulkan, so on MoltenVK, or on KosmicKrisp with
  * SharpVK_Switch=1) in WineMetalGL's place: its opengl32.dll and the libgallium_wgl.dll that opengl32.dll loads, from
  * <dll_dir>/../zink. PE only, as Windows' Mesa builds are. */
@@ -1637,6 +1655,7 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
     BOOL wfdxcompat_runtime_pe = FALSE;
     BOOL wfdxcompat_backend_pe = FALSE;
     BOOL vkd3d_lane_pe = FALSE;
+    char *wine_opencl_so = NULL;
 #endif
 
     InitializeObjectAttributes( &attr, nt_name, 0, 0, NULL );
@@ -1823,6 +1842,28 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
         }
     }
 
+    /* MetalSharp: Wine's own opencl with OPENCL_BACKEND=wine; its unix side, opencl.so, stays in lib/wine */
+    if (!strcmp( file + pos + 1, "opencl.dll" ))
+    {
+        char *wine_opencl = wine_opencl_path( search_machine );
+
+        if (wine_opencl)
+        {
+            status = open_builtin_pe_file( wine_opencl, &attr, module, size_ptr, image_info,
+                                           limit_low, limit_high, load_machine, prefer_native, offset );
+            TRACE( "Wine opencl %s for %s -> %#lx\n",
+                   debugstr_a(wine_opencl), debugstr_us(nt_name), (long)status );
+            free( wine_opencl );
+            if (status != STATUS_DLL_NOT_FOUND)
+            {
+                ptr = file + pos;
+                if (!NT_SUCCESS(status) || asprintf( &wine_opencl_so, "%s%s/opencl.so", dll_dir, so_dir ) == -1)
+                    wine_opencl_so = NULL;
+                goto done;
+            }
+        }
+    }
+
     /* MetalSharp: the VKD3D lane's PE modules, no unix side */
     {
         char *lane_pe = is_d7vk_proxy_file( nt_name ) ? NULL : resolve_vkd3d_lane_pe_path( file + pos + 1, search_machine );
@@ -1939,6 +1980,7 @@ done:
         if (dxmt_runtime_pe)
             dxmt_unixlib = resolve_dxmt_unixlib_path( ptr );
         if (dxmt_unixlib) unixlib_path = dxmt_unixlib;
+        if (wine_opencl_so) unixlib_path = wine_opencl_so;
 #endif
 #if defined(__APPLE__) && defined(__x86_64__)
         if ((!d3dmetal_runtime_pe && !dxmt_runtime_pe && !wfdxcompat_runtime_pe && !vkd3d_lane_pe) ||
@@ -1971,6 +2013,9 @@ done:
         free( dxmt_unixlib );
 #endif
     }
+#if defined(__APPLE__) && defined(__x86_64__)
+    free( wine_opencl_so );
+#endif
     free( file );
     return status;
 }
