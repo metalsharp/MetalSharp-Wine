@@ -136,6 +136,18 @@ static struct context *context_from_handle( UINT64 handle )
     return contexts[handle - HANDLE_BASE];
 }
 
+/* For MetalCL's unix library, which finds it by name: the share group of the context an HGLRC
+ * stands for (driver.h, "Objects shared with OpenCL"), or NULL. */
+__attribute__((visibility("default"))) void *wmgl_wine_share_group( UINT64 handle )
+{
+    struct context *context;
+    void *group = NULL;
+    pthread_mutex_lock( &wgl_lock );
+    if (wmgl.share_group_of && (context = context_from_handle( handle ))) group = wmgl.share_group_of( context->core );
+    pthread_mutex_unlock( &wgl_lock );
+    return group;
+}
+
 static struct pbuffer *pbuffer_from_handle( UINT64 handle )
 {
     if (handle < HANDLE_BASE || handle - HANDLE_BASE >= pbuffer_count) return NULL;

@@ -334,6 +334,9 @@ public:
     // An image was defined without data (glTexStorage*, glTexImage* with a
     // null pointer, multisample images): the next new storage starts zeroed.
     bool zeroStorage = false;
+    // Shared with OpenCL (cl_sharing.mm): storage has every usage from the
+    // start, and is memory the CPU reaches too.
+    bool clShared = false;
     // Cached views keyed by (base, max, swizzle, format) for sampling.
     struct View { uint64_t key; id<MTLTexture> view; };
     std::vector<View> views;
