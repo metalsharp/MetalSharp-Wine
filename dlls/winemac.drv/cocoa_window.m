@@ -1232,7 +1232,7 @@ static inline BOOL stage_manager_enabled(void)
 
             captured = (fullscreen || [self screen]) && [[WineApplicationController sharedController] areDisplaysCaptured];
 
-            if (captured || fullscreen)
+            if (captured || (fullscreen && !macdrv_cocoa_fullscreen_managed(self)))
             {
                 if (captured)
                     level = CGShieldingWindowLevel() + 1; /* Need +1 or we don't get mouse moves */

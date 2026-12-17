@@ -328,6 +328,7 @@ void macdrv_cocoa_fullscreen_reconcile(NSWindow *window)
     state->suspended = FALSE;
     state->managed = TRUE;
     state->transitioning = TRUE;
+    [[WineApplicationController sharedController] adjustWindowLevels];
     [window setStyleMask:window.styleMask | NSWindowStyleMaskResizable];
     [window setCollectionBehavior:(window.collectionBehavior & ~NSWindowCollectionBehaviorFullScreenAuxiliary) |
                                  NSWindowCollectionBehaviorFullScreenPrimary];
@@ -368,6 +369,7 @@ void macdrv_cocoa_fullscreen_transition(NSWindow *window, BOOL entering, BOOL co
     if ((!entering && !failed) || (entering && failed))
     {
         state->managed = FALSE;
+        [[WineApplicationController sharedController] adjustWindowLevels];
         /* Wine temporarily closes a native window while hiding it. That is
          * not a user request to leave fullscreen when it is shown again. */
         state->suppressed = state->requested && !state->suspended;
