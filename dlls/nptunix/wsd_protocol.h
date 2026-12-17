@@ -47,6 +47,7 @@ enum {
   WSD_AUDIO_STOP = 22,     /* wsd_audio_stream: pause, unread frames stay in the ring */
   WSD_AUDIO_RESET = 23,    /* wsd_audio_stream: (stopped) drop unread frames: read position = write position */
   WSD_AUDIO_CLOSE = 24,    /* wsd_audio_stream */
+  WSD_WINDOW_DRIVER = 36,  /* wsd_window + UTF-8: the graphics driver drawing the window, for the Metal HUD */
 };
 
 /* server -> client */

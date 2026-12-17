@@ -204,6 +204,20 @@ static struct wsi_state release_state(struct wsi_state *s, bool *in_use)
    return old;
 }
 
+/* Names the driver behind Direct3D in the window server's Metal HUD, which is the one the game's frames are shown with.
+ * launch.sh gives its name, as the render server draws with Mullion or with D3DMetal. */
+static void name_driver(uint32_t window_id)
+{
+   const char *name = getenv("NPT_DRIVER_NAME");
+   struct { struct wsd_window window; char name[96]; } msg;
+   size_t len;
+   if (!name || !*name) return;
+   len = strnlen(name, sizeof(msg.name) - 1);
+   msg.window.window_id = window_id;
+   memcpy(msg.name, name, len);
+   p_send(WSD_WINDOW_DRIVER, &msg, sizeof(msg.window) + len, -1);
+}
+
 NTSTATUS npt_do_wsi_init(void *args)
 {
    struct npt_unix_wsi_init_params *p = args;
@@ -272,6 +286,7 @@ NTSTATUS npt_do_wsi_init(void *args)
    s->height = p->height;
    memcpy(s->buffer_ids, ids, sizeof(ids));
    pthread_mutex_unlock(&g_lock);
+   name_driver(p->x11_window);
    fprintf(stderr, "neptune unixlib wsi (wsd): initialized for wsd window %u (%u images, %ux%u, swapchain %llu)\n",
            p->x11_window, p->num_images, p->width, p->height, (unsigned long long)handle);
    p->wsi = handle;
