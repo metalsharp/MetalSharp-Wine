@@ -189,6 +189,14 @@ RENDER_SERVER_EXEC_PATH="$render" NPT_BACKEND=$npt_backend \
     DYLD_FALLBACK_LIBRARY_PATH="$runtime/graphics/lib" \
     "$runtime/graphics/bin/virgl_test_server" --no-virgl --venus --multi-clients --no-fork --socket-path "$sockets/vtest.sock" &
 helpers+=($!)
+# The name wsd's Metal HUD shows for Neptune's Direct3D, which the guest's nptunix sends with the window
+if [ -n "$d3dmetal" ]; then
+    driver="D3DMetal $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
+        "$d3dmetal/Versions/A/Resources/Info.plist" 2>/dev/null)"
+else
+    driver="Mullion $(sed -n 's/^Mullion \([0-9a-f]\{8\}\).*/\1/p' "$runtime/VERSION" 2>/dev/null)"
+fi
+guest_env+=(--env "NPT_DRIVER_NAME=${driver% }")
 # The input service gives the Mac's gamepads to Wine's Obelisk bus. A runtime without it starts the game without
 # gamepads.
 input=
