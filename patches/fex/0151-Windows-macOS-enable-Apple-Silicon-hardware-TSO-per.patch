@@ -1,0 +1,98 @@
+From 26fe32820d767165fd21fa54d5910e0da3f92679 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Jos=C3=A9=20Luis=20Huertas?= <jhuertas@ingsw.com>
+Date: Wed, 16 Dec 2026 15:51:17 -0300
+Subject: [PATCH 151/151] Windows/macOS: enable Apple Silicon hardware TSO per guest
+ thread (#308)
+
+On Apple Silicon macOS, implement SetHardwareTSOControlHandler via
+dlsym(RTLD_DEFAULT, "thread_set_x86_64_compat") (with an opt-out via
+FEX_DISABLE_HW_TSO=1), and enable hardware TSO on every newly created
+ARM64EC and WoW64 guest thread when SupportsHardwareTSO is active.
+---
+ Source/Windows/ARM64EC/Module.cpp     |  4 ++++
+ Source/Windows/UnixLib/FEXUnixLib.cpp | 14 ++++++++++++++
+ Source/Windows/WOW64/Module.cpp       |  4 ++++
+ 3 files changed, 22 insertions(+)
+
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index d7397b26f36..154300826c5 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1050,6 +1050,7 @@ NTSTATUS ProcessInit() {
+     FEX_CONFIG_OPT(TSOEnabled, TSOENABLED);
+     if (TSOEnabled() && FEX::Windows::UnixLib::TryEnableHardwareTSO()) {
+       HostFeatures.SupportsHardwareTSO = true;
++      LogMan::Msg::IFmt("FEX: Hardware TSO enabled!");
+     }
+     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
+   }
+@@ -1470,6 +1471,9 @@ NTSTATUS ThreadInit() {
+   if (CPUFeatures) {
+     CPUFeatures->EnableAPFLGForCurrentThread();
+   }
++  if (CTX && CTX->IsHardwareTSOSupported() && !FEX::Windows::UnixLib::TryEnableHardwareTSO()) {
++    ERROR_AND_DIE_FMT("FEX: Failed to enable hardware TSO on guest thread");
++  }
+ 
+   std::scoped_lock Lock(ThreadCreationMutex);
+   FEX::Windows::InitCRTThread();
+diff --git a/Source/Windows/UnixLib/FEXUnixLib.cpp b/Source/Windows/UnixLib/FEXUnixLib.cpp
+index d0be1c8ab21..20468596a78 100644
+--- a/Source/Windows/UnixLib/FEXUnixLib.cpp
++++ b/Source/Windows/UnixLib/FEXUnixLib.cpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #include <type_traits>
+ #include <fcntl.h>
+@@ -76,6 +77,18 @@ constexpr NTSTATUS STATUS_INTERNAL_ERROR = 0xC00000E5;
+ #endif
+ static NTSTATUS FEXUnixLib_SetHardwareTSOControlHandler(void* _Args) {
+   auto Args = reinterpret_cast<const FEXUnixLib_SetHardwareTSOControlArgs*>(_Args);
++#if defined(__APPLE__) && defined(__aarch64__)
++  const char* DisableHwTso = getenv("FEX_DISABLE_HW_TSO");
++  if (DisableHwTso && *DisableHwTso == '1') {
++    return STATUS_NOT_SUPPORTED;
++  }
++  using SetCompatFn = int (*)(uint32_t);
++  static auto SetCompat = reinterpret_cast<SetCompatFn>(dlsym(RTLD_DEFAULT, "thread_set_x86_64_compat"));
++  if (!SetCompat) {
++    return STATUS_NOT_SUPPORTED;
++  }
++  return SetCompat(Args->Enable ? 1U : 0U) == 0 ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
++#else
+   if (Args->Enable) {
+     int ret = prctl(PR_GET_MEM_MODEL, 0, 0, 0, 0);
+     if (ret == PR_SET_MEM_MODEL_DEFAULT) {
+@@ -86,6 +99,7 @@ static NTSTATUS FEXUnixLib_SetHardwareTSOControlHandler(void* _Args) {
+ 
+   prctl(PR_SET_MEM_MODEL, PR_SET_MEM_MODEL_DEFAULT, 0, 0, 0);
+   return STATUS_SUCCESS;
++#endif
+ }
+ 
+ static NTSTATUS FEXUnixLib_SetKernelUnalignedAtomicControlHandler(void* _Args) {
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 0d259ffb8f8..a91c767e1ba 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -626,6 +626,7 @@ void BTCpuProcessInit() {
+     FEX_CONFIG_OPT(TSOEnabled, TSOENABLED);
+     if (TSOEnabled() && FEX::Windows::UnixLib::TryEnableHardwareTSO()) {
+       HostFeatures.SupportsHardwareTSO = true;
++      LogMan::Msg::IFmt("FEX: Hardware TSO enabled!");
+     }
+     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
+   }
+@@ -684,6 +685,9 @@ void BTCpuThreadInit() {
+   if (CPUFeatures) {
+     CPUFeatures->EnableAPFLGForCurrentThread();
+   }
++  if (CTX && CTX->IsHardwareTSOSupported() && !FEX::Windows::UnixLib::TryEnableHardwareTSO()) {
++    ERROR_AND_DIE_FMT("FEX: Failed to enable hardware TSO on guest thread");
++  }
+ 
+   static constexpr size_t DefaultWow64CS {4};
+   std::scoped_lock Lock(ThreadCreationMutex);
