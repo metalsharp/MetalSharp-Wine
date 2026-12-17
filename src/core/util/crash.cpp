@@ -53,13 +53,19 @@ bool regionAt(uintptr_t address, uintptr_t& start, uintptr_t& size, vm_region_ba
     return true;
 }
 
-// WineMetalGL's images' __TEXT ranges.
+// WineMetalGL's images' __TEXT ranges, and the signal-chaining handler's own
+// section (excluded when checking caller frames so chaining an external fault
+// into a handler that aborts does not look like a WineMetalGL crash).
+#define WMGL_HANDLER_SECTION __attribute__((noinline, section("__TEXT,__wmgl_handler,regular,pure_instructions")))
+
 struct Range {
     uintptr_t start, end;
 };
 constexpr int kMaxRanges = 8;
 Range g_ranges[kMaxRanges];
 std::atomic<int> g_rangeCount{0};
+Range g_handlerRanges[kMaxRanges];
+std::atomic<int> g_handlerRangeCount{0};
 
 constexpr int kSignals[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT};
 struct sigaction g_previous[NSIG];
@@ -71,18 +77,28 @@ std::atomic<bool> g_reporting{false};
 // An uncaught exception was reported: the abort that follows is the same crash.
 std::atomic<bool> g_exceptionReported{false};
 
+void addRangeTo(Range* ranges, std::atomic<int>& countAtom, uintptr_t start, size_t size) {
+    if (!start || !size) return;
+    const int count = countAtom.load();
+    for (int i = 0; i < count; ++i)
+        if (ranges[i].start == start) return;
+    if (count >= kMaxRanges) return;
+    ranges[count] = {start, start + size};
+    countAtom.store(count + 1, std::memory_order_release);
+}
+
 void addRange(const mach_header* header) {
     if (!header) return;
+    const auto* header64 = reinterpret_cast<const mach_header_64*>(header);
     unsigned long size = 0;
-    const uint8_t* text = getsegmentdata(reinterpret_cast<const mach_header_64*>(header), "__TEXT", &size);
+    const uint8_t* text = getsegmentdata(header64, "__TEXT", &size);
     if (!text || !size) return;
-    const uintptr_t start = reinterpret_cast<uintptr_t>(text);
-    const int count = g_rangeCount.load();
-    for (int i = 0; i < count; ++i)
-        if (g_ranges[i].start == start) return;
-    if (count >= kMaxRanges) return;
-    g_ranges[count] = {start, start + size};
-    g_rangeCount.store(count + 1, std::memory_order_release);
+    addRangeTo(g_ranges, g_rangeCount, reinterpret_cast<uintptr_t>(text), size);
+    unsigned long handlerSize = 0;
+    const uint8_t* handler = getsectiondata(header64, "__TEXT", "__wmgl_handler", &handlerSize);
+    if (handler && handlerSize) {
+        addRangeTo(g_handlerRanges, g_handlerRangeCount, reinterpret_cast<uintptr_t>(handler), handlerSize);
+    }
 }
 
 // Code that runs with the host's thread state: macOS's shared cache and every
@@ -119,6 +135,13 @@ bool ours(uintptr_t address) {
     const int count = g_rangeCount.load(std::memory_order_acquire);
     for (int i = 0; i < count; ++i)
         if (address >= g_ranges[i].start && address < g_ranges[i].end) return true;
+    return false;
+}
+
+bool inHandler(uintptr_t address) {
+    const int count = g_handlerRangeCount.load(std::memory_order_acquire);
+    for (int i = 0; i < count; ++i)
+        if (address >= g_handlerRanges[i].start && address < g_handlerRanges[i].end) return true;
     return false;
 }
 
@@ -251,7 +274,7 @@ bool wineMayResolve(int sig, const siginfo_t* info) {
 }
 
 // The report: to the log file (with the history) and, shorter, to stderr.
-void writeReport(const Text& title, bool ours, const uintptr_t* frames, int frameCount, uintptr_t pc) {
+__attribute__((noinline)) void writeReport(const Text& title, bool ours, const uintptr_t* frames, int frameCount, uintptr_t pc) {
     const bool wasOpen = logFileOpen();
     const int fd = logFileDescriptor();  // opening it writes the banner and history
     Text head;
@@ -290,7 +313,7 @@ void writeReport(const Text& title, bool ours, const uintptr_t* frames, int fram
     }
 }
 
-void chain(int sig, siginfo_t* info, void* context) {
+WMGL_HANDLER_SECTION void chain(int sig, siginfo_t* info, void* context) {
     const struct sigaction& previous = g_previous[sig];
     if (previous.sa_flags & SA_SIGINFO) {
         if (previous.sa_sigaction) previous.sa_sigaction(sig, info, context);
@@ -310,7 +333,7 @@ void chain(int sig, siginfo_t* info, void* context) {
     previous.sa_handler(sig);
 }
 
-void onSignal(int sig, siginfo_t* info, void* context) {
+WMGL_HANDLER_SECTION void onSignal(int sig, siginfo_t* info, void* context) {
     uintptr_t pc, fp, sp, lr;
     registersOf(context, pc, fp, sp, lr);
     // Windows code: not WineMetalGL's, and the thread state may be the TEB's.
@@ -375,7 +398,7 @@ void registerCrashImage(const void* addressInImage) {
 bool crashIsOurs(uintptr_t pc, const uintptr_t* frames, int frameCount) {
     if (ours(pc)) return true;
     for (int i = 0; i < frameCount; ++i)
-        if (ours(frames[i])) return true;
+        if (ours(frames[i]) && !inHandler(frames[i])) return true;
     return false;
 }
 

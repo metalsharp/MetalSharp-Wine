@@ -1,5 +1,7 @@
 // Logging (core/util/log.h) and crash reports (core/util/crash.h).
 
+#include <dlfcn.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -238,4 +240,61 @@ TEST(crash_report_on_uncaught_exception) {
     const std::string text = readFile(path);
     CHECK(text.find("uncaught C++ exception") != std::string::npos);
     CHECK(text.find("out of patience") != std::string::npos);
+}
+
+TEST(crash_report_chained_external_abort) {
+    const std::string dir = tempDir(), path = dir + "/chained-external.log";
+    std::fflush(nullptr);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        // An external signal handler (e.g. a JVM's) aborts after an external fault
+        // while WineMetalGL's onSignal/chain are still on the stack.
+        void* abortSym = dlsym(RTLD_DEFAULT, "abort");
+        void* strlenSym = dlsym(RTLD_DEFAULT, "strlen");
+        if (!abortSym || !strlenSym) _exit(2);
+        struct sigaction prev = {};
+        prev.sa_handler = reinterpret_cast<void (*)(int)>(abortSym);
+        sigemptyset(&prev.sa_mask);
+        sigaction(SIGSEGV, &prev, nullptr);
+        sigaction(SIGBUS, &prev, nullptr);
+        logResetForTesting("0", path.c_str());
+        installCrashHandlers();
+        // Run strlen(nullptr) on a fresh thread so no test-binary frame sits below _sigtramp.
+        pthread_t thread = nullptr;
+        if (pthread_create(&thread, nullptr, reinterpret_cast<void* (*)(void*)>(strlenSym), nullptr) != 0) _exit(3);
+        pthread_join(thread, nullptr);
+        _exit(0);
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+    const std::string text = readFile(path);
+    CHECK(text.find("==== process crash, outside WineMetalGL's code: SIGABRT") != std::string::npos);
+    CHECK(text.find("==== WineMetalGL crash:") == std::string::npos);
+}
+
+TEST(crash_report_chained_internal_abort) {
+    const std::string dir = tempDir(), path = dir + "/chained-internal.log";
+    std::fflush(nullptr);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        void* abortSym = dlsym(RTLD_DEFAULT, "abort");
+        if (!abortSym) _exit(2);
+        struct sigaction prev = {};
+        prev.sa_handler = reinterpret_cast<void (*)(int)>(abortSym);
+        sigemptyset(&prev.sa_mask);
+        sigaction(SIGSEGV, &prev, nullptr);
+        sigaction(SIGBUS, &prev, nullptr);
+        logResetForTesting("0", path.c_str());
+        registerCrashImage(reinterpret_cast<const void*>(&faultHere));
+        installCrashHandlers();
+        faultHere();
+        _exit(0);
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+    const std::string text = readFile(path);
+    CHECK(text.find("==== WineMetalGL crash: SIGABRT") != std::string::npos);
+    CHECK(text.find("outside WineMetalGL's code") == std::string::npos);
 }
