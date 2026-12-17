@@ -6501,6 +6501,10 @@ void sysparams_init(void)
     /* MetalSharp: with the Mac driver's other options too, where one looks for it on a Mac */
     if (!get_mac_driver_key( "Decorated", buffer, sizeof(buffer) ))
         decorated_mode = IS_OPTION_TRUE( buffer[0] );
+    /* NativeFullscreenCaptioned needs the title bar to be macOS's, which puts it away in full screen: one that
+     * Wine draws would stay at the top of the screen. So it wins over Decorated=N, which used to turn it off. */
+    if (!get_mac_driver_key( "NativeFullscreenCaptioned", buffer, sizeof(buffer) ) && IS_OPTION_TRUE( buffer[0] ))
+        decorated_mode = TRUE;
 #endif
     if (!get_config_key( hkey, appkey, "UseEGL", buffer, sizeof(buffer) ))
         use_egl = IS_OPTION_TRUE( buffer[0] );
