@@ -270,7 +270,8 @@ bool ensureTextureStorage(Context& ctx, Texture& tex) {
         tex.mtlHeight == h0 && tex.mtlDepth == d0 &&
         tex.mtlSamples == samples && tex.mtlLevels >= levels &&
         (tex.mtl.usage & writeUsage & ~MTLTextureUsageShaderAtomic) == (writeUsage & ~MTLTextureUsageShaderAtomic) &&
-        (!(writeUsage & MTLTextureUsageShaderAtomic) || tex.mtlAtomics) && (tex.mtl.usage & viewUsage) == viewUsage) {
+        (!(writeUsage & MTLTextureUsageShaderAtomic) || tex.mtlAtomics) && (tex.mtl.usage & viewUsage) == viewUsage &&
+        (!tex.clShared || tex.mtl.storageMode == MTLStorageModeShared)) {
         tex.storageDirty = false;
         writePendingImages(ctx, tex);
         return true;
@@ -288,7 +289,8 @@ bool ensureTextureStorage(Context& ctx, Texture& tex) {
     else if (tex.target == GL_TEXTURE_CUBE_MAP_ARRAY) desc.arrayLength = static_cast<NSUInteger>(d0 / 6);
     desc.mipmapLevelCount = static_cast<NSUInteger>(levels);
     desc.sampleCount = static_cast<NSUInteger>(std::max(1, samples));
-    desc.storageMode = MTLStorageModePrivate;
+    desc.storageMode = tex.clShared ? MTLStorageModeShared : MTLStorageModePrivate;
+    if (tex.clShared) desc.allowGPUOptimizedContents = NO;
     desc.usage = MTLTextureUsageShaderRead | viewUsage | writeUsage;
     // Immutable storage can have views of another format, which may be
     // renderable when this one is not (GL_RGB9_E5 as GL_R32UI).

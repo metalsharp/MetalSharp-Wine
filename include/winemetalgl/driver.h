@@ -161,6 +161,56 @@ unsigned int wmgl_export_texture_iosurface(unsigned int texture, unsigned int in
 unsigned long long wmgl_mark_frame(void);
 int wmgl_wait_frame_mark(unsigned long long mark, unsigned int timeout_ms);
 
+/* Objects shared with OpenCL (cl_khr_gl_sharing), for MetalCL, which runs in
+ * the same process on the same Metal device but on a queue of its own.
+ * Optional: older cores do not export these.
+ *
+ * A wmgl_share_group stands for a context's objects and outlives the context.
+ * A wmgl_shared_object is a buffer, texture image or renderbuffer of it whose
+ * Metal storage stays as it is from then on, until the program specifies it
+ * anew (OpenCL leaves that undefined). Both are released with their release
+ * function, on any thread.
+ *
+ * OpenCL and OpenGL take turns with an object. wmgl_shared_acquire flushes the
+ * calling thread's context and returns once the GPU has done all of the
+ * group's flushed work. wmgl_shared_return gives objects back when OpenCL's
+ * work on them has been submitted: what OpenGL does from then on waits for
+ * that work, until wmgl_shared_finished(ticket) says that it is done, which
+ * must happen, also if it failed. */
+typedef struct wmgl_share_group wmgl_share_group;
+typedef struct wmgl_shared_object wmgl_shared_object;
+
+#define WMGL_SHARED_BUFFER       0x8892  /* GL_ARRAY_BUFFER, for any buffer object */
+#define WMGL_SHARED_RENDERBUFFER 0x8D41  /* GL_RENDERBUFFER; others are texture targets or cube map faces */
+
+#define WMGL_SHARE_NO_OBJECT     1  /* no such object, or it has no storage */
+#define WMGL_SHARE_BAD_TARGET    2  /* not the texture's target, or one that is not shared */
+#define WMGL_SHARE_BAD_LEVEL     3
+#define WMGL_SHARE_BAD_FORMAT    4  /* not stored as OpenCL would read it: depth, compressed, RGB, ... */
+#define WMGL_SHARE_MULTISAMPLE   5
+#define WMGL_SHARE_NO_CONTEXT    6  /* the storage must change, and no context of the group is current */
+
+struct wmgl_shared_info
+{
+    void *storage;                  /* id<MTLBuffer> or id<MTLTexture>, kept by the shared object */
+    unsigned long long offset, size;  /* bytes: a buffer's, or a buffer texture's range */
+    unsigned int target;            /* the object's: WMGL_SHARED_*, or a texture's target */
+    unsigned int internal_format;   /* sized */
+    unsigned int level, levels;     /* in the Metal texture: the level, and how many it has */
+    unsigned int slice;             /* a cube map face's */
+    unsigned int width, height, depth;  /* of the level; layers count as depth (a 1D array's as height) */
+};
+
+wmgl_share_group *wmgl_share_group_of(wmgl_context *context);
+void wmgl_share_group_release(wmgl_share_group *group);
+wmgl_shared_object *wmgl_shared_create(wmgl_share_group *group, unsigned int target, unsigned int name, int level,
+                                       struct wmgl_shared_info *info, int *error);
+void wmgl_shared_release(wmgl_shared_object *object);
+/* 1: the objects still have the storage wmgl_shared_create gave. */
+int wmgl_shared_acquire(wmgl_shared_object *const *objects, unsigned int count);
+unsigned long long wmgl_shared_return(wmgl_shared_object *const *objects, unsigned int count);
+void wmgl_shared_finished(wmgl_share_group *group, unsigned long long ticket);
+
 #ifdef __cplusplus
 }
 #endif
