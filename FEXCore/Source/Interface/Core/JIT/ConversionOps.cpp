@@ -283,6 +283,7 @@ DEF_OP(Vector_FToS) {
   EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_Vector_FToS>();
   const auto OpSize = IROp->Size;
+  const auto ElementSize = Op->Header.ElementSize;
 
   const auto Is256Bit = OpSize == IR::OpSize::i256Bit;
   LOGMAN_THROW_A_FMT(!Is256Bit || HostSupportsSVE256, "Need SVE256 support in order to use {} with 256-bit operation", __func__);
@@ -297,7 +298,18 @@ DEF_OP(Vector_FToS) {
     frinti(SubEmitSize, Dst.Z(), Mask.Merging(), Vector.Z());
     fcvtzs(Dst.Z(), SubEmitSize, Mask.Merging(), Dst.Z(), SubEmitSize);
   } else {
-    if (OpSize == IR::OpSize::i64Bit) {
+    if (OpSize == ElementSize) {
+      if (ElementSize == IR::OpSize::i64Bit) {
+        frinti(Dst.D(), Vector.D());
+        fcvtzs(ARMEmitter::ScalarRegSize::i64Bit, Dst.D(), Dst.D());
+      } else if (ElementSize == IR::OpSize::i32Bit) {
+        frinti(Dst.S(), Vector.S());
+        fcvtzs(ARMEmitter::ScalarRegSize::i32Bit, Dst.S(), Dst.S());
+      } else {
+        frinti(Dst.H(), Vector.H());
+        fcvtzs(ARMEmitter::ScalarRegSize::i16Bit, Dst.H(), Dst.H());
+      }
+    } else if (OpSize == IR::OpSize::i64Bit) {
       frinti(SubEmitSize, Dst.D(), Vector.D());
       fcvtzs(SubEmitSize, Dst.D(), Dst.D());
     } else {
