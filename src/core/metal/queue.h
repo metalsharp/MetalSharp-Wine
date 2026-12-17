@@ -10,6 +10,7 @@
 
 #include <condition_variable>
 #include <cstdint>
+#include <map>
 #include <mutex>
 #include <set>
 
@@ -39,6 +40,14 @@ public:
     // Fence waits: also waits while the serial is reserved but not yet
     // committed (a fence signals once its command buffer is flushed and done).
     bool waitSignaled(uint64_t serial, uint64_t timeoutNs);
+    // Work that another queue does on this one's resources (MetalCL's, cl_sharing.mm).
+    // beginExternal returns a serial that is in flight until endExternal, so the
+    // CPU waits for it as for a command buffer, and commits a command buffer that
+    // keeps what is committed after it from starting before then.
+    uint64_t beginExternal();
+    void endExternal(uint64_t serial);
+    // Waits for the command buffers committed so far, but not for external work.
+    void waitCommitted();
     // Waits until everything committed so far has completed.
     void waitIdle();
     uint64_t lastSerial();
@@ -50,6 +59,7 @@ private:
     uint64_t next_ = 1;
     std::set<uint64_t> reserved_;   // created, not committed
     std::set<uint64_t> inflight_;   // committed, not complete
+    std::map<uint64_t, id<MTLSharedEvent>> external_;  // beginExternal's, signaled when done
 };
 
 }  // namespace wmgl

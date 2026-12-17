@@ -1019,6 +1019,9 @@ uint64_t CommandStream::flush(bool keepPendingClear, uint64_t* mark) {
     if (__builtin_expect(deferred_ != nullptr, 0)) runDeferred();
     if (!keepPendingClear) resolvePendingClear();
     endEncoder(PassEnd::Commit);
+    // A prelude alone has no serial to wait for: an empty command buffer
+    // after it has (new storage's first clear, when OpenCL takes a texture).
+    if (!buffer_ && (preludeInitBuffer_ || preludeUploadBuffer_)) commandBuffer();
     commitPrelude();
     // Nothing recorded here, but work of the share group still runs: an empty
     // command buffer completes after it (one queue, in order).

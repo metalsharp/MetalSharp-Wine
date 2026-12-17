@@ -108,6 +108,29 @@ void Queue::commit(id<MTLCommandBuffer> buffer, uint64_t serial) {
     [buffer commit];
 }
 
+uint64_t Queue::beginExternal() {
+    id<MTLSharedEvent> event = [Device::get().mtl() newSharedEvent];
+    id<MTLCommandBuffer> gate = [queue_ commandBuffer];
+    gate.label = @"WineMetalGL wait for OpenCL";
+    std::lock_guard<std::mutex> lock(mutex_);
+    const uint64_t serial = next_++;
+    inflight_.insert(serial);
+    external_[serial] = event;
+    [gate encodeWaitForEvent:event value:1];
+    [gate commit];
+    return serial;
+}
+
+void Queue::endExternal(uint64_t serial) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = external_.find(serial);
+    if (it == external_.end()) return;
+    it->second.signaledValue = 1;
+    external_.erase(it);
+    inflight_.erase(serial);
+    completed_.notify_all();
+}
+
 void Queue::abandon(uint64_t serial) {
     std::lock_guard<std::mutex> lock(mutex_);
     reserved_.erase(serial);
@@ -168,6 +191,16 @@ bool Queue::waitSignaled(uint64_t serial, uint64_t timeoutNs) {
 void Queue::waitIdle() {
     std::unique_lock<std::mutex> lock(mutex_);
     completed_.wait(lock, [&] { return inflight_.empty(); });
+}
+
+void Queue::waitCommitted() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    const uint64_t end = next_;
+    completed_.wait(lock, [&] {
+        for (uint64_t serial : inflight_)
+            if (serial < end && !external_.count(serial)) return false;
+        return true;
+    });
 }
 
 uint64_t Queue::lastSerial() {

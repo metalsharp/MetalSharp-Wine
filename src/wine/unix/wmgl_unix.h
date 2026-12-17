@@ -45,6 +45,7 @@ struct wmgl_core
     unsigned int (*export_texture_iosurface)( unsigned int texture, unsigned int internalformat, int width, int height );
     unsigned long long (*mark_frame)( void );
     int (*wait_frame_mark)( unsigned long long mark, unsigned int timeout_ms );
+    void *(*share_group_of)( void *context );  /* NULL: an older core */
 };
 extern struct wmgl_core wmgl;
 
