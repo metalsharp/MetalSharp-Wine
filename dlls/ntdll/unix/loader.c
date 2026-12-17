@@ -1521,16 +1521,21 @@ BOOL vkd3d_runtime_available(void)
 
 /* D3D12 and DXGI from VKD3D-Proton, and D3D10/11 when it has them (the DXVK that its DXGI belongs to, which also
  * makes D3D11 devices on D3D12 ones: D3D11On12CreateDevice); otherwise DXVK's, from resolve_dxvk_pe_path(). The lane's
- * own NGX core and NVAPI too, where it has them (DLSS on MetalFX), in place of Mullion's builtins of those names. */
-static char *resolve_vkd3d_pe_path( const char *module )
+ * own NGX core and NVAPI too, where it has them (DLSS on MetalFX), in place of Mullion's builtins of those names.
+ * With METALSHARP_VULKAN_DLSS=1 Vulkan programs use the NGX core as well, native arm64 ones included (RTX Remix's
+ * renderer), whatever their D3D backend is: the file is ARM64X, so it suits them all. */
+static char *resolve_vkd3d_pe_path( const char *module, USHORT machine )
 {
     static const char *const names[] = { "d3d12.dll", "d3d12core.dll", "dxgi.dll", "d3d11.dll", "d3d10core.dll",
                                          "nvngx.dll", "nvapi64.dll" };
-    const char *name = strrchr( module, '/' );
+    const char *name = strrchr( module, '/' ), *vulkan_dlss = getenv( "METALSHARP_VULKAN_DLSS" );
     unsigned int i;
 
-    if (!vkd3d_graphics_backend_enabled()) return NULL;
     name = name ? name + 1 : module;
+    if (vulkan_dlss && !strcmp( vulkan_dlss, "1" ) && !strcasecmp( name, "nvngx.dll" ) &&
+        (machine == IMAGE_FILE_MACHINE_AMD64 || machine == IMAGE_FILE_MACHINE_ARM64))
+        return vkd3d_pe_path( "nvngx.dll" );
+    if (!vkd3d_graphics_backend_enabled()) return NULL;
     for (i = 0; i < ARRAY_SIZE(names); i++)
         if (!strcasecmp( name, names[i] )) return vkd3d_pe_path( names[i] );
     return NULL;
@@ -1696,7 +1701,7 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
     /* VKD3D-Proton and DXVK (GRAPHICS_BACKEND=vkd3d or dxvk; VKD3D-Proton for x86_64 programs, DXVK for x86_64
      * and 32-bit ones): PE only, no unix side */
     {
-        char *dxvk_pe = resolve_vkd3d_pe_path( file + pos + 1 );
+        char *dxvk_pe = resolve_vkd3d_pe_path( file + pos + 1, search_machine );
 
         if (!dxvk_pe && !is_d7vk_proxy_file( nt_name ))
             dxvk_pe = resolve_dxvk_pe_path( file + pos + 1, search_machine );
