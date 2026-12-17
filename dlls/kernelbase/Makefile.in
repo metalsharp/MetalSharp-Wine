@@ -9,6 +9,7 @@ SOURCES = \
 	console.c \
 	debug.c \
 	file.c \
+	ioring.c \
 	kernelbase.rc \
 	launchers.c \
 	loader.c \

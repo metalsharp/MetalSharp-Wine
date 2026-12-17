@@ -101,6 +101,16 @@
 @ stub BemCreateReference
 @ stub BemFreeContract
 @ stub BemFreeReference
+@ stdcall -arch=win32 BuildIoRingCancelRequest(long long long long long)
+@ stdcall -arch=win64 BuildIoRingCancelRequest(long ptr long long)
+@ stdcall -arch=win32 BuildIoRingFlushFile(long long long long long long)
+@ stdcall -arch=win64 BuildIoRingFlushFile(long ptr long long long)
+@ stdcall -arch=win32 BuildIoRingReadFile(long long long long long long long int64 long long)
+@ stdcall -arch=win64 BuildIoRingReadFile(long ptr ptr long int64 long long)
+@ stdcall BuildIoRingRegisterBuffers(long long ptr long)
+@ stdcall BuildIoRingRegisterFileHandles(long long ptr long)
+@ stdcall -arch=win32 BuildIoRingWriteFile(long long long long long long long int64 long long long)
+@ stdcall -arch=win64 BuildIoRingWriteFile(long ptr ptr long int64 long long long)
 # @ stub CLOSE_LOCAL_HANDLE_INTERNAL
 @ stdcall CallNamedPipeW(wstr ptr long ptr long ptr long)
 @ stdcall CallbackMayRunLong(ptr)
@@ -138,6 +148,7 @@
 @ stdcall ClearCommError(long ptr ptr)
 # @ stub CloseGlobalizationUserSettingsKey
 @ stdcall CloseHandle(long)
+@ stdcall CloseIoRing(long)
 # @ stub ClosePackageInfo
 # @ stub ClosePrivateNamespace
 @ stdcall ClosePseudoConsole(ptr)
@@ -200,6 +211,7 @@
 @ stdcall CreateHardLinkA(str str ptr)
 @ stdcall CreateHardLinkW(wstr wstr ptr)
 @ stdcall CreateIoCompletionPort(long long long long)
+@ stdcall CreateIoRing(long int64 long long ptr)
 @ stdcall CreateMemoryResourceNotification(long)
 @ stdcall CreateMutexA(ptr long str)
 @ stdcall CreateMutexExA(ptr str long long)
@@ -570,6 +582,7 @@
 @ stdcall GetHandleInformation(long ptr)
 # @ stub GetHivePath
 @ stdcall GetIntegratedDisplaySize(ptr)
+@ stdcall GetIoRingInfo(long ptr)
 # @ stub GetIsEdpEnabled
 @ stdcall GetKernelObjectSecurity(long long ptr long ptr)
 @ stdcall GetLargePageMinimum()
@@ -904,6 +917,7 @@
 @ stdcall IsEnclaveTypeSupported(long)
 # @ stub IsGlobalizationUserSettingsKeyRedirected
 @ stdcall IsInternetESCEnabled()
+@ stdcall IsIoRingOpSupported(long long)
 @ stdcall IsNLSDefinedString(long long ptr wstr long)
 @ stdcall IsNormalizedString(long wstr long)
 # @ stub IsProcessCritical
@@ -1203,6 +1217,7 @@
 @ stdcall PerfStartProviderEx(ptr ptr ptr)
 @ stdcall PerfStopProvider(long)
 # @ stub PoolPerAppKeyStateInternal
+@ stdcall PopIoRingCompletion(long ptr)
 @ stdcall PostQueuedCompletionStatus(long long ptr ptr)
 @ stdcall PrefetchVirtualMemory(ptr ptr ptr long)
 @ stub PrivCopyFileExW
@@ -1492,6 +1507,7 @@
 @ stdcall SetFileValidData(ptr int64)
 @ stdcall SetHandleCount(long)
 @ stdcall SetHandleInformation(long long long)
+@ stdcall SetIoRingCompletionEvent(long long)
 # @ stub SetIsDeveloperModeEnabled
 # @ stub SetIsSideloadingEnabled
 @ stdcall SetKernelObjectSecurity(long long ptr)
@@ -1636,6 +1652,7 @@
 @ stdcall StrToIntW(wstr)
 @ stdcall StrTrimA(str str)
 @ stdcall StrTrimW(wstr wstr)
+@ stdcall SubmitIoRing(long long long ptr)
 @ stdcall SubmitThreadpoolWork(ptr) ntdll.TpPostWork
 # @ stub SubscribeEdpEnabledStateChange
 # @ stub SubscribeStateChangeNotification
