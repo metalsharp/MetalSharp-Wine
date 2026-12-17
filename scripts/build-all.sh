@@ -47,6 +47,7 @@ steps=(
   "fonts|zsh $S/fetch-fonts.sh"
   "innoextract|zsh $S/build-innoextract.sh"
   "cabextract|zsh $S/build-cabextract.sh"
+  "metalcl|zsh $S/stage-metalcl.sh"
   "metalsharp-assets|zsh $S/fetch-metalsharp-assets.sh && zsh $S/stage-metalsharp-assets.sh"
   "metalsharp-redist|zsh $S/stage-metalsharp-redist.sh"
   "d3dmetal|zsh $S/stage-d3dmetal.sh"
