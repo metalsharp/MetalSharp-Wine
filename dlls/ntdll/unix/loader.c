@@ -1427,6 +1427,30 @@ static char *opengl32_override_path( USHORT machine, BOOL *wine_opengl )
 }
 
 /***********************************************************************
+ *           wine_opencl_path
+ *
+ * MetalCL (OpenCL 3.1 on Metal) is the default OpenCL when it is bundled, the way WineMetalGL is the
+ * default OpenGL: its opencl.dll, a forwarder to the builtin metalcl.dll, is installed as the
+ * builtin opencl.dll in lib/wine, and Wine's own is kept in lib/wine-opencl.
+ * OPENCL_BACKEND=wine selects Wine's, which passes macOS's OpenCL 1.2 through.
+ */
+static char *wine_opencl_path( USHORT machine )
+{
+    const char *backend = getenv( "OPENCL_BACKEND" ), *pe_dir;
+    char *path;
+
+    if (!backend || strcmp( backend, "wine" )) return NULL;
+    if (machine == IMAGE_FILE_MACHINE_I386) pe_dir = "i386-windows";
+    else if (machine == IMAGE_FILE_MACHINE_AMD64 || machine == IMAGE_FILE_MACHINE_ARM64)
+        pe_dir = "aarch64-windows";  /* ARM64X */
+    else return NULL;
+    if (asprintf( &path, "%s/../wine-opencl/%s/opencl.dll", dll_dir, pe_dir ) == -1) return NULL;
+    if (!access( path, R_OK )) return path;
+    free( path );
+    return NULL;
+}
+
+/***********************************************************************
  *           zink_pe_path
  *
  * SharpGL_Switch=1: Mesa's Zink (OpenGL on Vulkan, so on MoltenVK, or on KosmicKrisp with
@@ -1560,7 +1584,7 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
     BOOL found_image = FALSE;
 #ifdef __APPLE__
     BOOL dxmt_runtime_pe = FALSE, d3dmetal_runtime_pe = FALSE, winemetalgl_pe = FALSE;
-    char *wine_opengl_so = NULL;
+    char *wine_so = NULL;
 #endif
 
     InitializeObjectAttributes( &attr, nt_name, 0, 0, NULL );
@@ -1641,8 +1665,29 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
             {
                 if (!wine_opengl) winemetalgl_pe = TRUE;  /* a forwarder: no unix side */
                 else if (NT_SUCCESS(status) &&  /* Wine's opengl32.so, from lib/wine */
-                         asprintf( &wine_opengl_so, "%s%s/opengl32.so", dll_dir, so_dir ) == -1)
-                    wine_opengl_so = NULL;
+                         asprintf( &wine_so, "%s%s/opengl32.so", dll_dir, so_dir ) == -1)
+                    wine_so = NULL;
+                goto done;
+            }
+        }
+    }
+
+    if (!strcmp( file + pos + 1, "opencl.dll" ))
+    {
+        char *wine_opencl = wine_opencl_path( search_machine );
+
+        if (wine_opencl)
+        {
+            status = open_builtin_pe_file( wine_opencl, &attr, module, size_ptr, image_info,
+                                           limit_low, limit_high, load_machine, prefer_native, offset );
+            TRACE( "Wine opencl %s for %s -> %#lx\n",
+                   debugstr_a(wine_opencl), debugstr_us(nt_name), (long)status );
+            free( wine_opencl );
+            if (status != STATUS_DLL_NOT_FOUND)
+            {
+                /* Wine's opencl.so, from lib/wine */
+                if (!NT_SUCCESS(status) || asprintf( &wine_so, "%s%s/opencl.so", dll_dir, so_dir ) == -1)
+                    wine_so = NULL;
                 goto done;
             }
         }
@@ -1834,7 +1879,7 @@ done:
         strcpy( ext, ".so" );
 #ifdef __APPLE__
         if (winemetalgl_pe) ;
-        else if (wine_opengl_so) set_builtin_unixlib_name( *module, wine_opengl_so );
+        else if (wine_so) set_builtin_unixlib_name( *module, wine_so );
         else if (d3dmetal_runtime_pe)
         {
             char *d3dmetal_unixlib = resolve_d3dmetal_unixlib_path( d3dmetal_module_for( ptr ));
@@ -1867,7 +1912,7 @@ done:
         set_builtin_unixlib_name( *module, ptr );
     }
 #ifdef __APPLE__
-    free( wine_opengl_so );
+    free( wine_so );
 #endif
     free( file );
     return status;
