@@ -1802,7 +1802,7 @@ BOOL macdrv_GetWindowStyleMasks(HWND hwnd, UINT style, UINT ex_style, UINT *styl
  * MetalSharp: whether a window with a title bar is to go to native full screen: with NativeFullscreenCaptioned,
  * one at least as large as its screen, wherever it is. Some games only have a window to offer, and take away its
  * caption neither themselves nor when asked. macOS puts the title bar away in full screen, so it has to be
- * macOS's: one that Wine draws (Decorated=N) would show at the top of the screen.
+ * macOS's: one that Wine draws would show at the top of the screen. The option turns Decorated=N off for that.
  */
 static BOOL captioned_window_covers_screen(const struct macdrv_win_data *data, unsigned int style)
 {
