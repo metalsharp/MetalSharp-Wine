@@ -6,7 +6,7 @@ The [release notes](https://github.com/metalsharp/MetalSharp-Wine/releases) have
 
 Both builds:
 
-- **OpenCL 3.1 on Metal with [MetalCL](https://github.com/metalsharp/MetalCL) 1.1.0**, for 64-bit and 32-bit programs. Wine's own OpenCL passes Apple's OpenCL 1.2 through; MetalCL has all of OpenCL 3.1 that is required, with images, half precision, sub-groups and SPIR-V, as well as double precision and the optional features of OpenCL C 2.0, and is as fast or faster. The app carries it (`scripts/stage-metalcl.sh`, which checks the release's SHA-256s), and `scripts/metalcl-prefix.sh WINE_ROOT PREFIX` makes it a prefix's OpenCL (`--off` gives the prefix Wine's own again). Wine's own opencl.dll stays the builtin one, so a prefix uses MetalCL only once the script has run.
+- **OpenCL 3.1 on Metal with [MetalCL](https://github.com/metalsharp/MetalCL) 1.3.0**, for 64-bit and 32-bit programs. Wine's own OpenCL passes Apple's OpenCL 1.2 through; MetalCL has all of OpenCL 3.1 that is required, with images, half precision, sub-groups and SPIR-V, as well as double precision, the optional features of OpenCL C 2.0, command buffers, 64-bit atomics, cooperative matrices and sharing with Direct3D 10 and 11, and is as fast or faster. The app carries it (`scripts/stage-metalcl.sh`, which checks the release's SHA-256s), and `scripts/metalcl-prefix.sh WINE_ROOT PREFIX` makes it a prefix's OpenCL (`--off` gives the prefix Wine's own again). Wine's own opencl.dll stays the builtin one, so a prefix uses MetalCL only once the script has run.
 
 ## 16.0
 
