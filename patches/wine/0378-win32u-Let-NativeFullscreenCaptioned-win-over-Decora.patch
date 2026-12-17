@@ -1,0 +1,44 @@
+From 12b450e2f42870a7ef50b57f3839ebc55356aa07 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Thu, 17 Dec 2026 04:51:55 -0700
+Subject: [PATCH 378/378] win32u: Let NativeFullscreenCaptioned win over Decorated=N.
+
+A window with a title bar only goes to native full screen if the title bar is macOS's, as
+one that Wine draws would stay at the top of the screen. With Decorated=N, which was the
+way to play such a game without a title bar before the option came, Wine draws it, and the
+option did nothing without a word. Have macOS draw it when the option is on.
+
+metalsharp/MetalSharp-Wine#306
+---
+ dlls/win32u/sysparams.c   | 4 ++++
+ dlls/winemac.drv/window.c | 2 +-
+ 2 files changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index 6ed8f8b957d..1a80e7e19c3 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -6501,6 +6501,10 @@ void sysparams_init(void)
+     /* MetalSharp: with the Mac driver's other options too, where one looks for it on a Mac */
+     if (!get_mac_driver_key( "Decorated", buffer, sizeof(buffer) ))
+         decorated_mode = IS_OPTION_TRUE( buffer[0] );
++    /* NativeFullscreenCaptioned needs the title bar to be macOS's, which puts it away in full screen: one that
++     * Wine draws would stay at the top of the screen. So it wins over Decorated=N, which used to turn it off. */
++    if (!get_mac_driver_key( "NativeFullscreenCaptioned", buffer, sizeof(buffer) ) && IS_OPTION_TRUE( buffer[0] ))
++        decorated_mode = TRUE;
+ #endif
+     if (!get_config_key( hkey, appkey, "UseEGL", buffer, sizeof(buffer) ))
+         use_egl = IS_OPTION_TRUE( buffer[0] );
+diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+index 8a1ea4c41b3..b80f1019654 100644
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -1802,7 +1802,7 @@ BOOL macdrv_GetWindowStyleMasks(HWND hwnd, UINT style, UINT ex_style, UINT *styl
+  * MetalSharp: whether a window with a title bar is to go to native full screen: with NativeFullscreenCaptioned,
+  * one at least as large as its screen, wherever it is. Some games only have a window to offer, and take away its
+  * caption neither themselves nor when asked. macOS puts the title bar away in full screen, so it has to be
+- * macOS's: one that Wine draws (Decorated=N) would show at the top of the screen.
++ * macOS's: one that Wine draws would show at the top of the screen. The option turns Decorated=N off for that.
+  */
+ static BOOL captioned_window_covers_screen(const struct macdrv_win_data *data, unsigned int style)
+ {
