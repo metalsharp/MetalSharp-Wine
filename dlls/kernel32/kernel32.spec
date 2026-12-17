@@ -204,6 +204,16 @@
 @ stdcall BuildCommDCBAndTimeoutsA(str ptr ptr)
 @ stdcall BuildCommDCBAndTimeoutsW(wstr ptr ptr)
 @ stdcall BuildCommDCBW(wstr ptr)
+@ stdcall -import -arch=win32 BuildIoRingCancelRequest(long long long long long)
+@ stdcall -import -arch=win64 BuildIoRingCancelRequest(long ptr long long)
+@ stdcall -import -arch=win32 BuildIoRingFlushFile(long long long long long long)
+@ stdcall -import -arch=win64 BuildIoRingFlushFile(long ptr long long long)
+@ stdcall -import -arch=win32 BuildIoRingReadFile(long long long long long long long int64 long long)
+@ stdcall -import -arch=win64 BuildIoRingReadFile(long ptr ptr long int64 long long)
+@ stdcall -import BuildIoRingRegisterBuffers(long long ptr long)
+@ stdcall -import BuildIoRingRegisterFileHandles(long long ptr long)
+@ stdcall -import -arch=win32 BuildIoRingWriteFile(long long long long long long long int64 long long long)
+@ stdcall -import -arch=win64 BuildIoRingWriteFile(long ptr ptr long int64 long long long)
 @ stdcall -import CallbackMayRunLong(ptr)
 @ stdcall CallNamedPipeA(str ptr long ptr long ptr long)
 @ stdcall -import CallNamedPipeW(wstr ptr long ptr long ptr long)
@@ -225,6 +235,7 @@
 @ stdcall -import ClearCommError(long ptr ptr)
 @ stdcall CloseConsoleHandle(long)
 @ stdcall -import CloseHandle(long)
+@ stdcall -import CloseIoRing(long)
 # @ stub ClosePrivateNamespace
 @ stdcall CloseProfileUserMapping()
 @ stdcall -import ClosePseudoConsole(ptr)
@@ -298,6 +309,7 @@
 @ stdcall CreateHardLinkTransactedW(wstr wstr ptr ptr)
 @ stdcall -import CreateHardLinkW(wstr wstr ptr)
 @ stdcall -import CreateIoCompletionPort(long long long long)
+@ stdcall -import CreateIoRing(long int64 long long ptr)
 @ stdcall CreateJobObjectA(ptr str)
 @ stdcall CreateJobObjectW(ptr wstr)
 # @ stub CreateJobSet
@@ -713,6 +725,7 @@
 @ stdcall -import GetGeoInfoEx(ptr long ptr long)
 @ stdcall GetHandleContext(long)
 @ stdcall -import GetHandleInformation(long ptr)
+@ stdcall -import GetIoRingInfo(long ptr)
 @ stub -i386 GetLSCallbackTarget
 @ stub -i386 GetLSCallbackTemplate
 @ stdcall -import GetLargePageMinimum()
@@ -1010,6 +1023,7 @@
 @ stdcall -import IsDBCSLeadByteEx(long long)
 @ stdcall -import IsDebuggerPresent()
 @ stdcall -import IsEnclaveTypeSupported(long)
+@ stdcall -import IsIoRingOpSupported(long long)
 @ stub -i386 IsLSCallback
 @ stdcall -import IsNLSDefinedString(long long ptr wstr long)
 @ stdcall -import IsNormalizedString(long wstr long)
@@ -1178,6 +1192,7 @@
 @ stdcall -import PostQueuedCompletionStatus(long long ptr ptr)
 @ stdcall -import PackageIdFromFullName(wstr long ptr ptr)
 @ stdcall -import PackageFullNameFromId(ptr ptr ptr)
+@ stdcall -import PopIoRingCompletion(long ptr)
 @ stdcall PowerClearRequest(long long)
 @ stdcall PowerCreateRequest(ptr)
 @ stdcall PowerSetRequest(long long)
@@ -1208,6 +1223,7 @@
 @ stdcall -import QueryIdleProcessorCycleTime(ptr ptr)
 @ stdcall -import QueryIdleProcessorCycleTimeEx(long ptr ptr)
 @ stdcall QueryInformationJobObject(long long ptr long ptr)
+@ stdcall -import QueryIoRingCapabilities(ptr)
 @ stdcall -import QueryMemoryResourceNotification(ptr ptr)
 @ stub QueryNumberOfEventLogRecords
 @ stub QueryOldestEventLogRecord
@@ -1459,6 +1475,7 @@
 @ stdcall SetHandleCount(long)
 @ stdcall -import SetHandleInformation(long long long)
 @ stdcall SetInformationJobObject(long long ptr long)
+@ stdcall -import SetIoRingCompletionEvent(long long)
 @ stub SetLastConsoleEventActive
 @ stdcall SetLastError(long) RtlSetLastWin32Error
 # @ stub SetLocalPrimaryComputerNameA
@@ -1541,6 +1558,7 @@
 # @ stub SortCloseHandle
 # @ stub SortGetHandle
 @ stdcall StartThreadpoolIo(ptr) NTDLL.TpStartAsyncIoOperation
+@ stdcall -import SubmitIoRing(long long long ptr)
 @ stdcall SubmitThreadpoolWork(ptr) NTDLL.TpPostWork
 @ stdcall -import SuspendThread(long)
 @ stdcall -import SwitchToFiber(ptr)
