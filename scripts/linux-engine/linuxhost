@@ -364,6 +364,23 @@ if [ -n "${twin_of:-}" ] && [ -d "$twin_of/drive_c" ]; then
     done
 fi
 
+# Steam updates itself on the arm64 side, and its libraries only understand a client of their own build: a game with an
+# older steamclient64.dll closes at its first call to Steam. The twin's copies follow at each launch, each by a new file
+# in the old one's place, which another game may have open.
+steam_files="Program Files (x86)/Steam"
+steam_source="${LINUXHOST_STEAM_PREFIX:-${twin_of:-}}"
+if [ -n "$steam_source" ] && [ "$steam_source" != "$prefix" ] && [ -f "$steam_source/drive_c/$steam_files/steamclient64.dll" ] &&
+    [ -d "$prefix/drive_c/$steam_files" ]; then
+    for f in "$steam_source/drive_c/$steam_files"/{,bin/,win64/}*.{dll,exe}; do
+        [ -f "$f" ] || continue
+        copy="$prefix/drive_c/$steam_files${f#"$steam_source/drive_c/$steam_files"}"
+        cmp -s "$f" "$copy" && continue
+        mkdir -p "$(dirname "$copy")"
+        { cp -c "$f" "$copy.new" 2>/dev/null || cp -p "$f" "$copy.new"; } && mv -f "$copy.new" "$copy" ||
+            echo "$me: couldn't update $copy from Steam's" >&2
+    done
+fi
+
 # MetalSharp starts an Epic game under a stand-in for the Epic Games Launcher: Wine's start.exe, staged in the prefix
 # under the launcher's name (with a marker beside it). A twin's copy of it is the arm64 side's start.exe, which this
 # Wine can't run ("Bad format"): the stand-in is this Wine's own here.
