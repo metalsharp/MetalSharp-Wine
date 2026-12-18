@@ -105,6 +105,11 @@ struct instance
 {
     struct vulkan_instance obj;
     BOOL enable_win32_surface;
+    BOOL shown_gpu;         /* MetalSharp: the program is shown the GPU below, not the host's */
+    BOOL shown_nvx;         /* and VK_NVX_binary_import, which DLSS asks for */
+    BOOL shown_mesh;        /* and VK_NV_mesh_shader, by which DOOM Eternal knows an RTX GPU */
+    unsigned int shown_device, shown_driver_version;
+    const char *shown_name;
 
     struct list utils_messengers;
     struct list report_callbacks;
@@ -512,6 +517,54 @@ static BOOL can_export_timeline_semaphores( struct vulkan_instance *instance, Vk
     return !!(props.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT);
 }
 
+/* MetalSharp: a program of a DLSS game draws with Vulkan itself, or is the game's launcher, and is shown the NVIDIA GPU
+ * its game is shown in Windows' device list (ntdll's saved_resolution.c): DOOM Eternal's launcher starts the game only
+ * on a vendor it knows ("Unknown GPU vendor Apple M6"), and the game offers DLSS only on NVIDIA's. Direct3D made of
+ * Vulkan, RTX Remix's renderer included, is told of the real driver, which it works around, and shows its own GPU. */
+static void init_shown_gpu( struct instance *instance, const VkApplicationInfo *app_info )
+{
+    static const char *const translators[] = { "DXVK", "vkd3d", "Damavand" };
+    const char *engine = app_info ? app_info->pEngineName : NULL, *dlss, *mesh;
+
+    for (int i = 0; engine && i < ARRAY_SIZE(translators); i++)
+        if (!strncmp( engine, translators[i], strlen( translators[i] ) )) return;
+    if (!ntdll_get_vulkan_gpu( &instance->shown_device, &instance->shown_name, &instance->shown_driver_version )) return;
+    instance->shown_gpu = TRUE;
+    /* NVIDIA's NGX library lists it, and VK_NVX_image_view_handle, which MetalVulkan has, as what DLSS needs; only
+     * NVIDIA's own DLSS calls it, and MetalVulkan's NGX core, which runs DLSS on MetalFX, stands in for that */
+    instance->shown_nvx = (dlss = getenv( "METALSHARP_VULKAN_DLSS" )) && !strcmp( dlss, "1" );
+    /* only where ntdll's env.c says that the program looks for the name and uses nothing of it: the host has no such
+     * mesh shaders */
+    instance->shown_mesh = (mesh = getenv( "METALSHARP_VULKAN_SHOW_NV_MESH_SHADER" )) && !strcmp( mesh, "1" );
+    TRACE( "Engine %s is shown %s.\n", debugstr_a(engine), debugstr_a(instance->shown_name) );
+}
+
+static void show_gpu( struct vulkan_physical_device *physical_device, VkPhysicalDeviceProperties *properties )
+{
+    struct instance *instance = CONTAINING_RECORD( physical_device->instance, struct instance, obj );
+
+    if (!instance->shown_gpu) return;
+    properties->vendorID = 0x10de;
+    properties->deviceID = instance->shown_device;
+    properties->driverVersion = instance->shown_driver_version;
+    properties->deviceType = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+    snprintf( properties->deviceName, sizeof(properties->deviceName), "%s", instance->shown_name );
+}
+
+/* driverInfo keeps the host's words after the version: the NGX core reads there what MetalFX can do */
+static void show_driver( struct vulkan_physical_device *physical_device, VkDriverId *id, char *name, char *info )
+{
+    struct instance *instance = CONTAINING_RECORD( physical_device->instance, struct instance, obj );
+    char host_info[VK_MAX_DRIVER_INFO_SIZE];
+
+    if (!instance->shown_gpu) return;
+    *id = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+    snprintf( name, VK_MAX_DRIVER_NAME_SIZE, "NVIDIA" );
+    snprintf( host_info, sizeof(host_info), "%s", info );
+    snprintf( info, VK_MAX_DRIVER_INFO_SIZE, "%u.%02u %s", instance->shown_driver_version >> 22,
+              (instance->shown_driver_version >> 14) & 0xff, host_info );
+}
+
 static VkResult init_physical_device( struct vulkan_physical_device *physical_device, VkPhysicalDevice host_physical_device,
                                       VkPhysicalDevice client_physical_device, struct vulkan_instance *instance )
 {
@@ -585,6 +638,8 @@ static VkResult init_physical_device( struct vulkan_physical_device *physical_de
     extensions.has_VK_KHR_win32_keyed_mutex = extensions.has_VK_KHR_timeline_semaphore &&
                                               extensions.has_VK_KHR_external_semaphore_fd &&
                                               can_export_timeline_semaphores( instance, host_physical_device );
+    if (CONTAINING_RECORD( instance, struct instance, obj )->shown_nvx) extensions.has_VK_NVX_binary_import = 1;
+    if (CONTAINING_RECORD( instance, struct instance, obj )->shown_mesh) extensions.has_VK_NV_mesh_shader = 1;
 
     /* filter out unsupported client device extensions */
 #define USE_VK_EXT(x) client_physical_device->extensions.has_ ## x = extensions.has_ ## x;
@@ -654,6 +709,7 @@ static VkResult win32u_vkCreateInstance( const VkInstanceCreateInfo *client_crea
     instance->obj.extensions = client_instance->extensions;
     list_init( &instance->utils_messengers );
     list_init( &instance->report_callbacks );
+    init_shown_gpu( instance, create_info->pApplicationInfo );
 
     if ((res = convert_instance_create_info( &pool, create_info, instance ))) goto failed;
     if ((res = p_vkCreateInstance( create_info, NULL /* allocator */, &host_instance ))) goto failed;
@@ -731,6 +787,9 @@ static VkResult convert_device_create_info( struct vulkan_physical_device *physi
     }
 
     driver_funcs->p_map_device_extensions( &device->extensions );
+    /* MetalSharp: shown to the program only (init_shown_gpu) */
+    device->extensions.has_VK_NVX_binary_import &= physical_device->extensions.has_VK_NVX_binary_import;
+    device->extensions.has_VK_NV_mesh_shader &= physical_device->extensions.has_VK_NV_mesh_shader;
     device->extensions.has_VK_KHR_win32_keyed_mutex = 0;
     device->extensions.has_VK_KHR_external_memory_win32 = 0;
     device->extensions.has_VK_KHR_external_fence_win32 = 0;
@@ -1793,7 +1852,9 @@ static void get_physical_device_properties2( struct vulkan_physical_device *phys
 {
     VkPhysicalDeviceIDProperties id_host = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
     VkPhysicalDeviceProperties2 properties2_host;
+    VkPhysicalDeviceDriverProperties *driver;
     VkPhysicalDeviceVulkan11Properties *vk11;
+    VkPhysicalDeviceVulkan12Properties *vk12;
     VkPhysicalDeviceIDProperties *id;
     VkBool32 device_luid_valid;
     UINT32 node_mask = 0;
@@ -1834,6 +1895,12 @@ static void get_physical_device_properties2( struct vulkan_physical_device *phys
         vk11->deviceNodeMask = node_mask;
     }
 
+    show_gpu( physical_device, &properties2->properties );
+    if ((driver = find_vk_struct( properties2, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES )))
+        show_driver( physical_device, &driver->driverID, driver->driverName, driver->driverInfo );
+    if ((vk12 = find_vk_struct( properties2, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES )))
+        show_driver( physical_device, &vk12->driverID, vk12->driverName, vk12->driverInfo );
+
     TRACE( "deviceName:%s deviceLUIDValid:%d LUID:%08x:%08x.\n",
            properties2->properties.deviceName, device_luid_valid, luid.HighPart, luid.LowPart );
 }
@@ -1846,6 +1913,7 @@ static void win32u_vkGetPhysicalDeviceProperties( VkPhysicalDevice client_physic
     if (!physical_device->instance->extensions.has_VK_KHR_get_physical_device_properties2)
     {
         physical_device->instance->p_vkGetPhysicalDeviceProperties( physical_device->host.physical_device, properties );
+        show_gpu( physical_device, properties );
         return;
     }
     get_physical_device_properties2( physical_device, &properties2,

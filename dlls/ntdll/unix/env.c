@@ -1437,6 +1437,37 @@ static void add_appcompat_list( WCHAR **env, SIZE_T *pos, SIZE_T *size, const ch
     free( current );
 }
 
+/* MetalSharp: the games that draw with Vulkan themselves and come with DLSS, shown an NVIDIA GPU (saved_resolution.c),
+ * get NVIDIA's NGX core for Vulkan and Vulkan's ray tracing, whatever their Direct3D backend is, which they do not use.
+ * After launch.env and launch.local.env, so what MetalSharp or the user set stands. */
+static void set_vulkan_dlss( WCHAR **env, SIZE_T *pos, SIZE_T *size, const WCHAR *image )
+{
+    static const char *const programs[] = { "DOOMEternalx64vk.exe", "DOOMSandBox64vk.exe" };
+    /* the last shows VK_NV_mesh_shader: on NVIDIA GPUs, ray tracing can be turned on only where it is listed, and the
+     * game neither enables nor uses it */
+    static const char *const names[] = { "METALSHARP_VULKAN_DLSS", "MVK_CONFIG_ENABLE_EXPERIMENTAL_RAY_TRACING",
+                                         "METALSHARP_VULKAN_SHOW_NV_MESH_SHADER" };
+    unsigned int i, device, driver_version;
+    const WCHAR *name = image, *p;
+    const char *description;
+    char *value;
+
+    if (!image || !ntdll_get_vulkan_gpu( &device, &description, &driver_version )) return;
+    for (p = image; *p; p++) if (*p == '\\' || *p == '/') name = p + 1;
+    for (i = 0; i < ARRAY_SIZE(programs); i++)
+    {
+        for (p = name; *p && programs[i][p - name]; p++)
+            if (ntdll_towlower( *p ) != ntdll_towlower( (unsigned char)programs[i][p - name] )) break;
+        if (!*p && !programs[i][p - name]) break;
+    }
+    if (i == ARRAY_SIZE(programs)) return;
+    for (i = 0; i < ARRAY_SIZE(names); i++)
+    {
+        if (!(value = get_appcompat_var( *env, *pos, names[i] ))) set_appcompat_var( env, pos, size, names[i], "1" );
+        free( value );
+    }
+}
+
 static void add_appcompat_environment( WCHAR **env, SIZE_T *pos, SIZE_T *size, const WCHAR *image )
 {
     const char *file = getenv( "PROTON_APPCOMPAT_FILE" ), *debug = getenv( "PROTON_APPCOMPAT_DEBUG" );
@@ -2606,13 +2637,20 @@ static BOOL wide_starts_with_ascii( const WCHAR *str, const char *prefix )
 /* MetalSharp: a Chromium browser (CEF, Chrome, Edge/WebView2) started directly gets what kernelbase gives one started
  * by CreateProcess (launchers.c): no sandbox, the GPU in process and off, and SwiftShader for WebGL only, so its UI
  * composites in software. One whose command line already picks ANGLE's backend (--use-angle=) is left alone, as in
- * kernelbase. */
+ * kernelbase. An Electron program, which has Chromium in its exe, gets what Battle.net's browser does (launchers.c,
+ * ELECTRON_ARGS): the GPU in process, and compositing in software. */
 static WCHAR **chromium_software_drawing( WCHAR **wargv )
 {
-    static const char *const markers[] = { "libcef.dll", "chrome_elf.dll", "msedge_elf.dll" };
-    static const char *const flags[] = { "--no-sandbox", "--in-process-gpu", "--disable-gpu", "--disable-d3d11",
-                                         "--enable-unsafe-swiftshader", "--use-gl=angle",
-                                         "--use-angle=swiftshader-webgl" };
+    static const char *const markers[] = { "libcef.dll", "chrome_elf.dll", "msedge_elf.dll",
+                                           /* Electron, from here */
+                                           "resources\\app.asar", "resources\\app\\package.json" };
+    static const unsigned int first_electron_marker = 3;
+    static const char *const software_flags[] = { "--no-sandbox", "--in-process-gpu", "--disable-gpu",
+                                                  "--disable-d3d11", "--enable-unsafe-swiftshader", "--use-gl=angle",
+                                                  "--use-angle=swiftshader-webgl" };
+    static const char *const compositing_flags[] = { "--in-process-gpu", "--disable-gpu-compositing" };
+    const char *const *flags = software_flags;
+    unsigned int flag_count = ARRAY_SIZE(software_flags);
     const WCHAR *name = wargv[0], *p;
     WCHAR path[MAX_PATH], **ret, *text;
     unsigned int argc, i, j, dir_len;
@@ -2635,21 +2673,28 @@ static WCHAR **chromium_software_drawing( WCHAR **wargv )
         if (ntdll_get_unix_file_name( path, &unix_name, FILE_OPEN )) continue;
         free( unix_name );
         found = TRUE;
+        if (i < first_electron_marker) continue;
+        /* an Electron program that draws without the GPU already */
+        for (j = 1; j < argc; j++)
+            if (wide_starts_with_ascii( wargv[j], "--disable-gpu-compositing" ) ||
+                (wide_starts_with_ascii( wargv[j], "--disable-gpu" ) && !wargv[j][13])) return wargv;
+        flags = compositing_flags;
+        flag_count = ARRAY_SIZE(compositing_flags);
     }
     if (!found) return wargv;
 
-    for (i = 0; i < ARRAY_SIZE(flags); i++) chars += strlen( flags[i] ) + 1;
+    for (i = 0; i < flag_count; i++) chars += strlen( flags[i] ) + 1;
     /* the old array stays allocated: its strings are still referenced */
-    if (!(ret = malloc( (argc + ARRAY_SIZE(flags) + 1) * sizeof(*ret) + chars * sizeof(WCHAR) ))) return wargv;
+    if (!(ret = malloc( (argc + flag_count + 1) * sizeof(*ret) + chars * sizeof(WCHAR) ))) return wargv;
     memcpy( ret, wargv, argc * sizeof(*ret) );
-    text = (WCHAR *)(ret + argc + ARRAY_SIZE(flags) + 1);
-    for (i = 0; i < ARRAY_SIZE(flags); i++)
+    text = (WCHAR *)(ret + argc + flag_count + 1);
+    for (i = 0; i < flag_count; i++)
     {
         ret[argc + i] = text;
         for (j = 0; flags[i][j]; j++) *text++ = (unsigned char)flags[i][j];
         *text++ = 0;
     }
-    ret[argc + ARRAY_SIZE(flags)] = NULL;
+    ret[argc + flag_count] = NULL;
     TRACE( "Chromium browser %s: drawing in software\n", debugstr_w(wargv[0]) );
     return ret;
 }
@@ -2695,6 +2740,7 @@ static RTL_USER_PROCESS_PARAMETERS *build_initial_params(void)
         add_launch_environment( &env, &env_pos, &env_size, nt_name.Buffer );
         disable_launch_ray_tracing( &env, &env_pos, &env_size, nt_name.Buffer );
         fit_launch_resolution( &env, &env_pos, &env_size, nt_name.Buffer );
+        set_vulkan_dlss( &env, &env_pos, &env_size, nt_name.Buffer );
         free( nt_name.Buffer );
     }
     env[env_pos++] = 0;
@@ -2849,6 +2895,7 @@ void init_startup_info(void)
             add_launch_environment( &env, &env_pos, &env_size, image );
             disable_launch_ray_tracing( &env, &env_pos, &env_size, image );
             fit_launch_resolution( &env, &env_pos, &env_size, image );
+            set_vulkan_dlss( &env, &env_pos, &env_size, image );
             free( image );
         }
     }
