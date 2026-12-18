@@ -1,0 +1,43 @@
+From 90d25a0abf67ed0d0d47eb5e2a99fc673d679b6f Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Thu, 17 Dec 2026 17:30:56 -0700
+Subject: [PATCH 383/383] ntdll: Load Mullion's d3d9.dll on the Mullion route.
+
+When the Mullion runtime has a d3d9.dll (a build with its Direct3D 9 front end), D3D9 programs on the
+Mullion route get it in place of Wine's own d3d9, 64-bit (aarch64-windows, for x86_64 programs through
+FEX) and 32-bit (i386-windows). MULLION_D3D9=0 keeps Wine's. A game's own d3d9.dll (RTX Remix, a
+wrapper) still loads first: the list only decides which builtin is loaded.
+---
+ dlls/ntdll/unix/dxmt_loader.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/dlls/ntdll/unix/dxmt_loader.c b/dlls/ntdll/unix/dxmt_loader.c
+index 74aafacee91..640b4b1f085 100644
+--- a/dlls/ntdll/unix/dxmt_loader.c
++++ b/dlls/ntdll/unix/dxmt_loader.c
+@@ -41,8 +41,12 @@ static const char *get_dxmt_runtime_dir(void)
+     return getenv( "DXMT_RUNTIME_DIR" );
+ }
+ 
++/* d3d9.dll goes to Mullion only when its runtime has one (a build with its Direct3D 9 front end) and
++ * MULLION_D3D9 is not 0; otherwise Wine's own d3d9 stays. A game's own d3d9.dll (RTX Remix, a wrapper)
++ * still loads first: this list only decides which builtin is loaded. */
+ static const char *const dxmt_module_names[] =
+ {
++    "d3d9.dll",
+     "dxgi.dll",
+     "d3d10core.dll",
+     "d3d11.dll",
+@@ -130,6 +134,12 @@ char *resolve_dxmt_pe_path( const char *module, USHORT machine )
+     else return NULL;
+ 
+     name = name ? name + 1 : module;
++    if (!strcasecmp( name, "d3d9.dll" ))
++    {
++        const char *enabled = getenv( "MULLION_D3D9" );
++
++        if (enabled && !strcmp( enabled, "0" )) return NULL;
++    }
+     if (asprintf( &resolved, "%s/%s/%s", runtime_dir, pe_dir, name ) == -1) return NULL;
+     if (!access( resolved, R_OK )) return resolved;
+     free( resolved );
