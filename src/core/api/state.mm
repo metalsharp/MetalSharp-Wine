@@ -6,6 +6,7 @@
 #include <string>
 
 #include "core/compat/compat_api.h"
+#include "core/api/bind.h"
 #include "core/context.h"
 #include "core/draw.h"
 #include "core/metal/device.h"
@@ -189,7 +190,29 @@ GLboolean IsEnabled(Context& ctx, GLenum cap) {
     return value ? GL_TRUE : GL_FALSE;
 }
 
+namespace {
+
+// GL_EXT_direct_state_access: the capabilities of a texture unit, by number.
+bool textureUnitCapability(const Context& ctx, GLenum cap) {
+    switch (cap) {
+    case GL_TEXTURE_1D: case GL_TEXTURE_2D: case GL_TEXTURE_3D: case GL_TEXTURE_CUBE_MAP: case GL_TEXTURE_RECTANGLE:
+    case GL_TEXTURE_GEN_S: case GL_TEXTURE_GEN_T: case GL_TEXTURE_GEN_R: case GL_TEXTURE_GEN_Q:
+        return ctx.isCompat();
+    default: return false;
+    }
+}
+
+void setTextureUnitCapability(Context& ctx, GLenum cap, GLuint index, bool on) {
+    if (index >= FixedState::kTextureUnits) return ctx.setError(GL_INVALID_VALUE);
+    BindingSwap<GLuint> unit(ctx.state.activeTexture, index);
+    if (on) Enable(ctx, cap);
+    else Disable(ctx, cap);
+}
+
+}  // namespace
+
 void Enablei(Context& ctx, GLenum target, GLuint index) {
+    if (textureUnitCapability(ctx, target)) return setTextureUnitCapability(ctx, target, index, true);
     if (target == GL_BLEND) {
         if (index >= ContextState::kMaxDrawBuffers) return ctx.setError(GL_INVALID_VALUE);
         ctx.state.blendEnable |= static_cast<uint8_t>(1u << index);
@@ -206,6 +229,7 @@ void Enablei(Context& ctx, GLenum target, GLuint index) {
 }
 
 void Disablei(Context& ctx, GLenum target, GLuint index) {
+    if (textureUnitCapability(ctx, target)) return setTextureUnitCapability(ctx, target, index, false);
     if (target == GL_BLEND) {
         if (index >= ContextState::kMaxDrawBuffers) return ctx.setError(GL_INVALID_VALUE);
         ctx.state.blendEnable &= static_cast<uint8_t>(~(1u << index));
@@ -222,6 +246,15 @@ void Disablei(Context& ctx, GLenum target, GLuint index) {
 }
 
 GLboolean IsEnabledi(Context& ctx, GLenum target, GLuint index) {
+    if (textureUnitCapability(ctx, target) || (ctx.isCompat() && target == GL_TEXTURE_COORD_ARRAY)) {
+        if (index >= FixedState::kTextureUnits) {
+            ctx.setError(GL_INVALID_VALUE);
+            return GL_FALSE;
+        }
+        BindingSwap<GLuint> unit(ctx.state.activeTexture, index);
+        BindingSwap<GLuint> client(ctx.state.fixed.clientActiveTexture, index);
+        return IsEnabled(ctx, target);
+    }
     if (target == GL_BLEND) {
         if (index >= ContextState::kMaxDrawBuffers) {
             ctx.setError(GL_INVALID_VALUE);
@@ -654,7 +687,9 @@ void ClampColor(Context& ctx, GLenum target, GLenum clamp) {
     if (target != GL_CLAMP_READ_COLOR && !(ctx.isCompat() && (target == GL_CLAMP_VERTEX_COLOR || target == GL_CLAMP_FRAGMENT_COLOR)))
         return ctx.setError(GL_INVALID_ENUM);
     if (clamp != GL_TRUE && clamp != GL_FALSE && clamp != GL_FIXED_ONLY) return ctx.setError(GL_INVALID_ENUM);
-    if (target == GL_CLAMP_READ_COLOR) ctx.state.clampReadColorMode = clamp;
+    (target == GL_CLAMP_READ_COLOR     ? ctx.state.clampReadColorMode
+     : target == GL_CLAMP_VERTEX_COLOR ? ctx.state.clampVertexColorMode
+                                       : ctx.state.clampFragmentColorMode) = clamp;
 }
 
 void Hint(Context& ctx, GLenum target, GLenum mode) {
@@ -807,13 +842,15 @@ const GLubyte* GetStringi(Context& ctx, GLenum name, GLuint index) {
         // "4N0 core" for every 4.N up to the context's, then the 3.x and 1.x
         // versions; "" is GLSL 1.10 without a #version directive; "300 es"
         // is GLSL ES 3.00 (GL_ARB_ES3_compatibility) and "310 es" GLSL ES
-        // 3.10 (GL 4.5, GL_ARB_ES3_1_compatibility).
+        // 3.10 (GL 4.5, GL_ARB_ES3_1_compatibility), "320 es" GLSL ES 3.20
+        // (GL_ARB_ES3_2_compatibility).
         static const char* const versions[] = {"460 core", "450 core", "440 core", "430 core", "420 core",
                                                "410 core", "400 core", "330 core", "150 core", "140",
                                                "130",      "120",      "110",      "",         "300 es",
-                                               "310 es"};
+                                               "310 es",   "320 es"};
         const GLuint skip = static_cast<GLuint>(46 - ctx.version());
-        const GLuint count = static_cast<GLuint>(std::size(versions)) - skip - (ctx.version() >= 45 ? 0 : 1);
+        const GLuint count = static_cast<GLuint>(std::size(versions)) - skip -
+                             (ctx.hasExtension("GL_ARB_ES3_2_compatibility") ? 0 : ctx.version() >= 45 ? 1 : 2);
         if (index >= count) {
             ctx.setError(GL_INVALID_VALUE);
             return nullptr;

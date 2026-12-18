@@ -81,3 +81,5 @@ opengl_call_overhead - bench WINEMETALGL_CALL_OVERHEAD_OK
 opengl_frame_bench - bench WINEMETALGL_FRAME_BENCH_OK
 opengl_upscale - bench WINEMETALGL_UPSCALE_OK
 opengl_upscale_webview2 - gate WINEMETALGL_UPSCALE_WEBVIEW2_OK
+opengl_ext_dsa - gate WINEMETALGL_EXT_DSA_OK
+opengl_transparent_child - gate WINEMETALGL_TRANSPARENT_CHILD_CREATED WINEMETALGL_TRANSPARENT_CHILD_OK

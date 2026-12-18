@@ -12,7 +12,7 @@ namespace wmgl {
 void Context::initEsStrings() {
     const int es = esVersion();
     char buffer[128];
-    std::snprintf(buffer, sizeof(buffer), "OpenGL ES %d.%d WineMetalGL", config_.esMajor, config_.esMinor);
+    std::snprintf(buffer, sizeof(buffer), "OpenGL ES %d.%d WineMetalGL " WMGL_VERSION, config_.esMajor, config_.esMinor);
     versionString_ = buffer;
     // OpenGL ES 2.0's language is GLSL ES 1.00; 3.N's is GLSL ES 3.N0.
     if (es >= 30) std::snprintf(buffer, sizeof(buffer), "OpenGL ES GLSL ES %d.%d0", config_.esMajor, config_.esMinor);

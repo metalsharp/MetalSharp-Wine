@@ -60,6 +60,53 @@ void getParameter(Context& ctx, GLenum target, GLuint index, T* out, bool env) {
 
 namespace api {
 
+namespace {
+
+// The program object glBindProgramARB of `name` binds to `target`, made when
+// the name has none; null for name 0 (the default object) and after an error.
+std::shared_ptr<ArbProgramObject> programForBind(Context& ctx, GLenum target, GLuint name, bool& ok) {
+    ok = true;
+    if (!name) return nullptr;
+    ShareLock lock(ctx);
+    std::shared_ptr<ArbProgramObject>& object = ctx.share().arbPrograms[name];
+    if (!object) {
+        object = std::make_shared<ArbProgramObject>();
+        object->name = name;
+    }
+    if (object->target && object->target != target) return ok = false, ctx.setError(GL_INVALID_OPERATION), nullptr;
+    object->target = target;
+    return object;
+}
+
+// A program bound to its target until the end of the scope
+// (GL_EXT_direct_state_access); false after an error.
+class ProgramScope {
+public:
+    ProgramScope(Context& ctx, const char* command, GLenum target, GLuint name) {
+        if (!compatOnly(ctx, command)) return;
+        const int i = targetIndex(ctx, target);
+        if (i < 0) return;
+        std::shared_ptr<ArbProgramObject> object = programForBind(ctx, target, name, ok_);
+        if (!ok_) return;
+        slot_ = &ctx.arb.bound[i];
+        saved_ = std::move(*slot_);
+        *slot_ = std::move(object);
+    }
+    ~ProgramScope() {
+        if (slot_) *slot_ = std::move(saved_);
+    }
+    ProgramScope(const ProgramScope&) = delete;
+    ProgramScope& operator=(const ProgramScope&) = delete;
+    explicit operator bool() const { return ok_; }
+
+private:
+    std::shared_ptr<ArbProgramObject>* slot_ = nullptr;
+    std::shared_ptr<ArbProgramObject> saved_;
+    bool ok_ = false;
+};
+
+}  // namespace
+
 void GenProgramsARB(Context& ctx, GLsizei n, GLuint* programs) {
     if (!compatOnly(ctx, "glGenProgramsARB")) return;
     if (n < 0) return ctx.setError(GL_INVALID_VALUE);
@@ -103,19 +150,9 @@ void BindProgramARB(Context& ctx, GLenum target, GLuint program) {
     if (!compatOnly(ctx, "glBindProgramARB")) return;
     const int i = targetIndex(ctx, target);
     if (i < 0) return;
-    if (!program) {
-        ctx.arb.bound[i].reset();
-        return;
-    }
-    ShareLock lock(ctx);
-    std::shared_ptr<ArbProgramObject>& object = ctx.share().arbPrograms[program];
-    if (!object) {
-        object = std::make_shared<ArbProgramObject>();
-        object->name = program;
-    }
-    if (object->target && object->target != target) return ctx.setError(GL_INVALID_OPERATION);
-    object->target = target;
-    ctx.arb.bound[i] = object;
+    bool ok;
+    std::shared_ptr<ArbProgramObject> object = programForBind(ctx, target, program, ok);
+    if (ok) ctx.arb.bound[i] = std::move(object);
 }
 
 void ProgramStringARB(Context& ctx, GLenum target, GLenum format, GLsizei len, const void* string) {
@@ -276,6 +313,61 @@ void GetProgramLocalParameterdvARB(Context& ctx, GLenum target, GLuint index, GL
     if (!compatOnly(ctx, "glGetProgramLocalParameterdvARB")) return;
     ShareLock lock(ctx);
     getParameter(ctx, target, index, params, false);
+}
+
+// ------------------------------------------------------------ GL_EXT_direct_state_access
+
+void NamedProgramLocalParameters4fvEXT(Context& ctx, GLuint program, GLenum target, GLuint index, GLsizei count,
+                                       const GLfloat* params) {
+    ProgramScope object(ctx, "glNamedProgramLocalParameters4fvEXT", target, program);
+    if (object) ProgramLocalParameters4fvEXT(ctx, target, index, count, params);
+}
+
+void NamedProgramStringEXT(Context& ctx, GLuint program, GLenum target, GLenum format, GLsizei len, const void* string) {
+    ProgramScope object(ctx, "glNamedProgramStringEXT", target, program);
+    if (object) ProgramStringARB(ctx, target, format, len, string);
+}
+
+void NamedProgramLocalParameter4dEXT(Context& ctx, GLuint program, GLenum target, GLuint index, GLdouble x, GLdouble y,
+                                     GLdouble z, GLdouble w) {
+    ProgramScope object(ctx, "glNamedProgramLocalParameter4dEXT", target, program);
+    if (object) ProgramLocalParameter4dARB(ctx, target, index, x, y, z, w);
+}
+
+void NamedProgramLocalParameter4dvEXT(Context& ctx, GLuint program, GLenum target, GLuint index, const GLdouble* params) {
+    ProgramScope object(ctx, "glNamedProgramLocalParameter4dvEXT", target, program);
+    if (object) ProgramLocalParameter4dvARB(ctx, target, index, params);
+}
+
+void NamedProgramLocalParameter4fEXT(Context& ctx, GLuint program, GLenum target, GLuint index, GLfloat x, GLfloat y, GLfloat z,
+                                     GLfloat w) {
+    ProgramScope object(ctx, "glNamedProgramLocalParameter4fEXT", target, program);
+    if (object) ProgramLocalParameter4fARB(ctx, target, index, x, y, z, w);
+}
+
+void NamedProgramLocalParameter4fvEXT(Context& ctx, GLuint program, GLenum target, GLuint index, const GLfloat* params) {
+    ProgramScope object(ctx, "glNamedProgramLocalParameter4fvEXT", target, program);
+    if (object) ProgramLocalParameter4fvARB(ctx, target, index, params);
+}
+
+void GetNamedProgramLocalParameterdvEXT(Context& ctx, GLuint program, GLenum target, GLuint index, GLdouble* params) {
+    ProgramScope object(ctx, "glGetNamedProgramLocalParameterdvEXT", target, program);
+    if (object) GetProgramLocalParameterdvARB(ctx, target, index, params);
+}
+
+void GetNamedProgramLocalParameterfvEXT(Context& ctx, GLuint program, GLenum target, GLuint index, GLfloat* params) {
+    ProgramScope object(ctx, "glGetNamedProgramLocalParameterfvEXT", target, program);
+    if (object) GetProgramLocalParameterfvARB(ctx, target, index, params);
+}
+
+void GetNamedProgramivEXT(Context& ctx, GLuint program, GLenum target, GLenum pname, GLint* params) {
+    ProgramScope object(ctx, "glGetNamedProgramivEXT", target, program);
+    if (object) GetProgramivARB(ctx, target, pname, params);
+}
+
+void GetNamedProgramStringEXT(Context& ctx, GLuint program, GLenum target, GLenum pname, void* string) {
+    ProgramScope object(ctx, "glGetNamedProgramStringEXT", target, program);
+    if (object) GetProgramStringARB(ctx, target, pname, string);
 }
 
 }  // namespace api

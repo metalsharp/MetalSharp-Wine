@@ -83,7 +83,8 @@ glue -o "$mw/libSDL2-2.0.0.dylib" "$fixes/The Elder Scrolls III Morrowind (OpenM
 # WINEMETALGL_SIGN_IDENTITY: a Developer ID signature (stage-release.sh); else ad hoc.
 for f in "$mc"/*.dylib "$mw"/*.dylib; do
     if test -n "${WINEMETALGL_SIGN_IDENTITY:-}"; then
-        codesign --force --options runtime --timestamp --sign "$WINEMETALGL_SIGN_IDENTITY" "$f"
+        codesign --force --options runtime --timestamp --sign "$WINEMETALGL_SIGN_IDENTITY" \
+            ${WINEMETALGL_SIGN_KEYCHAIN:+--keychain "$WINEMETALGL_SIGN_KEYCHAIN"} "$f"
     else
         codesign --force --sign - "$f"
     fi

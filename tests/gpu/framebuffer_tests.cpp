@@ -638,20 +638,24 @@ void main() { o = color; })";
     CHECK_GL();
 }
 
+// A headless CAMetalLayer for a window surface, through the already-loaded ObjC runtime.
+static void* headlessMetalLayer() {
+    auto getClass = reinterpret_cast<void* (*)(const char*)>(dlsym(RTLD_DEFAULT, "objc_getClass"));
+    auto selName = reinterpret_cast<void* (*)(const char*)>(dlsym(RTLD_DEFAULT, "sel_registerName"));
+    void* msgSend = dlsym(RTLD_DEFAULT, "objc_msgSend");
+    CHECK(getClass && selName && msgSend);
+    if (!getClass || !selName || !msgSend) return nullptr;
+    void* layer = reinterpret_cast<void* (*)(void*, void*)>(msgSend)(getClass("CAMetalLayer"), selName("layer"));
+    CHECK(layer != nullptr);
+    return layer;
+}
+
 TEST(gpu_window_surface_direct_blit_and_mailbox) {
     gpu::Fixture fixture(64, 64, true, 45);
     CHECK(fixture.ok);
     if (!fixture.ok) return;
 
-    // Create a headless CAMetalLayer for a window surface via the already-loaded ObjC runtime.
-    auto getClass = reinterpret_cast<void* (*)(const char*)>(dlsym(RTLD_DEFAULT, "objc_getClass"));
-    auto selName = reinterpret_cast<void* (*)(const char*)>(dlsym(RTLD_DEFAULT, "sel_registerName"));
-    void* msgSend = dlsym(RTLD_DEFAULT, "objc_msgSend");
-    CHECK(getClass && selName && msgSend);
-    if (!getClass || !selName || !msgSend) return;
-
-    void* layer = reinterpret_cast<void* (*)(void*, void*)>(msgSend)(getClass("CAMetalLayer"), selName("layer"));
-    CHECK(layer != nullptr);
+    void* layer = headlessMetalLayer();
     if (!layer) return;
 
     wmgl_surface* win = wmgl_surface_create_window(layer, 1, 64, 64);
@@ -926,4 +930,57 @@ void main() { o = texelFetch(tex, ivec3(0, 0, 1), 1); })";
     glDeleteProgram(pView);
     glDeleteProgram(pParent);
     CHECK_GL();
+}
+
+// Wine reports a window's resize right before the swap that presents the frame drawn at the old size, so a back
+// buffer that grew shows texels no frame has drawn. They hold the old frame's nearest edge texels, not undefined data
+// (magenta on Apple GPUs), and the overlap keeps its contents.
+TEST(gpu_window_surface_resize_fills_grown_area) {
+    gpu::Fixture fixture(64, 64, true, 45);
+    CHECK(fixture.ok);
+    if (!fixture.ok) return;
+    void* layer = headlessMetalLayer();
+    if (!layer) return;
+    wmgl_surface* win = wmgl_surface_create_window(layer, 1, 64, 64);
+    CHECK(win != nullptr);
+    if (!win) return;
+    CHECK(wmgl_make_current(fixture.context, win, win) != 0);
+
+    // A different colour in each quadrant of the 64x64 frame (GL row 0 at the bottom).
+    const uint8_t red[4] = {255, 0, 0, 255}, green[4] = {0, 255, 0, 255}, blue[4] = {0, 0, 255, 255},
+                  yellow[4] = {255, 255, 0, 255};
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glEnable(GL_SCISSOR_TEST);
+    const struct {
+        int x, y;
+        const uint8_t* color;
+    } quadrants[] = {{0, 0, red}, {32, 0, green}, {0, 32, blue}, {32, 32, yellow}};
+    for (const auto& q : quadrants) {
+        glScissor(q.x, q.y, 32, 32);
+        glClearColor(q.color[0] / 255.0f, q.color[1] / 255.0f, q.color[2] / 255.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
+    glDisable(GL_SCISSOR_TEST);
+    glFinish();
+
+    // Grow both ways, then read before the application draws anything at the new size.
+    wmgl_surface_flush(win, WMGL_FLUSH_UPDATED, 96, 80, 0);
+    CHECK(gpu::near(gpu::readRGBA8(10, 10, 1, 1).data(), red));      // overlap keeps its contents
+    CHECK(gpu::near(gpu::readRGBA8(50, 10, 1, 1).data(), green));
+    CHECK(gpu::near(gpu::readRGBA8(10, 50, 1, 1).data(), blue));
+    CHECK(gpu::near(gpu::readRGBA8(50, 50, 1, 1).data(), yellow));
+    CHECK(gpu::near(gpu::readRGBA8(80, 10, 1, 1).data(), green));    // right of the old frame: its right edge
+    CHECK(gpu::near(gpu::readRGBA8(80, 50, 1, 1).data(), yellow));
+    CHECK(gpu::near(gpu::readRGBA8(10, 70, 1, 1).data(), blue));     // above it: its top edge
+    CHECK(gpu::near(gpu::readRGBA8(50, 70, 1, 1).data(), yellow));
+    CHECK(gpu::near(gpu::readRGBA8(90, 75, 1, 1).data(), yellow));   // beyond both: its corner
+
+    // Shrinking keeps what is left.
+    wmgl_surface_flush(win, WMGL_FLUSH_UPDATED, 40, 40, 0);
+    CHECK(gpu::near(gpu::readRGBA8(10, 10, 1, 1).data(), red));
+    CHECK(gpu::near(gpu::readRGBA8(36, 10, 1, 1).data(), green));
+    CHECK_GL();
+
+    wmgl_make_current(fixture.context, fixture.surface, fixture.surface);
+    wmgl_surface_destroy(win);
 }

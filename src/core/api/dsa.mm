@@ -8,6 +8,7 @@
 // is not an existing object of the kind is INVALID_OPERATION.
 #include <cstring>
 
+#include "core/api/bind.h"
 #include "core/context.h"
 #include "core/query.h"
 #include "core/draw.h"
@@ -18,20 +19,6 @@
 
 namespace wmgl::api {
 namespace {
-
-// Puts `value` in `slot` until the end of the scope.
-template <class T>
-class BindingSwap {
-public:
-    BindingSwap(T& slot, T value) : slot_(slot), saved_(slot) { slot_ = std::move(value); }
-    ~BindingSwap() { slot_ = std::move(saved_); }
-    BindingSwap(const BindingSwap&) = delete;
-    BindingSwap& operator=(const BindingSwap&) = delete;
-
-private:
-    T& slot_;
-    T saved_;
-};
 
 bool dsa(Context& ctx, const char* command) {
     if (ctx.version() >= 45 || ctx.hasExtension("GL_ARB_direct_state_access")) return true;

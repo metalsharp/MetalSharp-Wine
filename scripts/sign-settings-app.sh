@@ -24,7 +24,8 @@ APP=${APP%/}
 test -x "$APP/Contents/MacOS/WineMetalGL Settings" || { echo "not WineMetalGL Settings.app: $APP" >&2; exit 1; }
 identity=${WINEMETALGL_SIGN_IDENTITY:-}
 if test -n "$identity"; then
-    set -- --force --options runtime --timestamp --sign "$identity"
+    set -- --force --options runtime --timestamp --sign "$identity" \
+        ${WINEMETALGL_SIGN_KEYCHAIN:+--keychain "$WINEMETALGL_SIGN_KEYCHAIN"}
 else
     set -- --force --sign -
 fi

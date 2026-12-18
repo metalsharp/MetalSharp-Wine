@@ -65,6 +65,10 @@ Device::Device() {
     const FamilyCaps family = familyCaps(gpu);
     caps_.metal3 = family.metal3;
     limits::metal3().store(caps_.metal3);
+#if !TARGET_OS_SIMULATOR && (defined(__MAC_26_0) || defined(__IPHONE_26_0))
+    caps_.perVertexInputs = family.perVertexInputs && device_.supportsShaderBarycentricCoordinates;
+#endif
+    limits::perVertexInputs().store(caps_.perVertexInputs);
     caps_.meshShaders = caps_.metal3;
     caps_.meshGridThreadgroups = family.meshGridThreadgroups;
     caps_.unalignedVertexFetch = family.unalignedVertexFetch;
@@ -115,6 +119,16 @@ Device::Device() {
 #if TARGET_OS_SIMULATOR
     caps_.rasterOrderGroups = false;
 #endif
+#if !TARGET_OS_SIMULATOR && (defined(__MAC_26_0) || defined(__IPHONE_26_0))
+    if (@available(macOS 26.0, iOS 26.0, *)) {
+        // Earlier SDKs lack the property, and systems before 26.4 do not say.
+        const char* env = std::getenv("WINEMETALGL_SPARSE");
+        caps_.placementSparse = caps_.metal3 && [device_ respondsToSelector:NSSelectorFromString(@"supportsPlacementSparse")] &&
+                                [[(id)device_ valueForKey:@"supportsPlacementSparse"] boolValue] &&
+                                !(env && std::strcmp(env, "0") == 0);
+    }
+#endif
+    limits::placementSparse().store(caps_.placementSparse);
     caps_.workingSetBytes = device_.recommendedMaxWorkingSetSize;
     // A device that recommends nothing (the iOS simulator) is taken to have
     // half the memory there is, so no program is told the GPU has none.

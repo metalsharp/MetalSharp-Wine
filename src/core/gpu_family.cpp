@@ -13,6 +13,7 @@ FamilyCaps familyCaps(const GpuProfile& gpu) {
     caps.unalignedVertexFetch = gpu.appleFamily >= 4;
     const bool apple10 = gpu.macos26 && gpu.appleFamily >= 10;
     caps.depthBounds = caps.samplerLodBias = caps.samplerReduction = apple10;
+    caps.perVertexInputs = gpu.macos26 && gpu.appleFamily >= 7;
     return caps;
 }
 

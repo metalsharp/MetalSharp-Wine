@@ -530,7 +530,7 @@ std::string interfaceSignature(LinkedProgram& program) {
 bool predictableState(const PipelineKey& key) {
     return key.rasterization && !key.geometryPass && !key.tessellation && !key.borders[0] && !key.borders[1] &&
            !key.sampleMask && !key.logicOp && !key.ignoreSampleMask && !key.cull && !key.topologyClass &&
-           !key.countFragments;
+           !key.countFragments && !key.vertexOrder;
 }
 
 constexpr size_t kMaxStates = 4096, kStatesPerSignature = 96, kMaxPredicted = 12000;
@@ -733,9 +733,9 @@ MTLRenderPipelineDescriptor* PipelineCache::describe(const PipelineKey& key, Lin
                                                   : program.function(shader::Stage::Vertex);
     id<MTLFunction> fragment =
         key.sampleMask || key.logicOp || key.sampleShading || key.ignoreSampleMask || key.cull || key.borders[1] ||
-                key.countFragments
+                key.countFragments || key.vertexOrder
             ? program.fragmentVariant(key.sampleMask, key.logicOp, key.colorFormats, key.sampleShading, key.ignoreSampleMask,
-                                      key.cull, key.borders[1], key.countFragments)
+                                      key.cull, key.borders[1], key.countFragments, key.vertexOrder)
             : program.function(shader::Stage::Fragment);
     // (GL_EXT_mesh_shader pipelines have no vertex function: render() takes
     // the rest from the description.)
@@ -757,7 +757,7 @@ MTLRenderPipelineDescriptor* PipelineCache::describe(const PipelineKey& key, Lin
             bool writes = fs.discards || !program.link.images.empty() || !program.link.atomicBuffers.empty();
             for (const shader::StageOutput::StorageArg& arg : fs.storageArgs) writes |= arg.writes || arg.counterBinding >= 0;
             const std::string& m = fs.msl;
-            writes |= m.find("[[depth(") != std::string::npos || m.find("[[sample_mask]]") != std::string::npos ||
+            writes |= m.find("[[depth(") != std::string::npos || m.find("[[stencil]]") != std::string::npos || m.find("[[sample_mask]]") != std::string::npos ||
                       m.find("atomic") != std::string::npos || m.find("access::write") != std::string::npos ||
                       m.find("access::read_write") != std::string::npos || m.find("discard_fragment") != std::string::npos;
             program.fragmentDepthOnlyRemovable.store(writes ? 0 : 1);

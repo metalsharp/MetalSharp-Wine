@@ -46,7 +46,8 @@ mkdir -p "$output/lib" "$output/include/winemetalgl" "$output/docs" "$output/evi
 cp "$core" "$output/lib/libwinemetalgl.dylib"
 # WINEMETALGL_SIGN_IDENTITY: a Developer ID signature (stage-release.sh); else ad hoc.
 if test -n "${WINEMETALGL_SIGN_IDENTITY:-}"; then
-    codesign --force --options runtime --timestamp --sign "$WINEMETALGL_SIGN_IDENTITY" "$output/lib/libwinemetalgl.dylib"
+    codesign --force --options runtime --timestamp --sign "$WINEMETALGL_SIGN_IDENTITY" \
+        ${WINEMETALGL_SIGN_KEYCHAIN:+--keychain "$WINEMETALGL_SIGN_KEYCHAIN"} "$output/lib/libwinemetalgl.dylib"
 else
     codesign --force --sign - "$output/lib/libwinemetalgl.dylib"
 fi

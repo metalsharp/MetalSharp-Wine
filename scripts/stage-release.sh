@@ -51,9 +51,12 @@ done
 # identity) signs with the hardened runtime and a secure timestamp, as
 # notarization requires; without it, ad-hoc signatures (a runtime that
 # requires signed code refuses unsigned libraries).
+# WINEMETALGL_SIGN_KEYCHAIN is the only keychain the identity is looked up in:
+# on a Mac with the same Developer ID in another one, its name is ambiguous.
 for library in "$output"/module/x86_64-unix/*; do
     if test -n "${WINEMETALGL_SIGN_IDENTITY:-}"; then
-        codesign --force --options runtime --timestamp --sign "$WINEMETALGL_SIGN_IDENTITY" "$library"
+        codesign --force --options runtime --timestamp --sign "$WINEMETALGL_SIGN_IDENTITY" \
+            ${WINEMETALGL_SIGN_KEYCHAIN:+--keychain "$WINEMETALGL_SIGN_KEYCHAIN"} "$library"
     else
         codesign --force --sign - "$library"
     fi

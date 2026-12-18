@@ -4,6 +4,7 @@
 #include <cstring>
 
 #include "core/compat/immediate.h"
+#include "core/api/bind.h"
 #include "core/context.h"
 #include "core/limits.h"
 #include "gl_api.gen.h"
@@ -145,18 +146,22 @@ void DeleteVertexArrays(Context& ctx, GLsizei n, const GLuint* arrays) {
     }
 }
 
-void BindVertexArray(Context& ctx, GLuint array) {
-    if (!array) {
-        ctx.state.vertexArray = ctx.defaultVertexArray;
-        ctx.markDirty(kDirtyVertexInput);
-        return;
-    }
-    if (!ctx.vertexArrays.isGenerated(array)) return ctx.setError(GL_INVALID_OPERATION);
-    RefPtr<VertexArray> vao = ctx.vertexArrays.getRef(array);
+RefPtr<VertexArray> vertexArrayForBind(Context& ctx, GLuint name, bool& ok) {
+    ok = true;
+    if (!name) return ctx.defaultVertexArray;
+    if (!ctx.vertexArrays.isGenerated(name)) return ok = false, ctx.setError(GL_INVALID_OPERATION), nullptr;
+    RefPtr<VertexArray> vao = ctx.vertexArrays.getRef(name);
     if (!vao) {
-        vao = makeRef<VertexArray>(array);
-        ctx.vertexArrays.set(array, vao);
+        vao = makeRef<VertexArray>(name);
+        ctx.vertexArrays.set(name, vao);
     }
+    return vao;
+}
+
+void BindVertexArray(Context& ctx, GLuint array) {
+    bool ok;
+    RefPtr<VertexArray> vao = vertexArrayForBind(ctx, array, ok);
+    if (!ok) return;
     ctx.state.vertexArray = vao;
     ctx.markDirty(kDirtyVertexInput);
 }

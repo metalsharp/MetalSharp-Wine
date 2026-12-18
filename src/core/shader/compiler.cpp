@@ -28,6 +28,7 @@
 #include "core/shader/glsl_upgrade.h"
 #include "core/limits.h"
 #include "core/shader/geometry.h"
+#include "core/shader/partitioned.h"
 #include "core/shader/tessellation.h"
 #include "core/shader/spirv_passes.h"
 #include "core/shader/subroutines.h"
@@ -146,16 +147,27 @@ constexpr const char* kPreamble =
     "#define GL_ARB_cull_distance 1\n"
     "#define GL_EXT_gpu_shader4 1\n"
     "#define GL_NV_shader_atomic_float 1\n"
+    "#define GL_NV_shader_atomic_float64 1\n"
     "#define GL_ARB_compute_variable_group_size 1\n"
     "#define GL_EXT_vertex_attrib_64bit 1\n"
     "#define GL_EXT_shader_image_load_store 1\n"
+    "#define GL_AMD_vertex_shader_layer 1\n"
+    "#define GL_AMD_vertex_shader_viewport_index 1\n"
+    "#define GL_NV_shader_subgroup_partitioned 1\n"
     "#undef VULKAN\n";
+
+// glslang defines the macros of extensions this GPU may lack: they go.
+const char* preamble() {
+    static const std::string kWithoutSparse =
+        std::string(kPreamble) + "#undef GL_ARB_sparse_texture2\n#undef GL_ARB_sparse_texture_clamp\n";
+    return limits::placementSparse().load() ? kPreamble : kWithoutSparse.c_str();
+}
 
 // Configures a shader for codegen: relaxed Vulkan rules, one default block.
 // GL_EXT_mesh_shader (`mesh`: the task and mesh stages, and fragment shaders
 // enabling it for per-primitive inputs) needs SPIR-V 1.4.
 void configure(glslang::TShader& shader, EShLanguage lang, bool mesh = false) {
-    shader.setPreamble(kPreamble);
+    shader.setPreamble(preamble());
     shader.setEnvInput(glslang::EShSourceGlsl, lang, glslang::EShClientVulkan, 100);
     shader.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_1);
     shader.setEnvTarget(glslang::EShTargetSpv, mesh || lang == EShLangTask || lang == EShLangMesh ? glslang::EShTargetSpv_1_4
@@ -166,6 +178,16 @@ void configure(glslang::TShader& shader, EShLanguage lang, bool mesh = false) {
     shader.setGlobalUniformBinding(kDefaultBlockBinding);
     shader.setAutoMapLocations(true);
     shader.setAutoMapBindings(true);
+}
+
+// Whether the shader's source turned `name` on (glslang's OpSourceExtension).
+bool usesSourceExtension(const std::vector<uint32_t>& spirv, const char* name) {
+    for (size_t i = 5; i < spirv.size() && (spirv[i] & 0xffff) != spv::OpFunction; i += spirv[i] >> 16) {
+        if (!(spirv[i] >> 16)) return false;
+        if ((spirv[i] & 0xffff) == spv::OpSourceExtension && !std::strcmp(reinterpret_cast<const char*>(&spirv[i + 1]), name))
+            return true;
+    }
+    return false;
 }
 
 // MSL has no rectangle textures: rectangle images become 2D images (the
@@ -282,6 +304,19 @@ void addPointSize(std::string& msl) {
     };
     for (const auto& [from, to] : clip)
         for (size_t at = main.find(from); at != std::string::npos; at = main.find(from, at + to.size())) main.replace(at, from.size(), to);
+    // Bit 2: the compatibility profile's vertex colors are clamped to [0, 1]
+    // (CLAMP_VERTEX_COLOR, GL_ARB_color_buffer_float): the legacy varyings
+    // (glsl_upgrade.cpp), and the generated programs' (core/compat).
+    std::string colors;
+    for (const char* name : {"wmgl_FrontColor", "wmgl_BackColor", "wmgl_FrontSecondaryColor", "wmgl_BackSecondaryColor",
+                             "ff_front", "ff_back", "ff_frontSecondary", "ff_backSecondary"})
+        if (patched.find(std::string(" ") + name + " [[user(") != std::string::npos)
+            colors += std::string("out.") + name + " = saturate(out." + name + "); ";
+    if (!colors.empty()) {
+        colors = "if ((wmgl_driver.clipFlags & 4u) != 0u) { " + colors + "} ";
+        for (size_t at = main.find("return out;"); at != std::string::npos; at = main.find("return out;", at + colors.size() + 11))
+            main.insert(at, colors);
+    }
     msl = patched + main;
 }
 
@@ -810,6 +845,51 @@ std::string fragmentIgnoringSampleMask(const std::string& msl) {
     if (fn == std::string::npos) return std::string();
     for (size_t at = out.find("return out;", fn); at != std::string::npos; at = out.find("return out;", at + assign.size() + 11))
         out.insert(at, assign);
+    return out;
+}
+
+namespace {
+constexpr const char* kVertexOrderDefault = "#define wmgl_VertexOrder 0\n";
+
+// Defines the vertex numbers SPIRV-Cross reads vertex_value inputs with, and
+// puts the barycentric coordinates in the same order. False: neither is read.
+bool addVertexOrder(std::string& msl) {
+    const size_t structAt = msl.find("struct main0_in\n{");
+    size_t fn = msl.find("fragment ");
+    if (structAt == std::string::npos || fn == std::string::npos) return false;
+    const bool perVertex = msl.find("vertex_value<") != std::string::npos;
+    std::string reorder;
+    for (const char* name : {"gl_BaryCoordEXT", "gl_BaryCoordNoPerspEXT"})
+        if (const size_t at = msl.find(std::string(" ") + name + " [[", structAt); at != std::string::npos && at < fn)
+            reorder += std::string("\n    in.") + name + " = wmgl_vertexOrdered(in." + name + ");";
+    if (!perVertex && reorder.empty()) return false;
+    if (const size_t body = msl.find("\n{", fn); body != std::string::npos) msl.insert(body + 2, reorder);
+    msl.insert(structAt, std::string(kVertexOrderDefault) +
+                             "#if wmgl_VertexOrder == 1\n"
+                             "#define wmgl_VertexIndex0 vertex_index::second\n"
+                             "#define wmgl_VertexIndex1 vertex_index::third\n"
+                             "#define wmgl_VertexIndex2 vertex_index::first\n"
+                             "static inline float3 wmgl_vertexOrdered(float3 b) { return b.yzx; }\n"
+                             "#elif wmgl_VertexOrder == 2\n"
+                             "#define wmgl_VertexIndex0 vertex_index::second\n"
+                             "#define wmgl_VertexIndex1 vertex_index::first\n"
+                             "#define wmgl_VertexIndex2 vertex_index::third\n"
+                             "static inline float3 wmgl_vertexOrdered(float3 b) { return b.yxz; }\n"
+                             "#else\n"
+                             "#define wmgl_VertexIndex0 vertex_index::first\n"
+                             "#define wmgl_VertexIndex1 vertex_index::second\n"
+                             "#define wmgl_VertexIndex2 vertex_index::third\n"
+                             "static inline float3 wmgl_vertexOrdered(float3 b) { return b; }\n"
+                             "#endif\n\n");
+    return true;
+}
+}  // namespace
+
+std::string fragmentWithVertexOrder(const std::string& msl, unsigned order) {
+    const size_t at = msl.find(kVertexOrderDefault);
+    if (at == std::string::npos) return msl;
+    std::string out = msl;
+    out.replace(at, std::strlen(kVertexOrderDefault), "#define wmgl_VertexOrder " + std::to_string(order) + "\n");
     return out;
 }
 
@@ -2458,7 +2538,7 @@ std::string raiseComputeVersion(Stage stage, const std::string& source) {
     // GLSL 4.50 only and no such extension, so the #extension line goes
     // (kPreamble defines the macro) and the shader becomes GLSL 4.50.
     const GlslVersion version = parseGlslVersion(raised);
-    bool cull = false, gpuShader4 = false, variableGroupSize = false, attrib64 = false, imageExt = false;
+    bool cull = false, gpuShader4 = false, variableGroupSize = false, attrib64 = false, imageExt = false, partitioned = false;
     for (size_t at = raised.find("#extension"); at != std::string::npos; at = raised.find("#extension", at + 1)) {
         const size_t end = raised.find('\n', at);
         const std::string line = raised.substr(at, end == std::string::npos ? std::string::npos : end - at);
@@ -2468,8 +2548,32 @@ std::string raiseComputeVersion(Stage stage, const std::string& source) {
         if (!name.empty() && name.back() == ':') name.pop_back();
         // GL_NV_shader_atomic_float is glslang's GL_EXT_shader_atomic_float
         // (its atomicAdd and atomicExchange of floats, and more).
-        if (name == "GL_NV_shader_atomic_float") {
+        // GL_NV_shader_atomic_float64's, of doubles, are in it too.
+        if (name == "GL_NV_shader_atomic_float" || name == "GL_NV_shader_atomic_float64") {
             raised.replace(at + line.find(name), name.size(), "GL_EXT_shader_atomic_float");
+            continue;
+        }
+        // GL_AMD_vertex_shader_viewport_index and GL_AMD_vertex_shader_layer:
+        // both in GL_ARB_shader_viewport_layer_array.
+        if ((name == "GL_AMD_vertex_shader_viewport_index" || name == "GL_AMD_vertex_shader_layer") && !version.es) {
+            raised.replace(at + line.find(name), name.size(), "GL_ARB_shader_viewport_layer_array");
+            continue;
+        }
+        // GL_NV_shader_subgroup_partitioned: Metal has no partitioned
+        // operations, so its functions are defined over GL_KHR_shader_subgroup's
+        // (shader/partitioned.h).
+        if (name == "GL_NV_shader_subgroup_partitioned") {
+            const std::string behavior = line.find("require") != std::string::npos ? "require" : "enable";
+            std::string replacement;
+            for (const char* feature : {"basic", "vote", "arithmetic", "ballot", "shuffle"})
+                replacement += std::string(replacement.empty() ? "" : "\n") + "#extension GL_KHR_shader_subgroup_" + feature + " : " + behavior;
+            if (line.find("disable") != std::string::npos) {
+                raised.replace(at, line.size(), "");
+                continue;
+            }
+            raised.replace(at, line.size(), replacement);
+            at += replacement.size() - 1;
+            partitioned = true;
             continue;
         }
         // GL_ARB_compute_variable_group_size: glslang does not know it (below).
@@ -2534,6 +2638,7 @@ std::string raiseComputeVersion(Stage stage, const std::string& source) {
         const std::string legacy = legacyTextureFunctions(stage, raised);
         if (!legacy.empty()) raised = insertAfterDirectives(raised, legacy, version.number);
     }
+    if (partitioned) raised = insertAfterDirectives(raised, partitionedFunctions(raised), version.number);
     if (imageExt) raised = imageSizeQualifiersAsFormats(raised);
     // Doubles and images without formats need a profile in glslang: GLSL
     // 1.30 and 1.40 shaders of GL_EXT_vertex_attrib_64bit or
@@ -2724,10 +2829,16 @@ namespace {
 // requiring one does not compile, and one enabling it gets a warning and
 // none of its features (GLSL 4.60 section 3.3). Their directives become
 // comments.
-bool withoutMetal3Extensions(std::string& source, std::string& log) {
-    if (limits::metal3().load()) return true;
+bool withoutGpuExtensions(std::string& source, std::string& log) {
+    const bool metal3 = limits::metal3().load(), perVertex = limits::perVertexInputs().load(),
+               sparse = limits::placementSparse().load();
+    if (metal3 && perVertex && sparse) return true;
     static const std::regex kDirective(
-        R"(^[ \t]*#[ \t]*extension[ \t]+(GL_NV_shader_atomic_int64|GL_EXT_shader_atomic_int64|GL_ARB_bindless_texture)[ \t]*:[ \t]*(\w+))");
+        R"(^[ \t]*#[ \t]*extension[ \t]+(GL_NV_shader_atomic_int64|GL_NV_shader_atomic_float64|GL_EXT_shader_atomic_int64|GL_ARB_bindless_texture|GL_NV_fragment_shader_barycentric|GL_EXT_fragment_shader_barycentric|GL_ARB_sparse_texture2|GL_ARB_sparse_texture_clamp)[ \t]*:[ \t]*(\w+))");
+    auto supported = [&](const std::string& name) {
+        if (name.find("sparse") != std::string::npos) return sparse;
+        return name.find("barycentric") != std::string::npos ? perVertex : metal3;
+    };
     std::string out;
     size_t at = 0;
     bool ok = true;
@@ -2736,7 +2847,7 @@ bool withoutMetal3Extensions(std::string& source, std::string& log) {
         if (end == std::string::npos) end = source.size();
         std::string line = source.substr(at, end - at);
         std::smatch m;
-        if (std::regex_search(line, m, kDirective) && m[2] != "disable") {
+        if (std::regex_search(line, m, kDirective) && m[2] != "disable" && !supported(m[1])) {
             if (m[2] == "require") {
                 log += "ERROR: extension '" + m[1].str() + "' is not supported on this GPU\n";
                 ok = false;
@@ -2757,7 +2868,7 @@ CompileResult compileUncached(Stage stage, const std::string& given) {
     initGlslang();
     CompileResult result;
     std::string original = given;
-    if (!withoutMetal3Extensions(original, result.log)) return result;
+    if (!withoutGpuExtensions(original, result.log)) return result;
     // Subroutines are lowered first: glslang does not implement them.
     const SubroutineLowering subroutines = lowerSubroutines(stage, spliceLineContinuations(original));
     if (!subroutines.ok) {
@@ -2772,7 +2883,7 @@ CompileResult compileUncached(Stage stage, const std::string& given) {
     glslang::TShader shader(lang);
     const char* text = source.c_str();
     shader.setStrings(&text, 1);
-    shader.setPreamble(kPreamble);
+    shader.setPreamble(preamble());
     shader.setEnvInput(glslang::EShSourceGlsl, lang, glslang::EShClientNone, 0);
     shader.setEnvClient(glslang::EShClientNone, glslang::EShTargetClientVersion(0));
     shader.setEnvTarget(glslang::EShTargetNone, glslang::EShTargetLanguageVersion(0));
@@ -2783,7 +2894,7 @@ CompileResult compileUncached(Stage stage, const std::string& given) {
         // desktop drivers evaluate it. Accept the shader if that is the only problem.
         glslang::TShader relaxed(lang);
         relaxed.setStrings(&text, 1);
-        relaxed.setPreamble(kPreamble);
+        relaxed.setPreamble(preamble());
         relaxed.setEnvInput(glslang::EShSourceGlsl, lang, glslang::EShClientNone, 0);
         relaxed.setEnvClient(glslang::EShClientNone, glslang::EShTargetClientVersion(0));
         relaxed.setEnvTarget(glslang::EShTargetNone, glslang::EShTargetLanguageVersion(0));
@@ -3223,6 +3334,25 @@ std::string checkEsLink(const std::vector<ShaderSource>& esShaders) {
 
 // ---------------------------------------------------------------- link
 
+std::string fragmentWithClampedColors(const std::string& msl) {
+    const size_t structAt = msl.find("struct main0_out\n{\n"), fn = msl.find("fragment main0_out main0(");
+    if (structAt == std::string::npos || fn == std::string::npos || structAt > fn) return std::string();
+    std::string assign;
+    std::istringstream lines(msl.substr(structAt, msl.find("};", structAt) - structAt));
+    for (std::string line; std::getline(lines, line);) {
+        if (line.find(" [[color(") == std::string::npos) continue;
+        std::istringstream words(line);
+        std::string type, name;
+        words >> type >> name;
+        if (type.rfind("float", 0) == 0 || type.rfind("half", 0) == 0) assign += "out." + name + " = saturate(out." + name + "); ";
+    }
+    std::string out = msl;
+    if (assign.empty()) return out;
+    for (size_t at = out.find("return out;", fn); at != std::string::npos; at = out.find("return out;", at + assign.size() + 11))
+        out.insert(at, assign);
+    return out;
+}
+
 std::string fragmentWithAdvancedBlend(const std::string& msl, unsigned equation) {
     const std::string signature = "fragment main0_out main0(", member = "struct main0_out\n{\n";
     const size_t structAt = msl.find(member);
@@ -3578,7 +3708,7 @@ std::map<std::string, UniformInitializer> uniformInitializers(const std::vector<
         glslang::TShader parsed(lang);
         const char* text = source.c_str();
         parsed.setStrings(&text, 1);
-        parsed.setPreamble(kPreamble);
+        parsed.setPreamble(preamble());
         parsed.setEnvInput(glslang::EShSourceGlsl, lang, glslang::EShClientNone, 0);
         parsed.setEnvClient(glslang::EShClientNone, glslang::EShTargetClientVersion(0));
         parsed.setEnvTarget(glslang::EShTargetNone, glslang::EShTargetLanguageVersion(0));
@@ -5029,14 +5159,19 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
                 result.log += "error: an image float atomics use is passed to a function in another stage\n";
                 return result;
             }
+            if (s == static_cast<int>(Stage::Fragment) && !splitPerVertexInputs(spirv, result.log)) return result;
             if (!lowerFp64(spirv, result.log)) return result;
+            ResidencyImages residency;
+            spirv = addResidencyImages(std::move(spirv), residency);
             BorderMsl msl(std::move(spirv));
+            msl.sparse_residency_images = residency.lookups;
             msl.renameMetalFunctionObjects();
             spirv_cross::CompilerMSL::Options mslOptions;
             mslOptions.disable_rasterization = noRaster;
             mslOptions.platform = spirv_cross::CompilerMSL::Options::macOS;
             mslOptions.set_msl_version(3, 1);      // texture atomics (macOS 14+; the floor is macOS 15)
             mslOptions.native_texture_atomics = true;
+            mslOptions.sparse_texture_atomics = usesSourceExtension(stage.spirv, "GL_ARB_sparse_texture2");
             mslOptions.enable_decoration_binding = false;
             mslOptions.pad_fragment_output_components = true;
             mslOptions.force_native_arrays = false;
@@ -5248,6 +5383,9 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
                 }
             }
             std::vector<std::pair<uint32_t, std::vector<int>>> samplerSlotsById;  // image id -> its slots
+            // Variables sparse lookups read, and their texture indices.
+            std::unordered_map<uint32_t, uint32_t> sparseTextures;
+            for (const auto& [companion, variable] : residency.variables) sparseTextures[variable] = kArgumentSamplerBase;
             for (const auto& image : resources.sampled_images) {
                 if (!active.count(image.id)) continue;
                 const std::string name = unescapeName(msl.get_name(image.id));
@@ -5290,10 +5428,14 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
                 if (it != samplerUniformByName.end()) {
                     const auto element = samplerElement.find(name);
                     const int first = result.uniforms[it->second].samplerSlot + (element != samplerElement.end() ? element->second : 0);
-                    for (uint32_t e = 0; e < count; ++e) result.samplers[first + e].stageTexture[s] = static_cast<int>(nextTexture + e);
+                    for (uint32_t e = 0; e < count; ++e) {
+                        result.samplers[first + e].stageTexture[s] = static_cast<int>(nextTexture + e);
+                        if (sparseTextures.count(image.id)) result.samplers[first + e].residency = true;
+                    }
                     samplerSlotsById.push_back({image.id, {}});
                     for (uint32_t e = 0; e < count; ++e) samplerSlotsById.back().second.push_back(first + static_cast<int>(e));
                 }
+                if (auto it = sparseTextures.find(image.id); it != sparseTextures.end()) it->second = nextTexture;
                 nextTexture += count;
                 if (nextTexture > kMaxStageSamplers) {
                     result.log += "error: too many samplers in one stage\n";
@@ -5337,9 +5479,12 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
                 msl.add_msl_resource_binding(b);
                 if (auto it = imageUniformByName.find(name); it != imageUniformByName.end()) {
                     const size_t first = static_cast<size_t>(result.uniforms[it->second].imageSlot);
-                    for (uint32_t e = 0; e < count && first + e < result.images.size(); ++e)
+                    for (uint32_t e = 0; e < count && first + e < result.images.size(); ++e) {
                         result.images[first + e].stageTexture[s] = static_cast<int>(nextImage + e);
+                        if (sparseTextures.count(image.id)) result.images[first + e].residency = true;
+                    }
                 }
+                if (auto it = sparseTextures.find(image.id); it != sparseTextures.end()) it->second = nextImage;
                 nextImage += count;
                 if (!msl.has_decoration(image.id, spv::DecorationNonWritable) &&
                     !msl.has_decoration(image.id, spv::DecorationNonReadable))
@@ -5348,6 +5493,28 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
                     result.log += "error: too many images in one stage\n";
                     return result;
                 }
+            }
+            uint32_t unboundResidency = 2 * kSlotFirstResidency;
+            for (const auto& image : resources.separate_images) {
+                const auto companion = residency.variables.find(image.id);
+                if (companion == residency.variables.end()) continue;
+                const spirv_cross::SPIRType& type = msl.get_type(image.type_id);
+                uint32_t slot = sparseTextures[companion->second];
+                spirv_cross::MSLResourceBinding b;
+                b.stage = model;
+                msl.set_decoration(image.id, spv::DecorationBinding, uniqueBinding++);
+                b.desc_set = msl.get_decoration(image.id, spv::DecorationDescriptorSet);
+                b.binding = msl.get_decoration(image.id, spv::DecorationBinding);
+                b.count = type.array.empty() ? 1 : std::max(1u, type.array.back());
+                if (slot >= kSlotFirstResidency) {
+                    // A sampler in the argument buffer has none: every lookup there is resident.
+                    slot = unboundResidency;
+                    unboundResidency += b.count;
+                } else {
+                    slot += kSlotFirstResidency;
+                }
+                b.msl_texture = slot;
+                msl.add_msl_resource_binding(b);
             }
             // Vertex inputs: GL locations.
             if (s == static_cast<int>(Stage::Vertex)) {
@@ -5470,7 +5637,8 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
             }
             if (s == static_cast<int>(Stage::Fragment)) {
                 stage.usesPointCoord = patchPointCoord(stage.msl);
-                stage.flatInputs = hasFlatInputs(stage.msl);
+                stage.vertexOrder = addVertexOrder(stage.msl);
+                stage.flatInputs = stage.vertexOrder || hasFlatInputs(stage.msl);
                 stage.msl = fragmentSampleMaskInPerSample(stage.msl);
             }
             // WINEMETALGL_DUMP_SHADERS=1 prints every generated MSL stage (debugging aid).
@@ -5541,15 +5709,19 @@ void copyStageSlots(const LinkResult& source, int from, LinkResult& result, int 
         if (u.imageSlot < 0) continue;
         for (const UniformInfo& other : source.uniforms)
             if (other.name == u.name && other.imageSlot >= 0)
-                for (GLint e = 0; e < std::min(u.size, other.size); ++e)
+                for (GLint e = 0; e < std::min(u.size, other.size); ++e) {
                     result.images[u.imageSlot + e].stageTexture[to] = source.images[other.imageSlot + e].stageTexture[from];
+                    result.images[u.imageSlot + e].residency |= source.images[other.imageSlot + e].residency;
+                }
     }
     for (const UniformInfo& u : result.uniforms) {
         if (u.samplerSlot < 0) continue;
         for (const UniformInfo& other : source.uniforms)
             if (other.name == u.name && other.samplerSlot >= 0)
-                for (GLint e = 0; e < std::min(u.size, other.size); ++e)
+                for (GLint e = 0; e < std::min(u.size, other.size); ++e) {
                     result.samplers[u.samplerSlot + e].stageTexture[to] = source.samplers[other.samplerSlot + e].stageTexture[from];
+                    result.samplers[u.samplerSlot + e].residency |= source.samplers[other.samplerSlot + e].residency;
+                }
     }
 }
 

@@ -11,7 +11,7 @@ Iris's [shader packs](#shader-packs).
 |---|---|
 | `glue.m` | `SDL_GL_*` (SDL3, Minecraft 26.3 and later) on WineMetalGL: a `CAMetalLayer` on SDL's window, a WineMetalGL surface and contexts, swaps |
 | `glue_glfw.m` | GLFW's context functions (Minecraft 26.2 and earlier) on WineMetalGL: windows created without a context (`GLFW_NO_API`), each given a `CAMetalLayer`, surface and context from the OpenGL hints |
-| `ShaderOsAgent.java` | A Java agent: Iris tells shader packs `MC_OS_WINDOWS` instead of `MC_OS_MAC` ([Shader packs and macOS](#shader-packs-and-macos)) |
+| `ShaderOsAgent.java` | A Java agent: Iris tells shader packs `MC_OS_WINDOWS` instead of `MC_OS_MAC` ([Shader packs and macOS](#shader-packs-and-macos)), and [Distant Horizons](#distant-horizons) renders |
 | `build-agent.sh` | Builds the agent's jar, `wmgl-shader-os.jar` |
 | `install.sh` | Builds the glue, the GL stubs and the agent, and installs them with the core into one folder |
 
@@ -32,8 +32,9 @@ The window library's argument must be the one the game loads: with the other,
 or none, no glue makes a context, and the first `gl*` call says so on stderr
 and aborts. Both arguments may be given together.
 
-A third argument, `-javaagent:…/wmgl-shader-os.jar`, is for shader packs:
-see [Shader packs and macOS](#shader-packs-and-macos).
+A third argument, `-javaagent:…/wmgl-shader-os.jar`, is for shader packs and
+Distant Horizons: see [Shader packs and macOS](#shader-packs-and-macos) and
+[Distant Horizons](#distant-horizons).
 
 ## Installing
 
@@ -162,9 +163,8 @@ devices" over the game instead. None of that holds on WineMetalGL's OpenGL
 
 `ShaderOsAgent.java` is a Java agent that rewrites that one constant in
 Iris's `StandardMacros` as the class loads, so packs are told
-`MC_OS_WINDOWS`. Nothing else changes: Java, LWJGL, Minecraft and its mods
-still see macOS, and without Iris the agent does nothing. It needs no mod
-and no mod loader's help. It is loaded with a third JVM argument, which
+`MC_OS_WINDOWS`. Java, LWJGL, Minecraft and its mods still see macOS. It
+needs no mod and no mod loader's help. It is loaded with a third JVM argument, which
 WineMetalGL Settings adds with the other two and `install.sh` prints:
 
 ```
@@ -177,6 +177,26 @@ packs see macOS again. The jar is built by `build-agent.sh` (a JDK 9 or
 later), and runs on Java 8 and later.
 
 The [results above](#shader-packs) were recorded without the agent.
+
+## Distant Horizons
+
+Distant Horizons 3.4.1 renders with the same agent, which changes two
+classes as they load:
+
+- **Its OpenGL renderer** (seen on Minecraft 1.21.1) makes no shader for
+  clouds and beacons on macOS, then uses it in the same frame. The exception
+  turns all of its rendering off. `GlGenericObjectRenderer` compares the
+  system with Windows instead, and makes the shader.
+- **Minecraft 26.3** itself leaves `glReadBuffer(GL_NONE)` behind when it
+  copies a depth texture, which Distant Horizons has it do. The next
+  screenshot or world icon is then `GL_INVALID_OPERATION`, and the game ends
+  with "Couldn't perform copyTobuffer for texture". The agent takes that
+  call out; 26.4 no longer has it.
+
+Tested with NeoForge 21.1.268 (Minecraft 1.21.1) and 26.3.0.119 (26.3), with
+Sodium and Iris installed and no shader pack. In chat the mod recommends
+another garbage collector than Java's default: add `-XX:+UseZGC` to the JVM
+arguments (Java 21 also takes `-XX:+ZGenerational`).
 
 ## Diagnostics
 

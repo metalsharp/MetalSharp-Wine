@@ -19,7 +19,7 @@ lodbase
 biasshader
 \brrra\b
 texWidth
-texOffset
+\btexOffset
 ecPosition
 lightPosition
 structData

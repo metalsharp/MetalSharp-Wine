@@ -4,12 +4,12 @@
   {
    "pattern": "KHR-GL4?.sparse_texture_tests.*",
    "kind": "extension",
-   "reason": "GL_ARB_sparse_texture is not advertised."
+   "reason": "GL_ARB_sparse_texture was not advertised when the cases were last run."
   },
   {
    "pattern": "KHR-GL4?.sparse_buffer_tests.*",
    "kind": "extension",
-   "reason": "GL_ARB_sparse_buffer is not advertised."
+   "reason": "GL_ARB_sparse_buffer was not advertised when the cases were last run."
   },
   {
    "pattern": "KHR-GL4?.blend_equation_advanced.*",
@@ -174,17 +174,17 @@
   {
    "pattern": "KHR-GL4?.sparse_texture2_tests.*",
    "kind": "extension",
-   "reason": "GL_ARB_sparse_texture2 is not advertised."
+   "reason": "GL_ARB_sparse_texture2 was not advertised when the cases were last run."
   },
   {
    "pattern": "KHR-GL4?.sparse_texture_clamp_tests.*",
    "kind": "extension",
-   "reason": "GL_ARB_sparse_texture_clamp is not advertised."
+   "reason": "GL_ARB_sparse_texture_clamp was not advertised when the cases were last run."
   },
   {
    "pattern": "KHR-GL4?.negative_texture_lookup_functions_with_bias_tests.sparseTexture*",
    "kind": "extension",
-   "reason": "The sparseTexture*ARB lookups need GL_ARB_sparse_texture2, which is not advertised."
+   "reason": "The sparseTexture*ARB lookups need GL_ARB_sparse_texture2, which was not advertised when they were last run."
   },
   {
    "pattern": "KHR-GL4?.post_depth_coverage_tests.*",
