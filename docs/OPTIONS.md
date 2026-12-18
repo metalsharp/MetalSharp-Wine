@@ -377,6 +377,7 @@ OpenGL games use WineMetalGL on every lane.
 | `WINEMETALGL_STATS` | `1` on | Logs timing for each frame. |
 | `SharpGL_Switch` | `1` on | Uses Mesa's Zink (OpenGL on Vulkan) instead of WineMetalGL. |
 | `OPENGL_BACKEND` | `wine` | Uses Wine's own OpenGL instead of WineMetalGL. |
+| `MULLION_D3D9` | `0` off, default on | On the arm64 build, uses Wine's own Direct3D 9 instead of Mullion's for a program on the Mullion route. |
 
 The full list is in [WineMetalGL's environment table](https://github.com/metalsharp/WineMetalGL/blob/main/docs/building.md#environment).
 

@@ -1,0 +1,113 @@
+From 1a64728908fa1328334d82bb08ce57cab369e9fb Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 18 Dec 2026 11:21:04 -0700
+Subject: [PATCH 386/386] win32u, winevulkan, ntdll: Ray tracing can be turned on in
+ DOOM Eternal.
+
+On an NVIDIA GPU the game offers ray tracing only where VK_NV_mesh_shader is listed, by
+which it knows an RTX GPU. It neither enables nor uses the extension, so it is shown to
+this game and its build for mods only, and not passed on to the host.
+---
+ dlls/ntdll/unix/env.c    |  5 ++++-
+ dlls/win32u/vulkan.c     |  8 +++++++-
+ dlls/winevulkan/loader.c | 10 +++++++++-
+ 3 files changed, 20 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/ntdll/unix/env.c b/dlls/ntdll/unix/env.c
+index 75c7281e6e6..1b453898c08 100644
+--- a/dlls/ntdll/unix/env.c
++++ b/dlls/ntdll/unix/env.c
+@@ -1535,7 +1535,10 @@ static void add_appcompat_list( WCHAR **env, SIZE_T *pos, SIZE_T *size, const ch
+ static void set_vulkan_dlss( WCHAR **env, SIZE_T *pos, SIZE_T *size, const WCHAR *image )
+ {
+     static const char *const programs[] = { "DOOMEternalx64vk.exe", "DOOMSandBox64vk.exe" };
+-    static const char *const names[] = { "METALSHARP_VULKAN_DLSS", "MVK_CONFIG_ENABLE_EXPERIMENTAL_RAY_TRACING" };
++    /* the last shows VK_NV_mesh_shader: on NVIDIA GPUs, ray tracing can be turned on only where it is listed, and the
++     * game neither enables nor uses it */
++    static const char *const names[] = { "METALSHARP_VULKAN_DLSS", "MVK_CONFIG_ENABLE_EXPERIMENTAL_RAY_TRACING",
++                                         "METALSHARP_VULKAN_SHOW_NV_MESH_SHADER" };
+     unsigned int i, device, driver_version;
+     const WCHAR *name = image, *p;
+     const char *description;
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index 402ac3b1754..a557a83031b 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -103,6 +103,7 @@ struct instance
+     BOOL enable_win32_surface;
+     BOOL shown_gpu;         /* MetalSharp: the program is shown the GPU below, not the host's */
+     BOOL shown_nvx;         /* and VK_NVX_binary_import, which DLSS asks for */
++    BOOL shown_mesh;        /* and VK_NV_mesh_shader, by which DOOM Eternal knows an RTX GPU */
+     unsigned int shown_device, shown_driver_version;
+     const char *shown_name;
+ 
+@@ -514,7 +515,7 @@ static BOOL can_export_timeline_semaphores( struct vulkan_instance *instance, Vk
+ static void init_shown_gpu( struct instance *instance, const VkApplicationInfo *app_info )
+ {
+     static const char *const translators[] = { "DXVK", "vkd3d", "Damavand" };
+-    const char *engine = app_info ? app_info->pEngineName : NULL, *dlss;
++    const char *engine = app_info ? app_info->pEngineName : NULL, *dlss, *mesh;
+ 
+     for (int i = 0; engine && i < ARRAY_SIZE(translators); i++)
+         if (!strncmp( engine, translators[i], strlen( translators[i] ) )) return;
+@@ -523,6 +524,9 @@ static void init_shown_gpu( struct instance *instance, const VkApplicationInfo *
+     /* NVIDIA's NGX library lists it, and VK_NVX_image_view_handle, which MetalVulkan has, as what DLSS needs; only
+      * NVIDIA's own DLSS calls it, and MetalVulkan's NGX core, which runs DLSS on MetalFX, stands in for that */
+     instance->shown_nvx = (dlss = getenv( "METALSHARP_VULKAN_DLSS" )) && !strcmp( dlss, "1" );
++    /* only where ntdll's env.c says that the program looks for the name and uses nothing of it: the host has no such
++     * mesh shaders */
++    instance->shown_mesh = (mesh = getenv( "METALSHARP_VULKAN_SHOW_NV_MESH_SHADER" )) && !strcmp( mesh, "1" );
+     TRACE( "Engine %s is shown %s.\n", debugstr_a(engine), debugstr_a(instance->shown_name) );
+ }
+ 
+@@ -626,6 +630,7 @@ static VkResult init_physical_device( struct vulkan_physical_device *physical_de
+                                               extensions.has_VK_KHR_external_semaphore_fd &&
+                                               can_export_timeline_semaphores( instance, host_physical_device );
+     if (CONTAINING_RECORD( instance, struct instance, obj )->shown_nvx) extensions.has_VK_NVX_binary_import = 1;
++    if (CONTAINING_RECORD( instance, struct instance, obj )->shown_mesh) extensions.has_VK_NV_mesh_shader = 1;
+ 
+     /* filter out unsupported client device extensions */
+ #define USE_VK_EXT(x) client_physical_device->extensions.has_ ## x = extensions.has_ ## x;
+@@ -775,6 +780,7 @@ static VkResult convert_device_create_info( struct vulkan_physical_device *physi
+     driver_funcs->p_map_device_extensions( &device->extensions );
+     /* MetalSharp: shown to the program only (init_shown_gpu) */
+     device->extensions.has_VK_NVX_binary_import &= physical_device->extensions.has_VK_NVX_binary_import;
++    device->extensions.has_VK_NV_mesh_shader &= physical_device->extensions.has_VK_NV_mesh_shader;
+     device->extensions.has_VK_KHR_win32_keyed_mutex = 0;
+     device->extensions.has_VK_KHR_external_memory_win32 = 0;
+     device->extensions.has_VK_KHR_external_fence_win32 = 0;
+diff --git a/dlls/winevulkan/loader.c b/dlls/winevulkan/loader.c
+index 378fe826e4b..727407315e3 100644
+--- a/dlls/winevulkan/loader.c
++++ b/dlls/winevulkan/loader.c
+@@ -640,7 +640,7 @@ VkResult WINAPI vkEnumerateDeviceExtensionProperties(VkPhysicalDevice physical_d
+ {
+     uint32_t i, len, capacity = properties ? *count : UINT_MAX, host_count = 0;
+     struct vulkan_device_extensions extensions = {0};
+-    BOOL host_binary_import = FALSE;
++    BOOL host_binary_import = FALSE, host_mesh_shader = FALSE;
+     VkExtensionProperties *host_properties;
+     VkResult res;
+ 
+@@ -662,6 +662,7 @@ VkResult WINAPI vkEnumerateDeviceExtensionProperties(VkPhysicalDevice physical_d
+         if (!is_device_extension_supported(physical_device, extension, &extensions)) continue;
+         TRACE("  - %s\n", extension);
+         if (!strcmp(extension, VK_NVX_BINARY_IMPORT_EXTENSION_NAME)) host_binary_import = TRUE;
++        if (!strcmp(extension, VK_NV_MESH_SHADER_EXTENSION_NAME)) host_mesh_shader = TRUE;
+         if (len++ < capacity && properties) properties[len - 1] = host_properties[i];
+     }
+     /* MetalSharp: win32u shows it to a DLSS game that is shown an NVIDIA GPU (init_shown_gpu) */
+@@ -671,6 +672,13 @@ VkResult WINAPI vkEnumerateDeviceExtensionProperties(VkPhysicalDevice physical_d
+         TRACE("  - VK_NVX_binary_import\n");
+         if (len++ < capacity && properties) properties[len - 1] = VK_NVX_binary_import;
+     }
++    /* and this one to DOOM Eternal, which offers ray tracing only on an NVIDIA GPU that lists it */
++    if (physical_device->extensions.has_VK_NV_mesh_shader && !host_mesh_shader)
++    {
++        static const VkExtensionProperties VK_NV_mesh_shader = {VK_NV_MESH_SHADER_EXTENSION_NAME, VK_NV_MESH_SHADER_SPEC_VERSION};
++        TRACE("  - VK_NV_mesh_shader\n");
++        if (len++ < capacity && properties) properties[len - 1] = VK_NV_mesh_shader;
++    }
+     if (physical_device->extensions.has_VK_KHR_external_memory_win32)
+     {
+         static const VkExtensionProperties VK_KHR_external_memory_win32 = {VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME, VK_KHR_EXTERNAL_MEMORY_WIN32_SPEC_VERSION};
