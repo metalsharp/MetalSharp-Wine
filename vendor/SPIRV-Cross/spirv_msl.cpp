@@ -2125,6 +2125,29 @@ void CompilerMSL::extract_global_variables_from_function(uint32_t func_id, std::
 				break;
 			}
 
+			// WineMetalGL: the emulated scans and clusters (SPVFuncImplSubgroupEmulated) take the lane.
+			case OpGroupNonUniformFAdd: case OpGroupNonUniformFMul: case OpGroupNonUniformIAdd:
+			case OpGroupNonUniformIMul: case OpGroupNonUniformFMin: case OpGroupNonUniformFMax:
+			case OpGroupNonUniformSMin: case OpGroupNonUniformSMax: case OpGroupNonUniformUMin:
+			case OpGroupNonUniformUMax: case OpGroupNonUniformBitwiseAnd: case OpGroupNonUniformBitwiseOr:
+			case OpGroupNonUniformBitwiseXor: case OpGroupNonUniformLogicalAnd: case OpGroupNonUniformLogicalOr:
+			case OpGroupNonUniformLogicalXor:
+			{
+				const auto operation = static_cast<GroupOperation>(ops[3]);
+				const bool sum_or_product = op == OpGroupNonUniformFAdd || op == OpGroupNonUniformFMul ||
+				                            op == OpGroupNonUniformIAdd || op == OpGroupNonUniformIMul;
+				bool emulated = operation != GroupOperationReduce && operation != GroupOperationClusteredReduce &&
+				                !sum_or_product;
+				if (operation == GroupOperationClusteredReduce)
+				{
+					const uint32_t size = evaluate_constant_u32(ops[5]);
+					emulated = size != 1 && size != 4 && size < 32;
+				}
+				if (emulated)
+					added_arg_ids.insert(builtin_subgroup_invocation_id_id);
+				break;
+			}
+
 			case OpDemoteToHelperInvocation:
 				if (needs_manual_helper_invocation_updates() &&
 				    (active_input_builtins.get(BuiltInHelperInvocation) || needs_helper_invocation))
@@ -3714,8 +3737,36 @@ void CompilerMSL::add_variable_to_interface_block(StorageClass storage, const st
 		return;
 	}
 
+	// WineMetalGL: an array of scalars or vectors with a value per vertex
+	// (wmgl::shader::splitPerVertexInputs makes every per-vertex input one)
+	// is a vertex_value<T>, read into a local array at the start.
 	if (storage == StorageClassInput && has_decoration(var.self, DecorationPerVertexKHR))
-		SPIRV_CROSS_THROW("PerVertexKHR decoration is not supported in MSL.");
+	{
+		if (!is_array(var_type) || var_type.array.size() != 1 || is_matrix(var_type) || var_type.basetype == SPIRType::Struct)
+			SPIRV_CROSS_THROW("PerVertexKHR inputs must be arrays of scalars or vectors in MSL.");
+		uint32_t element_type_id = var_type.parent_type;
+		uint32_t ib_mbr_idx = uint32_t(ib_type.member_types.size());
+		uint32_t value_type_id = ir.increase_bound_by(1);
+		auto &value_type = set<SPIRType>(value_type_id, get<SPIRType>(element_type_id));
+		value_type.basetype = SPIRType::Interpolant;
+		value_type.parent_type = element_type_id;
+		set_decoration(value_type_id, DecorationPerVertexKHR);
+		ib_type.member_types.push_back(value_type_id);
+		string mbr_name = ensure_valid_name(to_expression(var.self), "m");
+		set_member_name(ib_type.self, ib_mbr_idx, mbr_name);
+		uint32_t locn = get_decoration(var.self, DecorationLocation);
+		set_member_decoration(ib_type.self, ib_mbr_idx, DecorationLocation, locn);
+		mark_location_as_used_by_shader(locn, get<SPIRType>(element_type_id), storage);
+		auto &entry_func = get<SPIRFunction>(ir.default_entry_point);
+		entry_func.add_local_variable(var.self);
+		vars_needing_early_declaration.push_back(var.self);
+		uint32_t vertices = to_array_size_literal(var_type);
+		entry_func.fixup_hooks_in.push_back([=, &var]() {
+			for (uint32_t i = 0; i < vertices; i++)
+				statement(to_name(var.self), "[", i, "] = ", ib_var_ref, ".", mbr_name, ".get(wmgl_VertexIndex", i, ");");
+		});
+		return;
+	}
 
 	// If variable names alias, they will end up with wrong names in the interface struct, because
 	// there might be aliases in the member name cache and there would be a mismatch in fixup_in code.
@@ -4057,9 +4108,7 @@ uint32_t CompilerMSL::add_interface_block(StorageClass storage, bool patch)
 		// Barycentric inputs must be emitted in stage-in, because they can have interpolation arguments.
 		if (is_active && (bi_type == BuiltInBaryCoordKHR || bi_type == BuiltInBaryCoordNoPerspKHR))
 		{
-			if (has_seen_barycentric)
-				SPIRV_CROSS_THROW("Cannot declare both BaryCoordNV and BaryCoordNoPerspNV in same shader in MSL.");
-			has_seen_barycentric = true;
+			// WineMetalGL: Metal takes both kinds in one shader.
 			hidden = false;
 		}
 
@@ -5977,7 +6026,11 @@ void CompilerMSL::emit_custom_functions()
 		{
 			statement("// 64-bit atomics emulated with a hashed spin lock; they return the previous value.");
 			statement("// op: 0 add, 1 sub, 2 smin, 3 umin, 4 smax, 5 umax, 6 and, 7 or, 8 xor, 9 exchange,");
-			statement("// 10 compare-exchange (a = value, b = comparator), 11 load, 12 store.");
+			statement("// 10 compare-exchange (a = value, b = comparator), 11 load, 12 store",
+			          needs_atomic64_fadd ? ", 13 add of doubles." : ".");
+			// wmgl::shader's soft-float addition (fp64.h: finishFp64Msl defines it).
+			if (needs_atomic64_fadd)
+				statement("static inline ulong wmgl_dadd(ulong a, ulong b);");
 			statement("static inline ulong spvAtomic64Op(ulong old, uint op, ulong a, ulong b)");
 			begin_scope();
 			statement("switch (op)");
@@ -5993,6 +6046,8 @@ void CompilerMSL::emit_custom_functions()
 			statement("case 8: return old ^ a;");
 			statement("case 10: return old == b ? a : old;");
 			statement("case 11: return old;");
+			if (needs_atomic64_fadd)
+				statement("case 13: return wmgl_dadd(old, a);");
 			statement("default: return a;");
 			end_scope();
 			end_scope();
@@ -9218,6 +9273,24 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		break;
 	}
 
+	// WineMetalGL: GL_ARB_sparse_texture2.
+	case OpImageSparseRead:
+	{
+		auto *p_var = maybe_get_backing_variable(ops[2]);
+		if (p_var && has_decoration(p_var->self, DecorationNonReadable))
+		{
+			unset_decoration(p_var->self, DecorationNonReadable);
+			force_recompile();
+		}
+		emit_texture_op(instruction, true);
+		break;
+	}
+
+	case OpImageSparseTexelsResident:
+		emit_op(ops[0], ops[1], join("(", to_enclosed_expression(ops[2]), " != 0)"), should_forward(ops[2]));
+		inherit_expression_dependencies(ops[1], ops[2]);
+		break;
+
 	// Emulate texture2D atomic operations
 	case OpImageTexelPointer:
 	{
@@ -9984,7 +10057,10 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 void CompilerMSL::emit_texture_op(const Instruction &i, bool sparse)
 {
 	if (sparse)
-		SPIRV_CROSS_THROW("Sparse feedback not yet supported in MSL.");
+	{
+		emit_sparse_texture_op(i); // WineMetalGL
+		return;
+	}
 
 	if (msl_options.use_framebuffer_fetch_subpasses)
 	{
@@ -10010,6 +10086,82 @@ void CompilerMSL::emit_texture_op(const Instruction &i, bool sparse)
 
 	// Fallback to default implementation
 	CompilerGLSL::emit_texture_op(i, sparse);
+}
+
+// WineMetalGL: GL_ARB_sparse_texture2. The texel comes from the ordinary
+// lookup (which returns 0 for pages without memory), so it goes through
+// everything ordinary lookups do; the residency code comes from the same
+// lookup in the texture's residency image (sparse_residency_images), which is
+// one if every texel it weighed has memory, or as one of MSL's sparse functions.
+void CompilerMSL::emit_sparse_texture_op(const Instruction &i)
+{
+	auto *ops = stream(i);
+	const uint32_t result_type_id = ops[0];
+	const uint32_t id = ops[1];
+	uint32_t code_id = 0, texel_id = 0;
+	emit_sparse_feedback_temporaries(result_type_id, id, code_id, texel_id);
+	const uint32_t texel_type_id = get<SPIRType>(result_type_id).member_types[1];
+
+	EmbeddedInstruction plain;
+	plain.op = uint16_t(i.op == OpImageSparseRead ? OpImageRead :
+	                                                i.op - OpImageSparseSampleImplicitLod + OpImageSampleImplicitLod);
+	plain.count = i.count;
+	plain.length = i.length;
+	plain.ops.insert(plain.ops.end(), ops, ops + i.length);
+	plain.ops[0] = texel_type_id;
+
+	bool forward = false;
+	SmallVector<uint32_t> inherited;
+	string texel = to_texture_op(plain, false, &forward, inherited);
+	// An r32f image float atomics use holds uints (retypeFloatAtomicImages in WineMetalGL).
+	auto &image_type = get<SPIRType>(expression_type(ops[2]).self);
+	auto &texel_type = get<SPIRType>(texel_type_id);
+	if (plain.op == OpImageRead && texel_type.basetype == SPIRType::Float &&
+	    get<SPIRType>(image_type.image.type).basetype == SPIRType::UInt)
+		texel = join("as_type<", type_to_glsl(texel_type), ">(", texel, ")");
+	statement(to_expression(texel_id), " = ", texel, ";");
+	auto residency = sparse_residency_images.find(id);
+	if (residency == sparse_residency_images.end())
+	{
+		statement(to_expression(code_id), " = int(", to_texture_op(plain, true, &forward, inherited), ".resident());");
+	}
+	else
+	{
+		// A comparison reads the texels it compares: drop the reference.
+		bool gather = plain.op == OpImageGather || plain.op == OpImageDrefGather;
+		switch (plain.op)
+		{
+		case OpImageSampleDrefImplicitLod:
+		case OpImageSampleDrefExplicitLod:
+			plain.op = uint16_t(plain.op - OpImageSampleDrefImplicitLod + OpImageSampleImplicitLod);
+			break;
+		case OpImageSampleProjDrefImplicitLod:
+		case OpImageSampleProjDrefExplicitLod:
+			plain.op = uint16_t(plain.op - OpImageSampleProjDrefImplicitLod + OpImageSampleProjImplicitLod);
+			break;
+		case OpImageDrefGather:
+			plain.op = OpImageGather;
+			break;
+		default:
+			break;
+		}
+		if (gather)
+			plain.ops[4] = 0; // the first component
+		else if (plain.op != i.op - OpImageSparseSampleImplicitLod + OpImageSampleImplicitLod && i.op != OpImageSparseRead)
+		{
+			plain.ops.erase(plain.ops.begin() + 4);
+			plain.length--;
+		}
+		residency_image = residency->second;
+		const string ones = to_texture_op(plain, true, &forward, inherited);
+		const string image = to_expression(residency_image);
+		residency_image = 0;
+		statement(to_expression(code_id), " = int(is_null_texture(", image, ") || ",
+		          gather ? join("all(", ones, " >= 0.9999)") : join(ones, ".x >= 0.9999"), ");");
+	}
+	emit_op(result_type_id, id,
+	        join(type_to_glsl(get<SPIRType>(result_type_id)), "{ ", to_expression(code_id), ", ", to_expression(texel_id), " }"),
+	        false);
 }
 
 void CompilerMSL::emit_barrier(uint32_t id_exe_scope, uint32_t id_mem_scope, uint32_t id_mem_sem)
@@ -10353,6 +10505,7 @@ void CompilerMSL::analyze_atomic64_mode()
 			case OpAtomicAnd: case OpAtomicOr: case OpAtomicXor:
 			case OpAtomicUMax: case OpAtomicUMin: case OpAtomicSMax: case OpAtomicSMin:
 			case OpAtomicExchange: case OpAtomicCompareExchange: case OpAtomicCompareExchangeWeak: case OpAtomicLoad:
+			case OpAtomicFAddEXT:
 				atomic = get<SPIRType>(ops[0]).width == 64;
 				break;
 			case OpAtomicStore:
@@ -10431,6 +10584,7 @@ bool CompilerMSL::maybe_emit_atomic64_op(Op opcode, const uint32_t *ops)
 	case OpAtomicCompareExchange: op_code = 10; a = ops[6]; b = ops[7]; break;
 	case OpAtomicLoad: op_code = 11; break;
 	case OpAtomicStore: op_code = 12; a = ops[3]; break;
+	case OpAtomicFAddEXT: op_code = 13; a = ops[5]; needs_atomic64_fadd = true; break;
 	default:
 		SPIRV_CROSS_THROW("Unsupported 64-bit atomic operation.");
 	}
@@ -10771,6 +10925,16 @@ bool CompilerMSL::emit_native_texture_atomic(uint32_t result_type, uint32_t resu
 		return false;
 	}
 	string method = op;
+	// Atomics on pages without memory return 0 and change nothing
+	// (GL_ARB_sparse_texture2). The GPU's caches keep what they write there
+	// for later atomics of the command buffer, so they are not done.
+	string resident;
+	if (msl_options.sparse_texture_atomics && img_type.image.dim != DimBuffer && img_type.image.dim != Dim1D)
+		resident = join(tex, ".sparse_read(", coord, ").resident()");
+	// `expr`, or 0 for a texel without memory.
+	auto if_resident = [&](const string &expr) {
+		return resident.empty() ? expr : join("(", resident, " ? ", expr, " : ", type_to_glsl(get<SPIRType>(result_type)), "(0))");
+	};
 	const string suffix = "_explicit";
 	if (method.size() > suffix.size() && method.compare(method.size() - suffix.size(), suffix.size(), suffix) == 0)
 		method.resize(method.size() - suffix.size());
@@ -10791,7 +10955,10 @@ bool CompilerMSL::emit_native_texture_atomic(uint32_t result_type, uint32_t resu
 		const string expected = join("_", result_id, "_expected");
 		begin_scope();
 		statement(vec4, " ", expected, " = ", tex, ".atomic_load(", coord, ");");
-		statement("while (!", tex, ".atomic_compare_exchange_weak(", coord, ", &", expected, ", ", vec4,
+		const string guard = resident.empty() ? "" : resident + " && ";
+		if (!resident.empty())
+			statement("if (!", resident, ") ", expected, " = ", vec4, "(0);");
+		statement("while (", guard, "!", tex, ".atomic_compare_exchange_weak(", coord, ", &", expected, ", ", vec4,
 		          "(as_type<uint>(as_type<float>(", expected, ".x) + float(", to_unpacked_expression(op1), ")))))");
 		statement("    ;");
 		statement(to_name(result_id), " = as_type<float>(", expected, ".x);");
@@ -10801,7 +10968,7 @@ bool CompilerMSL::emit_native_texture_atomic(uint32_t result_type, uint32_t resu
 	}
 	if (float_bits && method == "atomic_load")
 	{
-		emit_op(result_type, result_id, join("as_type<float>(", tex, ".atomic_load(", coord, ").x)"), false);
+		emit_op(result_type, result_id, if_resident(join("as_type<float>(", tex, ".atomic_load(", coord, ").x)")), false);
 		flush_all_atomic_capable_variables();
 		return true;
 	}
@@ -10809,18 +10976,18 @@ bool CompilerMSL::emit_native_texture_atomic(uint32_t result_type, uint32_t resu
 	{
 		if (method != "atomic_exchange")
 			return false;
-		emit_op(result_type, result_id, join("as_type<float>(", tex, ".atomic_exchange(", coord, ", ", value(op1, op1_is_literal), ").x)"),
+		emit_op(result_type, result_id, if_resident(join("as_type<float>(", tex, ".atomic_exchange(", coord, ", ", value(op1, op1_is_literal), ").x)")),
 		        false);
 		flush_all_atomic_capable_variables();
 		return true;
 	}
 	if (method == "atomic_store")
 	{
-		statement(tex, ".atomic_store(", vec4, "(", value(op1, false), "), ", coord, ");");
+		statement(resident.empty() ? string() : join("if (", resident, ") "), tex, ".atomic_store(", vec4, "(", value(op1, false), "), ", coord, ");");
 	}
 	else if (method == "atomic_load")
 	{
-		emit_op(result_type, result_id, join(tex, ".atomic_load(", coord, ").x"), false);
+		emit_op(result_type, result_id, if_resident(join(tex, ".atomic_load(", coord, ").x")), false);
 	}
 	else if (method == "atomic_compare_exchange_weak")
 	{
@@ -10830,7 +10997,9 @@ bool CompilerMSL::emit_native_texture_atomic(uint32_t result_type, uint32_t resu
 		const string expected = join("_", result_id, "_expected");
 		begin_scope();
 		statement(vec4, " ", expected, " = ", vec4, "(", value(op1, false), ");");
-		statement("while (!", tex, ".atomic_compare_exchange_weak(", coord, ", &", expected, ", ", vec4, "(",
+		if (!resident.empty())
+			statement("if (!", resident, ") ", expected, " = ", vec4, "(0);");
+		statement(resident.empty() ? "while (!" : "else while (!", tex, ".atomic_compare_exchange_weak(", coord, ", &", expected, ", ", vec4, "(",
 		          value(op2, false), ")) && ", expected, ".x == ", value(op1, false), ")");
 		statement("    ", expected, " = ", vec4, "(", value(op1, false), ");");
 		statement(to_name(result_id), " = ", expected, ".x;");
@@ -10838,7 +11007,7 @@ bool CompilerMSL::emit_native_texture_atomic(uint32_t result_type, uint32_t resu
 	}
 	else
 	{
-		emit_op(result_type, result_id, join(tex, ".", method, "(", coord, ", ", value(op1, op1_is_literal), ").x"), false);
+		emit_op(result_type, result_id, if_resident(join(tex, ".", method, "(", coord, ", ", value(op1, op1_is_literal), ").x")), false);
 	}
 	flush_all_atomic_capable_variables();
 	return true;
@@ -11532,6 +11701,8 @@ string CompilerMSL::to_function_name(const TextureFunctionNameArguments &args)
 		fname = to_expression(combined ? combined->image : img) + ".";
 
 		// Texture function and sampler
+		if (args.is_sparse_feedback) // WineMetalGL
+			fname = residency_image ? to_expression(residency_image) + "." : fname + "sparse_";
 		if (args.base.is_fetch)
 			fname += "read";
 		else if (args.base.is_gather)
@@ -12131,6 +12302,10 @@ string CompilerMSL::to_texture_op(const Instruction &i, bool sparse, bool *forwa
 	auto &result_type = get<SPIRType>(result_type_id);
 	auto op = static_cast<Op>(i.op);
 	bool is_gather = (op == OpImageGather || op == OpImageDrefGather);
+
+	// WineMetalGL: the residency lookup of emit_sparse_texture_op.
+	if (sparse)
+		return CompilerGLSL::to_texture_op(i, true, forward, inherited_expressions);
 
 	// Bypass pointers because we need the real image struct
 	auto &type = expression_type(img);
@@ -15832,6 +16007,8 @@ string CompilerMSL::type_to_glsl(const SPIRType &type, uint32_t id, bool member)
 		return join("patch_control_point<", type_to_glsl(get<SPIRType>(type.parent_type), id), ">");
 
 	case SPIRType::Interpolant:
+		if (has_decoration(type.self, DecorationPerVertexKHR)) // WineMetalGL
+			return join("vertex_value<", type_to_glsl(get<SPIRType>(type.parent_type), id), ">");
 		return join("interpolant<", type_to_glsl(get<SPIRType>(type.parent_type), id), ", interpolation::",
 		            has_decoration(type.self, DecorationNoPerspective) ? "no_perspective" : "perspective", ">");
 
@@ -16693,6 +16870,41 @@ case OpGroupNonUniform##op: \
 		break; \
 	}
 
+	// WineMetalGL: Metal's and, or and xor take integers only, so booleans reduce as 0 and 1.
+#define MSL_GROUP_OP_LOGICAL(op, msl_op, fn) \
+case OpGroupNonUniform##op: \
+	{ \
+		const char *functor = fn; \
+		auto operation = static_cast<GroupOperation>(ops[op_idx++]); \
+		SPIRType as_uint = get<SPIRType>(result_type); \
+		as_uint.basetype = SPIRType::UInt; \
+		auto emit_logical = [&](const char *function) { \
+			emit_op(result_type, id, \
+			        join(type_to_glsl(get<SPIRType>(result_type)), "(", function, "(", type_to_glsl(as_uint), "(", \
+			             to_expression(ops[op_idx]), ")))"), should_forward(ops[op_idx])); \
+			inherit_expression_dependencies(id, ops[op_idx]); \
+		}; \
+		if (operation == GroupOperationReduce) \
+			emit_logical("simd_" #msl_op); \
+		else if (operation == GroupOperationInclusiveScan || operation == GroupOperationExclusiveScan) \
+			emit_emulated_group_op(functor, operation, SPIRType::Unknown); \
+		else if (operation == GroupOperationClusteredReduce) \
+		{ \
+			uint32_t cluster_size = native_cluster(); \
+			if (cluster_size == 4) \
+				emit_logical("quad_" #msl_op); \
+			else if (cluster_size >= 32) \
+				emit_logical("simd_" #msl_op); \
+			else if (cluster_size == 1) \
+				emit_cluster_of_one(); \
+			else \
+				emit_emulated_group_op(functor, operation, SPIRType::Unknown); \
+		} \
+		else \
+			SPIRV_CROSS_THROW("Invalid group operation."); \
+		break; \
+	}
+
 	MSL_GROUP_OP(FMin, min, "spvGroupMin")
 	MSL_GROUP_OP(FMax, max, "spvGroupMax")
 	MSL_GROUP_OP_CAST(SMin, min, int_type, "spvGroupMin")
@@ -16702,12 +16914,13 @@ case OpGroupNonUniform##op: \
 	MSL_GROUP_OP(BitwiseAnd, and, "spvGroupAnd")
 	MSL_GROUP_OP(BitwiseOr, or, "spvGroupOr")
 	MSL_GROUP_OP(BitwiseXor, xor, "spvGroupXor")
-	MSL_GROUP_OP(LogicalAnd, and, "spvGroupLogicalAnd")
-	MSL_GROUP_OP(LogicalOr, or, "spvGroupLogicalOr")
-	MSL_GROUP_OP(LogicalXor, xor, "spvGroupLogicalXor")
+	MSL_GROUP_OP_LOGICAL(LogicalAnd, and, "spvGroupLogicalAnd")
+	MSL_GROUP_OP_LOGICAL(LogicalOr, or, "spvGroupLogicalOr")
+	MSL_GROUP_OP_LOGICAL(LogicalXor, xor, "spvGroupLogicalXor")
 		// clang-format on
 #undef MSL_GROUP_OP
 #undef MSL_GROUP_OP_CAST
+#undef MSL_GROUP_OP_LOGICAL
 
 	case OpGroupNonUniformQuadSwap:
 		emit_binary_func_op(result_type, id, ops[op_idx], ops[op_idx + 1], "spvQuadSwap");

@@ -115,7 +115,8 @@ Context::~Context() {
 
 void Context::initStrings() {
     char buffer[128];
-    std::snprintf(buffer, sizeof(buffer), "%d.%d.0 WineMetalGL %s", config_.major, config_.minor,
+    // "<GL version> WineMetalGL <driver version> <profile>", as desktop drivers name theirs (issue #157).
+    std::snprintf(buffer, sizeof(buffer), "%d.%d.0 WineMetalGL " WMGL_VERSION " %s", config_.major, config_.minor,
                   config_.coreProfile ? "Core Profile" : "Compatibility Profile");
     versionString_ = buffer;
     glslVersionString_ = config_.major >= 4                                                ? "4." + std::to_string(config_.minor) + "0"
@@ -281,8 +282,13 @@ void Context::initStrings() {
         for (const char* name : {"GL_KHR_shader_subgroup", "GL_NV_shader_atomic_float"}) extensions_.push_back(name);
     // (Their emulation takes MSL 3.2's device fences: Metal 3 GPUs.)
     if (version >= 43 && Device::get().caps().metal3) extensions_.push_back("GL_NV_shader_atomic_int64");
-    // Sparse buffers (issue #137), allocated whole (api/buffer.mm).
+    if (version >= 43 && Device::get().caps().metal3) extensions_.push_back("GL_NV_shader_atomic_float64");
+    // Sparse buffers (issue #137; api/buffer.mm) at every GPU, sparse textures
+    // (issue #157) with placement sparse resources (metal/sparse.h).
     if (version >= 44) extensions_.push_back("GL_ARB_sparse_buffer");
+    if (version >= 43 && Device::get().caps().placementSparse) extensions_.push_back("GL_ARB_sparse_texture");
+    if (version >= 45 && Device::get().caps().placementSparse)
+        for (const char* name : {"GL_ARB_sparse_texture2", "GL_ARB_sparse_texture_clamp"}) extensions_.push_back(name);
     // Compute group sizes chosen per dispatch (issue #139): Metal takes the
     // threads per threadgroup with each dispatch.
     if (version >= 43) extensions_.push_back("GL_ARB_compute_variable_group_size");
@@ -316,6 +322,25 @@ void Context::initStrings() {
     extensions_.push_back("GL_ARB_seamless_cubemap_per_texture");
     // Minimum and maximum filtering: MTLSamplerReductionMode (macOS 26).
     if (Device::get().caps().samplerReduction) extensions_.push_back("GL_ARB_texture_filter_minmax");
+    // The extensions of issue #157. First those of later versions.
+    if (version >= 41)
+        for (const char* name : {"GL_AMD_vertex_shader_layer", "GL_AMD_vertex_shader_viewport_index"}) extensions_.push_back(name);
+    if (version >= 42) extensions_.push_back("GL_EXT_shader_image_load_formatted");
+    if (version >= 45 && Device::get().caps().perVertexInputs) extensions_.push_back("GL_NV_fragment_shader_barycentric");
+    if (version >= 31) extensions_.push_back("GL_ARB_shader_stencil_export");
+    if (version >= 43)
+        for (const char* name : {"GL_AMD_multi_draw_indirect", "GL_NV_shader_subgroup_partitioned"}) extensions_.push_back(name);
+    if (version >= 45) extensions_.push_back("GL_ARB_ES3_2_compatibility");
+    // The EXT and AMD names of features every context has (texture_lod's
+    // TEXTURE_BASE_LEVEL to TEXTURE_MAX_LOD are GL 1.2's).
+    for (const char* name : {"GL_AMD_seamless_cubemap_per_texture", "GL_EXT_texture_array", "GL_EXT_texture_buffer_object",
+                             "GL_EXT_texture_mirror_clamp", "GL_EXT_texture_swizzle"})
+        extensions_.push_back(name);
+    if (Device::get().caps().astcTextures) extensions_.push_back("GL_EXT_texture_sRGB_R8");  // Apple GPUs' R8Unorm_sRGB
+    if (!config_.coreProfile)
+        for (const char* name : {"GL_ARB_color_buffer_float", "GL_EXT_direct_state_access", "GL_EXT_texture_lod",
+                                 "GL_EXT_texture_object"})
+            extensions_.push_back(name);
     // Features gate on the desktop names (hasExtension); ES contexts
     // advertise the OpenGL ES names instead.
     featureExtensions_ = extensions_;

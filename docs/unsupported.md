@@ -121,12 +121,38 @@ desktop driver:
   subgroup's values one lane at a time, which costs up to 32 shuffles.
 - `GL_NV_shader_atomic_float`: adds to shared variables and to `r32f`
   images are compare-and-swap loops.
-- `GL_ARB_sparse_buffer`: buffers are allocated whole; committing and
-  uncommitting pages changes nothing (`SPARSE_BUFFER_PAGE_SIZE_ARB` is 64 KB).
-  A sparse buffer is therefore no larger than a Metal buffer can be (the
-  device's `maxBufferLength`): `glBufferStorage` of a larger one fails with
-  `GL_OUT_OF_MEMORY`, and its whole size counts against the GPU's memory
-  budget although pages Metal never touches take no memory.
+- `GL_ARB_sparse_buffer`: memory page by page needs macOS 26.4 and a GPU with
+  Metal's placement sparse resources. Elsewhere buffers are allocated whole,
+  and committing and uncommitting pages changes nothing
+  (`SPARSE_BUFFER_PAGE_SIZE_ARB` is 64 KB): `glBufferStorage` of one larger
+  than the device's `maxBufferLength` fails with `GL_OUT_OF_MEMORY`, and its
+  whole size counts against the GPU's memory budget although pages Metal never
+  touches take no memory.
+- `GL_ARB_sparse_texture`, `GL_ARB_sparse_texture2` and
+  `GL_ARB_sparse_texture_clamp` need the same, and are not advertised
+  elsewhere.
+  - The residency codes of sparse lookups come from a second sparse texture,
+    made at the first one, as Metal's own codes are those of other pages for
+    formats whose pages are not square and for multisample textures. Lookups
+    through bindless handles and through sampler parameters of functions use
+    Metal's codes, so they can be wrong for those textures; lookups through
+    samplers past the 32nd of a stage always report resident.
+  - A lookup that reaches the border of a `CLAMP_TO_BORDER` texture reports
+    non-resident.
+  - Image atomics on texels without memory return 0 only in shaders that
+    enable `GL_ARB_sparse_texture2`.
+- `GL_NV_fragment_shader_barycentric` needs macOS 26 and an Apple7 GPU or
+  later. `GL_AMD_shader_explicit_vertex_parameter`, the same feature in other
+  words, is not advertised.
+- `GL_NV_shader_atomic_float64`: the 64-bit atomics above, with a software
+  double addition in each add.
+- `GL_EXT_direct_state_access` (compatibility contexts): the commands of
+  extensions WineMetalGL does not have generate `GL_INVALID_OPERATION`:
+  `glNamedProgramLocalParameterI*` (`GL_NV_gpu_program4`),
+  `glTextureRenderbufferEXT` and `glMultiTexRenderbufferEXT`
+  (`GL_NV_explicit_multisample`), and
+  `glNamedRenderbufferStorageMultisampleCoverageEXT`
+  (`GL_NV_framebuffer_multisample_coverage`).
 - `GL_ARB_fragment_shader_interlock`: critical sections are Metal raster
   order groups, which order per pixel: the unordered and sample-interlock
   forms are ordered per pixel too.
@@ -151,7 +177,7 @@ by the state that changes their code (`src/core/compat/fixed_function.mm`);
 the state itself reaches them, and GLSL 1.x shaders that read
 `gl_ModelViewMatrix`, `gl_LightSource` and the other built-ins, through one
 uniform block. Display lists record every list-compilable command of
-GL 1.0 to 2.1 with copied arguments.
+GL 1.0 to 2.1 and `GL_EXT_direct_state_access` with copied arguments.
 
 ARB assembly programs (`GL_ARB_vertex_program`, `GL_ARB_fragment_program`,
 `GL_ARB_fragment_program_shadow`) are translated to GLSL when they draw
@@ -220,8 +246,8 @@ Every NotSupported case in a committed result matches one entry of `tests/cts/no
 
 | Pattern | Kind | KHR-GL30 | KHR-GL31 | KHR-GL32 | KHR-GL33 | KHR-GL40 | KHR-GL41 | KHR-GL42 | KHR-GL43 | KHR-GL46 | Reason |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| `KHR-GL4?.sparse_texture_tests.*` | extension | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1089 | 1089 | GL_ARB_sparse_texture is not advertised. |
-| `KHR-GL4?.sparse_buffer_tests.*` | extension | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 82 | 82 | GL_ARB_sparse_buffer is not advertised. |
+| `KHR-GL4?.sparse_texture_tests.*` | extension | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1089 | 1089 | GL_ARB_sparse_texture was not advertised when the cases were last run. |
+| `KHR-GL4?.sparse_buffer_tests.*` | extension | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 82 | 82 | GL_ARB_sparse_buffer was not advertised when the cases were last run. |
 | `KHR-GL4?.blend_equation_advanced.*` | extension | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 88 | 88 | GL_KHR_blend_equation_advanced is not advertised. |
 | `KHR-GL4?.shader_ballot_tests.*` | extension | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 4 | GL_ARB_shader_ballot and GL_ARB_gpu_shader_int64 are not advertised. |
 | `KHR-GL4?.clear_tex_image.*` | version | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | The cases need GL 4.4 or GL_ARB_clear_texture, which is not advertised. |
@@ -254,9 +280,9 @@ Every NotSupported case in a committed result matches one entry of `tests/cts/no
 | `KHR-GL3[012].frag_coord_conventions.multisample` | extension | 1 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | Below a GL 3.3 context the case needs GL_ARB_sample_shading (glcFragCoordConventionsTests.cpp), which is not advertised; KHR-GL33 runs it. |
 | `KHR-GL31.clip_distance.*` | test-design | 0 | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | KHR-GL31 creates a forward-compatible 3.1 context, and glu::contextSupports (gluRenderContext.cpp) matches a forward-compatible context only against its exact version, so the case's check for a GL 3.0 context fails (glcClipDistance.cpp); KHR-GL30, KHR-GL32 and KHR-GL33 run it. |
 | `KHR-GL31.texture_lod_bias.texture_lod_bias_all` | test-design | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | KHR-GL31 creates a forward-compatible 3.1 context, and glu::contextSupports (gluRenderContext.cpp) matches a forward-compatible context only against its exact version, so the case's check for a GL 3.0 context fails (glcTextureLodBiasTests.cpp); KHR-GL30, KHR-GL32 and KHR-GL33 run it. |
-| `KHR-GL4?.sparse_texture2_tests.*` | extension | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1204 | GL_ARB_sparse_texture2 is not advertised. |
-| `KHR-GL4?.sparse_texture_clamp_tests.*` | extension | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 575 | GL_ARB_sparse_texture_clamp is not advertised. |
-| `KHR-GL4?.negative_texture_lookup_functions_with_bias_tests.sparseTexture*` | extension | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 27 | The sparseTexture*ARB lookups need GL_ARB_sparse_texture2, which is not advertised. |
+| `KHR-GL4?.sparse_texture2_tests.*` | extension | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1204 | GL_ARB_sparse_texture2 was not advertised when the cases were last run. |
+| `KHR-GL4?.sparse_texture_clamp_tests.*` | extension | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 575 | GL_ARB_sparse_texture_clamp was not advertised when the cases were last run. |
+| `KHR-GL4?.negative_texture_lookup_functions_with_bias_tests.sparseTexture*` | extension | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 27 | The sparseTexture*ARB lookups need GL_ARB_sparse_texture2, which was not advertised when they were last run. |
 | `KHR-GL4?.post_depth_coverage_tests.*` | extension | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | GL_ARB_post_depth_coverage is not advertised: Metal has no post-depth-test sample coverage input. |
 | `KHR-GL4?.shader_texture_image_samples_tests.image_functional_test` | extension | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | The case needs GL_MAX_IMAGE_SAMPLES above 0. WineMetalGL reports 0, the GL minimum: Metal shaders cannot write multisample textures. |
 | `KHR-GL4?.*sample_variables.*samples_8*` | extension | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 76 | The case needs 8 samples; GL_MAX_SAMPLES is 4, the most every color and depth format takes on the Metal device. |

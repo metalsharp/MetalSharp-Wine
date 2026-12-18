@@ -78,6 +78,7 @@ void restore(GLbitfield mask, const ContextState& from, ContextState& to) {
         f.colorMaterialFace = g.colorMaterialFace;
         f.colorMaterialMode = g.colorMaterialMode;
         f.shadeModel = g.shadeModel;
+        to.clampVertexColorMode = from.clampVertexColorMode;
     }
     if (mask & GL_FOG_BIT) {
         f.fog = g.fog;
@@ -154,6 +155,9 @@ void restore(GLbitfield mask, const ContextState& from, ContextState& to) {
         to.depthClamp = from.depthClamp;
         to.framebufferSRGB = from.framebufferSRGB;
         to.primitiveRestart = from.primitiveRestart;
+        to.clampVertexColorMode = from.clampVertexColorMode;
+        to.clampFragmentColorMode = from.clampFragmentColorMode;
+        to.clampReadColorMode = from.clampReadColorMode;
     }
     if (mask & GL_COLOR_BUFFER_BIT) {
         f.alphaTest = g.alphaTest;
@@ -169,6 +173,8 @@ void restore(GLbitfield mask, const ContextState& from, ContextState& to) {
         std::copy(from.clearColor, from.clearColor + 4, to.clearColor);
         to.defaultDrawBuffer = from.defaultDrawBuffer;
         to.framebufferSRGB = from.framebufferSRGB;
+        to.clampFragmentColorMode = from.clampFragmentColorMode;
+        to.clampReadColorMode = from.clampReadColorMode;
     }
     if (mask & GL_HINT_BIT) {
         f.hintPerspective = g.hintPerspective;
@@ -259,10 +265,12 @@ void PushClientAttrib(Context& ctx, GLbitfield mask) {
     if (mask & GL_CLIENT_PIXEL_STORE_BIT) {
         frame.state.pack = ctx.state.pack;
         frame.state.unpack = ctx.state.unpack;
+        frame.state.pixelPackBuffer = ctx.state.pixelPackBuffer;
+        frame.state.pixelUnpackBuffer = ctx.state.pixelUnpackBuffer;
     }
     if (mask & GL_CLIENT_VERTEX_ARRAY_BIT) {
         frame.vertexArray = ctx.state.vertexArray;
-        frame.attribs = ctx.state.vertexArray->attribs;
+        frame.arrays = std::make_unique<Context::ClientArrays>(*ctx.state.vertexArray);
         frame.state.arrayBuffer = ctx.state.arrayBuffer;
         frame.state.fixed.clientActiveTexture = ctx.state.fixed.clientActiveTexture;
     }
@@ -277,11 +285,13 @@ void PopClientAttrib(Context& ctx) {
     if (frame.mask & GL_CLIENT_PIXEL_STORE_BIT) {
         ctx.state.pack = frame.state.pack;
         ctx.state.unpack = frame.state.unpack;
+        ctx.state.pixelPackBuffer = frame.state.pixelPackBuffer;
+        ctx.state.pixelUnpackBuffer = frame.state.pixelUnpackBuffer;
     }
     if ((frame.mask & GL_CLIENT_VERTEX_ARRAY_BIT) && frame.vertexArray) {
         ctx.state.vertexArray = frame.vertexArray;
-        ctx.state.vertexArray->attribs = frame.attribs;
-        ++ctx.state.vertexArray->version;
+        if (frame.defaultArrays) frame.defaultArrays->restore(*ctx.defaultVertexArray);
+        frame.arrays->restore(*ctx.state.vertexArray);
         ctx.state.arrayBuffer = frame.state.arrayBuffer;
         ctx.state.fixed.clientActiveTexture = frame.state.fixed.clientActiveTexture;
     }

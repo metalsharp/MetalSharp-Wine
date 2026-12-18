@@ -4,6 +4,7 @@
 #include <chrono>
 
 #include "core/metal/device.h"
+#include "core/metal/sparse.h"
 #include "core/stats.h"
 #include "core/util/log.h"
 
@@ -69,6 +70,20 @@ void logFailure(id<MTLCommandBuffer> done, uint64_t serial) {
 Queue::Queue() {
     queue_ = [Device::get().mtl() newCommandQueueWithMaxCommandBufferCount:256];
     queue_.label = @"WineMetalGL";
+}
+
+Queue::~Queue() {
+    if (sparse_) sparse_->close();  // resources of the group may outlive its queue
+}
+
+const std::shared_ptr<SparsePool>& Queue::sparse() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!sparse_) sparse_ = std::make_shared<SparsePool>(*this);
+    return sparse_;
+}
+
+void Queue::submitSparse() {
+    if (sparsePending_) sparse()->submit();
 }
 
 id<MTLCommandBuffer> Queue::create(uint64_t* serial) {
@@ -206,6 +221,11 @@ void Queue::waitCommitted() {
 uint64_t Queue::lastSerial() {
     std::lock_guard<std::mutex> lock(mutex_);
     return next_ - 1;
+}
+
+bool Queue::isCompleteThrough(uint64_t serial) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return (reserved_.empty() || *reserved_.begin() > serial) && (inflight_.empty() || *inflight_.begin() > serial);
 }
 
 }  // namespace wmgl

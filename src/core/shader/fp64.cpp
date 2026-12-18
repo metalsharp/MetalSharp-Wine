@@ -195,6 +195,7 @@ private:
     uint32_t uint_ = 0;
     bool uintIsEarly_ = false;
     std::set<size_t> removed_;  // instruction indices dropped from the output
+    bool int64Atomics_ = false;  // 64-bit atomics the module did not have: the capability is added
 
     // Row-major double matrix members: struct id -> member -> row-array type.
     std::map<std::pair<uint32_t, uint32_t>, uint32_t> rowMajorMembers_;
@@ -285,6 +286,7 @@ std::vector<uint32_t> Lowering::serialize() {
         out.push_back(static_cast<uint32_t>((in.w.size() + 1) << 16) | static_cast<uint32_t>(in.op));
         out.insert(out.end(), in.w.begin(), in.w.end());
     };
+    if (int64Atomics_) emit({Op::OpCapability, {spv::CapabilityInt64Atomics}});
     for (size_t i = 0; i <= insts_.size(); ++i) {
         if (i == firstAnnotation)
             for (const Inst& in : newNames_) emit(in);
@@ -414,6 +416,15 @@ void Lowering::transformTypes() {
         if (!column || column->op != Op::OpTypeVector || column->w[1] != f64_) continue;
         matrices_[in.w[0]] = {in.w[2], column->w[2]};
     }
+    // GL_NV_shader_atomic_float64: atomic operations on doubles are 64-bit
+    // integer ones; SPIRV-Cross gives OpAtomicFAddEXT the soft-float sum.
+    const bool atomics = std::any_of(insts_.begin(), insts_.end(), [&](const Inst& in) {
+        return (in.op == Op::OpAtomicFAddEXT || in.op == Op::OpAtomicExchange) && in.w[0] == f64_;
+    });
+    if (atomics && std::none_of(insts_.begin(), insts_.end(), [](const Inst& in) {
+            return in.op == Op::OpCapability && in.w[0] == spv::CapabilityInt64Atomics;
+        }))
+        int64Atomics_ = true;
     for (size_t i = 0; i < insts_.size(); ++i) {
         Inst& in = insts_[i];
         if (in.op == Op::OpCapability && in.w[0] == spv::CapabilityFloat64) {
@@ -1343,7 +1354,14 @@ const std::string& fp64MslLibrary() {
 }
 
 std::string finishFp64Msl(const std::string& msl) {
-    if (msl.find("wmgl_s0_") == std::string::npos) return msl;
+    // GL_NV_shader_atomic_float64: the locked 64-bit atomics call the addition.
+    const size_t atomics = msl.find("static inline ulong wmgl_dadd(ulong a, ulong b);");
+    if (msl.find("wmgl_s0_") == std::string::npos) {
+        if (atomics == std::string::npos) return msl;
+        std::string out = msl;
+        out.insert(atomics, fp64MslLibrary() + "\n");
+        return out;
+    }
     std::string out = msl;
     size_t firstStub = std::string::npos;
     // Each stub "... wmgl_s<N>_<lib>(params)\n{ ... }" gets the body

@@ -16,6 +16,11 @@ class Context;
 // covers the full mip chain derived from level 0 so later levels fit.
 // Returns false if the texture has no base image.
 bool ensureTextureStorage(Context& ctx, Texture& tex);
+// GL_ARB_sparse_texture: the virtual page of an internal format on a target,
+// in texels; width 0 when there are no sparse textures of it. Formats kept in
+// another one (RGB with an alpha of one, S3TC a GPU decodes) have none:
+// uncommitted texels read zero in what Metal stores.
+MTLSize virtualPageSize(GLenum target, GLenum internalformat);
 // Gives a 2D texture immutable storage, one level, in an IOSurface that other
 // processes find by its ID (GL_RGBA8, GL_SRGB8_ALPHA8 or GL_RGBA16F; MetalVR's
 // swapchains). Returns the ID, or 0 if it cannot (always on iOS).
@@ -102,6 +107,9 @@ void uploadFromBuffer(Context& ctx, Texture& tex, int face, int level, int x, in
                       id<MTLBuffer> source, NSUInteger sourceOffset, size_t bytesPerRow, size_t bytesPerImage, bool inOrder);
 
 namespace api {
+// Gives a buffer that a texture buffer will read ordinary storage, if it is
+// sparse (api/buffer.mm).
+void makeTextureBufferStorage(Context& ctx, Buffer& buffer);
 // glGenerateMipmap of a depth or depth/stencil texture (api/blit.mm).
 void generateDepthMipmaps(Context& ctx, Texture& tex, int base, int last);
 // glCopyTex(Sub)Image's copy of the w x h rectangle at (sx, sy) of `src` to

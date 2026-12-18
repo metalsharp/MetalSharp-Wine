@@ -6,6 +6,7 @@
 
 #include "core/compat/compat_api.h"
 #include "core/compat/fixed_function.h"
+#include "core/api/bind.h"
 #include "core/context.h"
 #include "core/draw.h"
 #include "core/limits.h"
@@ -203,7 +204,7 @@ bool getState(Context& ctx, GLenum pname, Value& out) {
     case GL_NUM_SHADING_LANGUAGE_VERSIONS:
         // The glGetStringi(GL_SHADING_LANGUAGE_VERSION) list (api/state.mm).
         if (ctx.version() < 43) return false;
-        out = ints({ctx.version() - 43 + 12 + (ctx.version() >= 45 ? 1 : 0)});
+        out = ints({ctx.version() - 43 + 12 + (ctx.version() >= 45 ? 1 : 0) + (ctx.hasExtension("GL_ARB_ES3_2_compatibility") ? 1 : 0)});
         return true;
     case GL_RESET_NOTIFICATION_STRATEGY: out = ints({ctx.config().resetNotification}); return true;
     case 0x90F3:  // GL_CONTEXT_ROBUST_ACCESS (GL_KHR_robustness)
@@ -331,7 +332,8 @@ bool getState(Context& ctx, GLenum pname, Value& out) {
             out = ints({GL_SUBGROUP_FEATURE_BASIC_BIT_KHR | GL_SUBGROUP_FEATURE_VOTE_BIT_KHR |
                         GL_SUBGROUP_FEATURE_ARITHMETIC_BIT_KHR | GL_SUBGROUP_FEATURE_BALLOT_BIT_KHR |
                         GL_SUBGROUP_FEATURE_SHUFFLE_BIT_KHR | GL_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT_KHR |
-                        GL_SUBGROUP_FEATURE_CLUSTERED_BIT_KHR | GL_SUBGROUP_FEATURE_QUAD_BIT_KHR});
+                        GL_SUBGROUP_FEATURE_CLUSTERED_BIT_KHR | GL_SUBGROUP_FEATURE_QUAD_BIT_KHR |
+                        (ctx.hasExtension("GL_NV_shader_subgroup_partitioned") ? GL_SUBGROUP_FEATURE_PARTITIONED_BIT_NV : 0)});
             break;
         default: out = bools({true}); break;  // GL_SUBGROUP_QUAD_ALL_STAGES_KHR
         }
@@ -553,6 +555,15 @@ bool getState(Context& ctx, GLenum pname, Value& out) {
         if (!ctx.hasExtension("GL_ARB_sparse_buffer")) return false;
         out = ints({kSparseBufferPageSize});
         return true;
+    case GL_MAX_SPARSE_TEXTURE_SIZE_ARB: case GL_MAX_SPARSE_3D_TEXTURE_SIZE_ARB: case GL_MAX_SPARSE_ARRAY_TEXTURE_LAYERS_ARB:
+    case GL_SPARSE_TEXTURE_FULL_ARRAY_CUBE_MIPMAPS_ARB:
+        // Sparse textures are as large as others, with any mipmap chain.
+        if (!ctx.hasExtension("GL_ARB_sparse_texture")) return false;
+        out = ints({pname == GL_MAX_SPARSE_TEXTURE_SIZE_ARB               ? kMaxTextureSize
+                    : pname == GL_MAX_SPARSE_3D_TEXTURE_SIZE_ARB          ? kMax3DTextureSize
+                    : pname == GL_MAX_SPARSE_ARRAY_TEXTURE_LAYERS_ARB     ? kMaxArrayLayers
+                                                                          : GL_TRUE});
+        return true;
     case GL_CLIP_ORIGIN: out = ints({s.clipOrigin}); return true;      // GL_ARB_clip_control
     // KHR_debug
     case GL_MAX_DEBUG_MESSAGE_LENGTH: out = ints({static_cast<int64_t>(Context::kMaxDebugMessageLength)}); return true;
@@ -601,6 +612,10 @@ bool getState(Context& ctx, GLenum pname, Value& out) {
         return true;
     case GL_SMOOTH_LINE_WIDTH_RANGE: out = floats({1.0, 1.0}); return true;
     case GL_SMOOTH_LINE_WIDTH_GRANULARITY: out = floats({0.125}); return true;
+    case GL_MULTISAMPLE_LINE_WIDTH_RANGE_ARB: case GL_MULTISAMPLE_LINE_WIDTH_GRANULARITY_ARB:  // as antialiased lines'
+        if (!ctx.hasExtension("GL_ARB_ES3_2_compatibility")) break;
+        out = pname == GL_MULTISAMPLE_LINE_WIDTH_RANGE_ARB ? floats({1.0, 1.0}) : floats({0.125});
+        return true;
     case GL_POINT_SIZE_RANGE: out = floats({1.0, 511.0}); return true;
     case GL_ALIASED_POINT_SIZE_RANGE:  // OpenGL ES's name for it (the compatibility profile's: compat/fixed_get.mm)
         if (!ctx.isEs()) break;
@@ -674,7 +689,7 @@ bool getState(Context& ctx, GLenum pname, Value& out) {
         out = bools({false});
         return true;
     case GL_PRIMITIVE_BOUNDING_BOX:
-        if (!ctx.isEs() || ctx.esVersion() < 31) return false;
+        if (!(ctx.isEs() ? ctx.esVersion() >= 31 : ctx.hasExtension("GL_ARB_ES3_2_compatibility"))) return false;
         out = floats({s.primitiveBoundingBox[0], s.primitiveBoundingBox[1], s.primitiveBoundingBox[2], s.primitiveBoundingBox[3],
                       s.primitiveBoundingBox[4], s.primitiveBoundingBox[5], s.primitiveBoundingBox[6], s.primitiveBoundingBox[7]});
         return true;
@@ -751,6 +766,14 @@ bool getState(Context& ctx, GLenum pname, Value& out) {
     case GL_SAMPLE_BUFFERS: out = ints({samples(ctx) > 0 ? 1 : 0}); return true;
     case GL_SAMPLES: out = ints({samples(ctx)}); return true;
     case GL_CLAMP_READ_COLOR: out = ints({s.clampReadColorMode}); return true;
+    case GL_CLAMP_VERTEX_COLOR: case GL_CLAMP_FRAGMENT_COLOR:
+        if (!ctx.isCompat()) return false;
+        out = ints({pname == GL_CLAMP_VERTEX_COLOR ? s.clampVertexColorMode : s.clampFragmentColorMode});
+        return true;
+    case GL_RGBA_FLOAT_MODE_ARB:  // GL_ARB_color_buffer_float
+        if (!ctx.isCompat()) return false;
+        out = bools({compat::floatColorBuffers(ctx)});
+        return true;
     // --- pixel store
     case GL_PACK_ALIGNMENT: out = ints({s.pack.alignment}); return true;
     case GL_UNPACK_ALIGNMENT: out = ints({s.unpack.alignment}); return true;
@@ -910,7 +933,7 @@ bool getIndexed(Context& ctx, GLenum pname, GLuint index, Value& out, bool& badI
     case GL_TEXTURE_BINDING_2D_ARRAY: case GL_TEXTURE_BINDING_RECTANGLE: case GL_TEXTURE_BINDING_CUBE_MAP:
     case GL_TEXTURE_BINDING_BUFFER: case GL_TEXTURE_BINDING_CUBE_MAP_ARRAY: case GL_TEXTURE_BINDING_2D_MULTISAMPLE:
     case GL_TEXTURE_BINDING_2D_MULTISAMPLE_ARRAY: case GL_SAMPLER_BINDING: {
-        if (ctx.version() < 44 && !ctx.hasExtension("GL_ARB_multi_bind")) return false;
+        if (ctx.version() < 44 && !ctx.hasExtension("GL_ARB_multi_bind") && !ctx.isCompat()) return false;
         if (index >= static_cast<GLuint>(limits::kMaxCombinedTextureUnits)) { badIndex = true; return true; }
         const TextureUnit& unit = s.textureUnits[index];
         if (pname == GL_SAMPLER_BINDING) {
@@ -1048,6 +1071,29 @@ bool getIndexed(Context& ctx, GLenum pname, GLuint index, Value& out, bool& badI
         if (index >= 1) { badIndex = true; return true; }
         out = uints({s.sampleMaskValue});
         return true;
+    // GL_EXT_direct_state_access: what glGet* returns with another program
+    // matrix, texture unit or client texture unit selected.
+    case GL_PROGRAM_MATRIX_EXT: case GL_TRANSPOSE_PROGRAM_MATRIX_EXT: case GL_PROGRAM_MATRIX_STACK_DEPTH_EXT: {
+        if (!ctx.isCompat()) return false;
+        if (index >= FixedState::kProgramMatrices) { badIndex = true; return true; }
+        BindingSwap<GLenum> mode(ctx.state.fixed.matrixMode, GL_MATRIX0_ARB + index);
+        return getState(ctx,
+                        pname == GL_PROGRAM_MATRIX_EXT             ? GL_CURRENT_MATRIX_ARB
+                        : pname == GL_TRANSPOSE_PROGRAM_MATRIX_EXT ? GL_TRANSPOSE_CURRENT_MATRIX_ARB
+                                                                   : GL_CURRENT_MATRIX_STACK_DEPTH_ARB,
+                        out);
+    }
+    case GL_CURRENT_RASTER_TEXTURE_COORDS: case GL_CURRENT_TEXTURE_COORDS: case GL_TEXTURE_MATRIX:
+    case GL_TRANSPOSE_TEXTURE_MATRIX: case GL_TEXTURE_STACK_DEPTH: case GL_TEXTURE_1D: case GL_TEXTURE_2D: case GL_TEXTURE_3D:
+    case GL_TEXTURE_CUBE_MAP: case GL_TEXTURE_RECTANGLE: case GL_TEXTURE_GEN_S: case GL_TEXTURE_GEN_T: case GL_TEXTURE_GEN_R:
+    case GL_TEXTURE_GEN_Q: case GL_TEXTURE_COORD_ARRAY: case GL_TEXTURE_COORD_ARRAY_BUFFER_BINDING:
+    case GL_TEXTURE_COORD_ARRAY_SIZE: case GL_TEXTURE_COORD_ARRAY_STRIDE: case GL_TEXTURE_COORD_ARRAY_TYPE: {
+        if (!ctx.isCompat()) return false;
+        if (index >= FixedState::kTextureUnits) { badIndex = true; return true; }
+        BindingSwap<GLuint> unit(ctx.state.activeTexture, index);
+        BindingSwap<GLuint> client(ctx.state.fixed.clientActiveTexture, index);
+        return getState(ctx, pname, out);
+    }
     default: return false;
     }
 }

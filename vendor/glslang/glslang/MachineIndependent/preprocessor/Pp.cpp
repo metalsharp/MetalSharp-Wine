@@ -222,7 +222,8 @@ int TPpContext::CPPundef(TPpToken* ppToken)
         return token;
     }
 
-    parseContext.reservedPpErrorCheck(ppToken->loc, ppToken->name, "#undef");
+    if (ppToken->loc.string >= 0)  // WineMetalGL: the driver's preamble hides extensions the GPU lacks
+        parseContext.reservedPpErrorCheck(ppToken->loc, ppToken->name, "#undef");
 
     MacroSymbol* macro = lookupMacroDef(atomStrings.getAtom(ppToken->name));
     if (macro != nullptr)

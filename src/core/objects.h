@@ -18,6 +18,7 @@
 #include "core/metal/command_stream.h"
 #include "core/shader/compiler.h"
 #include "core/gl/types.h"
+#include "core/metal/sparse.h"
 #include "core/util/ref.h"
 
 namespace wmgl {
@@ -197,7 +198,14 @@ public:
     };
     ExpandedByteIndices expandedByteIndices;
 
-    uint8_t* contents() const { return mtl ? static_cast<uint8_t*>(mtl.contents) : nullptr; }
+    // GL_SPARSE_STORAGE_BIT_ARB: `mtl` is this one's, with memory for the
+    // committed pages only. Null where Metal has no such buffers (api/buffer.mm).
+    std::shared_ptr<SparseBuffer> sparse;
+    // A texture buffer's data store, at some time: Metal has no textures over
+    // placement sparse buffers, so its storage is always whole.
+    bool ofTexture = false;
+
+    uint8_t* contents() const { return sparse ? sparse->contents() : mtl ? static_cast<uint8_t*>(mtl.contents) : nullptr; }
     // Mapped in a way that forbids GPU use (persistent mappings allow it).
     bool mappedNonPersistent() const { return mapped && !(mapAccess & GL_MAP_PERSISTENT_BIT); }
     // Whether [offset, offset + size) overlaps a non-persistent mapping: the
@@ -279,6 +287,10 @@ public:
     // times the bandwidth): storage gains it when such a view is first
     // needed. sRGB and swizzle views do not need it.
     bool formatViews = false;
+    // A draw sampled it while rendering to it (DrawState::prepareFeedbackTextures):
+    // its storage must not be compressed at all. Format views alone do not
+    // ensure that (an M6 still lost blocks of a depth texture with them).
+    bool uncompressed = false;
     GLint baseLevel = 0, maxLevel = 1000;
     GLenum swizzle[4] = {GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA};
     GLenum depthStencilMode = GL_DEPTH_COMPONENT;
@@ -286,6 +298,8 @@ public:
     // returned to sampling, as GL_LUMINANCE (d, d, d, 1), GL_INTENSITY
     // (d, d, d, d), GL_ALPHA (0, 0, 0, d) or GL_RED (d, 0, 0, 1, the core profile's).
     GLenum depthTextureMode = GL_LUMINANCE;
+    // GL_TEXTURE_PRIORITY (compatibility profile): kept for queries.
+    GLfloat priority = 1.0f;
     // GL_GENERATE_MIPMAP (compatibility profile): changes to the base level
     // regenerate the levels below it.
     bool generateMipmap = false;
@@ -337,6 +351,12 @@ public:
     // Shared with OpenCL (cl_sharing.mm): storage has every usage from the
     // start, and is memory the CPU reaches too.
     bool clShared = false;
+    // GL_ARB_sparse_texture: TEXTURE_SPARSE_ARB and VIRTUAL_PAGE_SIZE_INDEX_ARB
+    // (of the next immutable storage), and the pages of a sparse storage, which
+    // is never replaced. A view's are its root's.
+    bool sparse = false;
+    GLint virtualPageSizeIndex = 0;
+    std::shared_ptr<SparseTexture> sparsePages;
     // Cached views keyed by (base, max, swizzle, format) for sampling.
     struct View { uint64_t key; id<MTLTexture> view; };
     std::vector<View> views;

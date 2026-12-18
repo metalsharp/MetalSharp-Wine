@@ -30,7 +30,8 @@ hdiutil convert -quiet "$stage.rw.dmg" -format UDZO -o "$DMG"
 rm -f "$stage.rw.dmg"
 hdiutil verify -quiet "$DMG" || { echo "the disk image does not verify: $DMG" >&2; exit 1; }
 if test -n "${WINEMETALGL_SIGN_IDENTITY:-}"; then
-    codesign --force --timestamp --sign "$WINEMETALGL_SIGN_IDENTITY" "$DMG"
+    codesign --force --timestamp --sign "$WINEMETALGL_SIGN_IDENTITY" \
+        ${WINEMETALGL_SIGN_KEYCHAIN:+--keychain "$WINEMETALGL_SIGN_KEYCHAIN"} "$DMG"
 else
     codesign --force --sign - "$DMG"
 fi

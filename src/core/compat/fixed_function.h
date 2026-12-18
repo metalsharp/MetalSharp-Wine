@@ -37,6 +37,13 @@ const std::vector<uint8_t>& fixedFunctionBlock(Context& ctx, uint64_t& generatio
 // `mode`, or null (with a logged reason) if it cannot be built.
 Program* fixedFunctionProgram(Context& ctx, GLenum mode);
 
+// GL_ARB_color_buffer_float: whether a color buffer drawn to is
+// floating-point, and whether colors are clamped to [0, 1] under
+// CLAMP_VERTEX_COLOR or CLAMP_FRAGMENT_COLOR `mode` (FIXED_ONLY: while no
+// such buffer is).
+bool floatColorBuffers(const Context& ctx);
+bool clampsColors(const Context& ctx, GLenum mode);
+
 // The fixed-function program draws a point size it computed (distance
 // attenuation, or glPointSize clamped to POINT_SIZE_MIN/MAX) rather than
 // glPointSize. POINT_FADE_THRESHOLD_SIZE (an alpha fade of multisampled

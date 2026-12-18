@@ -140,6 +140,11 @@ id<MTLFunction> compileFunctionUncached(const std::string& msl, const std::strin
     // Emulated 64-bit atomics (shader::kSlotAtomic64Locks) take MSL 3.2's
     // device-scope fences.
     if (msl.find("spvAtomic64Locks") != std::string::npos) options.languageVersion = MTLLanguageVersion3_2;
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+    // vertex_value (GL_NV_fragment_shader_barycentric).
+    if (@available(macOS 26.0, iOS 26.0, *))
+        if (msl.find("vertex_value<") != std::string::npos) options.languageVersion = MTLLanguageVersion4_0;
+#endif
     // Relaxed math without reassociation: arithmetic in the order the shader
     // writes it, as GL drivers compile GLSL, with relaxed math's other
     // freedoms (fused multiply-adds, reciprocals; infinities and NaN kept).
@@ -400,16 +405,16 @@ bool LinkedProgram::writesSampleMask() { return (outputFlags() & kWritesSampleMa
 
 id<MTLFunction> LinkedProgram::fragmentVariant(bool sampleMask, unsigned logicOp, const uint16_t colorFormats[8],
                                                bool sampleRate, bool ignoreSampleMask, unsigned cull, uint16_t borders,
-                                               bool countInvocations) {
+                                               bool countInvocations, unsigned vertexOrder) {
     if (pipeline) {
         const auto& fs = stageExecutable[static_cast<int>(shader::Stage::Fragment)];
         return fs ? fs->fragmentVariant(sampleMask, logicOp, colorFormats, sampleRate, ignoreSampleMask, cull, borders,
-                                        countInvocations)
+                                        countInvocations, vertexOrder)
                   : nil;
     }
     std::string key = std::string(sampleMask ? "m" : "-") + (sampleRate ? "s" : "-") + (ignoreSampleMask ? "i" : "-") +
                       (countInvocations ? "n" : "-") + std::to_string(logicOp) + "c" + std::to_string(cull) + "b" +
-                      std::to_string(borders);
+                      std::to_string(borders) + "v" + std::to_string(vertexOrder);
     if (logicOp)
         for (int i = 0; i < 8; ++i) key += "/" + std::to_string(colorFormats[i]);
     std::lock_guard<std::mutex> lock(mutex_);
@@ -417,10 +422,13 @@ id<MTLFunction> LinkedProgram::fragmentVariant(bool sampleMask, unsigned logicOp
     const shader::StageOutput& output = link.stages[static_cast<int>(shader::Stage::Fragment)];
     std::string msl = output.present ? output.msl : std::string();
     if (!msl.empty() && borders) msl = shader::mslWithBorders(msl, shader::borderVariantDefinitions(borders));
+    if (!msl.empty() && vertexOrder) msl = shader::fragmentWithVertexOrder(msl, vertexOrder);
     // Counted before the cull test is added, which then runs first: culled primitives have no fragments.
     if (!msl.empty() && countInvocations) msl = shader::fragmentCountingInvocations(msl);
     if (!msl.empty() && cull) msl = shader::fragmentWithCullDistances(msl, static_cast<int>(cull));
-    if (!msl.empty() && logicOp > 16) {
+    if (!msl.empty() && logicOp == shader::kClampColorOutputs) {
+        msl = shader::fragmentWithClampedColors(msl);
+    } else if (!msl.empty() && logicOp > 16) {
         msl = shader::fragmentWithAdvancedBlend(msl, logicOp - 17);
     } else if (!msl.empty() && logicOp) {
         shader::LogicOpTarget targets[8];
@@ -903,6 +911,7 @@ std::shared_ptr<LinkedProgram> LinkedProgram::tessEvaluation() {
                     const shader::SamplerSlotInfo& from = e.samplers[static_cast<size_t>(other.samplerSlot + i)];
                     slot.stageTexture[vs] = from.stageTexture[vs];
                     slot.stageTexture[cs] = from.stageTexture[cs];
+                    slot.residency |= from.residency;
                 }
     }
     // Images and atomic counter buffers the same way.
@@ -919,6 +928,7 @@ std::shared_ptr<LinkedProgram> LinkedProgram::tessEvaluation() {
                     const shader::ImageSlotInfo& from = e.images[static_cast<size_t>(other.imageSlot + i)];
                     slot.stageTexture[vs] = from.stageTexture[vs];
                     slot.stageTexture[cs] = from.stageTexture[cs];
+                    slot.residency |= from.residency;
                 }
     }
     l.atomicBuffers = link.atomicBuffers;
@@ -993,6 +1003,7 @@ std::shared_ptr<LinkedProgram> LinkedProgram::pipelineTessEvaluation(const shade
                     const shader::SamplerSlotInfo& from = e.samplers[static_cast<size_t>(other.samplerSlot + own - u.samplerSlot)];
                     slot.stageTexture[vs] = from.stageTexture[vs];
                     slot.stageTexture[cs] = from.stageTexture[cs];
+                    slot.residency |= from.residency;
                 }
         }
     }
@@ -1011,6 +1022,7 @@ std::shared_ptr<LinkedProgram> LinkedProgram::pipelineTessEvaluation(const shade
                     const shader::ImageSlotInfo& from = e.images[static_cast<size_t>(other.imageSlot + own - u.imageSlot)];
                     slot.stageTexture[vs] = from.stageTexture[vs];
                     slot.stageTexture[cs] = from.stageTexture[cs];
+                    slot.residency |= from.residency;
                 }
         }
     }

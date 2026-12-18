@@ -8,17 +8,22 @@
 
 #import <Metal/Metal.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 
 namespace wmgl {
 
+class SparsePool;
+
 class Queue {
 public:
     Queue();
+    ~Queue();
     id<MTLCommandQueue> mtl() const { return queue_; }
 
     // Creates a command buffer and reserves its serial.
@@ -51,6 +56,14 @@ public:
     // Waits until everything committed so far has completed.
     void waitIdle();
     uint64_t lastSerial();
+    // Whether no serial up to this one is reserved or in flight.
+    bool isCompleteThrough(uint64_t serial);
+
+    // Memory of the group's sparse resources (sparse.h), made when first used.
+    const std::shared_ptr<SparsePool>& sparse();
+    void sparsePending(bool pending) { sparsePending_ = pending; }
+    // Submits its collected mappings, ahead of the next command buffer.
+    void submitSparse();
 
 private:
     id<MTLCommandQueue> queue_;
@@ -59,6 +72,8 @@ private:
     uint64_t next_ = 1;
     std::set<uint64_t> reserved_;   // created, not committed
     std::set<uint64_t> inflight_;   // committed, not complete
+    std::atomic<bool> sparsePending_{false};
+    std::shared_ptr<SparsePool> sparse_;
     std::map<uint64_t, id<MTLSharedEvent>> external_;  // beginExternal's, signaled when done
 };
 

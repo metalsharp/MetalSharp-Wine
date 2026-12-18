@@ -35,6 +35,10 @@ struct FamilyCaps {
     bool depthBounds = false;
     bool samplerLodBias = false;
     bool samplerReduction = false;
+    // Fragment inputs with a value per vertex of the primitive
+    // (vertex_value, Metal shading language 4.0: macOS 26) and barycentric
+    // coordinates, which Apple GPUs have from Apple7 on.
+    bool perVertexInputs = false;
 };
 
 FamilyCaps familyCaps(const GpuProfile& gpu);

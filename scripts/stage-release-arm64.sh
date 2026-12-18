@@ -56,7 +56,8 @@ done
 # the hardened runtime and a secure timestamp, otherwise ad hoc.
 for library in "$output"/module/aarch64-unix/*; do
     if test -n "${WINEMETALGL_SIGN_IDENTITY:-}"; then
-        codesign --force --options runtime --timestamp --sign "$WINEMETALGL_SIGN_IDENTITY" "$library"
+        codesign --force --options runtime --timestamp --sign "$WINEMETALGL_SIGN_IDENTITY" \
+            ${WINEMETALGL_SIGN_KEYCHAIN:+--keychain "$WINEMETALGL_SIGN_KEYCHAIN"} "$library"
     else
         codesign --force --sign - "$library"
     fi
