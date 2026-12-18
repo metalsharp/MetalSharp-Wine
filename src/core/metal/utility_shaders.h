@@ -65,6 +65,13 @@ fragment ClearUintColors wmgl_clear_uint_fs(constant uint4* colors [[buffer(0)]]
 }
 fragment void wmgl_clear_depth_only_fs() {}
 
+// A grown back buffer from the frame it replaces: the old texel where it
+// overlaps, the nearest edge texel beyond it (no undefined texels shown).
+fragment float4 wmgl_extend_fs(ClearOut in [[stage_in]], texture2d<float> source [[texture(0)]]) {
+    const int2 last = int2(source.get_width(), source.get_height()) - 1;
+    return source.read(uint2(clamp(int2(floor(in.position.xy)), int2(0), last)));
+}
+
 // Framebuffer blits. The fragment's window position is the destination pixel
 // in GL coordinates (GL row 0 = Metal row 0); it is mapped into the source
 // rectangle. dst/src are (x0, y0, x1, y1); srcSize.z = 1 for linear filtering.
