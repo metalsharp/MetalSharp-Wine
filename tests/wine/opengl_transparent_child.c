@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <GL/gl.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 static int draw( HDC dc, float red, float green, float blue )
 {
@@ -14,8 +15,9 @@ static int draw( HDC dc, float red, float green, float blue )
     glClear( GL_COLOR_BUFFER_BIT );
     glReadPixels( 32, 32, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px );
     if (!SwapBuffers( dc )) return 0;
-    if (px[0] != (unsigned char)(red * 255.0f + 0.5f) || px[1] != (unsigned char)(green * 255.0f + 0.5f) ||
-        px[2] != (unsigned char)(blue * 255.0f + 0.5f))
+    /* 0.9 is 229.5 of 255, which may be stored as either neighbour. */
+    if (abs( px[0] - (int)(red * 255.0f + 0.5f) ) > 1 || abs( px[1] - (int)(green * 255.0f + 0.5f) ) > 1 ||
+        abs( px[2] - (int)(blue * 255.0f + 0.5f) ) > 1)
     {
         printf( "read back %u,%u,%u for %.1f,%.1f,%.1f\n", px[0], px[1], px[2], red, green, blue );
         return 0;
