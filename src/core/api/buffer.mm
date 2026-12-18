@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "core/bindless.h"
+#include "core/api/bind.h"
 #include "core/context.h"
 #include "core/draw.h"
 #include "core/format/formats.h"
@@ -244,6 +245,17 @@ Buffer* boundBuffer(Context& ctx, GLenum target) {
     return binding->get();
 }
 
+void unmapBuffer(Buffer& buffer) {
+    buffer.mapStaging = nil;  // writes to it are discarded with the storage they were for
+    buffer.mapped = false;
+    buffer.mapAccess = 0;
+    buffer.mapOffset = 0;
+    buffer.mapLength = 0;
+    buffer.mapPointer = nullptr;
+}
+
+}  // namespace
+
 RefPtr<Buffer> bufferForBind(Context& ctx, GLuint name, bool& ok) {
     ok = true;
     if (!name) return nullptr;
@@ -262,17 +274,6 @@ RefPtr<Buffer> bufferForBind(Context& ctx, GLuint name, bool& ok) {
     ctx.share().buffers.set(name, buffer);
     return buffer;
 }
-
-void unmapBuffer(Buffer& buffer) {
-    buffer.mapStaging = nil;  // writes to it are discarded with the storage they were for
-    buffer.mapped = false;
-    buffer.mapAccess = 0;
-    buffer.mapOffset = 0;
-    buffer.mapLength = 0;
-    buffer.mapPointer = nullptr;
-}
-
-}  // namespace
 
 // glInvalidateBuffer(Sub)Data: storage the GPU still uses is replaced by fresh
 // storage (the contents become undefined), so the writes that typically

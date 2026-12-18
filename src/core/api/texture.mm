@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "core/bindless.h"
+#include "core/api/bind.h"
 #include "core/context.h"
 #include "core/draw.h"
 #include "core/format/bc_transcode.h"
@@ -1835,32 +1836,36 @@ void DeleteTexturesEXT(Context& ctx, GLsizei n, const GLuint* textures) { Delete
 
 GLboolean IsTextureEXT(Context& ctx, GLuint texture) { return IsTexture(ctx, texture); }
 
-void BindTexture(Context& ctx, GLenum target, GLuint name) {
-    if (!targetSupported(ctx, target)) return ctx.setError(GL_INVALID_ENUM);
-    const int index = textureTargetIndex(target);
-    RefPtr<Texture> tex;
-    if (name == 0) {
-        tex = ctx.defaultTextures[index];
-    } else {
-        ShareLock lock(ctx);
-        tex = ctx.share().textures.getRef(name);
-        if (!tex) {
-            if (!ctx.share().textures.isGenerated(name)) {
-                if (ctx.isDesktopCore()) return ctx.setError(GL_INVALID_OPERATION);  // OpenGL ES creates it
-                ctx.share().textures.reserve(name);
-            }
-            tex = makeRef<Texture>(name, target);
-            // Rectangle textures default to linear filtering without mipmaps and edge clamping.
-            if (target == GL_TEXTURE_RECTANGLE) {
-                tex->sampler.minFilter = GL_LINEAR;
-                tex->sampler.wrapS = tex->sampler.wrapT = tex->sampler.wrapR = GL_CLAMP_TO_EDGE;
-            }
-            ctx.share().textures.set(name, tex);
-        } else if (tex->target != target) {
-            return ctx.setError(GL_INVALID_OPERATION);
+RefPtr<Texture> textureForBind(Context& ctx, GLenum target, GLuint name, bool& ok) {
+    ok = false;
+    if (!targetSupported(ctx, target)) return ctx.setError(GL_INVALID_ENUM), nullptr;
+    ok = true;
+    if (name == 0) return ctx.defaultTextures[textureTargetIndex(target)];
+    ShareLock lock(ctx);
+    RefPtr<Texture> tex = ctx.share().textures.getRef(name);
+    if (!tex) {
+        if (!ctx.share().textures.isGenerated(name)) {
+            if (ctx.isDesktopCore()) return ok = false, ctx.setError(GL_INVALID_OPERATION), nullptr;  // OpenGL ES creates it
+            ctx.share().textures.reserve(name);
         }
+        tex = makeRef<Texture>(name, target);
+        // Rectangle textures default to linear filtering without mipmaps and edge clamping.
+        if (target == GL_TEXTURE_RECTANGLE) {
+            tex->sampler.minFilter = GL_LINEAR;
+            tex->sampler.wrapS = tex->sampler.wrapT = tex->sampler.wrapR = GL_CLAMP_TO_EDGE;
+        }
+        ctx.share().textures.set(name, tex);
+    } else if (tex->target != target) {
+        return ok = false, ctx.setError(GL_INVALID_OPERATION), nullptr;
     }
-    ctx.state.textureUnits[ctx.state.activeTexture].bound[index] = tex;
+    return tex;
+}
+
+void BindTexture(Context& ctx, GLenum target, GLuint name) {
+    bool ok;
+    RefPtr<Texture> tex = textureForBind(ctx, target, name, ok);
+    if (!ok) return;
+    ctx.state.textureUnits[ctx.state.activeTexture].bound[static_cast<size_t>(textureTargetIndex(target))] = tex;
     ctx.markDirty(kDirtyTextures);
 }
 

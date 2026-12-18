@@ -214,11 +214,24 @@ public:
     } fixedFunctionBlockCache;
     // glPushAttrib / glPushClientAttrib (api/fixed_attrib.mm): the mask and
     // a copy of the state it covers.
+    struct ClientArrays {  // what a vertex array holds
+        explicit ClientArrays(const VertexArray& from)
+            : attribs(from.attribs), bindings(from.bindings), elementBuffer(from.elementBuffer) {}
+        void restore(VertexArray& to) const {
+            to.attribs = attribs;
+            to.bindings = bindings;
+            to.elementBuffer = elementBuffer;
+            ++to.version;
+        }
+        std::array<VertexAttrib, VertexArray::kAttribSlots> attribs;
+        std::array<VertexBinding, VertexArray::kMaxBindings> bindings;
+        RefPtr<Buffer> elementBuffer;
+    };
     struct AttribFrame {
         GLbitfield mask = 0;
         ContextState state;
         RefPtr<VertexArray> vertexArray;
-        std::array<VertexAttrib, VertexArray::kAttribSlots> attribs;
+        std::unique_ptr<ClientArrays> arrays, defaultArrays;  // vertexArray's, and (glPushClientAttribDefaultEXT) array 0's
     };
     std::vector<AttribFrame> attribStack, clientAttribStack;
     // glBitmap / glDrawPixels textures by content (api/fixed_raster.mm):

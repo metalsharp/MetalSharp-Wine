@@ -6,6 +6,7 @@
 
 #include "core/compat/compat_api.h"
 #include "core/compat/fixed_function.h"
+#include "core/api/bind.h"
 #include "core/context.h"
 #include "core/draw.h"
 #include "core/limits.h"
@@ -932,7 +933,7 @@ bool getIndexed(Context& ctx, GLenum pname, GLuint index, Value& out, bool& badI
     case GL_TEXTURE_BINDING_2D_ARRAY: case GL_TEXTURE_BINDING_RECTANGLE: case GL_TEXTURE_BINDING_CUBE_MAP:
     case GL_TEXTURE_BINDING_BUFFER: case GL_TEXTURE_BINDING_CUBE_MAP_ARRAY: case GL_TEXTURE_BINDING_2D_MULTISAMPLE:
     case GL_TEXTURE_BINDING_2D_MULTISAMPLE_ARRAY: case GL_SAMPLER_BINDING: {
-        if (ctx.version() < 44 && !ctx.hasExtension("GL_ARB_multi_bind")) return false;
+        if (ctx.version() < 44 && !ctx.hasExtension("GL_ARB_multi_bind") && !ctx.isCompat()) return false;
         if (index >= static_cast<GLuint>(limits::kMaxCombinedTextureUnits)) { badIndex = true; return true; }
         const TextureUnit& unit = s.textureUnits[index];
         if (pname == GL_SAMPLER_BINDING) {
@@ -1070,6 +1071,29 @@ bool getIndexed(Context& ctx, GLenum pname, GLuint index, Value& out, bool& badI
         if (index >= 1) { badIndex = true; return true; }
         out = uints({s.sampleMaskValue});
         return true;
+    // GL_EXT_direct_state_access: what glGet* returns with another program
+    // matrix, texture unit or client texture unit selected.
+    case GL_PROGRAM_MATRIX_EXT: case GL_TRANSPOSE_PROGRAM_MATRIX_EXT: case GL_PROGRAM_MATRIX_STACK_DEPTH_EXT: {
+        if (!ctx.isCompat()) return false;
+        if (index >= FixedState::kProgramMatrices) { badIndex = true; return true; }
+        BindingSwap<GLenum> mode(ctx.state.fixed.matrixMode, GL_MATRIX0_ARB + index);
+        return getState(ctx,
+                        pname == GL_PROGRAM_MATRIX_EXT             ? GL_CURRENT_MATRIX_ARB
+                        : pname == GL_TRANSPOSE_PROGRAM_MATRIX_EXT ? GL_TRANSPOSE_CURRENT_MATRIX_ARB
+                                                                   : GL_CURRENT_MATRIX_STACK_DEPTH_ARB,
+                        out);
+    }
+    case GL_CURRENT_RASTER_TEXTURE_COORDS: case GL_CURRENT_TEXTURE_COORDS: case GL_TEXTURE_MATRIX:
+    case GL_TRANSPOSE_TEXTURE_MATRIX: case GL_TEXTURE_STACK_DEPTH: case GL_TEXTURE_1D: case GL_TEXTURE_2D: case GL_TEXTURE_3D:
+    case GL_TEXTURE_CUBE_MAP: case GL_TEXTURE_RECTANGLE: case GL_TEXTURE_GEN_S: case GL_TEXTURE_GEN_T: case GL_TEXTURE_GEN_R:
+    case GL_TEXTURE_GEN_Q: case GL_TEXTURE_COORD_ARRAY: case GL_TEXTURE_COORD_ARRAY_BUFFER_BINDING:
+    case GL_TEXTURE_COORD_ARRAY_SIZE: case GL_TEXTURE_COORD_ARRAY_STRIDE: case GL_TEXTURE_COORD_ARRAY_TYPE: {
+        if (!ctx.isCompat()) return false;
+        if (index >= FixedState::kTextureUnits) { badIndex = true; return true; }
+        BindingSwap<GLuint> unit(ctx.state.activeTexture, index);
+        BindingSwap<GLuint> client(ctx.state.fixed.clientActiveTexture, index);
+        return getState(ctx, pname, out);
+    }
     default: return false;
     }
 }

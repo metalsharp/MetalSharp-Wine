@@ -157,8 +157,14 @@ def load(registry, extension_names):
                 [t for t, _ in commands[base]["params"]] == [t for t, _ in entry["params"]] and \
                 commands[base]["ret"] == entry["ret"]:
             entry["alias"] = base
+    for cname in OWN:
+        commands[cname]["alias"] = None
     return commands, selected, missing
 
+
+# GL_EXT_direct_state_access commands with their own implementation: unlike
+# their GL 4.4 and 4.5 aliases they make an object of an unused name.
+OWN = {"glNamedBufferStorageEXT", "glNamedBufferSubDataEXT"}
 
 # OpenGL ES commands that take the same arguments as a desktop command,
 # by another type of the same size (GLenum internalformat for GLint).
@@ -221,8 +227,15 @@ ALLOWED_IN_BEGIN = re.compile(
     r"TexCoord[1-4]|TexCoordP[1-4]|MultiTexCoord[1-4]|MultiTexCoordP[1-4]|FogCoord[df]|Index[dfisu]|EdgeFlagv?$|"
     r"VertexAttrib(I|L|P|4N)?[1-4]|EvalCoord|EvalPoint|Material|ArrayElement|CallList)")
 
+# The GL_EXT_direct_state_access commands that are compiled (the extension
+# lists those that are not; buffers, vertex arrays and queries are not either).
+COMPILED_DSA = re.compile(
+    r"^gl(Matrix|BindMultiTexture|(Copy|Compressed)?(Texture|MultiTex)(Parameter|Env|Gen|Image|SubImage)|"
+    r"NamedProgram(String|Local)|Framebuffer(DrawBuffers?|ReadBuffer)EXT$)")
+
 PROXY_TEXIMAGE = {"glTexImage1D", "glTexImage2D", "glTexImage3D", "glCompressedTexImage1D", "glCompressedTexImage2D",
                   "glCompressedTexImage3D"}
+PROXY_TEXIMAGE |= {c.replace("Tex", t) + "EXT" for c in PROXY_TEXIMAGE for t in ("Texture", "MultiTex")}
 
 
 def base_type(ptype):
@@ -366,7 +379,10 @@ def main():
     for impl in impls:
         info = commands[impl]
         version = info["version"]
-        if version is None or version > (2, 1) or impl in NOT_COMPILED or SELF_RECORDED.match(impl):
+        compiled = version is not None and version <= (2, 1)
+        if selected[impl] == "GL_EXT_direct_state_access":
+            compiled = COMPILED_DSA.match(impl) is not None
+        if not compiled or impl in NOT_COMPILED or SELF_RECORDED.match(impl):
             continue
         if impl.startswith("glGet") or impl.startswith("glIs") or info["ret"] != "void":
             continue

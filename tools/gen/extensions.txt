@@ -22,6 +22,7 @@ GL_EXT_blend_equation_separate
 GL_ARB_color_buffer_float
 GL_EXT_draw_instanced
 GL_ARB_draw_instanced
+GL_EXT_direct_state_access
 
 # Desktop extensions of issues #137, #138 and #139 (src/core/context.mm says which are advertised).
 GL_ARB_gpu_shader_int64

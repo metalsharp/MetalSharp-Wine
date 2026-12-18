@@ -6,6 +6,7 @@
 #include <string>
 
 #include "core/compat/compat_api.h"
+#include "core/api/bind.h"
 #include "core/context.h"
 #include "core/draw.h"
 #include "core/metal/device.h"
@@ -189,7 +190,29 @@ GLboolean IsEnabled(Context& ctx, GLenum cap) {
     return value ? GL_TRUE : GL_FALSE;
 }
 
+namespace {
+
+// GL_EXT_direct_state_access: the capabilities of a texture unit, by number.
+bool textureUnitCapability(const Context& ctx, GLenum cap) {
+    switch (cap) {
+    case GL_TEXTURE_1D: case GL_TEXTURE_2D: case GL_TEXTURE_3D: case GL_TEXTURE_CUBE_MAP: case GL_TEXTURE_RECTANGLE:
+    case GL_TEXTURE_GEN_S: case GL_TEXTURE_GEN_T: case GL_TEXTURE_GEN_R: case GL_TEXTURE_GEN_Q:
+        return ctx.isCompat();
+    default: return false;
+    }
+}
+
+void setTextureUnitCapability(Context& ctx, GLenum cap, GLuint index, bool on) {
+    if (index >= FixedState::kTextureUnits) return ctx.setError(GL_INVALID_VALUE);
+    BindingSwap<GLuint> unit(ctx.state.activeTexture, index);
+    if (on) Enable(ctx, cap);
+    else Disable(ctx, cap);
+}
+
+}  // namespace
+
 void Enablei(Context& ctx, GLenum target, GLuint index) {
+    if (textureUnitCapability(ctx, target)) return setTextureUnitCapability(ctx, target, index, true);
     if (target == GL_BLEND) {
         if (index >= ContextState::kMaxDrawBuffers) return ctx.setError(GL_INVALID_VALUE);
         ctx.state.blendEnable |= static_cast<uint8_t>(1u << index);
@@ -206,6 +229,7 @@ void Enablei(Context& ctx, GLenum target, GLuint index) {
 }
 
 void Disablei(Context& ctx, GLenum target, GLuint index) {
+    if (textureUnitCapability(ctx, target)) return setTextureUnitCapability(ctx, target, index, false);
     if (target == GL_BLEND) {
         if (index >= ContextState::kMaxDrawBuffers) return ctx.setError(GL_INVALID_VALUE);
         ctx.state.blendEnable &= static_cast<uint8_t>(~(1u << index));
@@ -222,6 +246,15 @@ void Disablei(Context& ctx, GLenum target, GLuint index) {
 }
 
 GLboolean IsEnabledi(Context& ctx, GLenum target, GLuint index) {
+    if (textureUnitCapability(ctx, target) || (ctx.isCompat() && target == GL_TEXTURE_COORD_ARRAY)) {
+        if (index >= FixedState::kTextureUnits) {
+            ctx.setError(GL_INVALID_VALUE);
+            return GL_FALSE;
+        }
+        BindingSwap<GLuint> unit(ctx.state.activeTexture, index);
+        BindingSwap<GLuint> client(ctx.state.fixed.clientActiveTexture, index);
+        return IsEnabled(ctx, target);
+    }
     if (target == GL_BLEND) {
         if (index >= ContextState::kMaxDrawBuffers) {
             ctx.setError(GL_INVALID_VALUE);

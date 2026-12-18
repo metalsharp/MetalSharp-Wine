@@ -8,6 +8,7 @@
 #include <cstring>
 #include <vector>
 
+#include "core/api/bind.h"
 #include "core/context.h"
 #include "core/stats.h"
 #include "core/draw.h"
@@ -317,20 +318,9 @@ namespace {
 void bindFramebuffer(Context& ctx, GLenum target, GLuint name, bool createUnused) {
     if (target != GL_FRAMEBUFFER && target != GL_DRAW_FRAMEBUFFER && target != GL_READ_FRAMEBUFFER)
         return ctx.setError(GL_INVALID_ENUM);
-    RefPtr<Framebuffer> fb;
-    if (name) {
-        ShareLock lock(ctx);
-        NameTable<Framebuffer>& table = ctx.share().framebuffers;
-        if (!table.isGenerated(name)) {
-            if (!createUnused) return ctx.setError(GL_INVALID_OPERATION);
-            table.reserve(name);
-        }
-        fb = table.getRef(name);
-        if (!fb) {
-            fb = makeRef<Framebuffer>(name);
-            table.set(name, fb);
-        }
-    }
+    bool ok;
+    RefPtr<Framebuffer> fb = framebufferForBind(ctx, name, createUnused, ok);
+    if (!ok) return;
     if (target != GL_READ_FRAMEBUFFER) ctx.state.drawFramebuffer = fb;
     if (target != GL_DRAW_FRAMEBUFFER) ctx.state.readFramebuffer = fb;
     ctx.markDirty(kDirtyFramebuffer);
@@ -338,24 +328,46 @@ void bindFramebuffer(Context& ctx, GLenum target, GLuint name, bool createUnused
 
 void bindRenderbuffer(Context& ctx, GLenum target, GLuint name, bool createUnused) {
     if (target != GL_RENDERBUFFER) return ctx.setError(GL_INVALID_ENUM);
-    if (!name) {
-        ctx.state.renderbuffer.reset();
-        return;
-    }
-    ShareLock lock(ctx);
-    RefPtr<Renderbuffer> rb = ctx.share().renderbuffers.getRef(name);
-    if (!rb) {
-        if (!ctx.share().renderbuffers.isGenerated(name)) {
-            if (!createUnused) return ctx.setError(GL_INVALID_OPERATION);
-            ctx.share().renderbuffers.reserve(name);
-        }
-        rb = makeRef<Renderbuffer>(name);
-        ctx.share().renderbuffers.set(name, rb);
-    }
-    ctx.state.renderbuffer = rb;
+    bool ok;
+    RefPtr<Renderbuffer> rb = renderbufferForBind(ctx, name, createUnused, ok);
+    if (ok) ctx.state.renderbuffer = rb;
 }
 
 }  // namespace
+
+RefPtr<Framebuffer> framebufferForBind(Context& ctx, GLuint name, bool createUnused, bool& ok) {
+    ok = true;
+    if (!name) return nullptr;
+    ShareLock lock(ctx);
+    NameTable<Framebuffer>& table = ctx.share().framebuffers;
+    if (!table.isGenerated(name)) {
+        if (!createUnused) return ok = false, ctx.setError(GL_INVALID_OPERATION), nullptr;
+        table.reserve(name);
+    }
+    RefPtr<Framebuffer> fb = table.getRef(name);
+    if (!fb) {
+        fb = makeRef<Framebuffer>(name);
+        table.set(name, fb);
+    }
+    return fb;
+}
+
+RefPtr<Renderbuffer> renderbufferForBind(Context& ctx, GLuint name, bool createUnused, bool& ok) {
+    ok = true;
+    if (!name) return nullptr;
+    ShareLock lock(ctx);
+    NameTable<Renderbuffer>& table = ctx.share().renderbuffers;
+    if (!table.isGenerated(name)) {
+        if (!createUnused) return ok = false, ctx.setError(GL_INVALID_OPERATION), nullptr;
+        table.reserve(name);
+    }
+    RefPtr<Renderbuffer> rb = table.getRef(name);
+    if (!rb) {
+        rb = makeRef<Renderbuffer>(name);
+        table.set(name, rb);
+    }
+    return rb;
+}
 
 void BindFramebuffer(Context& ctx, GLenum target, GLuint name) { bindFramebuffer(ctx, target, name, !ctx.isDesktopCore()); }
 

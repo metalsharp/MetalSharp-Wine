@@ -596,4 +596,49 @@ NTSTATUS wow64_manual_glGetNamedBufferPointerv( void *args )
     return wmgl_after_call();
 }
 
+NTSTATUS wow64_manual_glGetNamedBufferPointervEXT( void *args )
+{
+    struct glGetNamedBufferPointervEXT_params32 *params = args;
+    void *pointer = NULL;
+    core.p_glGetNamedBufferPointervEXT( params->buffer, params->pname, &pointer );
+    narrow_pointer( params->params, pointer );
+    return wmgl_after_call();
+}
+
+NTSTATUS wow64_manual_glGetPointerIndexedvEXT( void *args )
+{
+    struct glGetPointerIndexedvEXT_params32 *params = args;
+    void *pointer = NULL;
+    core.p_glGetPointerIndexedvEXT( params->target, params->index, &pointer );
+    narrow_pointer( params->data, pointer );
+    return wmgl_after_call();
+}
+
+NTSTATUS wow64_manual_glGetPointeri_vEXT( void *args )
+{
+    struct glGetPointeri_vEXT_params32 *params = args;
+    void *pointer = NULL;
+    core.p_glGetPointeri_vEXT( params->pname, params->index, &pointer );
+    narrow_pointer( params->params, pointer );
+    return wmgl_after_call();
+}
+
+NTSTATUS wow64_manual_glGetVertexArrayPointervEXT( void *args )
+{
+    struct glGetVertexArrayPointervEXT_params32 *params = args;
+    void *pointer = NULL;
+    core.p_glGetVertexArrayPointervEXT( params->vaobj, params->pname, &pointer );
+    narrow_pointer( params->param, pointer );
+    return wmgl_after_call();
+}
+
+NTSTATUS wow64_manual_glGetVertexArrayPointeri_vEXT( void *args )
+{
+    struct glGetVertexArrayPointeri_vEXT_params32 *params = args;
+    void *pointer = NULL;
+    core.p_glGetVertexArrayPointeri_vEXT( params->vaobj, params->index, params->pname, &pointer );
+    narrow_pointer( params->param, pointer );
+    return wmgl_after_call();
+}
+
 #endif /* _WIN64 */

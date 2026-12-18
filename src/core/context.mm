@@ -338,7 +338,8 @@ void Context::initStrings() {
         extensions_.push_back(name);
     if (Device::get().caps().astcTextures) extensions_.push_back("GL_EXT_texture_sRGB_R8");  // Apple GPUs' R8Unorm_sRGB
     if (!config_.coreProfile)
-        for (const char* name : {"GL_ARB_color_buffer_float", "GL_EXT_texture_lod", "GL_EXT_texture_object"})
+        for (const char* name : {"GL_ARB_color_buffer_float", "GL_EXT_direct_state_access", "GL_EXT_texture_lod",
+                                 "GL_EXT_texture_object"})
             extensions_.push_back(name);
     // Features gate on the desktop names (hasExtension); ES contexts
     // advertise the OpenGL ES names instead.
