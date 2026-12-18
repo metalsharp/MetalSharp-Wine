@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <string>
 
 #include "core/metal/command_stream.h"
@@ -34,6 +35,32 @@ bool metalFxSupported() {
 #else
     return false;
 #endif
+}
+
+// Draws a grown back buffer from the frame it replaces: the old texel where it
+// overlaps, the nearest edge texel beyond it. Both sides are read and written
+// as stored bytes (RGBA8Unorm), so an sRGB back buffer is not converted twice.
+id<MTLRenderPipelineState> extendPipeline() {
+    static id<MTLRenderPipelineState> pipeline = nil;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        id<MTLLibrary> library = Device::get().utilityLibrary();
+        MTLRenderPipelineDescriptor* desc = [MTLRenderPipelineDescriptor new];
+        desc.vertexFunction = [library newFunctionWithName:@"wmgl_clear_vs"];
+        desc.fragmentFunction = [library newFunctionWithName:@"wmgl_extend_fs"];
+        desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        NSError* error = nil;
+        pipeline = [Device::get().mtl() newRenderPipelineStateWithDescriptor:desc error:&error];
+        if (!pipeline) WMGL_ERR(Pipeline, "resize fill pipeline: %s", error.localizedDescription.UTF8String);
+    });
+    return pipeline;
+}
+
+// The stored bytes of an RGBA8 texture, sRGB or not.
+id<MTLTexture> storedBytes(id<MTLTexture> texture) {
+    return texture.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB
+               ? [texture newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm]
+               : texture;
 }
 
 }  // namespace
@@ -277,20 +304,57 @@ void Surface::resize(int width, int height, CommandStream* stream) {
     // Keep the overlapping contents: Wine reports a resize right before the
     // swap that presents the frame drawn at the old size.
     if (!oldColor || oldColor.sampleCount != color_.sampleCount) return;
+    // A grown buffer has texels the old frame does not cover, and a swap before
+    // the application draws at the new size would show them undefined (magenta
+    // on Apple GPUs). They get the old frame's nearest edge texels instead.
+    const bool grown = color_.width > oldColor.width || color_.height > oldColor.height;
+    id<MTLRenderPipelineState> extend = grown && samples_ == 1 ? extendPipeline() : nil;
+    if (grown)
+        WMGL_TRACE(Surface, "back buffer %lux%lu -> %dx%d, grown area %s", static_cast<unsigned long>(oldColor.width),
+                   static_cast<unsigned long>(oldColor.height), width_, height_, extend ? "edge-filled" : "cleared");
     id<MTLTexture> dstColor = oldColor.pixelFormat == color_.pixelFormat ? color_ : linearColor();
     const MTLSize size = MTLSizeMake(std::min<NSUInteger>(oldColor.width, dstColor.width),
                                      std::min<NSUInteger>(oldColor.height, dstColor.height), 1);
-    auto copy = [&](id<MTLBlitCommandEncoder> blit) {
-        [blit copyFromTexture:oldColor sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:size
-                    toTexture:dstColor destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    auto copy = [&](CommandStream& s) {
+        if (extend) {
+            // One pass writes the whole new buffer, the overlap included.
+            s.resolvePendingClear();
+            s.endEncoder();
+            MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            pass.colorAttachments[0].texture = linearColor();
+            pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> encoder = [s.commandBuffer() renderCommandEncoderWithDescriptor:pass];
+            [encoder setRenderPipelineState:extend];
+            const float depth[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            [encoder setVertexBytes:depth length:sizeof(depth) atIndex:0];
+            [encoder setFragmentTexture:storedBytes(oldColor) atIndex:0];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [encoder endEncoding];
+            return;
+        }
+        if (grown) {
+            // A multisampled buffer cannot be read by a shader: black beyond the old frame.
+            s.resolvePendingClear();
+            s.endEncoder();
+            MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            pass.colorAttachments[0].texture = color_;
+            pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+            pass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+            [[s.commandBuffer() renderCommandEncoderWithDescriptor:pass] endEncoding];
+        }
+        [s.blit() copyFromTexture:oldColor sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:size toTexture:dstColor destinationSlice:0 destinationLevel:0
+                destinationOrigin:MTLOriginMake(0, 0, 0)];
     };
     if (stream) {
-        copy(stream->blit());
+        copy(*stream);
         return;
     }
     static Queue* queue = new Queue();
     CommandStream own(*queue);
-    copy(own.blit());
+    copy(own);
     own.flush();
 }
 
