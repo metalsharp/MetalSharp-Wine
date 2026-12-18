@@ -324,8 +324,9 @@ jobs:
           xcrun stapler validate "$dmg"
           spctl --assess --type open --context context:primary-signature -vv "$dmg"
           # What WineMetalGL Settings checks before it installs an update.
-          mnt="$RUNNER_TEMP/dmg-check"
-          mkdir -p "$mnt"
+          # Mounted under /tmp: macOS refuses a folder of an external drive,
+          # where a Mac of one's own may keep its runner.
+          mnt=$(mktemp -d /tmp/wmgl-dmg-check.XXXXXX)
           hdiutil attach "$dmg" -nobrowse -readonly -noautoopen -mountpoint "$mnt"
           requirement="anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$APPLE_TEAM_ID\""
           codesign --verify --strict --deep "-R=$requirement" "$dmg"
