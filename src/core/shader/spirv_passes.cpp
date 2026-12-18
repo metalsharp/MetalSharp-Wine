@@ -930,6 +930,248 @@ std::vector<uint32_t> int64VaryingsAsWords(std::vector<uint32_t> spirv) {
     return result;
 }
 
+// ------------------------------------------------ per-vertex inputs
+
+bool splitPerVertexInputs(std::vector<uint32_t>& spirv, std::string& log) {
+    if (spirv.size() < 5) return true;
+    struct Ins {
+        uint32_t op;
+        std::vector<uint32_t> w;  // the operand words (without the opcode word)
+    };
+    std::vector<Ins> ins;
+    std::set<uint32_t> decorated;  // variables and, for blocks, types with per-vertex members
+    for (size_t i = 5; i < spirv.size();) {
+        const uint32_t count = spirv[i] >> 16, op = spirv[i] & 0xffff;
+        if (!count || i + count > spirv.size()) return true;
+        ins.push_back({op, std::vector<uint32_t>(spirv.begin() + static_cast<long>(i + 1), spirv.begin() + static_cast<long>(i + count))});
+        const std::vector<uint32_t>& w = ins.back().w;
+        if (op == spv::OpDecorate && w.size() >= 2 && w[1] == spv::DecorationPerVertexKHR) decorated.insert(w[0]);
+        if (op == spv::OpMemberDecorate && w.size() >= 3 && w[2] == spv::DecorationPerVertexKHR) decorated.insert(w[0]);
+        i += count;
+    }
+    if (decorated.empty()) return true;
+    auto fail = [&](const char* why) {
+        log += std::string("error: a pervertexNV input ") + why + "\n";
+        return false;
+    };
+
+    uint32_t bound = spirv[3], entry = 0, intType = 0;
+    std::map<uint32_t, Ins> types;
+    std::map<uint32_t, uint32_t> constants, locations, components;
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> memberLocations, memberComponents;
+    std::map<uint32_t, uint32_t> vars;  // per-vertex input -> its array type
+    size_t firstFunction = ins.size(), firstType = ins.size();
+    for (size_t k = 0; k < ins.size(); ++k) {
+        const Ins& in = ins[k];
+        if (in.op == spv::OpFunction) {
+            firstFunction = k;
+            break;
+        }
+        if (in.op == spv::OpEntryPoint && in.w.size() >= 2) entry = in.w[1];
+        if (in.op == spv::OpDecorate && in.w.size() >= 3) {
+            if (in.w[1] == spv::DecorationLocation) locations[in.w[0]] = in.w[2];
+            if (in.w[1] == spv::DecorationComponent) components[in.w[0]] = in.w[2];
+        }
+        if (in.op == spv::OpMemberDecorate && in.w.size() >= 4) {
+            if (in.w[2] == spv::DecorationLocation) memberLocations[{in.w[0], in.w[1]}] = in.w[3];
+            if (in.w[2] == spv::DecorationComponent) memberComponents[{in.w[0], in.w[1]}] = in.w[3];
+        }
+        if (in.op >= spv::OpTypeVoid && in.op < spv::OpTypeForwardPointer && !in.w.empty()) {
+            types[in.w[0]] = in;
+            if (firstType == ins.size()) firstType = k;
+            if (in.op == spv::OpTypeInt && in.w.size() >= 3 && in.w[1] == 32 && (in.w[2] == 1 || !intType)) intType = in.w[0];
+        }
+        if (in.op == spv::OpConstant && in.w.size() == 3) constants[in.w[1]] = in.w[2];
+        if (in.op == spv::OpVariable && in.w.size() >= 3 && in.w[2] == spv::StorageClassInput) {
+            const uint32_t array = types[in.w[0]].w.at(2);
+            const Ins& t = types[array];
+            if (t.op == spv::OpTypeArray && (decorated.count(in.w[1]) || decorated.count(t.w[1]))) vars[in.w[1]] = array;
+        }
+    }
+    if (vars.empty() || firstFunction == ins.size()) return true;
+
+    std::vector<Ins> annotations, decls, globals, start;
+    if (!intType) {
+        intType = bound++;
+        decls.push_back({spv::OpTypeInt, {intType, 32, 1}});
+    }
+    auto constant = [&](uint32_t value) {
+        const uint32_t id = bound++;
+        decls.push_back({spv::OpConstant, {intType, id, value}});
+        return id;
+    };
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> pointers;
+    auto pointerTo = [&](uint32_t storage, uint32_t type) {
+        uint32_t& id = pointers[{storage, type}];
+        if (!id) {
+            id = bound++;
+            decls.push_back({spv::OpTypePointer, {id, storage, type}});
+        }
+        return id;
+    };
+    auto vectorOf = [&](uint32_t component, uint32_t n) {
+        if (n == 1) return component;
+        for (const auto& [id, t] : types)
+            if (t.op == spv::OpTypeVector && t.w[1] == component && t.w[2] == n) return id;
+        const uint32_t id = bound++;
+        types[id] = {spv::OpTypeVector, {id, component, n}};
+        decls.push_back(types[id]);
+        return id;
+    };
+    uint32_t vertices[3];
+    for (uint32_t i = 0; i < 3; ++i) vertices[i] = constant(i);
+
+    // The scalars and vectors each input consists of.
+    struct Leaf {
+        uint32_t type, location, component;
+        bool componentGiven;
+        std::vector<uint32_t> path;  // constant ids
+    };
+    std::vector<uint32_t> inputs;  // the new variables
+    for (const auto& [var, array] : vars) {
+        const uint32_t count = constants[types[array].w[2]];
+        if (count > 3) return fail("has more than three vertices");
+        std::vector<Leaf> leaves;
+        // Returns the locations the type takes; 0: not supported.
+        std::function<uint32_t(uint32_t, Leaf)> split = [&](uint32_t type, Leaf leaf) -> uint32_t {
+            const Ins t = types[type];
+            if (t.op == spv::OpTypeInt || t.op == spv::OpTypeFloat || t.op == spv::OpTypeVector) {
+                const uint32_t scalar = t.op == spv::OpTypeVector ? t.w[1] : type;
+                if (types[scalar].w.size() < 2 || types[scalar].w[1] > 32) return 0;
+                leaf.type = type;
+                leaves.push_back(std::move(leaf));
+                return 1;
+            }
+            uint32_t used = 0;
+            const uint32_t n = t.op == spv::OpTypeMatrix   ? t.w[2]
+                               : t.op == spv::OpTypeArray  ? constants[t.w[2]]
+                               : t.op == spv::OpTypeStruct ? static_cast<uint32_t>(t.w.size()) - 1
+                                                           : 0;
+            const uint32_t base = leaf.location;
+            for (uint32_t i = 0; i < n; ++i) {
+                Leaf part = leaf;
+                part.path.push_back(constant(i));
+                part.location = base + used;
+                if (t.op == spv::OpTypeStruct) {
+                    if (auto l = memberLocations.find({type, i}); l != memberLocations.end()) {
+                        part.location = l->second;
+                        used = part.location - base;
+                    }
+                    if (auto c = memberComponents.find({type, i}); c != memberComponents.end()) {
+                        part.component = c->second;
+                        part.componentGiven = true;
+                    }
+                }
+                const uint32_t taken = split(t.op == spv::OpTypeStruct ? t.w[i + 1] : t.w[1], std::move(part));
+                if (!taken) return 0;
+                used += taken;
+            }
+            return used;
+        };
+        auto component = components.find(var);
+        auto location = locations.find(var);
+        if (!split(types[array].w[1], {0, location != locations.end() ? location->second : 0,
+                                       component != components.end() ? component->second : 0, component != components.end(), {}}))
+            return fail("has a type Metal has no per-vertex inputs of");
+        for (const Leaf& leaf : leaves) {
+            // Where layout(component = n) packs varyings, the vertex stage
+            // passes a location's as one vector.
+            uint32_t scalar = leaf.type, size = 1;
+            if (types[leaf.type].op == spv::OpTypeVector) scalar = types[leaf.type].w[1], size = types[leaf.type].w[2];
+            uint32_t passed = size;
+            if (leaf.componentGiven)
+                for (const Leaf& other : leaves)
+                    if (other.location == leaf.location) passed = std::max(passed, other.component + (types[other.type].op == spv::OpTypeVector ? types[other.type].w[2] : 1));
+            const uint32_t passedType = vectorOf(scalar, passed);
+            const uint32_t arrayType = bound++, input = bound++;
+            decls.push_back({spv::OpTypeArray, {arrayType, passedType, types[array].w[2]}});
+            globals.push_back({spv::OpVariable, {pointerTo(spv::StorageClassInput, arrayType), input, spv::StorageClassInput}});
+            annotations.push_back({spv::OpDecorate, {input, spv::DecorationLocation, leaf.location}});
+            annotations.push_back({spv::OpDecorate, {input, spv::DecorationPerVertexKHR}});
+            inputs.push_back(input);
+            for (uint32_t v = 0; v < count; ++v) {
+                const uint32_t from = bound++, to = bound++;
+                uint32_t value = bound++;
+                start.push_back({spv::OpAccessChain, {pointerTo(spv::StorageClassInput, passedType), from, input, vertices[v]}});
+                start.push_back({spv::OpLoad, {passedType, value, from}});
+                if (passed != size) {
+                    const uint32_t whole = value;
+                    value = bound++;
+                    if (size == 1) {
+                        start.push_back({spv::OpCompositeExtract, {scalar, value, whole, leaf.component}});
+                    } else {
+                        Ins shuffle{spv::OpVectorShuffle, {leaf.type, value, whole, whole}};
+                        for (uint32_t c = 0; c < size; ++c) shuffle.w.push_back(leaf.component + c);
+                        start.push_back(std::move(shuffle));
+                    }
+                }
+                Ins chain{spv::OpAccessChain, {pointerTo(spv::StorageClassPrivate, leaf.type), to, var, vertices[v]}};
+                chain.w.insert(chain.w.end(), leaf.path.begin(), leaf.path.end());
+                start.push_back(std::move(chain));
+                start.push_back({spv::OpStore, {to, value}});
+            }
+        }
+    }
+
+    // Pointers into the copies become private ones.
+    std::set<uint32_t> derived;
+    for (const auto& [var, array] : vars) derived.insert(var);
+    for (size_t k = firstFunction; k < ins.size(); ++k) {
+        Ins& in = ins[k];
+        if ((in.op == spv::OpAccessChain || in.op == spv::OpInBoundsAccessChain || in.op == spv::OpCopyObject) &&
+            in.w.size() >= 3 && derived.count(in.w[2])) {
+            derived.insert(in.w[1]);
+            in.w[0] = pointerTo(spv::StorageClassPrivate, types[in.w[0]].w.at(2));
+        } else if (in.op == spv::OpFunctionCall) {
+            for (size_t w = 3; w < in.w.size(); ++w)
+                if (derived.count(in.w[w])) return fail("is passed to a function by reference");
+        }
+    }
+
+    std::vector<Ins> out;
+    bool inEntry = false, atStart = false;
+    for (size_t k = 0; k < ins.size(); ++k) {
+        Ins in = ins[k];
+        if (k == firstType) out.insert(out.end(), annotations.begin(), annotations.end());
+        if (k == firstFunction) {
+            for (const auto& [var, array] : vars)
+                globals.push_back({spv::OpVariable, {pointerTo(spv::StorageClassPrivate, array), var, spv::StorageClassPrivate}});
+            out.insert(out.end(), decls.begin(), decls.end());
+            out.insert(out.end(), globals.begin(), globals.end());
+        }
+        if (k < firstFunction) {
+            if (in.op == spv::OpVariable && vars.count(in.w[1])) continue;  // declared with the new types
+            if (in.op == spv::OpDecorate && vars.count(in.w[0])) continue;
+            if (in.op == spv::OpMemberDecorate && in.w[2] == spv::DecorationPerVertexKHR) continue;
+            if (in.op == spv::OpEntryPoint) {
+                size_t w = 2;  // the name, a literal string, then the interface ids
+                while (w < in.w.size() && (in.w[w] & 0xff000000u) && (in.w[w] & 0xff0000u) && (in.w[w] & 0xff00u) && (in.w[w] & 0xffu)) ++w;
+                in.w.erase(std::remove_if(in.w.begin() + static_cast<long>(std::min(w + 1, in.w.size())), in.w.end(),
+                                          [&](uint32_t id) { return vars.count(id) != 0; }),
+                           in.w.end());
+                in.w.insert(in.w.end(), inputs.begin(), inputs.end());
+            }
+            out.push_back(std::move(in));
+            continue;
+        }
+        if (in.op == spv::OpFunction) inEntry = in.w[1] == entry;
+        if (inEntry && atStart && in.op != spv::OpVariable && in.op != spv::OpLine && in.op != spv::OpNoLine) {
+            out.insert(out.end(), start.begin(), start.end());
+            atStart = false;
+        }
+        if (in.op == spv::OpLabel && inEntry && out.back().op == spv::OpFunction) atStart = true;
+        if (in.op == spv::OpFunctionEnd) inEntry = false;
+        out.push_back(std::move(in));
+    }
+    spirv.resize(5);
+    spirv[3] = bound;
+    for (const Ins& in : out) {
+        spirv.push_back(static_cast<uint32_t>(in.w.size() + 1) << 16 | in.op);
+        spirv.insert(spirv.end(), in.w.begin(), in.w.end());
+    }
+    return true;
+}
+
 // --------------------------------------------- variable local group size
 
 std::vector<uint32_t> lowerBindlessHandles(std::vector<uint32_t> spirv) {
@@ -1790,7 +2032,11 @@ FlatSources flatVaryingSources(const std::vector<uint32_t>& vertex, const std::v
     // whatever their declaration).
     std::set<uint32_t> flat;
     for (const auto& [id, v] : fs.variables) {
-        if (v.storage != spv::StorageClassInput || fs.decoration(id, spv::DecorationBuiltIn)) continue;
+        if (v.storage != spv::StorageClassInput) continue;
+        if (const uint32_t* builtin = fs.decoration(id, spv::DecorationBuiltIn)) {
+            if (*builtin == spv::BuiltInBaryCoordKHR || *builtin == spv::BuiltInBaryCoordNoPerspKHR) return varies;
+            continue;
+        }
         const uint32_t type = fs.pointee(v.type), element = fs.element(type);
         // Blocks may have flat members (OpMemberDecorate, not read here).
         if (!element || fs.opcode(element) == spv::OpTypeStruct || fs.decoration(id, spv::DecorationPerVertexKHR))

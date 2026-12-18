@@ -64,6 +64,11 @@ struct PipelineKey {
     // bit 0 task invocations, bit 1 mesh invocations, bit 2 mesh primitives (shader::meshStageCounting);
     // bit 3: no task stage, the driver's object function launches the mesh work groups (shader::meshLaunched).
     uint8_t meshStatistics;
+    // The order Metal numbers the draw's vertices in, where the fragment
+    // function reads them one by one or their barycentric coordinates
+    // (GL_NV_fragment_shader_barycentric): shader::kVertexOrder*.
+    uint8_t vertexOrder;
+    uint8_t unused;
     uint16_t borders[2];    // clamp-to-border emulation variants: vertex, fragment (shader::borderVariantId)
     uint16_t colorFormats[8];  // MTLPixelFormat
     uint16_t depthFormat, stencilFormat;

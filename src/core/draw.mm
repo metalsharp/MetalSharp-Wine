@@ -2167,6 +2167,7 @@ void DrawState::applyDynamicState(id<MTLRenderCommandEncoder> encoder, const Ren
 
 id<MTLRenderCommandEncoder> DrawState::prepare(GLenum mode, MTLPrimitiveType& primitive) {
     stats::Timer phase(&stats::Frame::prepareQueriesNanos);
+    const bool rotated = std::exchange(provokingRotated_, false);
     queriesPrepareVisibility(ctx_);
     phase.switchTo(&stats::Frame::prepareTargetNanos);
     RenderTargetDesc target;
@@ -2252,6 +2253,8 @@ id<MTLRenderCommandEncoder> DrawState::prepare(GLenum mode, MTLPrimitiveType& pr
     key.cull = static_cast<uint8_t>(program->cullDistances());
     key.borders[0] = borders[0];
     key.borders[1] = key.rasterization ? borders[1] : 0;
+    if (rotated && program->stage(Stage::Fragment).vertexOrder)
+        key.vertexOrder = topologyClass(mode) == MTLPrimitiveTopologyClassLine ? shader::kVertexOrderSwapped : shader::kVertexOrderRotated;
     // FRAGMENT_SHADER_INVOCATIONS: a fragment function variant counts them.
     key.countFragments = key.rasterization && queriesCounting(ctx_, kStatFragmentShaderInvocations);
     for (int i = 0; i < 8; ++i) key.colorFormats[i] = static_cast<uint16_t>(formats.color[i]);
@@ -2601,6 +2604,9 @@ bool DrawState::issue(GLenum mode, GLint first, GLsizei count, GLsizei instances
     if (points && ctx_.state.cullFace && ctx_.state.cullFaceMode == GL_FRONT_AND_BACK) return true;
     MTLPrimitiveType primitive = MTLPrimitiveTypeTriangle;
     id<MTLRenderCommandEncoder> encoder = nil;
+    const bool rotate = !listed && !points && rotateProvoking(mode, *current);
+    provokingRotated_ = rotate || (listed && listRotated_);
+    listRotated_ = false;
     {
         stats::Timer timer(&stats::Frame::drawPrepareNanos);
         encoder = prepare(points ? GL_POINTS : mode, primitive);
@@ -2652,7 +2658,6 @@ bool DrawState::issue(GLenum mode, GLint first, GLsizei count, GLsizei instances
 
     bool needsIndices = false;
     MTLPrimitiveType native = nativePrimitive(mode, needsIndices);
-    const bool rotate = !listed && !points && rotateProvoking(mode, program);
     if (rotate) native = topologyClass(mode) == MTLPrimitiveTopologyClassLine ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle;
     if (points) native = MTLPrimitiveTypePoint;
     const uint64_t serial = ctx_.stream().serial();
@@ -3494,6 +3499,7 @@ DrawState::Capture DrawState::captureTransformFeedback(GLenum mode, const std::v
                           (!flat || provokingOrder(mode, ctx_.state.provokingVertex == GL_LAST_VERTEX_CONVENTION, list.size(), order));
     bool rasterized = false;
     captureOrder_ = order.empty() ? nullptr : &order;
+    provokingRotated_ = drawHere && !order.empty() && ctx_.state.provokingVertex == GL_LAST_VERTEX_CONVENTION;
     const bool ran = runVertexCapture(*lp, list, instances, static_cast<uint32_t>(primitives * perPrimitive), link.xfbBufferCount,
                                       buffers, baseWords, link.xfbStride, drawHere ? drawn : GL_NONE, &rasterized);
     captureOrder_ = nullptr;
@@ -4045,6 +4051,7 @@ bool DrawState::drawGeometryMesh(LinkedProgram& lp, uint32_t primitives, uint32_
     if (list) std::memcpy(static_cast<uint8_t*>(control.data) + 16, list, listCount * 4);
 
     MTLPrimitiveType primitive = MTLPrimitiveTypeTriangle;
+    provokingRotated_ = g.outputType != GL_POINTS && ctx_.state.provokingVertex == GL_LAST_VERTEX_CONVENTION;
     id<MTLRenderCommandEncoder> encoder = prepare(g.outputType, primitive);
     if (!encoder) return true;  // (nothing to draw to, as the kernel's way finds)
     queriesBeforeDraw(ctx_, encoder, 1);
@@ -4108,6 +4115,7 @@ bool DrawState::drawGeometryMeshVertices(LinkedProgram& lp, const std::vector<ui
     if (borderVariant(lp, vs) || borderVariant(lp, static_cast<int>(Stage::Compute))) return false;
 
     MTLPrimitiveType primitive = MTLPrimitiveTypeTriangle;
+    provokingRotated_ = g.outputType != GL_POINTS && ctx_.state.provokingVertex == GL_LAST_VERTEX_CONVENTION;
     id<MTLRenderCommandEncoder> encoder = prepare(g.outputType, primitive);
     if (!encoder) return true;  // (nothing to draw to)
     PipelineKey key = lastKey_;
@@ -4598,6 +4606,7 @@ void DrawState::drawGeometryList(const std::vector<uint32_t>& list, GLsizei inst
     // 3. Draw the emitted vertices.
     if (!ctx_.state.rasterizerDiscard) {
         MTLPrimitiveType primitive = MTLPrimitiveTypeTriangle;
+        provokingRotated_ = lastListCount != 0;
         id<MTLRenderCommandEncoder> encoder = prepare(g.outputType, primitive);
         if (encoder) {
             queriesBeforeDraw(ctx_, encoder, instances);
@@ -5923,6 +5932,7 @@ void DrawState::drawElements(GLenum mode, GLsizei count, GLenum type, const void
             const size_t triBytes = 3 * indexSize;
             const size_t usedBytes = (static_cast<size_t>(count) / 3) * triBytes;
             if (id<MTLBuffer> rotated = rotatedTriangleIndices(*elementBuffer, type, offset, offset + usedBytes, phase)) {
+                listRotated_ = true;
                 if (issue(GL_TRIANGLES, 0, static_cast<GLsizei>(count / 3 * 3), instances, nullptr, rotated, offset,
                           indexSize == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32, baseVertex, spanFirst, span, true)) {
                     const uint64_t serial = ctx_.stream().serial();
@@ -5950,6 +5960,7 @@ void DrawState::drawElements(GLenum mode, GLsizei count, GLenum type, const void
             forEachSegment(0, [&](const std::vector<uint32_t>& segment) { appendMetalList(mode, segment, rotate, list); });
             const size_t bytes = list.size() * 4;
             if (Buffer::convertedBytes() + bytes > Buffer::kMaxConvertedBytes) {
+                listRotated_ = rotate;
                 if (!list.empty())
                     issue(listMode(mode), 0, static_cast<GLsizei>(list.size()), instances, list.data(), nil, 0,
                           MTLIndexTypeUInt32, baseVertex, spanFirst, span, true);
@@ -5966,6 +5977,7 @@ void DrawState::drawElements(GLenum mode, GLsizei count, GLenum type, const void
             it = elementBuffer->indexLists.emplace(std::move(key), std::move(entry)).first;
         }
         const Buffer::ConvertedVertices& list = *it->second;
+        listRotated_ = rotate;
         if (list.bytes)
             issue(listMode(mode), 0, static_cast<GLsizei>(list.bytes / 4), instances, nullptr, list.mtl, 0,
                   MTLIndexTypeUInt32, baseVertex, spanFirst, span, true);
@@ -5974,6 +5986,7 @@ void DrawState::drawElements(GLenum mode, GLsizei count, GLenum type, const void
     if (hasRestart) {
         std::vector<uint32_t> list;
         forEachSegment(0, [&](const std::vector<uint32_t>& segment) { appendMetalList(mode, segment, rotate, list); });
+        listRotated_ = rotate;
         if (!list.empty())
             issue(listMode(mode), 0, static_cast<GLsizei>(list.size()), instances, list.data(), nil, 0, MTLIndexTypeUInt32,
                   baseVertex, spanFirst, span, true);
@@ -6138,6 +6151,7 @@ bool DrawState::multiDrawElements(GLenum mode, const GLsizei* count, GLenum type
     multi.indexSize = indexSize;
     multi.bufferSize = bufSize;
     multi.rotated = rotate;
+    listRotated_ = rotate;
     const bool ok = issue(mode, 0, 0, 1, nullptr, indexBuffer, 0,
                           wide ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16, 0, 0, 0, rotate, nullptr, &multi);
     if (!ok) return false;

@@ -59,6 +59,14 @@ std::set<std::string> floatAtomicImageNames(const std::vector<uint32_t>& spirv);
 // shader's start.
 std::vector<uint32_t> int64VaryingsAsWords(std::vector<uint32_t> spirv);
 
+// GL_NV_fragment_shader_barycentric: a fragment shader's pervertexNV inputs,
+// arrays with a value per vertex of the primitive, become private copies
+// filled at the shader's start from one input (an array of scalars or
+// vectors) per location, which SPIRV-Cross declares as Metal's
+// vertex_value<T>. Returns false, with the reason in `log`, for an input Metal has no
+// per-vertex form of (64-bit types).
+bool splitPerVertexInputs(std::vector<uint32_t>& spirv, std::string& log);
+
 // GL_ARB_bindless_texture: samplers and images that are values (uniform
 // and storage block members, the default block's handle uniforms, inputs,
 // outputs, locals, parameters) become uvec2 handles, as GL defines them

@@ -321,6 +321,8 @@ void Context::initStrings() {
     if (version >= 41)
         for (const char* name : {"GL_AMD_vertex_shader_layer", "GL_AMD_vertex_shader_viewport_index"}) extensions_.push_back(name);
     if (version >= 42) extensions_.push_back("GL_EXT_shader_image_load_formatted");
+    if (version >= 45 && Device::get().caps().perVertexInputs) extensions_.push_back("GL_NV_fragment_shader_barycentric");
+    if (version >= 31) extensions_.push_back("GL_ARB_shader_stencil_export");
     if (version >= 43)
         for (const char* name : {"GL_AMD_multi_draw_indirect", "GL_NV_shader_subgroup_partitioned"}) extensions_.push_back(name);
     if (version >= 45) extensions_.push_back("GL_ARB_ES3_2_compatibility");

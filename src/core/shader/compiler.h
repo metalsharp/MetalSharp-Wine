@@ -319,7 +319,8 @@ struct StageOutput {
     bool writesPointSize = false;
     bool discards = false;
     bool usesPointCoord = false;  // fragment: reads gl_PointCoord (flip flag in kSlotDriverUniforms)
-    bool flatInputs = false;      // fragment: has flat inputs (provoking vertex matters)
+    bool flatInputs = false;      // fragment: has flat inputs, or vertexOrder (provoking vertex matters)
+    bool vertexOrder = false;     // fragment: reads pervertexNV inputs or gl_BaryCoordNV (fragmentWithVertexOrder)
     // Compute: 256-byte blocks of kSlotSharedMemory each work group takes (0:
     // the shared variables are in threadgroup memory).
     uint16_t sharedMemoryBlocks = 0;
@@ -583,6 +584,13 @@ std::string fragmentAtSampleRate(const std::string& msl);
 // section 14.9.3); Metal applies [[sample_mask]] to single-sample targets
 // too, so this variant writes all ones (empty if the stage writes no mask).
 std::string fragmentIgnoringSampleMask(const std::string& msl);
+
+// GL_NV_fragment_shader_barycentric: how Metal's vertices 0, 1 and 2 of a
+// primitive relate to the extension's. With GL's last-vertex convention,
+// draws list the provoking vertex first (Metal flat-shades from it), so
+// GL's vertex k is Metal's k + 1 (triangles), or the other one (lines).
+constexpr unsigned kVertexOrderSame = 0, kVertexOrderRotated = 1, kVertexOrderSwapped = 2;
+std::string fragmentWithVertexOrder(const std::string& msl, unsigned order);
 
 // GL 4.5 cull distances (Metal has none): the fragment function discards
 // the fragments of primitives with one of the vertex stage's `count`

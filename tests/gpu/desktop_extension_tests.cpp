@@ -1,8 +1,10 @@
 // The desktop extensions of issue #157.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -26,11 +28,14 @@ T proc(const char* name) {
 
 // Commands the shared test list (gpu.h) leaves out.
 #define glColor4f proc<PFN_glColor4f>("glColor4f")
+#define glDrawBuffer proc<PFN_glDrawBuffer>("glDrawBuffer")
 #define glGetBooleanv proc<PFN_glGetBooleanv>("glGetBooleanv")
 #define glGetTexParameterfv proc<PFN_glGetTexParameterfv>("glGetTexParameterfv")
 #define glPopAttrib proc<PFN_glPopAttrib>("glPopAttrib")
 #define glPushAttrib proc<PFN_glPushAttrib>("glPushAttrib")
 #define glRectf proc<PFN_glRectf>("glRectf")
+#define glStencilFunc proc<PFN_glStencilFunc>("glStencilFunc")
+#define glStencilOp proc<PFN_glStencilOp>("glStencilOp")
 #define glTexParameteriv proc<PFN_glTexParameteriv>("glTexParameteriv")
 // (end of the commands)
 
@@ -498,4 +503,263 @@ void main() {
                              g.either, either, g.khr, any | (any ^ 1) << 1 | odd << 2 | before << 3);
     }
     CHECK_EQ(wrong, 0);
+}
+
+// GL_NV_fragment_shader_barycentric: which vertices are numbered 0, 1 and 2
+// for each kind of primitive (the extension's tables X.1 and X.2), and that
+// the barycentric coordinates weigh those vertices.
+namespace {
+constexpr const char* kBaryVertex = R"(#version 450
+out Block { vec4 color; flat int id; float ramp[2]; mat2 m; } o;
+out int number;
+out float wave;
+uniform int shape;
+void main() {
+    // A zigzag, so every primitive of a strip has an area; w differs by vertex.
+    int i = gl_VertexID % 16;
+    vec2 p = vec2(-0.95 + 0.27 * float(i / 2) + 0.1 * float(i & 1), (i & 1) == 0 ? -0.8 + 0.02 * i : 0.8 - 0.03 * i);
+    if (shape == 1) p = vec2(cos(float(i) * 1.2), sin(float(i) * 1.2)) * 0.9;        // a convex fan
+    if (shape == 2) p.y = (i >> 1 & 1) == 0 ? -0.8 : 0.8;                            // without the adjacent vertices
+    float w = 1.0 + 0.25 * float(i % 3);
+    gl_Position = vec4(p * w, 0.0, w);
+    o.color = vec4(i, i * 2, i * 3, 1); o.id = i; o.ramp[0] = i; o.ramp[1] = 10.0 * i; o.m = mat2(i, i + 1, i + 2, i + 3);
+    number = i; wave = float((i * 5) % 7);
+})";
+constexpr const char* kBaryFragment = R"(#version 450
+#extension GL_NV_fragment_shader_barycentric : require
+in pervertexNV Block { vec4 color; int id; float ramp[2]; mat2 m; } v[];
+flat in int number;
+in float wave;
+layout(location = 0) out vec4 color;
+layout(location = 1) out vec4 check;
+uniform int vertices;
+float blend(float a, float b, float c) { return dot(vec3(a, b, c), gl_BaryCoordNV); }
+void main() {
+    color = vec4(v[0].id, v[1].id, vertices > 2 ? v[2].id : -1, 1);
+    float waves[3];
+    bool same = true;
+    for (int i = 0; i < 3; ++i) {
+        waves[i] = i < vertices ? float((v[i].id * 5) % 7) : 0.0;
+        if (i < vertices) same = same && v[i].color.y == 2.0 * v[i].id && v[i].ramp[1] == 10.0 * v[i].id && v[i].m[1][0] == v[i].id + 2.0;
+    }
+    check = vec4(blend(waves[0], waves[1], waves[2]) - wave, number, same ? 1 : 0, gl_BaryCoordNV.x + gl_BaryCoordNV.y + gl_BaryCoordNV.z);
+})";
+
+using Triple = std::array<int, 3>;
+
+// The vertices of primitive `i` of `n` vertices.
+Triple expectedVertices(GLenum mode, bool last, int i, int n) {
+    const bool odd = i & 1;
+    switch (mode) {
+    case GL_LINES: return {2 * i, 2 * i + 1, -1};
+    case GL_LINE_STRIP: return {i, i + 1, -1};
+    case GL_LINE_LOOP: return i == n - 1 ? Triple{n - 1, 0, -1} : Triple{i, i + 1, -1};
+    case GL_TRIANGLES: return {3 * i, 3 * i + 1, 3 * i + 2};
+    case GL_TRIANGLE_STRIP: return !odd ? Triple{i, i + 1, i + 2} : last ? Triple{i + 1, i, i + 2} : Triple{i, i + 2, i + 1};
+    case GL_TRIANGLE_FAN: return last ? Triple{0, i + 1, i + 2} : Triple{i + 1, i + 2, 0};
+    case GL_LINES_ADJACENCY: return {4 * i + 1, 4 * i + 2, -1};
+    case GL_LINE_STRIP_ADJACENCY: return {i + 1, i + 2, -1};
+    case GL_TRIANGLES_ADJACENCY: return {6 * i, 6 * i + 2, 6 * i + 4};
+    default:  // GL_TRIANGLE_STRIP_ADJACENCY
+        return !odd ? Triple{2 * i, 2 * i + 2, 2 * i + 4} : last ? Triple{2 * i + 2, 2 * i, 2 * i + 4} : Triple{2 * i, 2 * i + 4, 2 * i + 2};
+    }
+}
+
+// Reads both targets back; every covered pixel's vertices must be one of `want`, and each of those seen.
+void checkBarycentrics(GLsizei size, const std::vector<Triple>& want, bool last, const char* what) {
+    std::vector<float> color(static_cast<size_t>(size) * size * 4), check(color.size());
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+    glReadPixels(0, 0, size, size, GL_RGBA, GL_FLOAT, color.data());
+    glReadBuffer(GL_COLOR_ATTACHMENT1);
+    glReadPixels(0, 0, size, size, GL_RGBA, GL_FLOAT, check.data());
+    std::set<Triple> seen;
+    int wrong = 0;
+    for (size_t i = 0; i < color.size(); i += 4) {
+        if (color[i + 3] == 0) continue;
+        const Triple t = {static_cast<int>(color[i]), static_cast<int>(color[i + 1]), static_cast<int>(color[i + 2])};
+        seen.insert(t);
+        const int vertices = t[2] < 0 ? 2 : 3;
+        const bool ok = std::find(want.begin(), want.end(), t) != want.end() && std::fabs(check[i]) < 0.02f &&
+                        check[i + 1] == static_cast<float>(t[static_cast<size_t>(last ? vertices - 1 : 0)]) && check[i + 2] == 1 &&
+                        std::fabs(check[i + 3] - 1) < 0.001f;
+        if (!ok && !wrong++)
+            std::fprintf(stderr, "  %s: vertices %d %d %d, interpolation off by %g, flat %g, members %g, sum %g\n", what, t[0], t[1],
+                         t[2], check[i], check[i + 1], check[i + 2], check[i + 3]);
+    }
+    CHECK_EQ(wrong, 0);
+    if (seen.size() != want.size()) std::fprintf(stderr, "  %s: %zu primitives seen of %zu\n", what, seen.size(), want.size());
+    CHECK_EQ(seen.size(), want.size());
+}
+
+struct BaryTarget {
+    GLuint textures[2] = {}, framebuffer = 0, vao = 0;
+    BaryTarget() {
+        glGenTextures(2, textures);
+        glGenFramebuffers(1, &framebuffer);
+        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+        for (int i = 0; i < 2; ++i) {
+            glBindTexture(GL_TEXTURE_2D, textures[i]);
+            glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA32F, 256, 256);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, static_cast<GLenum>(GL_COLOR_ATTACHMENT0 + i), GL_TEXTURE_2D, textures[i], 0);
+        }
+        const GLenum buffers[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+        glDrawBuffers(2, buffers);
+        glViewport(0, 0, 256, 256);
+        glClearColor(0, 0, 0, 0);
+        glGenVertexArrays(1, &vao);
+        glBindVertexArray(vao);
+    }
+};
+}  // namespace
+
+TEST(gpu_fragment_shader_barycentric) {
+    gpu::Fixture fixture(16, 16, false, 46);
+    if (!advertised("GL_NV_fragment_shader_barycentric")) {
+        std::fprintf(stderr, "  (no GL_NV_fragment_shader_barycentric here)\n");
+        return;
+    }
+    BaryTarget target;
+    const GLuint p = linked({{GL_VERTEX_SHADER, kBaryVertex}, {GL_FRAGMENT_SHADER, kBaryFragment}});
+    glUseProgram(p);
+    const GLint vertices = glGetUniformLocation(p, "vertices"), shape = glGetUniformLocation(p, "shape");
+    // Vertex i + 16 looks like i: a base vertex, and indices of every kind.
+    GLuint elements = 0;
+    glGenBuffers(1, &elements);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, elements);
+    std::vector<GLushort> indices;
+    for (GLushort i = 0; i < 12; ++i) indices.push_back(i);
+    indices.push_back(0xffff);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(indices.size() * 2), indices.data(), GL_STATIC_DRAW);
+    const struct {
+        GLenum mode;
+        int count, primitives, size;
+        const char* name;
+    } modes[] = {{GL_LINES, 12, 6, 2, "lines"}, {GL_LINE_STRIP, 12, 11, 2, "line strip"}, {GL_LINE_LOOP, 12, 12, 2, "line loop"},
+                 {GL_TRIANGLES, 12, 4, 3, "triangles"}, {GL_TRIANGLE_STRIP, 12, 10, 3, "triangle strip"},
+                 {GL_TRIANGLE_FAN, 5, 3, 3, "triangle fan"}, {GL_LINES_ADJACENCY, 12, 3, 2, "lines adjacency"},
+                 {GL_LINE_STRIP_ADJACENCY, 12, 9, 2, "line strip adjacency"}, {GL_TRIANGLES_ADJACENCY, 12, 2, 3, "triangles adjacency"}};
+    for (const bool last : {true, false}) {
+        glProvokingVertex(last ? GL_LAST_VERTEX_CONVENTION : GL_FIRST_VERTEX_CONVENTION);
+        for (const auto& m : modes)
+            for (int how = 0; how < 4; ++how) {
+                glUniform1i(vertices, m.size);
+                glUniform1i(shape, m.mode == GL_TRIANGLE_FAN ? 1 : m.mode == GL_TRIANGLES_ADJACENCY ? 2 : 0);
+                glClear(GL_COLOR_BUFFER_BIT);
+                if (how == 3) glEnable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
+                if (how == 0) glDrawArrays(m.mode, 0, m.count);
+                if (how == 1) glDrawElements(m.mode, m.count, GL_UNSIGNED_SHORT, nullptr);
+                if (how == 2) glDrawElementsBaseVertex(m.mode, m.count, GL_UNSIGNED_SHORT, nullptr, 16);
+                if (how == 3) glDrawElements(m.mode, m.count + (m.count == 12 ? 1 : 0), GL_UNSIGNED_SHORT, nullptr);
+                glDisable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
+                std::vector<Triple> want;
+                for (int i = 0; i < m.primitives; ++i) want.push_back(expectedVertices(m.mode, last, i, m.count));
+                checkBarycentrics(256, want, last, (std::string(m.name) + (last ? ", last" : ", first") + " #" + std::to_string(how)).c_str());
+            }
+    }
+    CHECK_GL();
+}
+
+TEST(gpu_fragment_shader_barycentric_stages) {
+    gpu::Fixture fixture(16, 16, false, 46);
+    if (!advertised("GL_NV_fragment_shader_barycentric")) return;
+    BaryTarget target;
+    // Vertices from a geometry shader, as though its strip were drawn.
+    const GLuint p = linked({{GL_VERTEX_SHADER, "#version 450\nvoid main() {}"}, {GL_GEOMETRY_SHADER, R"(#version 450
+layout(points) in; layout(triangle_strip, max_vertices = 6) out;
+out int id;
+void main() {
+    for (int i = 0; i < 6; ++i) {
+        id = i; gl_Position = vec4(-0.9 + 0.3 * i, (i & 1) == 0 ? -0.8 : 0.8, 0, 1); EmitVertex();
+    }
+})"}, {GL_FRAGMENT_SHADER, R"(#version 450
+#extension GL_NV_fragment_shader_barycentric : require
+pervertexNV in int id[3];
+layout(location = 0) out vec4 color;
+layout(location = 1) out vec4 check;
+void main() {
+    color = vec4(id[0], id[1], id[2], 1);
+    // Window positions from the vertices' weights.
+    vec3 x = -0.9 + 0.3 * vec3(id[0], id[1], id[2]);
+    check = vec4(dot(x, gl_BaryCoordNV) - (gl_FragCoord.x / 128.0 - 1.0), 0, 1, dot(vec3(1), gl_BaryCoordNoPerspNV));
+})"}});
+    glUseProgram(p);
+    for (const bool last : {true, false}) {
+        glProvokingVertex(last ? GL_LAST_VERTEX_CONVENTION : GL_FIRST_VERTEX_CONVENTION);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDrawArrays(GL_POINTS, 0, 1);
+        std::vector<float> color(256 * 256 * 4), check(color.size());
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        glReadPixels(0, 0, 256, 256, GL_RGBA, GL_FLOAT, color.data());
+        glReadBuffer(GL_COLOR_ATTACHMENT1);
+        glReadPixels(0, 0, 256, 256, GL_RGBA, GL_FLOAT, check.data());
+        std::set<Triple> seen, want;
+        float worst = 0;
+        for (size_t i = 0; i < color.size(); i += 4) {
+            if (color[i + 3] == 0) continue;
+            seen.insert({static_cast<int>(color[i]), static_cast<int>(color[i + 1]), static_cast<int>(color[i + 2])});
+            worst = std::max({worst, std::fabs(check[i]), std::fabs(check[i + 3] - 1)});
+        }
+        for (int i = 0; i < 4; ++i) want.insert(expectedVertices(GL_TRIANGLE_STRIP, last, i, 6));
+        CHECK(seen == want);
+        if (seen != want)
+            for (const Triple& t : seen) std::fprintf(stderr, "  %s: %d %d %d\n", last ? "last" : "first", t[0], t[1], t[2]);
+        CHECK(worst < 0.001f);
+    }
+    CHECK_GL();
+}
+
+// GL_ARB_shader_stencil_export: the reference the test and GL_REPLACE use.
+TEST(gpu_shader_stencil_export) {
+    gpu::Fixture fixture(16, 16, false, 46);
+    CHECK(advertised("GL_ARB_shader_stencil_export"));
+    FloatTarget target(8, 8);
+    GLuint stencil = 0;
+    glGenRenderbuffers(1, &stencil);
+    glBindRenderbuffer(GL_RENDERBUFFER, stencil);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, 8, 8);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, stencil);
+    CHECK_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), static_cast<GLenum>(GL_FRAMEBUFFER_COMPLETE));
+    const GLuint p = linked({{GL_VERTEX_SHADER, "#version 140\nvoid main() { gl_Position = vec4(vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4.0 - 1.0, 0, 1); }"},
+                             {GL_FRAGMENT_SHADER, "#version 140\n#extension GL_ARB_shader_stencil_export : require\nout vec4 color;\n"
+                                                  "void main() { color = vec4(1); gl_FragStencilRefARB = int(gl_FragCoord.x) * 16 + int(gl_FragCoord.y); }"}});
+    GLuint vao = 0;
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glClearStencil(7);
+    glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    glEnable(GL_STENCIL_TEST);
+    glStencilFunc(GL_ALWAYS, 99, 0xff);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+    auto matches = [&](auto want) {
+        GLubyte s[64] = {};
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glReadPixels(0, 0, 8, 8, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, s);
+        int wrong = 0;
+        for (int i = 0; i < 64; ++i) wrong += s[i] != want(i % 8, i / 8);
+        return wrong == 0;
+    };
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK(matches([](int x, int y) { return x * 16 + y; }));
+    // The test compares the exported value too: 7 < x * 16 + y fails in the first column.
+    glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    glStencilFunc(GL_GREATER, 0, 0xff);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK(matches([](int x, int y) { return x ? x * 16 + y : 7; }));
+    // No colour attachment: the pass is not taken for one whose fragment stage does nothing.
+    glDrawBuffer(GL_NONE);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+    glClear(GL_STENCIL_BUFFER_BIT);
+    glStencilFunc(GL_ALWAYS, 0, 0xff);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK(matches([](int x, int y) { return x * 16 + y; }));
+    CHECK_GL();
+    // Without a stencil buffer the shader still draws.
+    FloatTarget plain(8, 8);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    float pixel[4] = {};
+    glReadPixels(3, 3, 1, 1, GL_RGBA, GL_FLOAT, pixel);
+    CHECK_NEAR(pixel[0], 1, 0);
+    CHECK_GL();
 }

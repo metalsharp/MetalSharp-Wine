@@ -830,6 +830,51 @@ std::string fragmentIgnoringSampleMask(const std::string& msl) {
     return out;
 }
 
+namespace {
+constexpr const char* kVertexOrderDefault = "#define wmgl_VertexOrder 0\n";
+
+// Defines the vertex numbers SPIRV-Cross reads vertex_value inputs with, and
+// puts the barycentric coordinates in the same order. False: neither is read.
+bool addVertexOrder(std::string& msl) {
+    const size_t structAt = msl.find("struct main0_in\n{");
+    size_t fn = msl.find("fragment ");
+    if (structAt == std::string::npos || fn == std::string::npos) return false;
+    const bool perVertex = msl.find("vertex_value<") != std::string::npos;
+    std::string reorder;
+    for (const char* name : {"gl_BaryCoordEXT", "gl_BaryCoordNoPerspEXT"})
+        if (const size_t at = msl.find(std::string(" ") + name + " [[", structAt); at != std::string::npos && at < fn)
+            reorder += std::string("\n    in.") + name + " = wmgl_vertexOrdered(in." + name + ");";
+    if (!perVertex && reorder.empty()) return false;
+    if (const size_t body = msl.find("\n{", fn); body != std::string::npos) msl.insert(body + 2, reorder);
+    msl.insert(structAt, std::string(kVertexOrderDefault) +
+                             "#if wmgl_VertexOrder == 1\n"
+                             "#define wmgl_VertexIndex0 vertex_index::second\n"
+                             "#define wmgl_VertexIndex1 vertex_index::third\n"
+                             "#define wmgl_VertexIndex2 vertex_index::first\n"
+                             "static inline float3 wmgl_vertexOrdered(float3 b) { return b.yzx; }\n"
+                             "#elif wmgl_VertexOrder == 2\n"
+                             "#define wmgl_VertexIndex0 vertex_index::second\n"
+                             "#define wmgl_VertexIndex1 vertex_index::first\n"
+                             "#define wmgl_VertexIndex2 vertex_index::third\n"
+                             "static inline float3 wmgl_vertexOrdered(float3 b) { return b.yxz; }\n"
+                             "#else\n"
+                             "#define wmgl_VertexIndex0 vertex_index::first\n"
+                             "#define wmgl_VertexIndex1 vertex_index::second\n"
+                             "#define wmgl_VertexIndex2 vertex_index::third\n"
+                             "static inline float3 wmgl_vertexOrdered(float3 b) { return b; }\n"
+                             "#endif\n\n");
+    return true;
+}
+}  // namespace
+
+std::string fragmentWithVertexOrder(const std::string& msl, unsigned order) {
+    const size_t at = msl.find(kVertexOrderDefault);
+    if (at == std::string::npos) return msl;
+    std::string out = msl;
+    out.replace(at, std::strlen(kVertexOrderDefault), "#define wmgl_VertexOrder " + std::to_string(order) + "\n");
+    return out;
+}
+
 std::string fragmentWithCullDistances(const std::string& msl, int count) {
     if (count <= 0 || count > 8) return msl;
     std::string out = msl;
@@ -2765,10 +2810,14 @@ namespace {
 // requiring one does not compile, and one enabling it gets a warning and
 // none of its features (GLSL 4.60 section 3.3). Their directives become
 // comments.
-bool withoutMetal3Extensions(std::string& source, std::string& log) {
-    if (limits::metal3().load()) return true;
+bool withoutGpuExtensions(std::string& source, std::string& log) {
+    const bool metal3 = limits::metal3().load(), perVertex = limits::perVertexInputs().load();
+    if (metal3 && perVertex) return true;
     static const std::regex kDirective(
-        R"(^[ \t]*#[ \t]*extension[ \t]+(GL_NV_shader_atomic_int64|GL_EXT_shader_atomic_int64|GL_ARB_bindless_texture)[ \t]*:[ \t]*(\w+))");
+        R"(^[ \t]*#[ \t]*extension[ \t]+(GL_NV_shader_atomic_int64|GL_EXT_shader_atomic_int64|GL_ARB_bindless_texture|GL_NV_fragment_shader_barycentric|GL_EXT_fragment_shader_barycentric)[ \t]*:[ \t]*(\w+))");
+    auto supported = [&](const std::string& name) {
+        return name.find("barycentric") != std::string::npos ? perVertex : metal3;
+    };
     std::string out;
     size_t at = 0;
     bool ok = true;
@@ -2777,7 +2826,7 @@ bool withoutMetal3Extensions(std::string& source, std::string& log) {
         if (end == std::string::npos) end = source.size();
         std::string line = source.substr(at, end - at);
         std::smatch m;
-        if (std::regex_search(line, m, kDirective) && m[2] != "disable") {
+        if (std::regex_search(line, m, kDirective) && m[2] != "disable" && !supported(m[1])) {
             if (m[2] == "require") {
                 log += "ERROR: extension '" + m[1].str() + "' is not supported on this GPU\n";
                 ok = false;
@@ -2798,7 +2847,7 @@ CompileResult compileUncached(Stage stage, const std::string& given) {
     initGlslang();
     CompileResult result;
     std::string original = given;
-    if (!withoutMetal3Extensions(original, result.log)) return result;
+    if (!withoutGpuExtensions(original, result.log)) return result;
     // Subroutines are lowered first: glslang does not implement them.
     const SubroutineLowering subroutines = lowerSubroutines(stage, spliceLineContinuations(original));
     if (!subroutines.ok) {
@@ -5089,6 +5138,7 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
                 result.log += "error: an image float atomics use is passed to a function in another stage\n";
                 return result;
             }
+            if (s == static_cast<int>(Stage::Fragment) && !splitPerVertexInputs(spirv, result.log)) return result;
             if (!lowerFp64(spirv, result.log)) return result;
             BorderMsl msl(std::move(spirv));
             msl.renameMetalFunctionObjects();
@@ -5530,7 +5580,8 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
             }
             if (s == static_cast<int>(Stage::Fragment)) {
                 stage.usesPointCoord = patchPointCoord(stage.msl);
-                stage.flatInputs = hasFlatInputs(stage.msl);
+                stage.vertexOrder = addVertexOrder(stage.msl);
+                stage.flatInputs = stage.vertexOrder || hasFlatInputs(stage.msl);
                 stage.msl = fragmentSampleMaskInPerSample(stage.msl);
             }
             // WINEMETALGL_DUMP_SHADERS=1 prints every generated MSL stage (debugging aid).

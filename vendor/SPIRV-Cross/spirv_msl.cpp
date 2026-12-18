@@ -3737,8 +3737,36 @@ void CompilerMSL::add_variable_to_interface_block(StorageClass storage, const st
 		return;
 	}
 
+	// WineMetalGL: an array of scalars or vectors with a value per vertex
+	// (wmgl::shader::splitPerVertexInputs makes every per-vertex input one)
+	// is a vertex_value<T>, read into a local array at the start.
 	if (storage == StorageClassInput && has_decoration(var.self, DecorationPerVertexKHR))
-		SPIRV_CROSS_THROW("PerVertexKHR decoration is not supported in MSL.");
+	{
+		if (!is_array(var_type) || var_type.array.size() != 1 || is_matrix(var_type) || var_type.basetype == SPIRType::Struct)
+			SPIRV_CROSS_THROW("PerVertexKHR inputs must be arrays of scalars or vectors in MSL.");
+		uint32_t element_type_id = var_type.parent_type;
+		uint32_t ib_mbr_idx = uint32_t(ib_type.member_types.size());
+		uint32_t value_type_id = ir.increase_bound_by(1);
+		auto &value_type = set<SPIRType>(value_type_id, get<SPIRType>(element_type_id));
+		value_type.basetype = SPIRType::Interpolant;
+		value_type.parent_type = element_type_id;
+		set_decoration(value_type_id, DecorationPerVertexKHR);
+		ib_type.member_types.push_back(value_type_id);
+		string mbr_name = ensure_valid_name(to_expression(var.self), "m");
+		set_member_name(ib_type.self, ib_mbr_idx, mbr_name);
+		uint32_t locn = get_decoration(var.self, DecorationLocation);
+		set_member_decoration(ib_type.self, ib_mbr_idx, DecorationLocation, locn);
+		mark_location_as_used_by_shader(locn, get<SPIRType>(element_type_id), storage);
+		auto &entry_func = get<SPIRFunction>(ir.default_entry_point);
+		entry_func.add_local_variable(var.self);
+		vars_needing_early_declaration.push_back(var.self);
+		uint32_t vertices = to_array_size_literal(var_type);
+		entry_func.fixup_hooks_in.push_back([=, &var]() {
+			for (uint32_t i = 0; i < vertices; i++)
+				statement(to_name(var.self), "[", i, "] = ", ib_var_ref, ".", mbr_name, ".get(wmgl_VertexIndex", i, ");");
+		});
+		return;
+	}
 
 	// If variable names alias, they will end up with wrong names in the interface struct, because
 	// there might be aliases in the member name cache and there would be a mismatch in fixup_in code.
@@ -4080,9 +4108,7 @@ uint32_t CompilerMSL::add_interface_block(StorageClass storage, bool patch)
 		// Barycentric inputs must be emitted in stage-in, because they can have interpolation arguments.
 		if (is_active && (bi_type == BuiltInBaryCoordKHR || bi_type == BuiltInBaryCoordNoPerspKHR))
 		{
-			if (has_seen_barycentric)
-				SPIRV_CROSS_THROW("Cannot declare both BaryCoordNV and BaryCoordNoPerspNV in same shader in MSL.");
-			has_seen_barycentric = true;
+			// WineMetalGL: Metal takes both kinds in one shader.
 			hidden = false;
 		}
 
@@ -15855,6 +15881,8 @@ string CompilerMSL::type_to_glsl(const SPIRType &type, uint32_t id, bool member)
 		return join("patch_control_point<", type_to_glsl(get<SPIRType>(type.parent_type), id), ">");
 
 	case SPIRType::Interpolant:
+		if (has_decoration(type.self, DecorationPerVertexKHR)) // WineMetalGL
+			return join("vertex_value<", type_to_glsl(get<SPIRType>(type.parent_type), id), ">");
 		return join("interpolant<", type_to_glsl(get<SPIRType>(type.parent_type), id), ", interpolation::",
 		            has_decoration(type.self, DecorationNoPerspective) ? "no_perspective" : "perspective", ">");
 

@@ -25,16 +25,16 @@ namespace {
 // Every field of the structs below is written. Adding a field changes a
 // struct's size: these fail to compile until the field is serialized (and
 // kFormat moves on).
-static_assert(sizeof(StageOutput) == 184, "serialize the new StageOutput field");
+static_assert(sizeof(StageOutput) == 192, "serialize the new StageOutput field");
 static_assert(sizeof(StageOutput::VertexInput) == 24 && sizeof(StageOutput::FragOutput) == 12 &&
               sizeof(StageOutput::StorageArg) == 12, "serialize the new StageOutput member field");
 static_assert(sizeof(TransformFeedbackVarying) == 112, "serialize the new TransformFeedbackVarying field");
-static_assert(sizeof(GeometryEmulation) == 432 && sizeof(GeometryEmulation::Field) == 40,
+static_assert(sizeof(GeometryEmulation) == 448 && sizeof(GeometryEmulation::Field) == 40,
               "serialize the new GeometryEmulation field");
-static_assert(sizeof(TessellationEmulation) == 248, "serialize the new TessellationEmulation field");
+static_assert(sizeof(TessellationEmulation) == 256, "serialize the new TessellationEmulation field");
 static_assert(sizeof(SubroutineStageInfo) == 80 && sizeof(SubroutineStageInfo::Function) == 56 &&
               sizeof(SubroutineStageInfo::Uniform) == 112, "serialize the new SubroutineStageInfo field");
-static_assert(sizeof(LinkResult) == 3360 && sizeof(LinkResult::BuiltinUniforms) == 28, "serialize the new LinkResult field");
+static_assert(sizeof(LinkResult) == 3448 && sizeof(LinkResult::BuiltinUniforms) == 28, "serialize the new LinkResult field");
 static_assert(sizeof(UniformInfo) == 80 && sizeof(AtomicCounterBufferInfo) == 72 && sizeof(StorageBlockInfo) == 64 &&
               sizeof(BufferVariableInfo) == 64 && sizeof(UniformBlockInfo) == 96 && sizeof(AttribInfo) == 48 &&
               sizeof(FragOutputInfo) == 40 && sizeof(InterfaceVariableInfo) == 56 && sizeof(ImageSlotInfo) == 40 &&
@@ -44,7 +44,7 @@ static_assert(sizeof(UniformInfo) == 80 && sizeof(AtomicCounterBufferInfo) == 72
 // 3: uniform block sizes padded to 16 bytes; 4: StageOutput::atomic64Locks;
 // 5: LinkResult::computeVariableGroupSize; 6: GL_ARB_bindless_texture handles;
 // 7: GL_EXT_mesh_shader (task and mesh stages, LinkResult::mesh)
-constexpr uint32_t kFormat = 7;
+constexpr uint32_t kFormat = 8;
 constexpr char kMagic[8] = {'W', 'M', 'G', 'L', 'L', 'N', 'K', '1'};
 
 // ------------------------------------------------------------ the format
@@ -186,7 +186,7 @@ WMGL_IO(ImageSlotInfo, s.type, s.format, s.stageTexture)
 WMGL_IO(SamplerSlotInfo, s.type, s.textureTarget, s.shadow, s.stageTexture, s.sampled)
 WMGL_IO(HandleSlotInfo, s.type, s.textureTarget, s.image, s.shadow, s.bindless, s.offset)
 WMGL_IO(StageOutput, s.present, s.msl, s.mslNoRaster, s.entryPoint, s.spirv, s.usesDefaultUniforms, s.usesDriverUniforms,
-        s.writesPointSize, s.discards, s.usesPointCoord, s.flatInputs, s.sharedMemoryBlocks, s.atomic64Locks, s.vertexInputs,
+        s.writesPointSize, s.discards, s.usesPointCoord, s.flatInputs, s.vertexOrder, s.sharedMemoryBlocks, s.atomic64Locks, s.vertexInputs,
         s.fragOutputs, s.storageArgs)
 WMGL_IO(TransformFeedbackVarying, s.name, s.type, s.size, s.components, s.buffer, s.offset, s.expression, s.array, s.source,
         s.stream, s.sourceOffset)
@@ -291,6 +291,7 @@ const std::string& buildIdentity() {
         // changes it on one machine).
         id += limits::nativeAtomic64MinMax().load() ? " atomic64-minmax" : "";
         id += limits::metal3().load() ? " metal3" : "";
+        id += limits::perVertexInputs().load() ? " pervertex" : "";
         id += limits::argumentSamplers().load() ? " argument-samplers" : "";
         for (const char* name : {"WINEMETALGL_TCS_LAZY_INPUTS", "WINEMETALGL_TCS_PATCHES_PER_GROUP"}) {
             const char* v = std::getenv(name);

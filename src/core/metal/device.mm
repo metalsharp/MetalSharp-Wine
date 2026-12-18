@@ -65,6 +65,10 @@ Device::Device() {
     const FamilyCaps family = familyCaps(gpu);
     caps_.metal3 = family.metal3;
     limits::metal3().store(caps_.metal3);
+#if !TARGET_OS_SIMULATOR && (defined(__MAC_26_0) || defined(__IPHONE_26_0))
+    caps_.perVertexInputs = family.perVertexInputs && device_.supportsShaderBarycentricCoordinates;
+#endif
+    limits::perVertexInputs().store(caps_.perVertexInputs);
     caps_.meshShaders = caps_.metal3;
     caps_.meshGridThreadgroups = family.meshGridThreadgroups;
     caps_.unalignedVertexFetch = family.unalignedVertexFetch;
