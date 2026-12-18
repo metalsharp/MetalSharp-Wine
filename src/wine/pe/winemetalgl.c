@@ -3,6 +3,7 @@
  * adapted from Wine (wgl_formats.c). */
 
 #include "wmgl_pe.h"
+#include "hole_rules.h"
 
 int wmgl_log_max;
 
@@ -545,6 +546,8 @@ static void hwnd_placement( HWND hwnd, HWND gone, struct wmgl_window_placement *
          child = GetWindow( child, GW_HWNDNEXT ))
     {
         if (child == gone || !IsWindowVisible( child ) || is_tracked( child )) continue;
+        /* A WS_EX_TRANSPARENT child gets no hole (hole_rules.h). */
+        if (!wmgl_ex_style_needs_hole( GetWindowLongW( child, GWL_EXSTYLE ) )) continue;
         GetWindowRect( child, &rect );
         MapWindowPoints( HWND_DESKTOP, top_level, (POINT *)&rect, 2 );
         if (!IntersectRect( &rect, &rect, &clip )) continue;
