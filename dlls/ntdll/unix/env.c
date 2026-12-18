@@ -1443,7 +1443,10 @@ static void add_appcompat_list( WCHAR **env, SIZE_T *pos, SIZE_T *size, const ch
 static void set_vulkan_dlss( WCHAR **env, SIZE_T *pos, SIZE_T *size, const WCHAR *image )
 {
     static const char *const programs[] = { "DOOMEternalx64vk.exe", "DOOMSandBox64vk.exe" };
-    static const char *const names[] = { "METALSHARP_VULKAN_DLSS", "MVK_CONFIG_ENABLE_EXPERIMENTAL_RAY_TRACING" };
+    /* the last shows VK_NV_mesh_shader: on NVIDIA GPUs, ray tracing can be turned on only where it is listed, and the
+     * game neither enables nor uses it */
+    static const char *const names[] = { "METALSHARP_VULKAN_DLSS", "MVK_CONFIG_ENABLE_EXPERIMENTAL_RAY_TRACING",
+                                         "METALSHARP_VULKAN_SHOW_NV_MESH_SHADER" };
     unsigned int i, device, driver_version;
     const WCHAR *name = image, *p;
     const char *description;
