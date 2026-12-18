@@ -1,0 +1,70 @@
+From 3db0b938bdd9e4be5c0a5de795808e4d7202f800 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 18 Dec 2026 12:40:40 -0700
+Subject: [PATCH 197/197] ntdll: METALSHARP_VULKAN_DLSS=1 has MetalVulkan's NGX core
+ with every Direct3D backend.
+
+Vulkan programs got the VKD3D lane's NGX core only with that backend. With DXMT or
+D3DMetal, whose own core has no DLSS for Vulkan, a Vulkan game such as DOOM Eternal
+had none. The arm64 build's ntdll already does this.
+---
+ dlls/ntdll/unix/loader.c | 32 +++++++++++++++++++++++++++++++-
+ 1 file changed, 31 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index c588076957a..6293dde6de1 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -1608,6 +1608,17 @@ static BOOL is_d7vk_proxy_file( const UNICODE_STRING *nt_name )
+     return TRUE;
+ }
+ 
++/* With METALSHARP_VULKAN_DLSS=1 Vulkan programs use the lane's NGX core (winevulkan has it register itself), whatever
++ * their Direct3D backend is: DXMT's and D3DMetal's have no Vulkan DLSS. */
++static char *vulkan_dlss_ngx_path( const char *name, USHORT machine )
++{
++    const char *enabled = getenv( "METALSHARP_VULKAN_DLSS" );
++
++    if (!enabled || strcmp( enabled, "1" )) return NULL;
++    if (machine != IMAGE_FILE_MACHINE_AMD64 || strcasecmp( name, "nvngx.dll" )) return NULL;
++    return vkd3d_lane_pe_path( "vkd3d-proton", "x86_64-windows", "nvngx.dll" );
++}
++
+ static char *resolve_vkd3d_lane_pe_path( const char *module, USHORT machine )
+ {
+     static const char *const vkd3d_names[] = { "d3d12.dll", "d3d12core.dll", "dxgi.dll", "d3d11.dll", "d3d10core.dll",
+@@ -1780,6 +1791,25 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
+         }
+     }
+ 
++    /* MetalSharp: MetalVulkan's NGX core for a Vulkan program with DLSS, no unix side */
++    {
++        char *ngx = vulkan_dlss_ngx_path( file + pos + 1, search_machine );
++
++        if (ngx)
++        {
++            status = open_builtin_pe_file( ngx, &attr, module, size_ptr, image_info,
++                                           limit_low, limit_high, load_machine, prefer_native, offset );
++            TRACE( "Vulkan NGX core %s for %s -> %#lx\n", debugstr_a(ngx), debugstr_us(nt_name), (long)status );
++            free( ngx );
++            if (status != STATUS_DLL_NOT_FOUND)
++            {
++                ptr = file + pos;
++                vkd3d_lane_pe = TRUE;
++                goto done;
++            }
++        }
++    }
++
+     /* WineForge-Internal: the selected DXMT runtime must win over Wine's build tree. */
+     if (dxmt_graphics_backend_enabled() && is_dxmt_module_name( file + pos + 1 ))
+     {
+@@ -1974,7 +2004,7 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
+ #if defined(__APPLE__) && defined(__x86_64__)
+         if (wfdxcompat_backend_pe)
+             d3dmetal_unixlib = resolve_wfdxcompat_backend_unixlib_path( ptr );
+-        else if (!wfdxcompat_runtime_pe && is_d3dmetal_unixlib_name( ptr ))
++        else if (!wfdxcompat_runtime_pe && !vkd3d_lane_pe && is_d3dmetal_unixlib_name( ptr ))
+             d3dmetal_unixlib = resolve_d3dmetal_unixlib_path( ptr );
+         if (d3dmetal_unixlib) unixlib_path = d3dmetal_unixlib;
+         if (dxmt_runtime_pe)

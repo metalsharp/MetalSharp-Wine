@@ -1,0 +1,380 @@
+From 7f0d79ad468274e02e8c770b715a192c2f1b4df7 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 18 Dec 2026 10:20:00 -0700
+Subject: [PATCH 195/195] win32u, ntdll: Show Vulkan programs the NVIDIA GPU of a DLSS
+ game.
+
+A game that comes with DLSS is shown an RTX 4080 in Windows' device list and by
+Direct3D, but Vulkan named the Mac's GPU. DOOM Eternal's launcher starts the game
+only on a vendor it knows ("Unknown GPU vendor Apple M6"), and the game offers DLSS
+only on NVIDIA's. Vulkan's device and driver properties now name the same GPU,
+except to DXVK, VKD3D and wined3d, which work around the driver they run on.
+
+The launcher is in a folder inside the game's, without a launch.env of its own: such
+a program is shown the game's GPU in Vulkan, and what it starts is set up as the
+game is. DOOM Eternal, and its build for mods, get DLSS on MetalFX and ray tracing
+in Vulkan whatever the Direct3D backend is, with VK_NVX_binary_import, which DLSS
+asks for, shown to them.
+---
+ dlls/ntdll/unix/env.c              | 30 ++++++++++++
+ dlls/ntdll/unix/saved_resolution.c | 75 ++++++++++++++++++++++++++----
+ dlls/win32u/vulkan.c               | 62 ++++++++++++++++++++++++
+ dlls/winevulkan/loader.c           |  9 ++++
+ include/wine/unixlib.h             |  1 +
+ 5 files changed, 169 insertions(+), 8 deletions(-)
+
+diff --git a/dlls/ntdll/unix/env.c b/dlls/ntdll/unix/env.c
+index bd459747f0a..5f5b7e4edd9 100644
+--- a/dlls/ntdll/unix/env.c
++++ b/dlls/ntdll/unix/env.c
+@@ -1437,6 +1437,34 @@ static void add_appcompat_list( WCHAR **env, SIZE_T *pos, SIZE_T *size, const ch
+     free( current );
+ }
+ 
++/* MetalSharp: the games that draw with Vulkan themselves and come with DLSS, shown an NVIDIA GPU (saved_resolution.c),
++ * get NVIDIA's NGX core for Vulkan and Vulkan's ray tracing, whatever their Direct3D backend is, which they do not use.
++ * After launch.env and launch.local.env, so what MetalSharp or the user set stands. */
++static void set_vulkan_dlss( WCHAR **env, SIZE_T *pos, SIZE_T *size, const WCHAR *image )
++{
++    static const char *const programs[] = { "DOOMEternalx64vk.exe", "DOOMSandBox64vk.exe" };
++    static const char *const names[] = { "METALSHARP_VULKAN_DLSS", "MVK_CONFIG_ENABLE_EXPERIMENTAL_RAY_TRACING" };
++    unsigned int i, device, driver_version;
++    const WCHAR *name = image, *p;
++    const char *description;
++    char *value;
++
++    if (!image || !ntdll_get_vulkan_gpu( &device, &description, &driver_version )) return;
++    for (p = image; *p; p++) if (*p == '\\' || *p == '/') name = p + 1;
++    for (i = 0; i < ARRAY_SIZE(programs); i++)
++    {
++        for (p = name; *p && programs[i][p - name]; p++)
++            if (ntdll_towlower( *p ) != ntdll_towlower( (unsigned char)programs[i][p - name] )) break;
++        if (!*p && !programs[i][p - name]) break;
++    }
++    if (i == ARRAY_SIZE(programs)) return;
++    for (i = 0; i < ARRAY_SIZE(names); i++)
++    {
++        if (!(value = get_appcompat_var( *env, *pos, names[i] ))) set_appcompat_var( env, pos, size, names[i], "1" );
++        free( value );
++    }
++}
++
+ static void add_appcompat_environment( WCHAR **env, SIZE_T *pos, SIZE_T *size, const WCHAR *image )
+ {
+     const char *file = getenv( "PROTON_APPCOMPAT_FILE" ), *debug = getenv( "PROTON_APPCOMPAT_DEBUG" );
+@@ -2709,6 +2737,7 @@ static RTL_USER_PROCESS_PARAMETERS *build_initial_params(void)
+         add_launch_environment( &env, &env_pos, &env_size, nt_name.Buffer );
+         disable_launch_ray_tracing( &env, &env_pos, &env_size, nt_name.Buffer );
+         fit_launch_resolution( &env, &env_pos, &env_size, nt_name.Buffer );
++        set_vulkan_dlss( &env, &env_pos, &env_size, nt_name.Buffer );
+         free( nt_name.Buffer );
+     }
+     env[env_pos++] = 0;
+@@ -2863,6 +2892,7 @@ void init_startup_info(void)
+             add_launch_environment( &env, &env_pos, &env_size, image );
+             disable_launch_ray_tracing( &env, &env_pos, &env_size, image );
+             fit_launch_resolution( &env, &env_pos, &env_size, image );
++            set_vulkan_dlss( &env, &env_pos, &env_size, image );
+             free( image );
+         }
+     }
+diff --git a/dlls/ntdll/unix/saved_resolution.c b/dlls/ntdll/unix/saved_resolution.c
+index dd2ce4aca06..12e63328289 100644
+--- a/dlls/ntdll/unix/saved_resolution.c
++++ b/dlls/ntdll/unix/saved_resolution.c
+@@ -225,8 +225,11 @@ static BOOL write_file( const char *path, const char *data, size_t size )
+  * itself, as before, and the programs it starts are. The Steam client and the WebView2 runtime of a
+  * launcher's window are not games and decide "none": Steam and the programs it starts inherit MetalSharp's
+  * configuration, and its games have their own launch.env. Wine's own programs (start, explorer) pass the decision
+- * on unchanged. */
++ * on unchanged. A program Steam starts from a folder inside a game's is the game's own launcher (DOOM Eternal's
++ * launcher/idTechLauncher.exe, beside which there is no launch.env): not set up itself, but the programs it starts
++ * are (doomSandBox/DOOMSandBox64vk.exe, the game with mods), and it is shown the game's GPU in Vulkan. */
+ static BOOL launched_game;
++static BOOL game_helper;           /* in a folder of a game's: launched_by is the game's folder */
+ static char launched_by[PATH_MAX];  /* the variable this program passes on, "" to leave it as it is */
+ 
+ static BOOL is_wine_program( const char *exe )
+@@ -245,6 +248,27 @@ static BOOL is_launched_game( const char *exe )
+     return launched_game;
+ }
+ 
++/* the folder above a program's, within its game's in steamapps/common, that has MetalSharp's launch.env */
++static BOOL find_game_folder_above( const char *exe, char *dir, size_t size )
++{
++    const char *common = strcasestr( exe, "/steamapps/common/" ), *end;
++    char path[PATH_MAX];
++    struct stat st;
++
++    if (!common) return FALSE;
++    common += strlen( "/steamapps/common/" );
++    if (!(end = strrchr( common, '/' ))) return FALSE;
++    while (end > common)
++    {
++        while (--end > common && *end != '/') ;
++        if (end <= common) break;
++        if (snprintf( path, sizeof(path), "%.*s/.metalsharp/launch.env", (int)(end - exe), exe ) < sizeof(path) &&
++            !stat( path, &st ) && S_ISREG( st.st_mode ))
++            return snprintf( dir, size, "%.*s", (int)(end - exe), exe ) < size;
++    }
++    return FALSE;
++}
++
+ static void init_launched_by( const char *exe )
+ {
+     const char *exe_name = strrchr( exe, '/' ), *parent = getenv( "METALSHARP_LAUNCHED_BY" );
+@@ -253,6 +277,7 @@ static void init_launched_by( const char *exe )
+     struct stat st;
+ 
+     launched_game = FALSE;
++    game_helper = FALSE;
+     launched_by[0] = 0;
+     if (!exe_name || is_wine_program( exe )) return;
+     if (is_launcher_helper( exe ))
+@@ -274,6 +299,12 @@ static void init_launched_by( const char *exe )
+         MESSAGE( "MetalSharp: %s was started by the game in %s; it is set up as that game is\n", exe_name + 1,
+                  parent );
+     }
++    else if (find_game_folder_above( exe, launched_by, sizeof(launched_by) ))
++    {
++        game_helper = TRUE;
++        MESSAGE( "MetalSharp: %s belongs to the game in %s; the programs it starts are set up as that game is\n",
++                 exe_name + 1, launched_by );
++    }
+     else if (!parent && backend && *backend)
+     {
+         /* a launcher, most likely: it keeps the display as it is (its window is no game's), and the programs it
+@@ -459,6 +490,16 @@ int metalsharp_dlss_game(void)
+     return dlss_game;
+ }
+ 
++static BOOL vulkan_helper;  /* a launcher inside a DLSS game's folder, shown that game's GPU in Vulkan alone */
++
++static void set_dlss_gpu(void)
++{
++    gpu_vendor = 0x10de;  /* an RTX 4080, and a driver newer than any DLSS game asks for */
++    gpu_device = 0x2704;
++    snprintf( gpu_description, sizeof(gpu_description), "NVIDIA GeForce RTX 4080" );
++    snprintf( gpu_driver_version, sizeof(gpu_driver_version), "35.0.16.1714" );
++}
++
+ static void init_gpu_override( const char *exe )
+ {
+     const char *exe_name = strrchr( exe, '/' ) ? strrchr( exe, '/' ) + 1 : exe;
+@@ -468,6 +509,13 @@ static void init_gpu_override( const char *exe )
+     size_t size;
+ 
+     gpu_override = -1;
++    vulkan_helper = FALSE;
++    if (game_helper && snprintf( path, sizeof(path), "%s/nvngx_dlss.dll", launched_by ) < sizeof(path) &&
++        !access( path, R_OK ))
++    {
++        vulkan_helper = TRUE;
++        set_dlss_gpu();
++    }
+     if (!is_launched_game( exe )) return;
+     gpu_override = 0;
+     if (!file && mullion && (slash = strrchr( mullion, '/' )) &&
+@@ -489,13 +537,7 @@ static void init_gpu_override( const char *exe )
+         }
+         free( text );
+     }
+-    if ((!gpu_vendor || !gpu_device) && !section && dlss_game)
+-    {
+-        gpu_vendor = 0x10de;  /* an RTX 4080, and a driver newer than any DLSS game asks for */
+-        gpu_device = 0x2704;
+-        snprintf( gpu_description, sizeof(gpu_description), "NVIDIA GeForce RTX 4080" );
+-        snprintf( gpu_driver_version, sizeof(gpu_driver_version), "35.0.16.1714" );
+-    }
++    if ((!gpu_vendor || !gpu_device) && !section && dlss_game) set_dlss_gpu();
+     if (!gpu_vendor || !gpu_device) return;
+     gpu_override = 1;
+     MESSAGE( "MetalSharp: %s is shown the GPU %04x:%04x %s, driver %s\n", exe_name, gpu_vendor, gpu_device,
+@@ -517,6 +559,23 @@ int ntdll_get_gpu_override( unsigned int *vendor, unsigned int *device, const ch
+     return gpu_override;
+ }
+ 
++/* MetalSharp: the GPU a Vulkan program is shown (win32u's vulkan.c): the NVIDIA one its game is shown in Windows'
++ * device list and Direct3D, or its launcher, which checks for a GPU vendor it knows. The driver version is in NVIDIA's
++ * packing of Vulkan's. FALSE for a program shown MetalVulkan's own. */
++BOOL ntdll_get_vulkan_gpu( unsigned int *device, const char **description, unsigned int *driver_version )
++{
++    unsigned int a, b, c, d, version = 61714;
++
++    if ((gpu_override != 1 && !vulkan_helper) || gpu_vendor != 0x10de) return FALSE;
++    /* Windows' x.x.16.1714 is NVIDIA's 617.14 */
++    if (sscanf( gpu_driver_version, "%u.%u.%u.%u", &a, &b, &c, &d ) == 4 && c >= 10 && d < 10000)
++        version = (c - 10) * 10000 + d;
++    *device = gpu_device;
++    *description = gpu_description[0] ? gpu_description : "NVIDIA GeForce RTX 4080";
++    *driver_version = ((version / 100) << 22) | ((version % 100) << 14);
++    return TRUE;
++}
++
+ static void init_metalfx_scale( const char *exe )
+ {
+     struct metalfx_options options = {{-1, -1}, {0, 0}};
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index 382ad9e601c..99742999f6e 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -105,6 +105,10 @@ struct instance
+ {
+     struct vulkan_instance obj;
+     BOOL enable_win32_surface;
++    BOOL shown_gpu;         /* MetalSharp: the program is shown the GPU below, not the host's */
++    BOOL shown_nvx;         /* and VK_NVX_binary_import, which DLSS asks for */
++    unsigned int shown_device, shown_driver_version;
++    const char *shown_name;
+ 
+     struct list utils_messengers;
+     struct list report_callbacks;
+@@ -512,6 +516,51 @@ static BOOL can_export_timeline_semaphores( struct vulkan_instance *instance, Vk
+     return !!(props.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT);
+ }
+ 
++/* MetalSharp: a program of a DLSS game draws with Vulkan itself, or is the game's launcher, and is shown the NVIDIA GPU
++ * its game is shown in Windows' device list (ntdll's saved_resolution.c): DOOM Eternal's launcher starts the game only
++ * on a vendor it knows ("Unknown GPU vendor Apple M6"), and the game offers DLSS only on NVIDIA's. Direct3D made of
++ * Vulkan, RTX Remix's renderer included, is told of the real driver, which it works around, and shows its own GPU. */
++static void init_shown_gpu( struct instance *instance, const VkApplicationInfo *app_info )
++{
++    static const char *const translators[] = { "DXVK", "vkd3d", "Damavand" };
++    const char *engine = app_info ? app_info->pEngineName : NULL, *dlss;
++
++    for (int i = 0; engine && i < ARRAY_SIZE(translators); i++)
++        if (!strncmp( engine, translators[i], strlen( translators[i] ) )) return;
++    if (!ntdll_get_vulkan_gpu( &instance->shown_device, &instance->shown_name, &instance->shown_driver_version )) return;
++    instance->shown_gpu = TRUE;
++    /* NVIDIA's NGX library lists it, and VK_NVX_image_view_handle, which MetalVulkan has, as what DLSS needs; only
++     * NVIDIA's own DLSS calls it, and MetalVulkan's NGX core, which runs DLSS on MetalFX, stands in for that */
++    instance->shown_nvx = (dlss = getenv( "METALSHARP_VULKAN_DLSS" )) && !strcmp( dlss, "1" );
++    TRACE( "Engine %s is shown %s.\n", debugstr_a(engine), debugstr_a(instance->shown_name) );
++}
++
++static void show_gpu( struct vulkan_physical_device *physical_device, VkPhysicalDeviceProperties *properties )
++{
++    struct instance *instance = CONTAINING_RECORD( physical_device->instance, struct instance, obj );
++
++    if (!instance->shown_gpu) return;
++    properties->vendorID = 0x10de;
++    properties->deviceID = instance->shown_device;
++    properties->driverVersion = instance->shown_driver_version;
++    properties->deviceType = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
++    snprintf( properties->deviceName, sizeof(properties->deviceName), "%s", instance->shown_name );
++}
++
++/* driverInfo keeps the host's words after the version: the NGX core reads there what MetalFX can do */
++static void show_driver( struct vulkan_physical_device *physical_device, VkDriverId *id, char *name, char *info )
++{
++    struct instance *instance = CONTAINING_RECORD( physical_device->instance, struct instance, obj );
++    char host_info[VK_MAX_DRIVER_INFO_SIZE];
++
++    if (!instance->shown_gpu) return;
++    *id = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
++    snprintf( name, VK_MAX_DRIVER_NAME_SIZE, "NVIDIA" );
++    snprintf( host_info, sizeof(host_info), "%s", info );
++    snprintf( info, VK_MAX_DRIVER_INFO_SIZE, "%u.%02u %s", instance->shown_driver_version >> 22,
++              (instance->shown_driver_version >> 14) & 0xff, host_info );
++}
++
+ static VkResult init_physical_device( struct vulkan_physical_device *physical_device, VkPhysicalDevice host_physical_device,
+                                       VkPhysicalDevice client_physical_device, struct vulkan_instance *instance )
+ {
+@@ -585,6 +634,7 @@ static VkResult init_physical_device( struct vulkan_physical_device *physical_de
+     extensions.has_VK_KHR_win32_keyed_mutex = extensions.has_VK_KHR_timeline_semaphore &&
+                                               extensions.has_VK_KHR_external_semaphore_fd &&
+                                               can_export_timeline_semaphores( instance, host_physical_device );
++    if (CONTAINING_RECORD( instance, struct instance, obj )->shown_nvx) extensions.has_VK_NVX_binary_import = 1;
+ 
+     /* filter out unsupported client device extensions */
+ #define USE_VK_EXT(x) client_physical_device->extensions.has_ ## x = extensions.has_ ## x;
+@@ -654,6 +704,7 @@ static VkResult win32u_vkCreateInstance( const VkInstanceCreateInfo *client_crea
+     instance->obj.extensions = client_instance->extensions;
+     list_init( &instance->utils_messengers );
+     list_init( &instance->report_callbacks );
++    init_shown_gpu( instance, create_info->pApplicationInfo );
+ 
+     if ((res = convert_instance_create_info( &pool, create_info, instance ))) goto failed;
+     if ((res = p_vkCreateInstance( create_info, NULL /* allocator */, &host_instance ))) goto failed;
+@@ -731,6 +782,8 @@ static VkResult convert_device_create_info( struct vulkan_physical_device *physi
+     }
+ 
+     driver_funcs->p_map_device_extensions( &device->extensions );
++    /* MetalSharp: shown to the program only (init_shown_gpu) */
++    device->extensions.has_VK_NVX_binary_import &= physical_device->extensions.has_VK_NVX_binary_import;
+     device->extensions.has_VK_KHR_win32_keyed_mutex = 0;
+     device->extensions.has_VK_KHR_external_memory_win32 = 0;
+     device->extensions.has_VK_KHR_external_fence_win32 = 0;
+@@ -1793,7 +1846,9 @@ static void get_physical_device_properties2( struct vulkan_physical_device *phys
+ {
+     VkPhysicalDeviceIDProperties id_host = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
+     VkPhysicalDeviceProperties2 properties2_host;
++    VkPhysicalDeviceDriverProperties *driver;
+     VkPhysicalDeviceVulkan11Properties *vk11;
++    VkPhysicalDeviceVulkan12Properties *vk12;
+     VkPhysicalDeviceIDProperties *id;
+     VkBool32 device_luid_valid;
+     UINT32 node_mask = 0;
+@@ -1834,6 +1889,12 @@ static void get_physical_device_properties2( struct vulkan_physical_device *phys
+         vk11->deviceNodeMask = node_mask;
+     }
+ 
++    show_gpu( physical_device, &properties2->properties );
++    if ((driver = find_vk_struct( properties2, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES )))
++        show_driver( physical_device, &driver->driverID, driver->driverName, driver->driverInfo );
++    if ((vk12 = find_vk_struct( properties2, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES )))
++        show_driver( physical_device, &vk12->driverID, vk12->driverName, vk12->driverInfo );
++
+     TRACE( "deviceName:%s deviceLUIDValid:%d LUID:%08x:%08x.\n",
+            properties2->properties.deviceName, device_luid_valid, luid.HighPart, luid.LowPart );
+ }
+@@ -1846,6 +1907,7 @@ static void win32u_vkGetPhysicalDeviceProperties( VkPhysicalDevice client_physic
+     if (!physical_device->instance->extensions.has_VK_KHR_get_physical_device_properties2)
+     {
+         physical_device->instance->p_vkGetPhysicalDeviceProperties( physical_device->host.physical_device, properties );
++        show_gpu( physical_device, properties );
+         return;
+     }
+     get_physical_device_properties2( physical_device, &properties2,
+diff --git a/dlls/winevulkan/loader.c b/dlls/winevulkan/loader.c
+index 521fc085c9f..378fe826e4b 100644
+--- a/dlls/winevulkan/loader.c
++++ b/dlls/winevulkan/loader.c
+@@ -640,6 +640,7 @@ VkResult WINAPI vkEnumerateDeviceExtensionProperties(VkPhysicalDevice physical_d
+ {
+     uint32_t i, len, capacity = properties ? *count : UINT_MAX, host_count = 0;
+     struct vulkan_device_extensions extensions = {0};
++    BOOL host_binary_import = FALSE;
+     VkExtensionProperties *host_properties;
+     VkResult res;
+ 
+@@ -660,8 +661,16 @@ VkResult WINAPI vkEnumerateDeviceExtensionProperties(VkPhysicalDevice physical_d
+         const char *extension = host_properties[i].extensionName;
+         if (!is_device_extension_supported(physical_device, extension, &extensions)) continue;
+         TRACE("  - %s\n", extension);
++        if (!strcmp(extension, VK_NVX_BINARY_IMPORT_EXTENSION_NAME)) host_binary_import = TRUE;
+         if (len++ < capacity && properties) properties[len - 1] = host_properties[i];
+     }
++    /* MetalSharp: win32u shows it to a DLSS game that is shown an NVIDIA GPU (init_shown_gpu) */
++    if (physical_device->extensions.has_VK_NVX_binary_import && !host_binary_import)
++    {
++        static const VkExtensionProperties VK_NVX_binary_import = {VK_NVX_BINARY_IMPORT_EXTENSION_NAME, VK_NVX_BINARY_IMPORT_SPEC_VERSION};
++        TRACE("  - VK_NVX_binary_import\n");
++        if (len++ < capacity && properties) properties[len - 1] = VK_NVX_binary_import;
++    }
+     if (physical_device->extensions.has_VK_KHR_external_memory_win32)
+     {
+         static const VkExtensionProperties VK_KHR_external_memory_win32 = {VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME, VK_KHR_EXTERNAL_MEMORY_WIN32_SPEC_VERSION};
+diff --git a/include/wine/unixlib.h b/include/wine/unixlib.h
+index 31426c02588..01d6d5487b4 100644
+--- a/include/wine/unixlib.h
++++ b/include/wine/unixlib.h
+@@ -257,6 +257,7 @@ NTSYSAPI int ntdll_wcsicmp( const WCHAR *str1, const WCHAR *str2 );
+ NTSYSAPI int ntdll_wcsnicmp( const WCHAR *str1, const WCHAR *str2, int n );
+ /* MetalSharp: the MetalFX upscale factor of this program, 1 without MetalFX (ntdll saved_resolution.c) */
+ NTSYSAPI double ntdll_get_metalfx_scale(void);
++NTSYSAPI BOOL ntdll_get_vulkan_gpu( unsigned int *device, const char **description, unsigned int *driver_version );
+ NTSYSAPI int ntdll_get_gpu_override( unsigned int *vendor, unsigned int *device, const char **description,
+                                      const char **driver_version );
+ NTSYSAPI BOOL ntdll_metalfx_size( unsigned int width, unsigned int height, unsigned int *scaled_width,
