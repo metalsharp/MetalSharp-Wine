@@ -162,6 +162,9 @@ CORE_FEATURES = {
             "Explicit attribute locations", "Boolean occlusion queries", "Shader bit encoding",
             "RGB10_A2UI textures", "Texture swizzles", "Packed 2_10_10_10 vertex attributes"],
 }
+# Advertised extensions the registry does not list: names of old drivers for
+# state OpenGL 1.2 has, without commands.
+UNREGISTERED = {"GL_EXT_texture_lod"}
 # Optional features WineMetalGL does not offer, by the version whose feature they extend: the
 # NotSupported cases of the KHR-GL lists (tests/cts/notsupported.json). (version, feature, reason)
 GL_NOT_OFFERED = [
@@ -169,7 +172,8 @@ GL_NOT_OFFERED = [
     ("4.2", "Multisample images (`GL_MAX_IMAGE_SAMPLES` above 0)",
      "Metal shaders cannot write multisample textures; 0 is the GL minimum"),
     ("4.6", "Sparse textures and buffers (`GL_ARB_sparse_texture`, `GL_ARB_sparse_texture2`, "
-     "`GL_ARB_sparse_texture_clamp`, `GL_ARB_sparse_buffer`)", "Not advertised"),
+     "`GL_ARB_sparse_texture_clamp`, `GL_ARB_sparse_buffer`)",
+     "Not advertised when the suite was last run; textures need macOS 26.4"),
     ("4.6", "Advanced blend equations (`GL_KHR_blend_equation_advanced`)",
      "Not advertised in OpenGL contexts (OpenGL ES contexts have it)"),
     ("4.6", "Shader ballot and 64-bit integers (`GL_ARB_shader_ballot`, `GL_ARB_gpu_shader_int64`)", "Not advertised"),
@@ -590,7 +594,7 @@ def render(suites, es_suites):
             continue
         absent = [c for c, condition in ext_commands.get(ext, [])
                   if (condition is None or condition in extensions) and c not in implemented and aliases.get(c) not in implemented]
-        if ext not in ext_commands:
+        if ext not in ext_commands and ext not in UNREGISTERED:
             absent = ["(not in gl.xml)"]
         if absent:
             incomplete[ext] = absent
