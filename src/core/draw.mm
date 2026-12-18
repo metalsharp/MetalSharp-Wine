@@ -515,10 +515,12 @@ bool DrawState::validateDraw(GLenum mode) {
 }
 
 bool DrawState::validateDrawTarget() {
-    if (LinkedProgram* lp = executable()) uncompressFeedbackTextures(*lp);
+    depthFeedback_ = false;
+    if (LinkedProgram* lp = executable()) prepareFeedbackTextures(*lp);
     RenderTargetDesc target;
     TargetFormats formats;
     if (!drawTarget(target, formats)) return false;
+    detachFeedbackDepth(target, formats);
     commitLargeWork(&target);
     // The draw's first prepare() takes it instead of building it again.
     validatedTarget_ = std::move(target);
@@ -1773,9 +1775,16 @@ void DrawState::markSampled(Texture& texture) {
     if (texture.target == GL_TEXTURE_BUFFER && texture.buffer) texture.buffer->lastUseSerial = texture.lastUseSerial;
 }
 
-void DrawState::uncompressFeedbackTextures(LinkedProgram& program) {
+void DrawState::prepareFeedbackTextures(LinkedProgram& program) {
     const Framebuffer* fb = ctx_.state.drawFramebuffer.get();
     if (!fb || program.link.samplers.empty()) return;
+    // The depth buffer can only be left out of a pass that has a color attachment.
+    bool color = false;
+    for (int i = 0; i < Framebuffer::kMaxColor; ++i) {
+        const int index = fb->drawBuffers[i] == GL_NONE ? -1 : static_cast<int>(fb->drawBuffers[i] - GL_COLOR_ATTACHMENT0);
+        color = color || (index >= 0 && index < Framebuffer::kMaxColor && fb->color[index].attached());
+    }
+    const bool depthUnused = color && depthStencilUnused();
     auto root = [](Texture* t) { return t && t->viewOf ? t->viewOf.get() : t; };
     for (size_t index = 0; index < program.link.samplers.size(); ++index) {
         const shader::SamplerSlotInfo& slot = program.link.samplers[index];
@@ -1784,7 +1793,10 @@ void DrawState::uncompressFeedbackTextures(LinkedProgram& program) {
         if (unit < 0 || unit >= ContextState::kMaxTextureUnits || slot.textureTarget < 0) continue;
         Texture* bound = ctx_.state.textureUnits[unit].bound[slot.textureTarget].get();
         Texture* sampled = root(bound);
-        if (!sampled || sampled->formatViews) continue;
+        if (!sampled) continue;
+        // Multisample and sparse storage cannot be copied into new storage.
+        const bool done = sampled->uncompressed || sampled->mtlSamples > 1 || sampled->sparsePages;
+        if (done && (!depthUnused || depthFeedback_)) continue;
         // The levels the draw samples (texture views: all of the root's); an
         // attachment of another level (a mip chain built a level at a time
         // from the one above) is no feedback.
@@ -1799,11 +1811,28 @@ void DrawState::uncompressFeedbackTextures(LinkedProgram& program) {
             return t != sampled || (a.level >= first && a.level <= last);
         };
         bool attached = feeds(fb->depth) || feeds(fb->stencil);
+        if (attached && depthUnused) {
+            depthFeedback_ = true;
+            attached = false;
+        }
         for (const Attachment& a : fb->color) attached = attached || feeds(a);
-        if (!attached) continue;
-        sampled->formatViews = sampled->storageDirty = true;
+        if (!attached || done) continue;
+        sampled->uncompressed = sampled->storageDirty = true;
         if (sampled->mtl) ensureTextureStorage(ctx_, *sampled);
     }
+}
+
+bool DrawState::depthStencilUnused() const {
+    const ContextState& st = ctx_.state;
+    return !st.depthTest && !st.stencilTest && !st.depthBoundsTest;
+}
+
+void DrawState::detachFeedbackDepth(RenderTargetDesc& target, TargetFormats& formats) const {
+    if (!depthFeedback_ || !depthStencilUnused()) return;
+    target.depth = {};
+    target.stencil = {};
+    formats.depth = formats.stencil = MTLPixelFormatInvalid;
+    formats.depthAttached = formats.stencilAttached = false;
 }
 
 void DrawState::samplerBinding(LinkedProgram& program, size_t index, __strong id<MTLTexture>& view,
@@ -2201,6 +2230,8 @@ id<MTLRenderCommandEncoder> DrawState::prepare(GLenum mode, MTLPrimitiveType& pr
         validatedFor_ = 0;
     } else if (!drawTarget(target, formats)) {
         return nil;
+    } else {
+        detachFeedbackDepth(target, formats);
     }
     const ContextState& st = ctx_.state;
     if (st.cullFace && st.cullFaceMode == GL_FRONT_AND_BACK && topologyClass(mode) == MTLPrimitiveTopologyClassTriangle)
@@ -3570,6 +3601,7 @@ bool DrawState::runVertexCapture(LinkedProgram& lp, const std::vector<uint32_t>&
             RenderTargetDesc target;
             TargetFormats formats;
             if (!drawTarget(target, formats, false)) return false;
+            detachFeedbackDepth(target, formats);
             encoder = ctx_.stream().renderDraw(target);
             key.sampleCount = static_cast<uint8_t>(target.samples);
             for (int i = 0; i < 8; ++i) key.colorFormats[i] = static_cast<uint16_t>(formats.color[i]);
@@ -4512,7 +4544,10 @@ void DrawState::drawGeometryList(const std::vector<uint32_t>& list, GLsizei inst
     if (kernelVertex) {
         RenderTargetDesc target;
         TargetFormats formats;
-        if (drawTarget(target, formats, false)) pass = ctx_.stream().renderDraw(target);
+        if (drawTarget(target, formats, false)) {
+            detachFeedbackDepth(target, formats);
+            pass = ctx_.stream().renderDraw(target);
+        }
         std::memset(&passKey, 0, sizeof(passKey));
         passKey.programId = lp.uid;
         passKey.rasterization = 0;
