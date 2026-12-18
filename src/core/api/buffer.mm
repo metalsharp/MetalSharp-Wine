@@ -536,12 +536,12 @@ void BufferData(Context& ctx, GLenum target, GLsizeiptr size, const void* data, 
 // GL_ARB_buffer_storage: immutable storage. Shared Metal memory is coherent
 // with the GPU, so persistent and coherent mappings need no extra copies.
 //
-// GL_ARB_sparse_buffer: sparse storage is allocated whole. Its pages'
-// commitment (BufferPageCommitmentARB) only changes what the application may
-// rely on: reads of uncommitted pages are undefined and writes to them may be
-// dropped, so storage that keeps them is conformant. Pages Metal never
-// touches take no memory, though the buffer's size counts against the
-// device's budget.
+// GL_ARB_sparse_buffer: sparse storage takes memory as its pages are
+// committed (metal/sparse.h). Without Metal's placement sparse buffers it is
+// (and as the store of a texture buffer, which Metal does not make over one)
+// allocated whole, which is conformant: reads of uncommitted pages are
+// undefined and writes to them may be dropped. The CPU alone takes memory
+// only for the pages it touches, but the GPU's first use takes all of it.
 void BufferStorage(Context& ctx, GLenum target, GLsizeiptr size, const void* data, GLbitfield flags) {
     const GLbitfield known = GL_DYNAMIC_STORAGE_BIT | GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT |
                              GL_MAP_COHERENT_BIT | GL_CLIENT_STORAGE_BIT |
@@ -555,11 +555,15 @@ void BufferStorage(Context& ctx, GLenum target, GLsizeiptr size, const void* dat
     if ((flags & GL_MAP_COHERENT_BIT) && !(flags & GL_MAP_PERSISTENT_BIT)) return ctx.setError(GL_INVALID_VALUE);
     if (buffer->immutable) return ctx.setError(GL_INVALID_OPERATION);
     if (buffer->mapped) unmapBuffer(*buffer);
-    id<MTLBuffer> storage = newStorage(ctx, size);
+    std::shared_ptr<SparseBuffer> sparse;
+    if ((flags & GL_SPARSE_STORAGE_BIT_ARB) && !buffer->ofTexture && Device::get().caps().placementSparse)
+        sparse = SparseBuffer::make(ctx.share().queue.sparse(), static_cast<size_t>(size));
+    id<MTLBuffer> storage = sparse ? sparse->mtl() : newStorage(ctx, size);
     if (!storage) return ctx.setError(GL_OUT_OF_MEMORY);
     if (data) std::memcpy(storage.contents, data, static_cast<size_t>(size));
     if (buffer->mtl && !buffer->pinned) retire(ctx, buffer->mtl, buffer->lastUseSerial);
     buffer->mtl = storage;
+    buffer->sparse = std::move(sparse);
     buffer->pinned = false;
     buffer->size = size;
     buffer->usage = GL_DYNAMIC_DRAW;
@@ -571,9 +575,25 @@ void BufferStorage(Context& ctx, GLenum target, GLsizeiptr size, const void* dat
     ctx.markDirty(kDirtyVertexInput | kDirtyUniformBuffers);
 }
 
+void makeTextureBufferStorage(Context& ctx, Buffer& buffer) {
+    buffer.ofTexture = true;
+    if (!buffer.sparse) return;
+    id<MTLBuffer> whole = newStorage(ctx, buffer.size);
+    if (!whole) return ctx.setError(GL_OUT_OF_MEMORY);
+    if (buffer.lastWriteSerial) ctx.stream().waitFor(buffer.lastWriteSerial);
+    const size_t size = static_cast<size_t>(buffer.size);
+    for (size_t page = 0; page * kSparseTileBytes < size; ++page)
+        if (const size_t at = page * kSparseTileBytes; buffer.sparse->committed(page))
+            std::memcpy(static_cast<uint8_t*>(whole.contents) + at, buffer.contents() + at, std::min(kSparseTileBytes, size - at));
+    buffer.sparse.reset();
+    buffer.mtl = whole;
+    buffer.lastUseSerial = buffer.lastWriteSerial = 0;
+    ++buffer.version;
+    ctx.markDirty(kDirtyVertexInput | kDirtyUniformBuffers);
+}
+
 // GL_ARB_sparse_buffer: see BufferStorage.
 void BufferPageCommitmentARB(Context& ctx, GLenum target, GLintptr offset, GLsizeiptr size, GLboolean commit) {
-    (void)commit;
     if (!ctx.hasExtension("GL_ARB_sparse_buffer")) return ctx.unimplemented("glBufferPageCommitmentARB");
     Buffer* buffer = boundBuffer(ctx, target);
     if (!buffer) return;
@@ -581,6 +601,17 @@ void BufferPageCommitmentARB(Context& ctx, GLenum target, GLintptr offset, GLsiz
     if (offset < 0 || size < 0 || offset % limits::kSparseBufferPageSize || size > buffer->size - offset ||
         (size % limits::kSparseBufferPageSize && offset + size != buffer->size))
         return ctx.setError(GL_INVALID_VALUE);
+    if (!size || !buffer->sparse) return;
+    const size_t first = static_cast<size_t>(offset) / kSparseTileBytes;
+    const size_t count = (static_cast<size_t>(size) + kSparseTileBytes - 1) / kSparseTileBytes;
+    if (!commit) {
+        ctx.stream().flush();  // what was recorded still reads the pages
+        buffer->sparse->decommit(first, count);
+    } else if (!buffer->sparse->commit(first, count)) {
+        ctx.setError(GL_OUT_OF_MEMORY);
+    }
+    buffer->shadowValid = false;
+    ++buffer->version;
 }
 
 void BufferSubData(Context& ctx, GLenum target, GLintptr offset, GLsizeiptr size, const void* data) {
@@ -623,7 +654,7 @@ void BufferSubData(Context& ctx, GLenum target, GLintptr offset, GLsizeiptr size
             return;
         }
     }
-    std::memcpy(static_cast<uint8_t*>(buffer->mtl.contents) + offset, data, static_cast<size_t>(size));
+    std::memcpy(buffer->contents() + offset, data, static_cast<size_t>(size));
     buffer->shadowWrite(offset, size, data);
     ++buffer->version;
 }
@@ -712,7 +743,7 @@ void GetBufferSubData(Context& ctx, GLenum target, GLintptr offset, GLsizeiptr s
     waitForGpuUnlocked(ctx, buffer->lastWriteSerial);  // a CPU read waits for GPU writes only
     // Another context may have respecified the buffer during the wait.
     if (!buffer->mtl || size > buffer->size - offset) return ctx.setError(GL_INVALID_VALUE);
-    std::memcpy(data, static_cast<uint8_t*>(buffer->mtl.contents) + offset, static_cast<size_t>(size));
+    std::memcpy(data, buffer->contents() + offset, static_cast<size_t>(size));
 }
 
 void* MapBufferRange(Context& ctx, GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access) {
@@ -781,7 +812,7 @@ void* MapBufferRange(Context& ctx, GLenum target, GLintptr offset, GLsizeiptr le
     buffer->mapOffset = offset;
     buffer->mapLength = length;
     buffer->mapStaging = staging;
-    buffer->mapPointer = staging ? staging.contents : static_cast<uint8_t*>(buffer->mtl.contents) + offset;
+    buffer->mapPointer = staging ? staging.contents : buffer->contents() + offset;
     if (write && !staging) buffer->shadowValid = false;  // written in place, behind the copy's back
     return buffer->mapPointer;
 }

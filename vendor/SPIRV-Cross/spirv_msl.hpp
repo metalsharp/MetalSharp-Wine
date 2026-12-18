@@ -377,6 +377,10 @@ public:
 		// instead of the emulation through a buffer aliasing the texture.
 		bool native_texture_atomics = false;
 
+		// WineMetalGL: with native_texture_atomics, atomics on texels of a
+		// sparse texture without memory return 0 and change nothing.
+		bool sparse_texture_atomics = false;
+
 		// WineMetalGL: 64-bit buffer and workgroup atomics (Int64Atomics), which Metal lacks apart
 		// from non-returning unsigned min and max, are emulated with a table of 65536 spin locks
 		// in a zeroed device buffer of uints at this index (maybe_emit_atomic64_op()).
@@ -552,6 +556,12 @@ public:
 	{
 		return msl_options;
 	}
+
+	// WineMetalGL: sparse lookups (their result IDs) and the IDs of images
+	// that hold one where the texture has memory. The residency code is then
+	// what the same lookup gives in that image (1 without a texture bound);
+	// other sparse lookups use MSL's residency.
+	std::unordered_map<uint32_t, uint32_t> sparse_residency_images;
 
 	void set_msl_options(const Options &opts)
 	{
@@ -825,6 +835,8 @@ protected:
 
 	// If the underlying resource has been used for comparison then duplicate loads of that resource must be too
 	// Use Metal's native frame-buffer fetch API for subpass inputs.
+	void emit_sparse_texture_op(const Instruction &i); // WineMetalGL
+	uint32_t residency_image = 0; // WineMetalGL: the image a residency lookup reads instead of its own
 	void emit_texture_op(const Instruction &i, bool sparse) override;
 	void emit_binary_ptr_op(uint32_t result_type, uint32_t result_id, uint32_t op0, uint32_t op1, const char *op);
 	std::string to_ptr_expression(uint32_t id, bool register_expression_read = true);

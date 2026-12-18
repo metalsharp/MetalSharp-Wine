@@ -1328,6 +1328,20 @@ void texParameter(Context& ctx, GLenum target, GLenum pname, const ParamValues& 
             return ctx.setError(GL_INVALID_VALUE);
         tex->generateMipmap = v.kind == ParamValues::Float ? v.f[0] != 0.0 : v.i[0] != 0;
         return;
+    case GL_TEXTURE_SPARSE_ARB:
+    case GL_VIRTUAL_PAGE_SIZE_INDEX_ARB: {
+        if (!ctx.hasExtension("GL_ARB_sparse_texture")) return ctx.setError(GL_INVALID_ENUM);
+        if (tex->immutable) return ctx.setError(GL_INVALID_OPERATION);
+        const int64_t value = v.kind == ParamValues::Float ? std::llround(v.f[0]) : v.i[0];
+        if (pname == GL_VIRTUAL_PAGE_SIZE_INDEX_ARB) {
+            if (value < 0) return ctx.setError(GL_INVALID_VALUE);
+            tex->virtualPageSizeIndex = static_cast<GLint>(std::min<int64_t>(value, std::numeric_limits<GLint>::max()));
+            return;
+        }
+        if (value && (target == GL_TEXTURE_1D || target == GL_TEXTURE_1D_ARRAY)) return ctx.setError(GL_INVALID_VALUE);
+        tex->sparse = value != 0;
+        return;
+    }
     case GL_TEXTURE_PRIORITY:
         if (!ctx.isCompat() || multisample) return ctx.setError(GL_INVALID_ENUM);
         tex->priority = static_cast<GLfloat>(std::clamp(v.kind == ParamValues::Int ? v.i[0] / 2147483647.0 : v.f[0], 0.0, 1.0));
@@ -1457,6 +1471,17 @@ void getTexParameter(Context& ctx, GLenum target, GLenum pname, T* params, Param
                                     : pname == GL_TEXTURE_VIEW_MIN_LAYER  ? tex->viewMinLayer
                                                                           : tex->viewNumLayers);
         break;
+    case GL_TEXTURE_SPARSE_ARB:
+    case GL_VIRTUAL_PAGE_SIZE_INDEX_ARB:
+    case GL_NUM_SPARSE_LEVELS_ARB: {
+        if (!ctx.hasExtension("GL_ARB_sparse_texture")) return ctx.setError(GL_INVALID_ENUM);
+        const Texture& root = tex->root();
+        if (pname == GL_TEXTURE_SPARSE_ARB) v.i[0] = root.sparse ? GL_TRUE : GL_FALSE;
+        else if (pname == GL_VIRTUAL_PAGE_SIZE_INDEX_ARB) v.i[0] = root.virtualPageSizeIndex;
+        else if (root.sparsePages)
+            v.i[0] = std::clamp<int64_t>(static_cast<int64_t>(root.sparsePages->tailLevel()) - tex->viewMinLevel, 0, tex->viewNumLevels);
+        break;
+    }
     case GL_TEXTURE_PRIORITY:
         if (!ctx.isCompat() || multisample) return ctx.setError(GL_INVALID_ENUM);
         if (call == ParamValues::Float) v.kind = ParamValues::Float, v.f[0] = tex->priority;
@@ -1576,8 +1601,19 @@ void getTexLevelParameter(Context& ctx, GLenum target, GLint level, GLenum pname
     *params = static_cast<T>(v);
 }
 
+// GL_ARB_sparse_texture: whether immutable storage of this format can be what
+// TEXTURE_SPARSE_ARB and VIRTUAL_PAGE_SIZE_INDEX_ARB ask for (one page size per
+// format). A sparse texture is as large as any other, of any size and number
+// of levels (GL_ARB_sparse_texture2).
+bool sparseStorageAllowed(Context& ctx, const Texture& tex, GLenum target, GLenum internalformat) {
+    if (!tex.sparse || (tex.virtualPageSizeIndex == 0 && virtualPageSize(target, internalformat).width)) return true;
+    ctx.setError(GL_INVALID_OPERATION);
+    return false;
+}
+
 void texImageMultisample(Context& ctx, GLenum target, bool proxy, GLsizei samples, GLenum internalformat,
-                         GLsizei width, GLsizei height, GLsizei depth, GLboolean fixedsamplelocations) {
+                         GLsizei width, GLsizei height, GLsizei depth, GLboolean fixedsamplelocations,
+                         bool immutable = false) {
     const FormatInfo* info = formatInfo(resolveInternalFormat(internalformat, 0, 0));
     if (!info || info->compressed || (!info->colorRenderable && !info->isDepthOrStencil()))
         return ctx.setError(GL_INVALID_ENUM);
@@ -1614,9 +1650,16 @@ void texImageMultisample(Context& ctx, GLenum target, bool proxy, GLsizei sample
         image.fixedSampleLocations = fixedsamplelocations != GL_FALSE;
         return;
     }
+    if (immutable && !sparseStorageAllowed(ctx, *tex, target, internalformat)) return;
     tex->zeroStorage = true;
     defineImage(ctx, *tex, 0, 0, internalformat, info, width, height, depth, actual, fixedsamplelocations != GL_FALSE);
-    ensureTextureStorage(ctx, *tex);
+    if (immutable) {
+        tex->immutable = true;
+        tex->immutableLevels = 1;
+        tex->viewNumLevels = 1;
+        tex->viewNumLayers = static_cast<GLuint>(target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY ? depth : 1);
+    }
+    if (!ensureTextureStorage(ctx, *tex) && immutable && tex->sparse) ctx.setError(GL_OUT_OF_MEMORY);
 }
 
 // glTexStorage* (GL_ARB_texture_storage): defines every level at once and
@@ -1655,6 +1698,7 @@ void texStorage(Context& ctx, int dims, GLenum target, GLsizei levels, GLenum in
     const bool tooLarge = width > maxSize || (!oneDArray && height > maxSize) || (oneDArray && height > kMaxArrayLayers) ||
                           (base == GL_TEXTURE_3D && depth > maxSize) || (arrays && depth > kMaxArrayLayers);
     if (tooLarge && !proxy) return ctx.setError(GL_INVALID_VALUE);
+    if (!proxy && !sparseStorageAllowed(ctx, *tex, base, internalformat)) return;
     GLsizei w = width, h = height, d = depth;
     for (int level = 0; level < Texture::kMaxLevels; ++level) {
         for (int face = 0; face < tex->faceCount(); ++face) {
@@ -1685,7 +1729,7 @@ void texStorage(Context& ctx, int dims, GLenum target, GLsizei levels, GLenum in
     tex->viewNumLayers = static_cast<GLuint>(oneDArray ? height : arrays ? depth : base == GL_TEXTURE_CUBE_MAP ? 6 : 1);
     tex->storageDirty = true;
     tex->zeroStorage = true;
-    ensureTextureStorage(ctx, *tex);
+    if (!ensureTextureStorage(ctx, *tex) && tex->sparse) ctx.setError(GL_OUT_OF_MEMORY);
 }
 
 void unbindTextureEverywhere(Context& ctx, Texture* tex) {
@@ -1961,6 +2005,7 @@ void texBuffer(Context& ctx, GLenum target, GLenum internalformat, GLuint buffer
         if (offset < 0 || size <= 0 || size > object->size - offset) return ctx.setError(GL_INVALID_VALUE);
         if (offset % limits::kTextureBufferOffsetAlignment) return ctx.setError(GL_INVALID_VALUE);
     }
+    if (object) makeTextureBufferStorage(ctx, *object);
     tex->buffer = object;
     tex->bufferFormat = internalformat;
     tex->bufferOffset = object && range ? offset : 0;
@@ -2563,12 +2608,7 @@ void TexStorage2DMultisample(Context& ctx, GLenum target, GLsizei samples, GLenu
         return ctx.setError(GL_INVALID_ENUM);
     if (width < 1 || height < 1) return ctx.setError(GL_INVALID_VALUE);
     texImageMultisample(ctx, GL_TEXTURE_2D_MULTISAMPLE, target == GL_PROXY_TEXTURE_2D_MULTISAMPLE, samples,
-                        internalformat, width, height, 1, fixedsamplelocations);
-    if (Texture* tex = boundTexture(ctx, GL_TEXTURE_2D_MULTISAMPLE); tex && target == GL_TEXTURE_2D_MULTISAMPLE && tex->image(0, 0).defined()) {
-        tex->immutable = true;
-        tex->immutableLevels = 1;
-        tex->viewNumLevels = tex->viewNumLayers = 1;
-    }
+                        internalformat, width, height, 1, fixedsamplelocations, true);
 }
 
 void TexStorage3DMultisample(Context& ctx, GLenum target, GLsizei samples, GLenum internalformat, GLsizei width,
@@ -2581,14 +2621,79 @@ void TexStorage3DMultisample(Context& ctx, GLenum target, GLsizei samples, GLenu
         return ctx.setError(GL_INVALID_ENUM);
     if (width < 1 || height < 1 || depth < 1) return ctx.setError(GL_INVALID_VALUE);
     texImageMultisample(ctx, GL_TEXTURE_2D_MULTISAMPLE_ARRAY, target == GL_PROXY_TEXTURE_2D_MULTISAMPLE_ARRAY, samples,
-                        internalformat, width, height, depth, fixedsamplelocations);
-    if (Texture* tex = boundTexture(ctx, GL_TEXTURE_2D_MULTISAMPLE_ARRAY);
-        tex && target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY && tex->image(0, 0).defined()) {
-        tex->immutable = true;
-        tex->immutableLevels = 1;
-        tex->viewNumLevels = 1;
-        tex->viewNumLayers = static_cast<GLuint>(depth);
+                        internalformat, width, height, depth, fixedsamplelocations, true);
+}
+
+namespace {
+
+void texturePageCommitment(Context& ctx, Texture& tex, GLint level, GLint x, GLint y, GLint z, GLsizei width, GLsizei height,
+                           GLsizei depth, bool commit) {
+    Texture& root = tex.root();
+    if (!tex.immutable || !root.sparse || !root.sparsePages) return ctx.setError(GL_INVALID_OPERATION);
+    if (level < 0 || level >= tex.immutableLevels || x < 0 || y < 0 || z < 0 || width < 0 || height < 0 || depth < 0)
+        return ctx.setError(GL_INVALID_VALUE);
+    const TextureImage& image = tex.image(0, level);
+    const bool layered = tex.target == GL_TEXTURE_2D_ARRAY || tex.target == GL_TEXTURE_CUBE_MAP_ARRAY ||
+                         tex.target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY || tex.target == GL_TEXTURE_3D;
+    const GLsizei planes = layered ? image.depth : tex.target == GL_TEXTURE_CUBE_MAP ? 6 : 1;
+    if (width > image.width - x || height > image.height - y || depth > planes - z) return ctx.setError(GL_INVALID_OPERATION);
+    // (Pages are one texel deep.)
+    const MTLSize page = virtualPageSize(tex.target, image.internalFormat);
+    const GLsizei pageWidth = static_cast<GLsizei>(page.width), pageHeight = static_cast<GLsizei>(page.height);
+    if (!pageWidth) return ctx.setError(GL_INVALID_OPERATION);
+    if (x % pageWidth || y % pageHeight) return ctx.setError(GL_INVALID_VALUE);
+    if ((width % pageWidth && x + width != image.width) || (height % pageHeight && y + height != image.height))
+        return ctx.setError(GL_INVALID_OPERATION);
+    if (!width || !height || !depth) return;
+    if (!commit) ctx.stream().flush();  // what was recorded still reads the pages
+    const bool slices = tex.target != GL_TEXTURE_3D;
+    const MTLRegion region = MTLRegionMake3D(static_cast<NSUInteger>(x), static_cast<NSUInteger>(y),
+                                             static_cast<NSUInteger>(z) + (slices ? tex.viewMinLayer : 0), static_cast<NSUInteger>(width),
+                                             static_cast<NSUInteger>(height), static_cast<NSUInteger>(depth));
+    const FormatInfo& format = *root.image(0, 0).format;
+    std::vector<SparseTexture::Fresh> fresh;
+    if (!root.sparsePages->commit(static_cast<NSUInteger>(level) + tex.viewMinLevel, region, commit,
+                                  format.storedAlphaIsOne ? &fresh : nullptr))
+        ctx.setError(GL_OUT_OF_MEMORY);
+    // The alpha RGB formats are stored with is one.
+    for (const SparseTexture::Fresh& f : fresh) {
+        const MTLOrigin at = f.texels.origin;
+        const int w = static_cast<int>(f.texels.size.width), h = static_cast<int>(f.texels.size.height);
+        const int fx = static_cast<int>(at.x), fy = static_cast<int>(at.y), fz = static_cast<int>(at.z);
+        const bool cube = root.target == GL_TEXTURE_CUBE_MAP;
+        const uint32_t black = 0xff000000;  // RGBA8, GL_RGB565's storage
+        if (root.image(0, 0).samples > 1) {
+            clearMultisample(ctx, root, format, reinterpret_cast<const uint8_t*>(&black), fx, fy, fz, w, h, 1);
+            continue;
+        }
+        const std::vector<uint32_t> fill(static_cast<size_t>(w) * static_cast<size_t>(h), black);
+        uploadTexels(ctx, root, cube ? fz : 0, static_cast<int>(f.level), fx, fy, cube ? 0 : fz, w, h, 1, fill.data(),
+                     static_cast<size_t>(w) * 4, fill.size() * 4);
     }
+}
+
+}  // namespace
+
+// GL_ARB_sparse_texture: gives a region of a level's pages memory, or takes it.
+void TexPageCommitmentARB(Context& ctx, GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width,
+                          GLsizei height, GLsizei depth, GLboolean commit) {
+    if (!ctx.hasExtension("GL_ARB_sparse_texture")) return ctx.unimplemented("glTexPageCommitmentARB");
+    if (!targetSupported(ctx, target) || target == GL_TEXTURE_BUFFER) return ctx.setError(GL_INVALID_ENUM);
+    Texture* tex = boundTexture(ctx, target);
+    if (!tex) return ctx.setError(GL_INVALID_OPERATION);
+    texturePageCommitment(ctx, *tex, level, xoffset, yoffset, zoffset, width, height, depth, commit != GL_FALSE);
+}
+
+void TexturePageCommitmentEXT(Context& ctx, GLuint texture, GLint level, GLint xoffset, GLint yoffset, GLint zoffset,
+                              GLsizei width, GLsizei height, GLsizei depth, GLboolean commit) {
+    if (!ctx.hasExtension("GL_ARB_sparse_texture")) return ctx.unimplemented("glTexturePageCommitmentEXT");
+    RefPtr<Texture> tex;
+    {
+        ShareLock lock(ctx);
+        tex = texture ? ctx.share().textures.getRef(texture) : RefPtr<Texture>();
+    }
+    if (!tex) return ctx.setError(GL_INVALID_OPERATION);
+    texturePageCommitment(ctx, *tex, level, xoffset, yoffset, zoffset, width, height, depth, commit != GL_FALSE);
 }
 
 // ------------------------------------------------------------ read-back

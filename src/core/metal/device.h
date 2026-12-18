@@ -53,10 +53,14 @@ struct DeviceCaps {
     bool drawOffsets16 = false;
     bool unalignedVertexFetch = false;  // 1-byte vertex stride and attribute offset alignment (Apple4+)
     bool primitiveId = false;
-    bool rasterOrderGroups = false;
+    bool rasterOrderGroups = false;     // fragment shader interlock (GL_ARB_fragment_shader_interlock)
     bool samplerReduction = false;      // MTLSamplerDescriptor.reductionMode (macOS 26, Apple10)
     bool depthBounds = false;           // setDepthTestMinBound:maxBound: (macOS 26, Apple10)
-    bool programmableSamplePositions = false;  // render passes' setSamplePositions:count: (GL_ARB_sample_locations)     // fragment shader interlock (GL_ARB_fragment_shader_interlock)
+    bool programmableSamplePositions = false;  // render passes' setSamplePositions:count: (GL_ARB_sample_locations)
+    // Buffers and textures that take memory page by page (metal/sparse.h):
+    // supportsPlacementSparse, which macOS 26.4 has.
+    // WINEMETALGL_SPARSE=0 turns it off, to test without.
+    bool placementSparse = false;
     uint32_t maxTextureSize2D = 16384;
     uint32_t maxTextureSize3D = 2048;
     uint32_t maxTextureLayers = 2048;

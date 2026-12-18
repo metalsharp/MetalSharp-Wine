@@ -5,6 +5,7 @@
 #include <functional>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace wmgl::shader {
@@ -12,8 +13,20 @@ namespace wmgl::shader {
 // textureGatherOffsets (GL 4.0, GL_ARB_gpu_shader5): Metal's gather takes a
 // single offset, so an OpImage(Dref)Gather with ConstOffsets becomes four
 // gathers with one ConstOffset each, keeping the i0j0 texel (component w)
-// of each, as GL defines the four-offset form.
+// of each, as GL defines the four-offset form. The sparse forms
+// (GL_ARB_sparse_texture2) are resident if all four gathers are.
 std::vector<uint32_t> lowerGatherOffsets(std::vector<uint32_t> spirv);
+
+// GL_ARB_sparse_texture2: Metal's residency codes are those of other pages
+// for formats whose pages are not square and for multisample textures. Every
+// sampler and image uniform (or array of them) a sparse lookup reads gets a
+// companion texture of floats, which is one where the texture has memory
+// (SparseTexture::residency), loaded next to the lookup for the MSL backend.
+struct ResidencyImages {
+    std::unordered_map<uint32_t, uint32_t> lookups;    // result of a sparse lookup -> the companion it loads
+    std::unordered_map<uint32_t, uint32_t> variables;  // a companion -> the variable of its texture
+};
+std::vector<uint32_t> addResidencyImages(std::vector<uint32_t> spirv, ResidencyImages& out);
 
 // Storage (image load/store) cube and cube array images become 2D array
 // images: Metal has no texture atomics on cubes, and GL addresses cube

@@ -79,6 +79,9 @@ constexpr uint32_t kSlotFirstImage = 16;
 constexpr uint32_t kMaxStageImages = 16;
 constexpr uint32_t kMaxStageReadWriteImages = 8;
 constexpr uint32_t kMaxStageAtomicCounterBuffers = 8;
+// The residency textures of the samplers and images sparse lookups read
+// (SparseTexture::residency): textures 32..63, in the order of 0..31.
+constexpr uint32_t kSlotFirstResidency = 32;
 // Shader storage blocks (GL 4.3): one argument buffer per stage function at
 // buffer 28 (geometry and tessellation emulation kernels and the evaluation
 // vertex function included), holding a device pointer per block element (ids
@@ -277,6 +280,7 @@ struct ImageSlotInfo {
     GLenum type = 0;           // GL image type (GL_IMAGE_2D, ...)
     GLenum format = 0;         // the uniform's format layout qualifier (GL_R32I, ...), 0 if none
     int stageTexture[kStageCount] = {-1, -1, -1, -1, -1, -1, -1, -1};  // Metal texture index per stage
+    bool residency = false;    // as SamplerSlotInfo's
 };
 
 // GL_ARB_bindless_texture: one element of a sampler or image uniform of the
@@ -305,6 +309,9 @@ struct SamplerSlotInfo {
     // Read through filtering lookups (texture(), textureGather()...); a
     // sampler only texelFetch reads ignores GL_SKIP_DECODE_EXT.
     bool sampled = false;
+    // A sparse lookup reads it (GL_ARB_sparse_texture2): its residency texture
+    // goes to kSlotFirstResidency + the index of its own, in every stage.
+    bool residency = false;
 };
 
 struct StageOutput {

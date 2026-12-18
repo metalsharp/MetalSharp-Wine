@@ -156,11 +156,18 @@ constexpr const char* kPreamble =
     "#define GL_NV_shader_subgroup_partitioned 1\n"
     "#undef VULKAN\n";
 
+// glslang defines the macros of extensions this GPU may lack: they go.
+const char* preamble() {
+    static const std::string kWithoutSparse =
+        std::string(kPreamble) + "#undef GL_ARB_sparse_texture2\n#undef GL_ARB_sparse_texture_clamp\n";
+    return limits::placementSparse().load() ? kPreamble : kWithoutSparse.c_str();
+}
+
 // Configures a shader for codegen: relaxed Vulkan rules, one default block.
 // GL_EXT_mesh_shader (`mesh`: the task and mesh stages, and fragment shaders
 // enabling it for per-primitive inputs) needs SPIR-V 1.4.
 void configure(glslang::TShader& shader, EShLanguage lang, bool mesh = false) {
-    shader.setPreamble(kPreamble);
+    shader.setPreamble(preamble());
     shader.setEnvInput(glslang::EShSourceGlsl, lang, glslang::EShClientVulkan, 100);
     shader.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_1);
     shader.setEnvTarget(glslang::EShTargetSpv, mesh || lang == EShLangTask || lang == EShLangMesh ? glslang::EShTargetSpv_1_4
@@ -171,6 +178,16 @@ void configure(glslang::TShader& shader, EShLanguage lang, bool mesh = false) {
     shader.setGlobalUniformBinding(kDefaultBlockBinding);
     shader.setAutoMapLocations(true);
     shader.setAutoMapBindings(true);
+}
+
+// Whether the shader's source turned `name` on (glslang's OpSourceExtension).
+bool usesSourceExtension(const std::vector<uint32_t>& spirv, const char* name) {
+    for (size_t i = 5; i < spirv.size() && (spirv[i] & 0xffff) != spv::OpFunction; i += spirv[i] >> 16) {
+        if (!(spirv[i] >> 16)) return false;
+        if ((spirv[i] & 0xffff) == spv::OpSourceExtension && !std::strcmp(reinterpret_cast<const char*>(&spirv[i + 1]), name))
+            return true;
+    }
+    return false;
 }
 
 // MSL has no rectangle textures: rectangle images become 2D images (the
@@ -2813,11 +2830,13 @@ namespace {
 // none of its features (GLSL 4.60 section 3.3). Their directives become
 // comments.
 bool withoutGpuExtensions(std::string& source, std::string& log) {
-    const bool metal3 = limits::metal3().load(), perVertex = limits::perVertexInputs().load();
-    if (metal3 && perVertex) return true;
+    const bool metal3 = limits::metal3().load(), perVertex = limits::perVertexInputs().load(),
+               sparse = limits::placementSparse().load();
+    if (metal3 && perVertex && sparse) return true;
     static const std::regex kDirective(
-        R"(^[ \t]*#[ \t]*extension[ \t]+(GL_NV_shader_atomic_int64|GL_NV_shader_atomic_float64|GL_EXT_shader_atomic_int64|GL_ARB_bindless_texture|GL_NV_fragment_shader_barycentric|GL_EXT_fragment_shader_barycentric)[ \t]*:[ \t]*(\w+))");
+        R"(^[ \t]*#[ \t]*extension[ \t]+(GL_NV_shader_atomic_int64|GL_NV_shader_atomic_float64|GL_EXT_shader_atomic_int64|GL_ARB_bindless_texture|GL_NV_fragment_shader_barycentric|GL_EXT_fragment_shader_barycentric|GL_ARB_sparse_texture2|GL_ARB_sparse_texture_clamp)[ \t]*:[ \t]*(\w+))");
     auto supported = [&](const std::string& name) {
+        if (name.find("sparse") != std::string::npos) return sparse;
         return name.find("barycentric") != std::string::npos ? perVertex : metal3;
     };
     std::string out;
@@ -2864,7 +2883,7 @@ CompileResult compileUncached(Stage stage, const std::string& given) {
     glslang::TShader shader(lang);
     const char* text = source.c_str();
     shader.setStrings(&text, 1);
-    shader.setPreamble(kPreamble);
+    shader.setPreamble(preamble());
     shader.setEnvInput(glslang::EShSourceGlsl, lang, glslang::EShClientNone, 0);
     shader.setEnvClient(glslang::EShClientNone, glslang::EShTargetClientVersion(0));
     shader.setEnvTarget(glslang::EShTargetNone, glslang::EShTargetLanguageVersion(0));
@@ -2875,7 +2894,7 @@ CompileResult compileUncached(Stage stage, const std::string& given) {
         // desktop drivers evaluate it. Accept the shader if that is the only problem.
         glslang::TShader relaxed(lang);
         relaxed.setStrings(&text, 1);
-        relaxed.setPreamble(kPreamble);
+        relaxed.setPreamble(preamble());
         relaxed.setEnvInput(glslang::EShSourceGlsl, lang, glslang::EShClientNone, 0);
         relaxed.setEnvClient(glslang::EShClientNone, glslang::EShTargetClientVersion(0));
         relaxed.setEnvTarget(glslang::EShTargetNone, glslang::EShTargetLanguageVersion(0));
@@ -3689,7 +3708,7 @@ std::map<std::string, UniformInitializer> uniformInitializers(const std::vector<
         glslang::TShader parsed(lang);
         const char* text = source.c_str();
         parsed.setStrings(&text, 1);
-        parsed.setPreamble(kPreamble);
+        parsed.setPreamble(preamble());
         parsed.setEnvInput(glslang::EShSourceGlsl, lang, glslang::EShClientNone, 0);
         parsed.setEnvClient(glslang::EShClientNone, glslang::EShTargetClientVersion(0));
         parsed.setEnvTarget(glslang::EShTargetNone, glslang::EShTargetLanguageVersion(0));
@@ -5142,13 +5161,17 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
             }
             if (s == static_cast<int>(Stage::Fragment) && !splitPerVertexInputs(spirv, result.log)) return result;
             if (!lowerFp64(spirv, result.log)) return result;
+            ResidencyImages residency;
+            spirv = addResidencyImages(std::move(spirv), residency);
             BorderMsl msl(std::move(spirv));
+            msl.sparse_residency_images = residency.lookups;
             msl.renameMetalFunctionObjects();
             spirv_cross::CompilerMSL::Options mslOptions;
             mslOptions.disable_rasterization = noRaster;
             mslOptions.platform = spirv_cross::CompilerMSL::Options::macOS;
             mslOptions.set_msl_version(3, 1);      // texture atomics (macOS 14+; the floor is macOS 15)
             mslOptions.native_texture_atomics = true;
+            mslOptions.sparse_texture_atomics = usesSourceExtension(stage.spirv, "GL_ARB_sparse_texture2");
             mslOptions.enable_decoration_binding = false;
             mslOptions.pad_fragment_output_components = true;
             mslOptions.force_native_arrays = false;
@@ -5360,6 +5383,9 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
                 }
             }
             std::vector<std::pair<uint32_t, std::vector<int>>> samplerSlotsById;  // image id -> its slots
+            // Variables sparse lookups read, and their texture indices.
+            std::unordered_map<uint32_t, uint32_t> sparseTextures;
+            for (const auto& [companion, variable] : residency.variables) sparseTextures[variable] = kArgumentSamplerBase;
             for (const auto& image : resources.sampled_images) {
                 if (!active.count(image.id)) continue;
                 const std::string name = unescapeName(msl.get_name(image.id));
@@ -5402,10 +5428,14 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
                 if (it != samplerUniformByName.end()) {
                     const auto element = samplerElement.find(name);
                     const int first = result.uniforms[it->second].samplerSlot + (element != samplerElement.end() ? element->second : 0);
-                    for (uint32_t e = 0; e < count; ++e) result.samplers[first + e].stageTexture[s] = static_cast<int>(nextTexture + e);
+                    for (uint32_t e = 0; e < count; ++e) {
+                        result.samplers[first + e].stageTexture[s] = static_cast<int>(nextTexture + e);
+                        if (sparseTextures.count(image.id)) result.samplers[first + e].residency = true;
+                    }
                     samplerSlotsById.push_back({image.id, {}});
                     for (uint32_t e = 0; e < count; ++e) samplerSlotsById.back().second.push_back(first + static_cast<int>(e));
                 }
+                if (auto it = sparseTextures.find(image.id); it != sparseTextures.end()) it->second = nextTexture;
                 nextTexture += count;
                 if (nextTexture > kMaxStageSamplers) {
                     result.log += "error: too many samplers in one stage\n";
@@ -5449,9 +5479,12 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
                 msl.add_msl_resource_binding(b);
                 if (auto it = imageUniformByName.find(name); it != imageUniformByName.end()) {
                     const size_t first = static_cast<size_t>(result.uniforms[it->second].imageSlot);
-                    for (uint32_t e = 0; e < count && first + e < result.images.size(); ++e)
+                    for (uint32_t e = 0; e < count && first + e < result.images.size(); ++e) {
                         result.images[first + e].stageTexture[s] = static_cast<int>(nextImage + e);
+                        if (sparseTextures.count(image.id)) result.images[first + e].residency = true;
+                    }
                 }
+                if (auto it = sparseTextures.find(image.id); it != sparseTextures.end()) it->second = nextImage;
                 nextImage += count;
                 if (!msl.has_decoration(image.id, spv::DecorationNonWritable) &&
                     !msl.has_decoration(image.id, spv::DecorationNonReadable))
@@ -5460,6 +5493,28 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
                     result.log += "error: too many images in one stage\n";
                     return result;
                 }
+            }
+            uint32_t unboundResidency = 2 * kSlotFirstResidency;
+            for (const auto& image : resources.separate_images) {
+                const auto companion = residency.variables.find(image.id);
+                if (companion == residency.variables.end()) continue;
+                const spirv_cross::SPIRType& type = msl.get_type(image.type_id);
+                uint32_t slot = sparseTextures[companion->second];
+                spirv_cross::MSLResourceBinding b;
+                b.stage = model;
+                msl.set_decoration(image.id, spv::DecorationBinding, uniqueBinding++);
+                b.desc_set = msl.get_decoration(image.id, spv::DecorationDescriptorSet);
+                b.binding = msl.get_decoration(image.id, spv::DecorationBinding);
+                b.count = type.array.empty() ? 1 : std::max(1u, type.array.back());
+                if (slot >= kSlotFirstResidency) {
+                    // A sampler in the argument buffer has none: every lookup there is resident.
+                    slot = unboundResidency;
+                    unboundResidency += b.count;
+                } else {
+                    slot += kSlotFirstResidency;
+                }
+                b.msl_texture = slot;
+                msl.add_msl_resource_binding(b);
             }
             // Vertex inputs: GL locations.
             if (s == static_cast<int>(Stage::Vertex)) {
@@ -5654,15 +5709,19 @@ void copyStageSlots(const LinkResult& source, int from, LinkResult& result, int 
         if (u.imageSlot < 0) continue;
         for (const UniformInfo& other : source.uniforms)
             if (other.name == u.name && other.imageSlot >= 0)
-                for (GLint e = 0; e < std::min(u.size, other.size); ++e)
+                for (GLint e = 0; e < std::min(u.size, other.size); ++e) {
                     result.images[u.imageSlot + e].stageTexture[to] = source.images[other.imageSlot + e].stageTexture[from];
+                    result.images[u.imageSlot + e].residency |= source.images[other.imageSlot + e].residency;
+                }
     }
     for (const UniformInfo& u : result.uniforms) {
         if (u.samplerSlot < 0) continue;
         for (const UniformInfo& other : source.uniforms)
             if (other.name == u.name && other.samplerSlot >= 0)
-                for (GLint e = 0; e < std::min(u.size, other.size); ++e)
+                for (GLint e = 0; e < std::min(u.size, other.size); ++e) {
                     result.samplers[u.samplerSlot + e].stageTexture[to] = source.samplers[other.samplerSlot + e].stageTexture[from];
+                    result.samplers[u.samplerSlot + e].residency |= source.samplers[other.samplerSlot + e].residency;
+                }
     }
 }
 

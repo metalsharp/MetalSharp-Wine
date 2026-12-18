@@ -37,14 +37,14 @@ static_assert(sizeof(SubroutineStageInfo) == 80 && sizeof(SubroutineStageInfo::F
 static_assert(sizeof(LinkResult) == 3448 && sizeof(LinkResult::BuiltinUniforms) == 28, "serialize the new LinkResult field");
 static_assert(sizeof(UniformInfo) == 80 && sizeof(AtomicCounterBufferInfo) == 72 && sizeof(StorageBlockInfo) == 64 &&
               sizeof(BufferVariableInfo) == 64 && sizeof(UniformBlockInfo) == 96 && sizeof(AttribInfo) == 48 &&
-              sizeof(FragOutputInfo) == 40 && sizeof(InterfaceVariableInfo) == 56 && sizeof(ImageSlotInfo) == 40 &&
+              sizeof(FragOutputInfo) == 40 && sizeof(InterfaceVariableInfo) == 56 && sizeof(ImageSlotInfo) == 44 &&
               sizeof(SamplerSlotInfo) == 48 && sizeof(HandleSlotInfo) == 16,
               "serialize the new reflection field");
 
 // 3: uniform block sizes padded to 16 bytes; 4: StageOutput::atomic64Locks;
 // 5: LinkResult::computeVariableGroupSize; 6: GL_ARB_bindless_texture handles;
 // 7: GL_EXT_mesh_shader (task and mesh stages, LinkResult::mesh)
-constexpr uint32_t kFormat = 8;
+constexpr uint32_t kFormat = 9;
 constexpr char kMagic[8] = {'W', 'M', 'G', 'L', 'L', 'N', 'K', '1'};
 
 // ------------------------------------------------------------ the format
@@ -182,8 +182,8 @@ WMGL_IO(UniformBlockInfo, s.name, s.dataSize, s.activeUniforms, s.stageMask, s.s
 WMGL_IO(AttribInfo, s.name, s.type, s.size, s.location, s.locationCount, s.component, s.array, s.conventional)
 WMGL_IO(FragOutputInfo, s.name, s.type, s.location, s.index, s.size)
 WMGL_IO(InterfaceVariableInfo, s.name, s.type, s.size, s.location, s.locationIndex, s.component, s.perPatch, s.stageMask)
-WMGL_IO(ImageSlotInfo, s.type, s.format, s.stageTexture)
-WMGL_IO(SamplerSlotInfo, s.type, s.textureTarget, s.shadow, s.stageTexture, s.sampled)
+WMGL_IO(ImageSlotInfo, s.type, s.format, s.stageTexture, s.residency)
+WMGL_IO(SamplerSlotInfo, s.type, s.textureTarget, s.shadow, s.stageTexture, s.sampled, s.residency)
 WMGL_IO(HandleSlotInfo, s.type, s.textureTarget, s.image, s.shadow, s.bindless, s.offset)
 WMGL_IO(StageOutput, s.present, s.msl, s.mslNoRaster, s.entryPoint, s.spirv, s.usesDefaultUniforms, s.usesDriverUniforms,
         s.writesPointSize, s.discards, s.usesPointCoord, s.flatInputs, s.vertexOrder, s.sharedMemoryBlocks, s.atomic64Locks, s.vertexInputs,
@@ -292,6 +292,7 @@ const std::string& buildIdentity() {
         id += limits::nativeAtomic64MinMax().load() ? " atomic64-minmax" : "";
         id += limits::metal3().load() ? " metal3" : "";
         id += limits::perVertexInputs().load() ? " pervertex" : "";
+        id += limits::placementSparse().load() ? " sparse" : "";
         id += limits::argumentSamplers().load() ? " argument-samplers" : "";
         for (const char* name : {"WINEMETALGL_TCS_LAZY_INPUTS", "WINEMETALGL_TCS_PATCHES_PER_GROUP"}) {
             const char* v = std::getenv(name);

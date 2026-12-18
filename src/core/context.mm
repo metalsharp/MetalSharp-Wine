@@ -283,8 +283,12 @@ void Context::initStrings() {
     // (Their emulation takes MSL 3.2's device fences: Metal 3 GPUs.)
     if (version >= 43 && Device::get().caps().metal3) extensions_.push_back("GL_NV_shader_atomic_int64");
     if (version >= 43 && Device::get().caps().metal3) extensions_.push_back("GL_NV_shader_atomic_float64");
-    // Sparse buffers (issue #137), allocated whole (api/buffer.mm).
+    // Sparse buffers (issue #137; api/buffer.mm) at every GPU, sparse textures
+    // (issue #157) with placement sparse resources (metal/sparse.h).
     if (version >= 44) extensions_.push_back("GL_ARB_sparse_buffer");
+    if (version >= 43 && Device::get().caps().placementSparse) extensions_.push_back("GL_ARB_sparse_texture");
+    if (version >= 45 && Device::get().caps().placementSparse)
+        for (const char* name : {"GL_ARB_sparse_texture2", "GL_ARB_sparse_texture_clamp"}) extensions_.push_back(name);
     // Compute group sizes chosen per dispatch (issue #139): Metal takes the
     // threads per threadgroup with each dispatch.
     if (version >= 43) extensions_.push_back("GL_ARB_compute_variable_group_size");

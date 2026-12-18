@@ -1304,6 +1304,21 @@ GLint DrawState::imageUnit(LinkedProgram& program, size_t index) {
     return owner && ownIndex < owner->imageUnits.size() ? owner->imageUnits[ownIndex] : 0;
 }
 
+namespace {
+
+id<MTLTexture> residencyTexture(Texture* texture, id<MTLTexture> view) {
+    SparseTexture* pages = texture ? texture->root().sparsePages.get() : nullptr;
+    return pages ? pages->residency(view) : nil;
+}
+
+}  // namespace
+
+id<MTLTexture> DrawState::imageResidency(LinkedProgram& program, size_t index, id<MTLTexture> view) {
+    const GLint unit = imageUnit(program, index);
+    if (unit < 0 || unit >= ContextState::kMaxImageUnits) return nil;
+    return residencyTexture(ctx_.state.imageUnits[unit].texture.get(), view);
+}
+
 id<MTLTexture> DrawState::imageBinding(LinkedProgram& program, size_t index) {
     const shader::ImageSlotInfo& slot = program.link.images[index];
     const GLint unit = imageUnit(program, index);
@@ -2056,19 +2071,23 @@ void DrawState::bindTextures(id<MTLRenderCommandEncoder> encoder, LinkedProgram&
         const shader::SamplerSlotInfo& slot = program.link.samplers[i];
         id<MTLTexture> view = nil;
         id<MTLSamplerState> sampler = nil;
+        Texture* used = nullptr;
         if (prepared) {
+            used = preparedSamplers_[i].texture;
             view = preparedSamplers_[i].view;
             sampler = preparedSamplers_[i].sampler;
             // The draw may be in a later command buffer than the preparation.
-            if (Texture* texture = preparedSamplers_[i].texture) markSampled(*texture);
+            if (used) markSampled(*used);
         } else {
-            samplerBinding(program, i, view, sampler);
+            samplerBinding(program, i, view, sampler, &used);
         }
+        id<MTLTexture> residency = slot.residency ? residencyTexture(used, view) : nil;
         for (int s = 0; s < 2; ++s) {
             const int index = slot.stageTexture[s ? static_cast<int>(Stage::Fragment) : static_cast<int>(Stage::Vertex)];
             if (index < 0 || index >= shader::kArgumentSamplerBase) continue;  // (storageArguments binds those)
             setTexture(s, index, view);
             setSampler(s, index, sampler);
+            if (slot.residency) setTexture(s, static_cast<int>(shader::kSlotFirstResidency) + index, residency);
         }
     }
     for (size_t i = 0; i < program.link.images.size(); ++i) {
@@ -2079,6 +2098,10 @@ void DrawState::bindTextures(id<MTLRenderCommandEncoder> encoder, LinkedProgram&
         id<MTLTexture> view = imageBinding(program, i);
         if (vertex >= 0) setTexture(0, vertex, view);
         if (fragment >= 0) setTexture(1, fragment, view);
+        if (!slot.residency) continue;
+        id<MTLTexture> residency = imageResidency(program, i, view);
+        if (vertex >= 0) setTexture(0, static_cast<int>(shader::kSlotFirstResidency) + vertex, residency);
+        if (fragment >= 0) setTexture(1, static_cast<int>(shader::kSlotFirstResidency) + fragment, residency);
     }
 }
 
@@ -3827,8 +3850,11 @@ void DrawState::bindKernelResourcesTo(Binder& binder, LinkedProgram& program, bo
         if (index < 0 || index >= shader::kArgumentSamplerBase) continue;  // (storageArguments binds those)
         id<MTLTexture> view = nil;
         id<MTLSamplerState> sampler = nil;
-        samplerBinding(program, i, view, sampler);
+        Texture* used = nullptr;
+        samplerBinding(program, i, view, sampler, &used);
         binder.texture(view, static_cast<NSUInteger>(index));
+        if (program.link.samplers[i].residency)
+            binder.texture(residencyTexture(used, view), shader::kSlotFirstResidency + static_cast<NSUInteger>(index));
         binder.sampler(sampler, static_cast<NSUInteger>(index));
     }
     for (size_t b = 0; b < program.link.atomicBuffers.size(); ++b) {
@@ -3845,7 +3871,11 @@ void DrawState::bindKernelResourcesTo(Binder& binder, LinkedProgram& program, bo
     if (kernel && kernel->atomic64Locks) binder.buffer(atomic64Locks(), 0, shader::kSlotAtomic64Locks);
     for (size_t i = 0; i < program.link.images.size(); ++i) {
         const int index = program.link.images[i].stageTexture[cs];
-        if (index >= 0) binder.texture(imageBinding(program, i), static_cast<NSUInteger>(index));
+        if (index < 0) continue;
+        id<MTLTexture> view = imageBinding(program, i);
+        binder.texture(view, static_cast<NSUInteger>(index));
+        if (program.link.images[i].residency)
+            binder.texture(imageResidency(program, i, view), shader::kSlotFirstResidency + static_cast<NSUInteger>(index));
     }
 }
 
@@ -4107,11 +4137,11 @@ bool DrawState::drawGeometryMeshVertices(LinkedProgram& lp, const std::vector<ui
     // One with atomic operations, which would show it, is not made a part of
     // the mesh function.)
     for (const auto& image : lp.link.images)
-        if (image.stageTexture[vs] >= 32) return false;
+        if (image.stageTexture[vs] >= 32 || image.residency) return false;
     for (const auto& atomic : lp.link.atomicBuffers)
         if (atomic.stageSlot[vs] >= 0) return false;
     for (const auto& sampler : lp.link.samplers)
-        if (sampler.stageTexture[vs] >= 32) return false;
+        if (sampler.stageTexture[vs] >= 32 || sampler.residency) return false;
     if (borderVariant(lp, vs) || borderVariant(lp, static_cast<int>(Stage::Compute))) return false;
 
     MTLPrimitiveType primitive = MTLPrimitiveTypeTriangle;
@@ -4845,11 +4875,11 @@ bool DrawState::drawPatchesVertexControl(LinkedProgram& lp, LinkedProgram& evalu
     const shader::StageOutput& vertex = lp.stage(Stage::Vertex);
     if (vertex.mslNoRaster.empty()) return false;
     for (const auto& image : lp.link.images)
-        if (image.stageTexture[vs] >= 32) return false;
+        if (image.stageTexture[vs] >= 32 || image.residency) return false;
     for (const auto& atomic : lp.link.atomicBuffers)
         if (atomic.stageSlot[vs] >= 0) return false;
     for (const auto& sampler : lp.link.samplers)
-        if (sampler.stageTexture[vs] >= 32) return false;
+        if (sampler.stageTexture[vs] >= 32 || sampler.residency) return false;
     if (borderVariant(lp, vs) || borderVariant(lp, tc)) return false;
     uint32_t low = UINT32_MAX, high = 0;
     for (uint32_t v : list) {

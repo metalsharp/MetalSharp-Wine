@@ -26,6 +26,10 @@ std::vector<uint32_t> lowerGatherOffsets(std::vector<uint32_t> spirv) {
     if (spirv.size() < 5) return spirv;
     std::map<uint32_t, uint32_t> vectorComponent;              // vector type -> component type
     std::map<uint32_t, std::vector<uint32_t>> composites;     // constant composite -> constituents
+    std::map<uint32_t, std::pair<uint32_t, uint32_t>> sparseResults;  // struct type -> (residency code type, texel type)
+    auto gathers = [](uint32_t op) {
+        return op == kOpImageGather || op == kOpImageDrefGather || op == spv::OpImageSparseGather || op == spv::OpImageSparseDrefGather;
+    };
     bool found = false;
     for (size_t i = 5; i < spirv.size();) {
         const uint32_t count = spirv[i] >> 16, op = spirv[i] & 0xffff;
@@ -33,7 +37,8 @@ std::vector<uint32_t> lowerGatherOffsets(std::vector<uint32_t> spirv) {
         if (op == kOpTypeVector && count >= 4) vectorComponent[spirv[i + 1]] = spirv[i + 2];
         if (op == kOpConstantComposite && count >= 3)
             composites[spirv[i + 2]].assign(spirv.begin() + static_cast<long>(i) + 3, spirv.begin() + static_cast<long>(i + count));
-        if ((op == kOpImageGather || op == kOpImageDrefGather) && count > 7 && (spirv[i + 6] & kConstOffsets)) found = true;
+        if (op == spv::OpTypeStruct && count == 4) sparseResults[spirv[i + 1]] = {spirv[i + 2], spirv[i + 3]};
+        if (gathers(op) && count > 7 && (spirv[i + 6] & kConstOffsets)) found = true;
         i += count;
     }
     if (!found) return spirv;
@@ -41,7 +46,7 @@ std::vector<uint32_t> lowerGatherOffsets(std::vector<uint32_t> spirv) {
     std::vector<uint32_t> out(spirv.begin(), spirv.begin() + 5);
     for (size_t i = 5; i < spirv.size();) {
         const uint32_t count = spirv[i] >> 16, op = spirv[i] & 0xffff;
-        const bool gather = (op == kOpImageGather || op == kOpImageDrefGather) && count > 7 && (spirv[i + 6] & kConstOffsets);
+        const bool gather = gathers(op) && count > 7 && (spirv[i + 6] & kConstOffsets);
         auto offsets = composites.end();
         uint32_t mask = 0;
         size_t offsetsAt = 0;
@@ -52,7 +57,10 @@ std::vector<uint32_t> lowerGatherOffsets(std::vector<uint32_t> spirv) {
                 if (mask & bit) offsetsAt += operandWords(bit);
             if (offsetsAt < i + count) offsets = composites.find(spirv[offsetsAt]);
         }
-        auto component = gather ? vectorComponent.find(spirv[i + 1]) : vectorComponent.end();
+        // A sparse gather's result: the residency code and the texels.
+        const auto sparse = gather && op != kOpImageGather && op != kOpImageDrefGather ? sparseResults.find(spirv[i + 1]) : sparseResults.end();
+        const bool isSparse = sparse != sparseResults.end();
+        auto component = gather ? vectorComponent.find(isSparse ? sparse->second.second : spirv[i + 1]) : vectorComponent.end();
         if (!gather || offsets == composites.end() || offsets->second.size() != 4 || component == vectorComponent.end() ||
             (mask & (kConstOffset | kOffset))) {
             out.insert(out.end(), spirv.begin() + static_cast<long>(i), spirv.begin() + static_cast<long>(i + count));
@@ -60,7 +68,7 @@ std::vector<uint32_t> lowerGatherOffsets(std::vector<uint32_t> spirv) {
             continue;
         }
         const uint32_t resultType = spirv[i + 1], result = spirv[i + 2];
-        uint32_t texels[4];
+        uint32_t texels[4], code = 0;
         for (int k = 0; k < 4; ++k) {
             // The same gather with operand ConstOffset (offsets[k]) in place of ConstOffsets.
             const uint32_t newMask = (mask & ~kConstOffsets) | kConstOffset;
@@ -80,13 +88,121 @@ std::vector<uint32_t> lowerGatherOffsets(std::vector<uint32_t> spirv) {
             out.push_back((static_cast<uint32_t>(words.size() + 1) << 16) | op);
             out.insert(out.end(), words.begin(), words.end());
             texels[k] = bound++;
-            out.insert(out.end(), {(5u << 16) | kOpCompositeExtract, component->second, texels[k], gathered, 3u});
+            if (!isSparse) {
+                out.insert(out.end(), {(5u << 16) | kOpCompositeExtract, component->second, texels[k], gathered, 3u});
+                continue;
+            }
+            out.insert(out.end(), {(6u << 16) | kOpCompositeExtract, component->second, texels[k], gathered, 1u, 3u});
+            const uint32_t codeType = sparse->second.first, one = bound++, both = bound++;
+            out.insert(out.end(), {(5u << 16) | kOpCompositeExtract, codeType, one, gathered, 0u});
+            if (k) out.insert(out.end(), {(5u << 16) | spv::OpBitwiseAnd, codeType, both, code, one});
+            code = k ? both : one;
         }
-        out.insert(out.end(), {(7u << 16) | kOpCompositeConstruct, resultType, result, texels[0], texels[1], texels[2], texels[3]});
+        const uint32_t all = isSparse ? bound++ : result;
+        out.insert(out.end(), {(7u << 16) | kOpCompositeConstruct, isSparse ? sparse->second.second : resultType, all, texels[0],
+                               texels[1], texels[2], texels[3]});
+        if (isSparse) out.insert(out.end(), {(5u << 16) | kOpCompositeConstruct, resultType, result, code, all});
         i += count;
     }
     out[3] = bound;
     return out;
+}
+
+std::vector<uint32_t> addResidencyImages(std::vector<uint32_t> spirv, ResidencyImages& out) {
+    if (spirv.size() < 5) return spirv;
+    const auto sparse = [](uint32_t op) {
+        return (op >= spv::OpImageSparseSampleImplicitLod && op <= spv::OpImageSparseDrefGather) || op == spv::OpImageSparseRead;
+    };
+    std::unordered_map<uint32_t, size_t> at;  // id -> the types, variables and image loads defining it
+    size_t firstFunction = 0;
+    uint32_t floatType = 0;
+    bool found = false;
+    for (size_t i = 5; i < spirv.size();) {
+        const uint32_t count = spirv[i] >> 16, op = spirv[i] & 0xffff;
+        if (!count || i + count > spirv.size()) return spirv;
+        if (op == spv::OpFunction && !firstFunction) firstFunction = i;
+        if (op >= spv::OpTypeVoid && op <= spv::OpTypeForwardPointer && count >= 2) at[spirv[i + 1]] = i;
+        if (op == spv::OpTypeFloat && count >= 3 && spirv[i + 2] == 32) floatType = spirv[i + 1];
+        if ((op == spv::OpVariable || op == spv::OpLoad || op == spv::OpImage || op == spv::OpAccessChain ||
+             op == spv::OpInBoundsAccessChain) && count >= 4)
+            at[spirv[i + 2]] = i;
+        found = found || sparse(op);
+        i += count;
+    }
+    if (!found || !firstFunction) return spirv;
+    const auto is = [&](uint32_t id, uint32_t op) {
+        auto it = at.find(id);
+        return it != at.end() && (spirv[it->second] & 0xffff) == op;
+    };
+    uint32_t bound = spirv[3];
+    std::vector<uint32_t> declarations;
+    const auto declare = [&](std::vector<uint32_t> words) {
+        words[0] |= static_cast<uint32_t>(words.size()) << 16;
+        declarations.insert(declarations.end(), words.begin(), words.end());
+    };
+    struct Companion {
+        uint32_t variable, image, pointer;  // the companion, its image type and the type of a pointer to that
+    };
+    std::unordered_map<uint32_t, Companion> companions;  // by the texture's variable
+    const auto companion = [&](uint32_t variable) -> Companion {
+        if (auto it = companions.find(variable); it != companions.end()) return it->second;
+        // pointer to (an array of) (a sampled image of) an image
+        uint32_t type = spirv[at[spirv[at[variable] + 1]] + 3], length = 0;
+        if (is(type, spv::OpTypeArray)) {
+            length = spirv[at[type] + 3];
+            type = spirv[at[type] + 2];
+        }
+        if (is(type, spv::OpTypeSampledImage)) type = spirv[at[type] + 2];
+        if (!is(type, spv::OpTypeImage)) return {};
+        if (!floatType) declare({spv::OpTypeFloat, floatType = bound++, 32});
+        const uint32_t* image = &spirv[at[type]];
+        Companion c{0, bound++, bound++};
+        declare({spv::OpTypeImage, c.image, floatType, image[3], 0, image[5], image[6], 1, spv::ImageFormatUnknown});
+        declare({spv::OpTypePointer, c.pointer, spv::StorageClassUniformConstant, c.image});
+        uint32_t pointer = c.pointer;
+        if (length) {
+            const uint32_t array = bound++;
+            pointer = bound++;
+            declare({spv::OpTypeArray, array, c.image, length});
+            declare({spv::OpTypePointer, pointer, spv::StorageClassUniformConstant, array});
+        }
+        c.variable = bound++;
+        declare({spv::OpVariable, pointer, c.variable, spv::StorageClassUniformConstant});
+        out.variables[c.variable] = variable;
+        return companions[variable] = c;
+    };
+    std::vector<uint32_t> body;
+    for (size_t i = firstFunction; i < spirv.size();) {
+        const uint32_t count = spirv[i] >> 16, op = spirv[i] & 0xffff;
+        if (sparse(op) && count >= 5) {
+            uint32_t image = spirv[i + 3];
+            if (is(image, spv::OpImage)) image = spirv[at[image] + 3];
+            const uint32_t pointer = is(image, spv::OpLoad) ? spirv[at[image] + 3] : 0;
+            const bool element = is(pointer, spv::OpAccessChain) || is(pointer, spv::OpInBoundsAccessChain);
+            const uint32_t variable = element ? spirv[at[pointer] + 3] : pointer;
+            // (Not a function's parameter, nor a bindless handle.)
+            if (const Companion c = is(variable, spv::OpVariable) ? companion(variable) : Companion{}; c.variable) {
+                uint32_t from = c.variable;
+                if (element) {
+                    const size_t chain = at[pointer];
+                    const uint32_t words = spirv[chain] >> 16;
+                    from = bound++;
+                    body.insert(body.end(), {words << 16 | spv::OpAccessChain, c.pointer, from, c.variable});
+                    body.insert(body.end(), spirv.begin() + static_cast<long>(chain) + 4, spirv.begin() + static_cast<long>(chain + words));
+                }
+                const uint32_t loaded = bound++;
+                body.insert(body.end(), {4u << 16 | spv::OpLoad, c.image, loaded, from});
+                out.lookups[spirv[i + 2]] = loaded;
+            }
+        }
+        body.insert(body.end(), spirv.begin() + static_cast<long>(i), spirv.begin() + static_cast<long>(i + count));
+        i += count;
+    }
+    spirv.resize(firstFunction);
+    spirv.insert(spirv.end(), declarations.begin(), declarations.end());
+    spirv.insert(spirv.end(), body.begin(), body.end());
+    spirv[3] = bound;
+    return spirv;
 }
 
 std::vector<uint32_t> mergeAliasedVertexInputs(std::vector<uint32_t> spirv) {

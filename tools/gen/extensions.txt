@@ -27,6 +27,7 @@ GL_ARB_draw_instanced
 GL_ARB_gpu_shader_int64
 GL_ARB_compute_variable_group_size
 GL_ARB_sparse_buffer
+GL_ARB_sparse_texture
 GL_ARB_shading_language_include
 GL_ARB_bindless_texture
 GL_ARB_sample_locations

@@ -418,6 +418,8 @@ private:
     std::pair<Program*, size_t> imageSource(LinkedProgram& program, size_t index);
     // The view image slot `index` reads (GL 4.2), or a dummy image.
     id<MTLTexture> imageBinding(LinkedProgram& program, size_t index);
+    // The residency texture of the view bound to an image uniform (SparseTexture::residency).
+    id<MTLTexture> imageResidency(LinkedProgram& program, size_t index, id<MTLTexture> view);
     // `used`: the texture sampled (null: a dummy), whose lastUseSerial the binding sets.
     void samplerBinding(LinkedProgram& program, size_t index, __strong id<MTLTexture>& view,
                         __strong id<MTLSamplerState>& sampler, Texture** used = nullptr);

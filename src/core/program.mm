@@ -911,6 +911,7 @@ std::shared_ptr<LinkedProgram> LinkedProgram::tessEvaluation() {
                     const shader::SamplerSlotInfo& from = e.samplers[static_cast<size_t>(other.samplerSlot + i)];
                     slot.stageTexture[vs] = from.stageTexture[vs];
                     slot.stageTexture[cs] = from.stageTexture[cs];
+                    slot.residency |= from.residency;
                 }
     }
     // Images and atomic counter buffers the same way.
@@ -927,6 +928,7 @@ std::shared_ptr<LinkedProgram> LinkedProgram::tessEvaluation() {
                     const shader::ImageSlotInfo& from = e.images[static_cast<size_t>(other.imageSlot + i)];
                     slot.stageTexture[vs] = from.stageTexture[vs];
                     slot.stageTexture[cs] = from.stageTexture[cs];
+                    slot.residency |= from.residency;
                 }
     }
     l.atomicBuffers = link.atomicBuffers;
@@ -1001,6 +1003,7 @@ std::shared_ptr<LinkedProgram> LinkedProgram::pipelineTessEvaluation(const shade
                     const shader::SamplerSlotInfo& from = e.samplers[static_cast<size_t>(other.samplerSlot + own - u.samplerSlot)];
                     slot.stageTexture[vs] = from.stageTexture[vs];
                     slot.stageTexture[cs] = from.stageTexture[cs];
+                    slot.residency |= from.residency;
                 }
         }
     }
@@ -1019,6 +1022,7 @@ std::shared_ptr<LinkedProgram> LinkedProgram::pipelineTessEvaluation(const shade
                     const shader::ImageSlotInfo& from = e.images[static_cast<size_t>(other.imageSlot + own - u.imageSlot)];
                     slot.stageTexture[vs] = from.stageTexture[vs];
                     slot.stageTexture[cs] = from.stageTexture[cs];
+                    slot.residency |= from.residency;
                 }
         }
     }

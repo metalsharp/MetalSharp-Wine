@@ -554,6 +554,15 @@ bool getState(Context& ctx, GLenum pname, Value& out) {
         if (!ctx.hasExtension("GL_ARB_sparse_buffer")) return false;
         out = ints({kSparseBufferPageSize});
         return true;
+    case GL_MAX_SPARSE_TEXTURE_SIZE_ARB: case GL_MAX_SPARSE_3D_TEXTURE_SIZE_ARB: case GL_MAX_SPARSE_ARRAY_TEXTURE_LAYERS_ARB:
+    case GL_SPARSE_TEXTURE_FULL_ARRAY_CUBE_MIPMAPS_ARB:
+        // Sparse textures are as large as others, with any mipmap chain.
+        if (!ctx.hasExtension("GL_ARB_sparse_texture")) return false;
+        out = ints({pname == GL_MAX_SPARSE_TEXTURE_SIZE_ARB               ? kMaxTextureSize
+                    : pname == GL_MAX_SPARSE_3D_TEXTURE_SIZE_ARB          ? kMax3DTextureSize
+                    : pname == GL_MAX_SPARSE_ARRAY_TEXTURE_LAYERS_ARB     ? kMaxArrayLayers
+                                                                          : GL_TRUE});
+        return true;
     case GL_CLIP_ORIGIN: out = ints({s.clipOrigin}); return true;      // GL_ARB_clip_control
     // KHR_debug
     case GL_MAX_DEBUG_MESSAGE_LENGTH: out = ints({static_cast<int64_t>(Context::kMaxDebugMessageLength)}); return true;

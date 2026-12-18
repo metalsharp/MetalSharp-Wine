@@ -7794,7 +7794,7 @@ std::string CompilerGLSL::to_texture_op(const Instruction &i, bool sparse, bool 
 
 	// Sampling from a texture which was deduced to be a depth image, might actually return 1 component here.
 	// Remap back to 4 components as sampling opcodes expect.
-	if (backend.comparison_image_samples_scalar && image_opcode_is_sample_no_dref(op))
+	if (!sparse && backend.comparison_image_samples_scalar && image_opcode_is_sample_no_dref(op))
 	{
 		bool image_is_depth = false;
 		const auto *combined = maybe_get<SPIRCombinedImageSampler>(img);
@@ -7824,7 +7824,7 @@ std::string CompilerGLSL::to_texture_op(const Instruction &i, bool sparse, bool 
 	}
 
 	// Deals with reads from MSL. We might need to downconvert to fewer components.
-	if (op == OpImageRead)
+	if (op == OpImageRead && !sparse)
 		expr = remap_swizzle(result_type, 4, expr);
 
 	return expr;
