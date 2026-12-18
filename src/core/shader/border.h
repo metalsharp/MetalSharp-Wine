@@ -63,8 +63,10 @@ void addDefaultBorderMacros(std::string& msl);
 struct BorderSlot {
     uint32_t texture = 0;     // Metal texture index in the stage
     char kind = 'f';          // texel type: 'f' (float, depth), 'i', 'u'
-    uint32_t axes = 0;        // bits 0-2: S, T, R wrap CLAMP_TO_BORDER
-    uint32_t wrap = 0;        // 4 bits per axis: 0 border, 1 repeat, 2 mirrored repeat, 3 clamp to edge, 4 mirror clamp to edge
+    uint32_t axes = 0;        // bits 0-2: S, T, R wrap to the border; 4-6: after mirroring once
+                              // (GL_EXT_texture_mirror_clamp); 8-10: MIRROR_CLAMP_EXT's coordinate clamp
+    uint32_t wrap = 0;        // 4 bits per axis: 0 border, 1 repeat, 2 mirrored repeat, 3 clamp to edge, 4 mirror clamp to edge,
+                              // 5 mirror clamp to border
     bool magLinear = false, minLinear = false;
     int mip = 0;              // 0: no mipmaps, 1: nearest, 2: linear
     int reduction = 0;        // 0: weighted average, 1: minimum, 2: maximum (GL_ARB_texture_filter_minmax)

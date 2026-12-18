@@ -62,6 +62,8 @@ MANUAL_WOW64 = {
     "glObjectPtrLabel", "glGetObjectPtrLabel", "glObjectPtrLabelKHR", "glGetObjectPtrLabelKHR",
     "glShaderSource", "glShaderSourceARB", "glGetVertexAttribPointerv", "glGetVertexAttribPointervARB",
     "glGetBufferPointerv", "glGetBufferPointervARB", "glGetBufferPointervOES", "glGetNamedBufferPointerv",
+    "glGetNamedBufferPointervEXT", "glGetPointerIndexedvEXT", "glGetPointeri_vEXT", "glGetVertexArrayPointervEXT",
+    "glGetVertexArrayPointeri_vEXT",
     "glMultiDrawElements", "glMultiDrawElementsEXT", "glMultiDrawElementsBaseVertex",
     "glMultiDrawElementsBaseVertexEXT",
     "glTransformFeedbackVaryings", "glTransformFeedbackVaryingsEXT", "glGetUniformIndices",

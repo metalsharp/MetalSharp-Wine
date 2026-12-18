@@ -64,11 +64,12 @@ std::string clampedReference(const std::string& call, const std::string& referen
 constexpr const char* kLibrary = R"MSL(
 // ---- WineMetalGL: clamp-to-border emulation (core/shader/border.h)
 struct wmgl_bp {
-    uint axes;     // bits 0-2: S, T, R wrap CLAMP_TO_BORDER
+    uint axes;     // bits 0-2: S, T, R wrap to the border; 4-6: mirrored once; 8-10: MIRROR_CLAMP_EXT
     uint filter;   // 1: magnification linear, 2: minification linear, 4: mipmaps nearest, 8: linear, 16: rectangle,
                    // 32: every lookup (LOD bias), not only those at the border,
                    // 64: minimum, 128: maximum of the texels (GL_ARB_texture_filter_minmax)
-    uint wrap;     // 4 bits per axis: 0 border, 1 repeat, 2 mirrored repeat, 3 clamp to edge, 4 mirror clamp to edge
+    uint wrap;     // 4 bits per axis: 0 border, 1 repeat, 2 mirrored repeat, 3 clamp to edge, 4 mirror clamp to edge,
+                   // 5 mirror clamp to border
     uint cmp;      // compare function (GL_NEVER + n), 8: none
     float minLod, maxLod, lodBias;
 };
@@ -143,8 +144,20 @@ inline int wmgl_wrap(int i, int size, uint mode) {
     case 2u: { const int m = ((i % (2 * size)) + 2 * size) % (2 * size); return m < size ? m : 2 * size - 1 - m; }
     case 3u: return clamp(i, 0, size - 1);
     case 4u: return clamp(i < 0 ? -1 - i : i, 0, size - 1);
+    case 5u: { const int m = i < 0 ? -1 - i : i; return m < size ? m : -1; }
     default: return i >= 0 && i < size ? i : -1;
     }
+}
+// MIRROR_CLAMP_EXT clamps the coordinate itself to [-1, 1]: linear filtering
+// is at most half border there, and nearest filtering keeps the edge texel.
+inline float4 wmgl_clamped(float4 c, float3 size, uint axes, bool linear) {
+    if ((axes & 0x700u) == 0u) return c;
+    for (uint a = 0u; a < uint(c.w); ++a)
+        if (axes & (256u << a)) {
+            const float limit = linear ? 1.0 : 1.0 - 0.5 / size[a];
+            c[a] = clamp(c[a], -limit, limit);
+        }
+    return c;
 }
 // The fraction of the filter footprint inside the image along the border axes.
 inline float wmgl_inside(float4 c, int3 o, float3 size, uint axes, bool linear, bool rect) {
@@ -152,13 +165,14 @@ inline float wmgl_inside(float4 c, int3 o, float3 size, uint axes, bool linear, 
     for (uint a = 0u; a < uint(c.w); ++a) {
         if (!(axes & (1u << a))) continue;
         float x = (rect ? c[a] : c[a] * size[a]) + float(o[a]);
+        const float low = axes & (16u << a) ? -size[a] : 0.0;
         if (linear) {
             x -= 0.5;
             const float i0 = floor(x), f = x - i0;
-            w *= (i0 >= 0.0 && i0 < size[a] ? 1.0 - f : 0.0) + (i0 + 1.0 >= 0.0 && i0 + 1.0 < size[a] ? f : 0.0);
+            w *= (i0 >= low && i0 < size[a] ? 1.0 - f : 0.0) + (i0 + 1.0 >= low && i0 + 1.0 < size[a] ? f : 0.0);
         } else {
             const float i = floor(x);
-            w *= i >= 0.0 && i < size[a] ? 1.0 : 0.0;
+            w *= i >= low && i < size[a] ? 1.0 : 0.0;
         }
     }
     return w;
@@ -276,9 +290,10 @@ template<typename T> inline wmgl_lod_choice wmgl_choose(T t, sampler s, float4 c
 template<typename T, typename C, typename B>
 inline vec<B, 4> wmgl_border_sample(vec<B, 4> r, T t, sampler s, C cc, int3 o, int lk, float la, float3 gx, float3 gy, float,
                                     constant wmgl_bp& p, vec<B, 4> border) {
-    const float4 c = wmgl_uvw(t, cc);
+    float4 c = wmgl_uvw(t, cc);
     const bool rect = (p.filter & 16u) != 0u;
     const wmgl_lod_choice q = wmgl_choose(t, s, c, lk, la, gx, gy, p);
+    c = wmgl_clamped(c, wmgl_size(t, q.l0), p.axes, q.linear);
     float w = wmgl_inside(c, o, wmgl_size(t, q.l0), p.axes, q.linear, rect);
     if (q.f > 0.0) w = mix(w, wmgl_inside(c, o, wmgl_size(t, q.l1), p.axes, q.linear, rect), q.f);
     const bool always = (p.filter & 32u) != 0u;
@@ -299,9 +314,10 @@ inline vec<B, 4> wmgl_border_sample(vec<B, 4> r, T t, sampler s, C cc, int3 o, i
 template<typename T, typename C>
 inline float wmgl_border_sample(float r, T t, sampler s, C cc, int3 o, int lk, float la, float3 gx, float3 gy, float ref,
                                 constant wmgl_bp& p, float4 border) {
-    const float4 c = wmgl_uvw(t, cc);
+    float4 c = wmgl_uvw(t, cc);
     const bool rect = (p.filter & 16u) != 0u;
     const wmgl_lod_choice q = wmgl_choose(t, s, c, lk, la, gx, gy, p);
+    c = wmgl_clamped(c, wmgl_size(t, q.l0), p.axes, q.linear);
     float w = wmgl_inside(c, o, wmgl_size(t, q.l0), p.axes, q.linear, rect);
     if (q.f > 0.0) w = mix(w, wmgl_inside(c, o, wmgl_size(t, q.l1), p.axes, q.linear, rect), q.f);
     const bool always = (p.filter & 32u) != 0u;
@@ -318,10 +334,12 @@ inline float wmgl_border_sample(float r, T t, sampler s, C cc, int3 o, int lk, f
 }
 // Gathers (level 0): the four texels i0j1, i1j1, i1j0, i0j0.
 inline bool4 wmgl_gather_outside(float4 c, int3 o, float3 size, uint axes, bool rect) {
+    c = wmgl_clamped(c, size, axes, true);
     const float2 x = (rect ? c.xy : c.xy * size.xy) + float2(o.xy) - 0.5;
     const float2 i0 = floor(x), i1 = i0 + 1.0;
-    const bool ox0 = (axes & 1u) && (i0.x < 0.0 || i0.x >= size.x), ox1 = (axes & 1u) && (i1.x < 0.0 || i1.x >= size.x);
-    const bool oy0 = (axes & 2u) && (i0.y < 0.0 || i0.y >= size.y), oy1 = (axes & 2u) && (i1.y < 0.0 || i1.y >= size.y);
+    const float2 low = float2(axes & 16u ? -size.x : 0.0, axes & 32u ? -size.y : 0.0);
+    const bool ox0 = (axes & 1u) && (i0.x < low.x || i0.x >= size.x), ox1 = (axes & 1u) && (i1.x < low.x || i1.x >= size.x);
+    const bool oy0 = (axes & 2u) && (i0.y < low.y || i0.y >= size.y), oy1 = (axes & 2u) && (i1.y < low.y || i1.y >= size.y);
     return bool4(ox0 || oy1, ox1 || oy1, ox1 || oy0, ox0 || oy0);
 }
 template<typename T, typename C, typename B>

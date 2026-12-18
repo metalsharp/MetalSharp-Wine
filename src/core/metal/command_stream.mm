@@ -981,6 +981,7 @@ void CommandStream::commitPrelude() {
     const auto commit = [](id<MTLCommandBuffer> b) {
         if (b) [b commit];
     };
+    queue_.submitSparse();  // pages committed while these were recorded
     // New storage's contents first, then uploads: nothing recorded after
     // them reads what they replace.
     commit(preludeInitBuffer_);

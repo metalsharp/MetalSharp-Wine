@@ -79,6 +79,9 @@ constexpr uint32_t kSlotFirstImage = 16;
 constexpr uint32_t kMaxStageImages = 16;
 constexpr uint32_t kMaxStageReadWriteImages = 8;
 constexpr uint32_t kMaxStageAtomicCounterBuffers = 8;
+// The residency textures of the samplers and images sparse lookups read
+// (SparseTexture::residency): textures 32..63, in the order of 0..31.
+constexpr uint32_t kSlotFirstResidency = 32;
 // Shader storage blocks (GL 4.3): one argument buffer per stage function at
 // buffer 28 (geometry and tessellation emulation kernels and the evaluation
 // vertex function included), holding a device pointer per block element (ids
@@ -277,6 +280,7 @@ struct ImageSlotInfo {
     GLenum type = 0;           // GL image type (GL_IMAGE_2D, ...)
     GLenum format = 0;         // the uniform's format layout qualifier (GL_R32I, ...), 0 if none
     int stageTexture[kStageCount] = {-1, -1, -1, -1, -1, -1, -1, -1};  // Metal texture index per stage
+    bool residency = false;    // as SamplerSlotInfo's
 };
 
 // GL_ARB_bindless_texture: one element of a sampler or image uniform of the
@@ -305,6 +309,9 @@ struct SamplerSlotInfo {
     // Read through filtering lookups (texture(), textureGather()...); a
     // sampler only texelFetch reads ignores GL_SKIP_DECODE_EXT.
     bool sampled = false;
+    // A sparse lookup reads it (GL_ARB_sparse_texture2): its residency texture
+    // goes to kSlotFirstResidency + the index of its own, in every stage.
+    bool residency = false;
 };
 
 struct StageOutput {
@@ -319,7 +326,8 @@ struct StageOutput {
     bool writesPointSize = false;
     bool discards = false;
     bool usesPointCoord = false;  // fragment: reads gl_PointCoord (flip flag in kSlotDriverUniforms)
-    bool flatInputs = false;      // fragment: has flat inputs (provoking vertex matters)
+    bool flatInputs = false;      // fragment: has flat inputs, or vertexOrder (provoking vertex matters)
+    bool vertexOrder = false;     // fragment: reads pervertexNV inputs or gl_BaryCoordNV (fragmentWithVertexOrder)
     // Compute: 256-byte blocks of kSlotSharedMemory each work group takes (0:
     // the shared variables are in threadgroup memory).
     uint16_t sharedMemoryBlocks = 0;
@@ -558,6 +566,12 @@ std::string fragmentWithLogicOp(const std::string& msl, unsigned op, const Logic
 // stage has no output struct.
 std::string fragmentWithAdvancedBlend(const std::string& msl, unsigned equation);
 
+// A fragment function whose floating-point color outputs are clamped to
+// [0, 1] (CLAMP_FRAGMENT_COLOR, GL_ARB_color_buffer_float): variant
+// kClampColorOutputs of LinkedProgram::fragmentVariant's `logicOp`.
+constexpr unsigned kClampColorOutputs = 33;
+std::string fragmentWithClampedColors(const std::string& msl);
+
 // GL_SAMPLE_MASK / GL_SAMPLE_COVERAGE: the fragment function with a
 // [[sample_mask]] output, word 1 of buffer kSlotDriverUniforms, ANDed into
 // the mask the shader writes (gl_SampleMask) if it does (empty if the stage
@@ -577,6 +591,13 @@ std::string fragmentAtSampleRate(const std::string& msl);
 // section 14.9.3); Metal applies [[sample_mask]] to single-sample targets
 // too, so this variant writes all ones (empty if the stage writes no mask).
 std::string fragmentIgnoringSampleMask(const std::string& msl);
+
+// GL_NV_fragment_shader_barycentric: how Metal's vertices 0, 1 and 2 of a
+// primitive relate to the extension's. With GL's last-vertex convention,
+// draws list the provoking vertex first (Metal flat-shades from it), so
+// GL's vertex k is Metal's k + 1 (triangles), or the other one (lines).
+constexpr unsigned kVertexOrderSame = 0, kVertexOrderRotated = 1, kVertexOrderSwapped = 2;
+std::string fragmentWithVertexOrder(const std::string& msl, unsigned order);
 
 // GL 4.5 cull distances (Metal has none): the fragment function discards
 // the fragments of primitives with one of the vertex stage's `count`

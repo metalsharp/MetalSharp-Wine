@@ -1304,6 +1304,21 @@ GLint DrawState::imageUnit(LinkedProgram& program, size_t index) {
     return owner && ownIndex < owner->imageUnits.size() ? owner->imageUnits[ownIndex] : 0;
 }
 
+namespace {
+
+id<MTLTexture> residencyTexture(Texture* texture, id<MTLTexture> view) {
+    SparseTexture* pages = texture ? texture->root().sparsePages.get() : nullptr;
+    return pages ? pages->residency(view) : nil;
+}
+
+}  // namespace
+
+id<MTLTexture> DrawState::imageResidency(LinkedProgram& program, size_t index, id<MTLTexture> view) {
+    const GLint unit = imageUnit(program, index);
+    if (unit < 0 || unit >= ContextState::kMaxImageUnits) return nil;
+    return residencyTexture(ctx_.state.imageUnits[unit].texture.get(), view);
+}
+
 id<MTLTexture> DrawState::imageBinding(LinkedProgram& program, size_t index) {
     const shader::ImageSlotInfo& slot = program.link.images[index];
     const GLint unit = imageUnit(program, index);
@@ -1398,7 +1413,8 @@ void DrawState::bindUniforms(id<MTLRenderCommandEncoder> encoder, LinkedProgram&
         uint32_t clipFlags;  // see compiler.cpp addPointSize
         uint32_t clipEnables;
     } driver = {std::clamp(ctx_.state.pointSize, 1.0f, 511.0f), ctx_.state.programPointSize || ffPointSize_ ? 1u : 0u,
-                (ctx_.state.clipDepthMode == GL_ZERO_TO_ONE ? 1u : 0u) | (ctx_.state.clipOrigin == GL_UPPER_LEFT ? 2u : 0u),
+                (ctx_.state.clipDepthMode == GL_ZERO_TO_ONE ? 1u : 0u) | (ctx_.state.clipOrigin == GL_UPPER_LEFT ? 2u : 0u) |
+                    (ctx_.isCompat() && compat::clampsColors(ctx_, ctx_.state.clampVertexColorMode) ? 4u : 0u),
                 ctx_.state.clipDistanceEnables};
     static_assert(sizeof(driver) == sizeof(e.driver));
     if (!e.driverSet || std::memcmp(e.driver, &driver, sizeof(driver)) != 0) {
@@ -1846,8 +1862,10 @@ uint16_t DrawState::borderVariant(LinkedProgram& program, int stage) {
         // reference to [0, 1] (GL 4.6 section 8.23.1): beyond the far plane
         // of OpenMW's shadow maps everything compared as shadowed (issue #42).
         const bool compare = slot.shadow && params.compareMode == GL_COMPARE_REF_TO_TEXTURE;
-        const bool borders = params.wrapS == GL_CLAMP_TO_BORDER || params.wrapT == GL_CLAMP_TO_BORDER ||
-                             params.wrapR == GL_CLAMP_TO_BORDER;
+        const auto toBorder = [](GLenum wrap) {
+            return wrap == GL_CLAMP_TO_BORDER || wrap == GL_MIRROR_CLAMP_TO_BORDER_EXT || wrap == GL_MIRROR_CLAMP_EXT;
+        };
+        const bool borders = toBorder(params.wrapS) || toBorder(params.wrapT) || toBorder(params.wrapR);
         if (!bias && !borders && !compare) continue;
         if (!textureComplete(ctx_, *texture, &params)) continue;
         const FormatInfo* format = texture->baseImage().format;
@@ -2053,19 +2071,23 @@ void DrawState::bindTextures(id<MTLRenderCommandEncoder> encoder, LinkedProgram&
         const shader::SamplerSlotInfo& slot = program.link.samplers[i];
         id<MTLTexture> view = nil;
         id<MTLSamplerState> sampler = nil;
+        Texture* used = nullptr;
         if (prepared) {
+            used = preparedSamplers_[i].texture;
             view = preparedSamplers_[i].view;
             sampler = preparedSamplers_[i].sampler;
             // The draw may be in a later command buffer than the preparation.
-            if (Texture* texture = preparedSamplers_[i].texture) markSampled(*texture);
+            if (used) markSampled(*used);
         } else {
-            samplerBinding(program, i, view, sampler);
+            samplerBinding(program, i, view, sampler, &used);
         }
+        id<MTLTexture> residency = slot.residency ? residencyTexture(used, view) : nil;
         for (int s = 0; s < 2; ++s) {
             const int index = slot.stageTexture[s ? static_cast<int>(Stage::Fragment) : static_cast<int>(Stage::Vertex)];
             if (index < 0 || index >= shader::kArgumentSamplerBase) continue;  // (storageArguments binds those)
             setTexture(s, index, view);
             setSampler(s, index, sampler);
+            if (slot.residency) setTexture(s, static_cast<int>(shader::kSlotFirstResidency) + index, residency);
         }
     }
     for (size_t i = 0; i < program.link.images.size(); ++i) {
@@ -2076,6 +2098,10 @@ void DrawState::bindTextures(id<MTLRenderCommandEncoder> encoder, LinkedProgram&
         id<MTLTexture> view = imageBinding(program, i);
         if (vertex >= 0) setTexture(0, vertex, view);
         if (fragment >= 0) setTexture(1, fragment, view);
+        if (!slot.residency) continue;
+        id<MTLTexture> residency = imageResidency(program, i, view);
+        if (vertex >= 0) setTexture(0, static_cast<int>(shader::kSlotFirstResidency) + vertex, residency);
+        if (fragment >= 0) setTexture(1, static_cast<int>(shader::kSlotFirstResidency) + fragment, residency);
     }
 }
 
@@ -2164,6 +2190,7 @@ void DrawState::applyDynamicState(id<MTLRenderCommandEncoder> encoder, const Ren
 
 id<MTLRenderCommandEncoder> DrawState::prepare(GLenum mode, MTLPrimitiveType& primitive) {
     stats::Timer phase(&stats::Frame::prepareQueriesNanos);
+    const bool rotated = std::exchange(provokingRotated_, false);
     queriesPrepareVisibility(ctx_);
     phase.switchTo(&stats::Frame::prepareTargetNanos);
     RenderTargetDesc target;
@@ -2249,6 +2276,8 @@ id<MTLRenderCommandEncoder> DrawState::prepare(GLenum mode, MTLPrimitiveType& pr
     key.cull = static_cast<uint8_t>(program->cullDistances());
     key.borders[0] = borders[0];
     key.borders[1] = key.rasterization ? borders[1] : 0;
+    if (rotated && program->stage(Stage::Fragment).vertexOrder)
+        key.vertexOrder = topologyClass(mode) == MTLPrimitiveTopologyClassLine ? shader::kVertexOrderSwapped : shader::kVertexOrderRotated;
     // FRAGMENT_SHADER_INVOCATIONS: a fragment function variant counts them.
     key.countFragments = key.rasterization && queriesCounting(ctx_, kStatFragmentShaderInvocations);
     for (int i = 0; i < 8; ++i) key.colorFormats[i] = static_cast<uint16_t>(formats.color[i]);
@@ -2264,6 +2293,11 @@ id<MTLRenderCommandEncoder> DrawState::prepare(GLenum mode, MTLPrimitiveType& pr
                              : -1;
     if (advanced >= 0 && program->fragmentVariant(false, static_cast<unsigned>(advanced + 17), key.colorFormats))
         key.logicOp = static_cast<uint8_t>(advanced + 17);
+    // CLAMP_FRAGMENT_COLOR TRUE (GL_ARB_color_buffer_float): fixed-point
+    // attachments clamp alone, the fragment function clamps for the others.
+    if (!key.logicOp && ctx_.isCompat() && st.clampFragmentColorMode == GL_TRUE && compat::floatColorBuffers(ctx_) &&
+        program->fragmentVariant(false, shader::kClampColorOutputs, key.colorFormats))
+        key.logicOp = static_cast<uint8_t>(shader::kClampColorOutputs);
     for (int i = 0; i < 8; ++i) {
         if (!formats.color[i]) continue;
         PipelineKey::Blend& b = key.blend[i];
@@ -2593,6 +2627,9 @@ bool DrawState::issue(GLenum mode, GLint first, GLsizei count, GLsizei instances
     if (points && ctx_.state.cullFace && ctx_.state.cullFaceMode == GL_FRONT_AND_BACK) return true;
     MTLPrimitiveType primitive = MTLPrimitiveTypeTriangle;
     id<MTLRenderCommandEncoder> encoder = nil;
+    const bool rotate = !listed && !points && rotateProvoking(mode, *current);
+    provokingRotated_ = rotate || (listed && listRotated_);
+    listRotated_ = false;
     {
         stats::Timer timer(&stats::Frame::drawPrepareNanos);
         encoder = prepare(points ? GL_POINTS : mode, primitive);
@@ -2644,7 +2681,6 @@ bool DrawState::issue(GLenum mode, GLint first, GLsizei count, GLsizei instances
 
     bool needsIndices = false;
     MTLPrimitiveType native = nativePrimitive(mode, needsIndices);
-    const bool rotate = !listed && !points && rotateProvoking(mode, program);
     if (rotate) native = topologyClass(mode) == MTLPrimitiveTopologyClassLine ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle;
     if (points) native = MTLPrimitiveTypePoint;
     const uint64_t serial = ctx_.stream().serial();
@@ -3486,6 +3522,7 @@ DrawState::Capture DrawState::captureTransformFeedback(GLenum mode, const std::v
                           (!flat || provokingOrder(mode, ctx_.state.provokingVertex == GL_LAST_VERTEX_CONVENTION, list.size(), order));
     bool rasterized = false;
     captureOrder_ = order.empty() ? nullptr : &order;
+    provokingRotated_ = drawHere && !order.empty() && ctx_.state.provokingVertex == GL_LAST_VERTEX_CONVENTION;
     const bool ran = runVertexCapture(*lp, list, instances, static_cast<uint32_t>(primitives * perPrimitive), link.xfbBufferCount,
                                       buffers, baseWords, link.xfbStride, drawHere ? drawn : GL_NONE, &rasterized);
     captureOrder_ = nullptr;
@@ -3813,8 +3850,11 @@ void DrawState::bindKernelResourcesTo(Binder& binder, LinkedProgram& program, bo
         if (index < 0 || index >= shader::kArgumentSamplerBase) continue;  // (storageArguments binds those)
         id<MTLTexture> view = nil;
         id<MTLSamplerState> sampler = nil;
-        samplerBinding(program, i, view, sampler);
+        Texture* used = nullptr;
+        samplerBinding(program, i, view, sampler, &used);
         binder.texture(view, static_cast<NSUInteger>(index));
+        if (program.link.samplers[i].residency)
+            binder.texture(residencyTexture(used, view), shader::kSlotFirstResidency + static_cast<NSUInteger>(index));
         binder.sampler(sampler, static_cast<NSUInteger>(index));
     }
     for (size_t b = 0; b < program.link.atomicBuffers.size(); ++b) {
@@ -3831,7 +3871,11 @@ void DrawState::bindKernelResourcesTo(Binder& binder, LinkedProgram& program, bo
     if (kernel && kernel->atomic64Locks) binder.buffer(atomic64Locks(), 0, shader::kSlotAtomic64Locks);
     for (size_t i = 0; i < program.link.images.size(); ++i) {
         const int index = program.link.images[i].stageTexture[cs];
-        if (index >= 0) binder.texture(imageBinding(program, i), static_cast<NSUInteger>(index));
+        if (index < 0) continue;
+        id<MTLTexture> view = imageBinding(program, i);
+        binder.texture(view, static_cast<NSUInteger>(index));
+        if (program.link.images[i].residency)
+            binder.texture(imageResidency(program, i, view), shader::kSlotFirstResidency + static_cast<NSUInteger>(index));
     }
 }
 
@@ -4037,6 +4081,7 @@ bool DrawState::drawGeometryMesh(LinkedProgram& lp, uint32_t primitives, uint32_
     if (list) std::memcpy(static_cast<uint8_t*>(control.data) + 16, list, listCount * 4);
 
     MTLPrimitiveType primitive = MTLPrimitiveTypeTriangle;
+    provokingRotated_ = g.outputType != GL_POINTS && ctx_.state.provokingVertex == GL_LAST_VERTEX_CONVENTION;
     id<MTLRenderCommandEncoder> encoder = prepare(g.outputType, primitive);
     if (!encoder) return true;  // (nothing to draw to, as the kernel's way finds)
     queriesBeforeDraw(ctx_, encoder, 1);
@@ -4092,14 +4137,15 @@ bool DrawState::drawGeometryMeshVertices(LinkedProgram& lp, const std::vector<ui
     // One with atomic operations, which would show it, is not made a part of
     // the mesh function.)
     for (const auto& image : lp.link.images)
-        if (image.stageTexture[vs] >= 32) return false;
+        if (image.stageTexture[vs] >= 32 || image.residency) return false;
     for (const auto& atomic : lp.link.atomicBuffers)
         if (atomic.stageSlot[vs] >= 0) return false;
     for (const auto& sampler : lp.link.samplers)
-        if (sampler.stageTexture[vs] >= 32) return false;
+        if (sampler.stageTexture[vs] >= 32 || sampler.residency) return false;
     if (borderVariant(lp, vs) || borderVariant(lp, static_cast<int>(Stage::Compute))) return false;
 
     MTLPrimitiveType primitive = MTLPrimitiveTypeTriangle;
+    provokingRotated_ = g.outputType != GL_POINTS && ctx_.state.provokingVertex == GL_LAST_VERTEX_CONVENTION;
     id<MTLRenderCommandEncoder> encoder = prepare(g.outputType, primitive);
     if (!encoder) return true;  // (nothing to draw to)
     PipelineKey key = lastKey_;
@@ -4590,6 +4636,7 @@ void DrawState::drawGeometryList(const std::vector<uint32_t>& list, GLsizei inst
     // 3. Draw the emitted vertices.
     if (!ctx_.state.rasterizerDiscard) {
         MTLPrimitiveType primitive = MTLPrimitiveTypeTriangle;
+        provokingRotated_ = lastListCount != 0;
         id<MTLRenderCommandEncoder> encoder = prepare(g.outputType, primitive);
         if (encoder) {
             queriesBeforeDraw(ctx_, encoder, instances);
@@ -4828,11 +4875,11 @@ bool DrawState::drawPatchesVertexControl(LinkedProgram& lp, LinkedProgram& evalu
     const shader::StageOutput& vertex = lp.stage(Stage::Vertex);
     if (vertex.mslNoRaster.empty()) return false;
     for (const auto& image : lp.link.images)
-        if (image.stageTexture[vs] >= 32) return false;
+        if (image.stageTexture[vs] >= 32 || image.residency) return false;
     for (const auto& atomic : lp.link.atomicBuffers)
         if (atomic.stageSlot[vs] >= 0) return false;
     for (const auto& sampler : lp.link.samplers)
-        if (sampler.stageTexture[vs] >= 32) return false;
+        if (sampler.stageTexture[vs] >= 32 || sampler.residency) return false;
     if (borderVariant(lp, vs) || borderVariant(lp, tc)) return false;
     uint32_t low = UINT32_MAX, high = 0;
     for (uint32_t v : list) {
@@ -5915,6 +5962,7 @@ void DrawState::drawElements(GLenum mode, GLsizei count, GLenum type, const void
             const size_t triBytes = 3 * indexSize;
             const size_t usedBytes = (static_cast<size_t>(count) / 3) * triBytes;
             if (id<MTLBuffer> rotated = rotatedTriangleIndices(*elementBuffer, type, offset, offset + usedBytes, phase)) {
+                listRotated_ = true;
                 if (issue(GL_TRIANGLES, 0, static_cast<GLsizei>(count / 3 * 3), instances, nullptr, rotated, offset,
                           indexSize == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32, baseVertex, spanFirst, span, true)) {
                     const uint64_t serial = ctx_.stream().serial();
@@ -5942,6 +5990,7 @@ void DrawState::drawElements(GLenum mode, GLsizei count, GLenum type, const void
             forEachSegment(0, [&](const std::vector<uint32_t>& segment) { appendMetalList(mode, segment, rotate, list); });
             const size_t bytes = list.size() * 4;
             if (Buffer::convertedBytes() + bytes > Buffer::kMaxConvertedBytes) {
+                listRotated_ = rotate;
                 if (!list.empty())
                     issue(listMode(mode), 0, static_cast<GLsizei>(list.size()), instances, list.data(), nil, 0,
                           MTLIndexTypeUInt32, baseVertex, spanFirst, span, true);
@@ -5958,6 +6007,7 @@ void DrawState::drawElements(GLenum mode, GLsizei count, GLenum type, const void
             it = elementBuffer->indexLists.emplace(std::move(key), std::move(entry)).first;
         }
         const Buffer::ConvertedVertices& list = *it->second;
+        listRotated_ = rotate;
         if (list.bytes)
             issue(listMode(mode), 0, static_cast<GLsizei>(list.bytes / 4), instances, nullptr, list.mtl, 0,
                   MTLIndexTypeUInt32, baseVertex, spanFirst, span, true);
@@ -5966,6 +6016,7 @@ void DrawState::drawElements(GLenum mode, GLsizei count, GLenum type, const void
     if (hasRestart) {
         std::vector<uint32_t> list;
         forEachSegment(0, [&](const std::vector<uint32_t>& segment) { appendMetalList(mode, segment, rotate, list); });
+        listRotated_ = rotate;
         if (!list.empty())
             issue(listMode(mode), 0, static_cast<GLsizei>(list.size()), instances, list.data(), nil, 0, MTLIndexTypeUInt32,
                   baseVertex, spanFirst, span, true);
@@ -6130,6 +6181,7 @@ bool DrawState::multiDrawElements(GLenum mode, const GLsizei* count, GLenum type
     multi.indexSize = indexSize;
     multi.bufferSize = bufSize;
     multi.rotated = rotate;
+    listRotated_ = rotate;
     const bool ok = issue(mode, 0, 0, 1, nullptr, indexBuffer, 0,
                           wide ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16, 0, 0, 0, rotate, nullptr, &multi);
     if (!ok) return false;

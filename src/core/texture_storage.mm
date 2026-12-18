@@ -235,7 +235,13 @@ bool ensureTextureStorage(Context& ctx, Texture& tex) {
         writePendingImages(ctx, tex);
         return true;
     }
-    if (tex.mtl && !tex.storageDirty) return true;
+    if (tex.mtl && (!tex.storageDirty || tex.sparsePages)) {
+        // Sparse storage has every usage it can have from the start.
+        tex.storageDirty = false;
+        return true;
+    }
+    const bool sparse = tex.sparse && tex.immutable;
+    if (sparse) tex.formatViews = true;
     GLsizei w0 = 0, h0 = 0, d0 = 0, samples = 0;
     const FormatInfo* format = nullptr;
     if (!baseDimensions(tex, w0, h0, d0, format, samples) || !format) return false;
@@ -256,8 +262,10 @@ bool ensureTextureStorage(Context& ctx, Texture& tex) {
     // Image units (GL 4.2) write textures from shaders; 32-bit integer
     // formats also take texture atomics.
     const bool atomics = pixelFormat == MTLPixelFormatR32Uint || pixelFormat == MTLPixelFormatR32Sint;
+    const bool writable = sparse && !format->compressed && !format->isDepthOrStencil() &&
+                          format->storage != Storage::RGB9E5Float && pixelFormat != MTLPixelFormatB5G6R5Unorm;
     const MTLTextureUsage writeUsage =
-        tex.shaderWrite && !format->compressed ? MTLTextureUsageShaderWrite | (atomics ? MTLTextureUsageShaderAtomic : 0) : 0;
+        (tex.shaderWrite || writable) && !format->compressed ? MTLTextureUsageShaderWrite | (atomics ? MTLTextureUsageShaderAtomic : 0) : 0;
     // Multisample storage cannot be copied into new storage later: it has
     // format views from the start (glClearTexImage and glCopyImageSubData
     // view it in other formats). Packed float formats only mark formatViews
@@ -299,12 +307,23 @@ bool ensureTextureStorage(Context& ctx, Texture& tex) {
         !format->compressed)
         desc.usage |= MTLTextureUsageRenderTarget;
     (void)cube;
+#if !TARGET_OS_SIMULATOR && (defined(__MAC_26_0) || defined(__IPHONE_26_0))
+    if (@available(macOS 26.0, iOS 26.0, *))
+        if (sparse) desc.placementSparsePageSize = MTLSparsePageSize64;
+#endif
     id<MTLTexture> texture = [Device::get().mtl() newTextureWithDescriptor:desc];
     if (!texture) {
         WMGL_ERR(Texture, "texture allocation failed (%dx%dx%d %s)", w0, h0, d0, storageName(format->storage));
         return false;
     }
-    if (format->storedAlphaIsOne) initStorage(ctx, texture, MTLClearColorMake(0, 0, 0, 1));
+    if (sparse) {
+        // No page has memory yet: there is nothing to initialize.
+        tex.sparsePages = std::make_shared<SparseTexture>(
+            ctx.share().queue.sparse(), texture, [Device::get().mtl() sparseTileSizeWithTextureType:desc.textureType
+                                                                                         pixelFormat:pixelFormat
+                                                                                         sampleCount:desc.sampleCount
+                                                                                      sparsePageSize:MTLSparsePageSize64]);
+    } else if (format->storedAlphaIsOne) initStorage(ctx, texture, MTLClearColorMake(0, 0, 0, 1));
     else if (tex.zeroStorage && format->colorRenderable && !format->compressed && !format->isDepthOrStencil())
         initStorage(ctx, texture, MTLClearColorMake(0, 0, 0, 0));
     tex.zeroStorage = false;
@@ -347,6 +366,31 @@ bool ensureTextureStorage(Context& ctx, Texture& tex) {
     if (!tex.label.empty()) texture.label = [NSString stringWithUTF8String:tex.label.c_str()];
     writePendingImages(ctx, tex);
     return true;
+}
+
+MTLSize virtualPageSize(GLenum target, GLenum internalformat) {
+    const MTLSize none = MTLSizeMake(0, 0, 0);
+    switch (target) {
+    case GL_TEXTURE_2D: case GL_TEXTURE_2D_ARRAY: case GL_TEXTURE_CUBE_MAP: case GL_TEXTURE_CUBE_MAP_ARRAY: case GL_TEXTURE_3D:
+    case GL_TEXTURE_RECTANGLE: case GL_TEXTURE_2D_MULTISAMPLE: case GL_TEXTURE_2D_MULTISAMPLE_ARRAY:
+        break;
+    default: return none;
+    }
+    const FormatInfo* info = formatInfo(internalformat);
+    if (!info || info->internalFormat != internalformat || info->stencilBits ||
+        decodedStorage(info->storage) != info->storage)
+        return none;
+    // The one RGB format the extension asks for, kept as RGBA8: its 64 KB
+    // pages of 256 x 128 texels are two of Metal's.
+    const bool rgb565 = internalformat == GL_RGB565;
+    if (info->storedAlphaIsOne && !rgb565) return none;
+    const bool multisample = target == GL_TEXTURE_2D_MULTISAMPLE || target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY;
+    if (multisample && !info->colorRenderable && !info->depthRenderable) return none;
+    if (target == GL_TEXTURE_3D && info->isDepthOrStencil()) return none;
+    if (info->compressed && (target == GL_TEXTURE_RECTANGLE || multisample || target == GL_TEXTURE_3D)) return none;
+    MTLSize page = sparsePageSize(mtlTextureType(target, multisample ? 2 : 0), mtlPixelFormat(info->storage));
+    if (rgb565) page.width *= 2;
+    return page;
 }
 
 uint32_t allocateIOSurfaceTexture(Context& ctx, GLuint name, GLenum internalformat, GLsizei width, GLsizei height) {
@@ -764,6 +808,9 @@ bool borderEmulation(const Texture& tex, const SamplerParams& p, bool shadow, sh
         case GL_REPEAT: mode = 1; break;
         case GL_MIRRORED_REPEAT: mode = 2; break;
         case GL_MIRROR_CLAMP_TO_EDGE: mode = 4; break;
+        // GL_EXT_texture_mirror_clamp: Metal has no mirrored border mode.
+        case GL_MIRROR_CLAMP_TO_BORDER_EXT: mode = 5; out.axes |= 0x11u << a; break;
+        case GL_MIRROR_CLAMP_EXT: mode = 5; out.axes |= 0x111u << a; break;
         default: break;
         }
         out.wrap |= mode << (4 * a);
@@ -817,12 +864,13 @@ bool borderEmulation(const Texture& tex, const SamplerParams& p, bool shadow, sh
     // borders, and for shadow lookups whose border depth it has.
     const bool rect = tex.target == GL_TEXTURE_RECTANGLE;
     const float metal = f[3] == 0.0f ? 0.0f : (f[0] + f[1] + f[2]) > 1.5f ? 1.0f : 0.0f;
-    if (!rect && out.kind == 'f' && !always) {
+    const bool mirrored = (out.axes & 0x70u) != 0;
+    if (!rect && out.kind == 'f' && !always && !mirrored) {
         if (shadow && f[0] == metal) return false;
         const bool black = f[0] == 0.0f && f[1] == 0.0f && f[2] == 0.0f, white = f[0] == 1.0f && f[1] == 1.0f && f[2] == 1.0f;
         if (!shadow && identity && ((black && (f[3] == 0.0f || f[3] == 1.0f)) || (white && f[3] == 1.0f))) return false;
     }
-    if (!rect && out.kind != 'f' && !shadow && n[0] == 0 && n[1] == 0 && n[2] == 0 && n[3] == 0 && identity && !always)
+    if (!rect && out.kind != 'f' && !shadow && n[0] == 0 && n[1] == 0 && n[2] == 0 && n[3] == 0 && identity && !always && !mirrored)
         return false;
     const auto linear = [](GLenum filter) {
         return filter == GL_LINEAR || filter == GL_LINEAR_MIPMAP_NEAREST || filter == GL_LINEAR_MIPMAP_LINEAR;

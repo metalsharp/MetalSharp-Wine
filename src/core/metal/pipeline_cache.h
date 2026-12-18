@@ -46,7 +46,7 @@ struct PipelineKey {
     uint8_t sampleMask;     // fragment function writes the GL sample mask (LinkedProgram::fragmentVariant)
     uint8_t sampleShading;  // fragment function runs per sample (GL_SAMPLE_SHADING)
     uint8_t ignoreSampleMask;  // single-sample rasterization: gl_SampleMask writes are ignored
-    uint8_t logicOp;        // GL logical operation + 1 the fragment function applies (0: none; above 16: advanced blend + 17)
+    uint8_t logicOp;        // GL logical operation + 1 the fragment function applies (0: none; above 16: advanced blend + 17; shader::kClampColorOutputs)
     uint8_t rasterization;
     uint8_t topologyClass;  // MTLPrimitiveTopologyClass
     uint8_t geometryPass;   // vertex function: the geometry emulation's pass-through (1), kernel (2), input expansion (3) or strip rotation (4); 5: a mesh pipeline, the geometry shader as its mesh function; 6: one with the vertex stage in it too; 7: the program's own task and mesh stages (GL_EXT_mesh_shader: borders[0] is the mesh function's variant, vertexSignFlip the task function's)
@@ -64,6 +64,11 @@ struct PipelineKey {
     // bit 0 task invocations, bit 1 mesh invocations, bit 2 mesh primitives (shader::meshStageCounting);
     // bit 3: no task stage, the driver's object function launches the mesh work groups (shader::meshLaunched).
     uint8_t meshStatistics;
+    // The order Metal numbers the draw's vertices in, where the fragment
+    // function reads them one by one or their barycentric coordinates
+    // (GL_NV_fragment_shader_barycentric): shader::kVertexOrder*.
+    uint8_t vertexOrder;
+    uint8_t unused;
     uint16_t borders[2];    // clamp-to-border emulation variants: vertex, fragment (shader::borderVariantId)
     uint16_t colorFormats[8];  // MTLPixelFormat
     uint16_t depthFormat, stencilFormat;

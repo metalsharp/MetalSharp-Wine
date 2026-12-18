@@ -418,6 +418,8 @@ private:
     std::pair<Program*, size_t> imageSource(LinkedProgram& program, size_t index);
     // The view image slot `index` reads (GL 4.2), or a dummy image.
     id<MTLTexture> imageBinding(LinkedProgram& program, size_t index);
+    // The residency texture of the view bound to an image uniform (SparseTexture::residency).
+    id<MTLTexture> imageResidency(LinkedProgram& program, size_t index, id<MTLTexture> view);
     // `used`: the texture sampled (null: a dummy), whose lastUseSerial the binding sets.
     void samplerBinding(LinkedProgram& program, size_t index, __strong id<MTLTexture>& view,
                         __strong id<MTLSamplerState>& sampler, Texture** used = nullptr);
@@ -531,6 +533,10 @@ private:
     GLsizei drawId_ = 0;
     // First vertex of the draw being bound when issue() renumbers vertices from it.
     GLint vertexRebase_ = 0;
+    // The next prepare()'s primitives list their provoking vertex, GL's
+    // last, first (PipelineKey::vertexOrder).
+    bool provokingRotated_ = false;
+    bool listRotated_ = false;  // so does the list the next listed issue() draws
     // GL sample mask the current draw's fragment function writes (~0: none; prepare()).
     uint32_t sampleMask_ = ~0u;
     std::shared_ptr<LinkedProgram> current_;  // keeps a pipeline executable alive during a draw

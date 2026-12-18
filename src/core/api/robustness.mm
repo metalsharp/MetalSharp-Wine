@@ -432,6 +432,16 @@ bool internalformatQuery(Context& ctx, GLenum target, GLenum internalformat, GLe
         else out = counts;
         return true;
     }
+    case GL_NUM_VIRTUAL_PAGE_SIZES_ARB: case GL_VIRTUAL_PAGE_SIZE_X_ARB: case GL_VIRTUAL_PAGE_SIZE_Y_ARB:
+    case GL_VIRTUAL_PAGE_SIZE_Z_ARB: {
+        // GL_ARB_sparse_texture: one page size per format, or none.
+        if (!ctx.hasExtension("GL_ARB_sparse_texture")) return false;
+        const MTLSize page = supported ? virtualPageSize(target, internalformat) : MTLSizeMake(0, 0, 0);
+        if (pname == GL_NUM_VIRTUAL_PAGE_SIZES_ARB) one(page.width ? 1 : 0);
+        else if (page.width)
+            one(static_cast<int64_t>(pname == GL_VIRTUAL_PAGE_SIZE_X_ARB ? page.width : pname == GL_VIRTUAL_PAGE_SIZE_Y_ARB ? page.height : page.depth));
+        return true;
+    }
     default: return false;
     }
 }

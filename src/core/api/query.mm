@@ -738,7 +738,7 @@ void getQueryObject(Context& ctx, GLuint name, GLenum pname, T* params) {
         // Metal copies whole words: an unaligned result is written once
         // the queued work using the buffer is done.
         ctx.stream().waitFor(queryBuffer->lastUseSerial);
-        std::memcpy(static_cast<uint8_t*>(queryBuffer->mtl.contents) + offset, &result, sizeof(T));
+        std::memcpy(queryBuffer->contents() + offset, &result, sizeof(T));
         ++queryBuffer->version;
         return;
     }

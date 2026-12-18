@@ -41,6 +41,16 @@ inline std::atomic<bool>& metal3() {
     static std::atomic<bool> supported{true};
     return supported;
 }
+// GL_NV_fragment_shader_barycentric (DeviceCaps::perVertexInputs).
+inline std::atomic<bool>& perVertexInputs() {
+    static std::atomic<bool> supported{true};
+    return supported;
+}
+// GL_ARB_sparse_texture2 and GL_ARB_sparse_texture_clamp (DeviceCaps::placementSparse).
+inline std::atomic<bool>& placementSparse() {
+    static std::atomic<bool> supported{true};
+    return supported;
+}
 inline std::atomic<bool>& nativeAtomic64MinMax() {
     static std::atomic<bool> supported{false};
     return supported;
