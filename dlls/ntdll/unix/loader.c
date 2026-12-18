@@ -1608,6 +1608,17 @@ static BOOL is_d7vk_proxy_file( const UNICODE_STRING *nt_name )
     return TRUE;
 }
 
+/* With METALSHARP_VULKAN_DLSS=1 Vulkan programs use the lane's NGX core (winevulkan has it register itself), whatever
+ * their Direct3D backend is: DXMT's and D3DMetal's have no Vulkan DLSS. */
+static char *vulkan_dlss_ngx_path( const char *name, USHORT machine )
+{
+    const char *enabled = getenv( "METALSHARP_VULKAN_DLSS" );
+
+    if (!enabled || strcmp( enabled, "1" )) return NULL;
+    if (machine != IMAGE_FILE_MACHINE_AMD64 || strcasecmp( name, "nvngx.dll" )) return NULL;
+    return vkd3d_lane_pe_path( "vkd3d-proton", "x86_64-windows", "nvngx.dll" );
+}
+
 static char *resolve_vkd3d_lane_pe_path( const char *module, USHORT machine )
 {
     static const char *const vkd3d_names[] = { "d3d12.dll", "d3d12core.dll", "dxgi.dll", "d3d11.dll", "d3d10core.dll",
@@ -1777,6 +1788,25 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
                 goto done;
             }
             free( backend_pe );
+        }
+    }
+
+    /* MetalSharp: MetalVulkan's NGX core for a Vulkan program with DLSS, no unix side */
+    {
+        char *ngx = vulkan_dlss_ngx_path( file + pos + 1, search_machine );
+
+        if (ngx)
+        {
+            status = open_builtin_pe_file( ngx, &attr, module, size_ptr, image_info,
+                                           limit_low, limit_high, load_machine, prefer_native, offset );
+            TRACE( "Vulkan NGX core %s for %s -> %#lx\n", debugstr_a(ngx), debugstr_us(nt_name), (long)status );
+            free( ngx );
+            if (status != STATUS_DLL_NOT_FOUND)
+            {
+                ptr = file + pos;
+                vkd3d_lane_pe = TRUE;
+                goto done;
+            }
         }
     }
 
@@ -1974,7 +2004,7 @@ done:
 #if defined(__APPLE__) && defined(__x86_64__)
         if (wfdxcompat_backend_pe)
             d3dmetal_unixlib = resolve_wfdxcompat_backend_unixlib_path( ptr );
-        else if (!wfdxcompat_runtime_pe && is_d3dmetal_unixlib_name( ptr ))
+        else if (!wfdxcompat_runtime_pe && !vkd3d_lane_pe && is_d3dmetal_unixlib_name( ptr ))
             d3dmetal_unixlib = resolve_d3dmetal_unixlib_path( ptr );
         if (d3dmetal_unixlib) unixlib_path = d3dmetal_unixlib;
         if (dxmt_runtime_pe)
