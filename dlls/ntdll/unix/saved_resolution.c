@@ -225,8 +225,11 @@ static BOOL write_file( const char *path, const char *data, size_t size )
  * itself, as before, and the programs it starts are. The Steam client and the WebView2 runtime of a
  * launcher's window are not games and decide "none": Steam and the programs it starts inherit MetalSharp's
  * configuration, and its games have their own launch.env. Wine's own programs (start, explorer) pass the decision
- * on unchanged. */
+ * on unchanged. A program Steam starts from a folder inside a game's is the game's own launcher (DOOM Eternal's
+ * launcher/idTechLauncher.exe, beside which there is no launch.env): not set up itself, but the programs it starts
+ * are (doomSandBox/DOOMSandBox64vk.exe, the game with mods), and it is shown the game's GPU in Vulkan. */
 static BOOL launched_game;
+static BOOL game_helper;           /* in a folder of a game's: launched_by is the game's folder */
 static char launched_by[PATH_MAX];  /* the variable this program passes on, "" to leave it as it is */
 
 static BOOL is_wine_program( const char *exe )
@@ -245,6 +248,27 @@ static BOOL is_launched_game( const char *exe )
     return launched_game;
 }
 
+/* the folder above a program's, within its game's in steamapps/common, that has MetalSharp's launch.env */
+static BOOL find_game_folder_above( const char *exe, char *dir, size_t size )
+{
+    const char *common = strcasestr( exe, "/steamapps/common/" ), *end;
+    char path[PATH_MAX];
+    struct stat st;
+
+    if (!common) return FALSE;
+    common += strlen( "/steamapps/common/" );
+    if (!(end = strrchr( common, '/' ))) return FALSE;
+    while (end > common)
+    {
+        while (--end > common && *end != '/') ;
+        if (end <= common) break;
+        if (snprintf( path, sizeof(path), "%.*s/.metalsharp/launch.env", (int)(end - exe), exe ) < sizeof(path) &&
+            !stat( path, &st ) && S_ISREG( st.st_mode ))
+            return snprintf( dir, size, "%.*s", (int)(end - exe), exe ) < size;
+    }
+    return FALSE;
+}
+
 static void init_launched_by( const char *exe )
 {
     const char *exe_name = strrchr( exe, '/' ), *parent = getenv( "METALSHARP_LAUNCHED_BY" );
@@ -253,6 +277,7 @@ static void init_launched_by( const char *exe )
     struct stat st;
 
     launched_game = FALSE;
+    game_helper = FALSE;
     launched_by[0] = 0;
     if (!exe_name || is_wine_program( exe )) return;
     if (is_launcher_helper( exe ))
@@ -273,6 +298,12 @@ static void init_launched_by( const char *exe )
         snprintf( launched_by, sizeof(launched_by), "%s", parent );
         MESSAGE( "MetalSharp: %s was started by the game in %s; it is set up as that game is\n", exe_name + 1,
                  parent );
+    }
+    else if (find_game_folder_above( exe, launched_by, sizeof(launched_by) ))
+    {
+        game_helper = TRUE;
+        MESSAGE( "MetalSharp: %s belongs to the game in %s; the programs it starts are set up as that game is\n",
+                 exe_name + 1, launched_by );
     }
     else if (!parent && backend && *backend)
     {
@@ -459,6 +490,16 @@ int metalsharp_dlss_game(void)
     return dlss_game;
 }
 
+static BOOL vulkan_helper;  /* a launcher inside a DLSS game's folder, shown that game's GPU in Vulkan alone */
+
+static void set_dlss_gpu(void)
+{
+    gpu_vendor = 0x10de;  /* an RTX 4080, and a driver newer than any DLSS game asks for */
+    gpu_device = 0x2704;
+    snprintf( gpu_description, sizeof(gpu_description), "NVIDIA GeForce RTX 4080" );
+    snprintf( gpu_driver_version, sizeof(gpu_driver_version), "35.0.16.1714" );
+}
+
 static void init_gpu_override( const char *exe )
 {
     const char *exe_name = strrchr( exe, '/' ) ? strrchr( exe, '/' ) + 1 : exe;
@@ -468,6 +509,13 @@ static void init_gpu_override( const char *exe )
     size_t size;
 
     gpu_override = -1;
+    vulkan_helper = FALSE;
+    if (game_helper && snprintf( path, sizeof(path), "%s/nvngx_dlss.dll", launched_by ) < sizeof(path) &&
+        !access( path, R_OK ))
+    {
+        vulkan_helper = TRUE;
+        set_dlss_gpu();
+    }
     if (!is_launched_game( exe )) return;
     gpu_override = 0;
     if (!file && mullion && (slash = strrchr( mullion, '/' )) &&
@@ -489,13 +537,7 @@ static void init_gpu_override( const char *exe )
         }
         free( text );
     }
-    if ((!gpu_vendor || !gpu_device) && !section && dlss_game)
-    {
-        gpu_vendor = 0x10de;  /* an RTX 4080, and a driver newer than any DLSS game asks for */
-        gpu_device = 0x2704;
-        snprintf( gpu_description, sizeof(gpu_description), "NVIDIA GeForce RTX 4080" );
-        snprintf( gpu_driver_version, sizeof(gpu_driver_version), "35.0.16.1714" );
-    }
+    if ((!gpu_vendor || !gpu_device) && !section && dlss_game) set_dlss_gpu();
     if (!gpu_vendor || !gpu_device) return;
     gpu_override = 1;
     MESSAGE( "MetalSharp: %s is shown the GPU %04x:%04x %s, driver %s\n", exe_name, gpu_vendor, gpu_device,
@@ -515,6 +557,23 @@ int ntdll_get_gpu_override( unsigned int *vendor, unsigned int *device, const ch
         *driver_version = gpu_driver_version;
     }
     return gpu_override;
+}
+
+/* MetalSharp: the GPU a Vulkan program is shown (win32u's vulkan.c): the NVIDIA one its game is shown in Windows'
+ * device list and Direct3D, or its launcher, which checks for a GPU vendor it knows. The driver version is in NVIDIA's
+ * packing of Vulkan's. FALSE for a program shown MetalVulkan's own. */
+BOOL ntdll_get_vulkan_gpu( unsigned int *device, const char **description, unsigned int *driver_version )
+{
+    unsigned int a, b, c, d, version = 61714;
+
+    if ((gpu_override != 1 && !vulkan_helper) || gpu_vendor != 0x10de) return FALSE;
+    /* Windows' x.x.16.1714 is NVIDIA's 617.14 */
+    if (sscanf( gpu_driver_version, "%u.%u.%u.%u", &a, &b, &c, &d ) == 4 && c >= 10 && d < 10000)
+        version = (c - 10) * 10000 + d;
+    *device = gpu_device;
+    *description = gpu_description[0] ? gpu_description : "NVIDIA GeForce RTX 4080";
+    *driver_version = ((version / 100) << 22) | ((version % 100) << 14);
+    return TRUE;
 }
 
 static void init_metalfx_scale( const char *exe )

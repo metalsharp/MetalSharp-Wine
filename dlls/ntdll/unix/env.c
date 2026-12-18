@@ -1437,6 +1437,34 @@ static void add_appcompat_list( WCHAR **env, SIZE_T *pos, SIZE_T *size, const ch
     free( current );
 }
 
+/* MetalSharp: the games that draw with Vulkan themselves and come with DLSS, shown an NVIDIA GPU (saved_resolution.c),
+ * get NVIDIA's NGX core for Vulkan and Vulkan's ray tracing, whatever their Direct3D backend is, which they do not use.
+ * After launch.env and launch.local.env, so what MetalSharp or the user set stands. */
+static void set_vulkan_dlss( WCHAR **env, SIZE_T *pos, SIZE_T *size, const WCHAR *image )
+{
+    static const char *const programs[] = { "DOOMEternalx64vk.exe", "DOOMSandBox64vk.exe" };
+    static const char *const names[] = { "METALSHARP_VULKAN_DLSS", "MVK_CONFIG_ENABLE_EXPERIMENTAL_RAY_TRACING" };
+    unsigned int i, device, driver_version;
+    const WCHAR *name = image, *p;
+    const char *description;
+    char *value;
+
+    if (!image || !ntdll_get_vulkan_gpu( &device, &description, &driver_version )) return;
+    for (p = image; *p; p++) if (*p == '\\' || *p == '/') name = p + 1;
+    for (i = 0; i < ARRAY_SIZE(programs); i++)
+    {
+        for (p = name; *p && programs[i][p - name]; p++)
+            if (ntdll_towlower( *p ) != ntdll_towlower( (unsigned char)programs[i][p - name] )) break;
+        if (!*p && !programs[i][p - name]) break;
+    }
+    if (i == ARRAY_SIZE(programs)) return;
+    for (i = 0; i < ARRAY_SIZE(names); i++)
+    {
+        if (!(value = get_appcompat_var( *env, *pos, names[i] ))) set_appcompat_var( env, pos, size, names[i], "1" );
+        free( value );
+    }
+}
+
 static void add_appcompat_environment( WCHAR **env, SIZE_T *pos, SIZE_T *size, const WCHAR *image )
 {
     const char *file = getenv( "PROTON_APPCOMPAT_FILE" ), *debug = getenv( "PROTON_APPCOMPAT_DEBUG" );
@@ -2709,6 +2737,7 @@ static RTL_USER_PROCESS_PARAMETERS *build_initial_params(void)
         add_launch_environment( &env, &env_pos, &env_size, nt_name.Buffer );
         disable_launch_ray_tracing( &env, &env_pos, &env_size, nt_name.Buffer );
         fit_launch_resolution( &env, &env_pos, &env_size, nt_name.Buffer );
+        set_vulkan_dlss( &env, &env_pos, &env_size, nt_name.Buffer );
         free( nt_name.Buffer );
     }
     env[env_pos++] = 0;
@@ -2863,6 +2892,7 @@ void init_startup_info(void)
             add_launch_environment( &env, &env_pos, &env_size, image );
             disable_launch_ray_tracing( &env, &env_pos, &env_size, image );
             fit_launch_resolution( &env, &env_pos, &env_size, image );
+            set_vulkan_dlss( &env, &env_pos, &env_size, image );
             free( image );
         }
     }

@@ -640,6 +640,7 @@ VkResult WINAPI vkEnumerateDeviceExtensionProperties(VkPhysicalDevice physical_d
 {
     uint32_t i, len, capacity = properties ? *count : UINT_MAX, host_count = 0;
     struct vulkan_device_extensions extensions = {0};
+    BOOL host_binary_import = FALSE;
     VkExtensionProperties *host_properties;
     VkResult res;
 
@@ -660,7 +661,15 @@ VkResult WINAPI vkEnumerateDeviceExtensionProperties(VkPhysicalDevice physical_d
         const char *extension = host_properties[i].extensionName;
         if (!is_device_extension_supported(physical_device, extension, &extensions)) continue;
         TRACE("  - %s\n", extension);
+        if (!strcmp(extension, VK_NVX_BINARY_IMPORT_EXTENSION_NAME)) host_binary_import = TRUE;
         if (len++ < capacity && properties) properties[len - 1] = host_properties[i];
+    }
+    /* MetalSharp: win32u shows it to a DLSS game that is shown an NVIDIA GPU (init_shown_gpu) */
+    if (physical_device->extensions.has_VK_NVX_binary_import && !host_binary_import)
+    {
+        static const VkExtensionProperties VK_NVX_binary_import = {VK_NVX_BINARY_IMPORT_EXTENSION_NAME, VK_NVX_BINARY_IMPORT_SPEC_VERSION};
+        TRACE("  - VK_NVX_binary_import\n");
+        if (len++ < capacity && properties) properties[len - 1] = VK_NVX_binary_import;
     }
     if (physical_device->extensions.has_VK_KHR_external_memory_win32)
     {
