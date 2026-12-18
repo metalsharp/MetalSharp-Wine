@@ -51,6 +51,12 @@ struct launcher_process_policy
 /* A command line that already has them. */
 #define BATTLENET_MARKER L"--disable-gpu-compositing"
 
+/* MetalSharp: what an Electron program gets: what Battle.net's browser does, for the same reason. DOOM Eternal's
+ * launcher (idTechLauncher.exe) showed only its window's background colour, gray, with its page loaded behind it, so
+ * the game could not be started. Games are made with Electron too, so WebGL keeps the GPU, and the sandbox is left as
+ * the program asks for it. ntdll gives the same to one started directly (env.c, chromium_software_drawing). */
+#define ELECTRON_ARGS BATTLENET_ARGS
+
 static const struct launcher_process_policy launcher_process_policies[] =
 {
     /* WineForge-Internal: launcher-compat/steam-cef-swiftshader-v1. Every web helper process, as MetalSharp's x86_64
@@ -168,10 +174,9 @@ static BOOL process_matches( const WCHAR *app_name, const WCHAR *cmd_line,
               string_contains_ci( cmd_line, policy->path_alt ))));
 }
 
-/* MetalSharp: a Chromium browser (CEF, Chrome, Edge/WebView2) has one of these next to its exe */
-static BOOL is_chromium_browser( const WCHAR *app_name )
+/* MetalSharp: whether one of `names` is in the program's folder */
+static BOOL has_file_beside( const WCHAR *app_name, const WCHAR *const *names, unsigned int count )
 {
-    static const WCHAR *const markers[] = { L"libcef.dll", L"chrome_elf.dll", L"msedge_elf.dll" };
     const WCHAR *name = app_name, *p;
     WCHAR path[MAX_PATH];
     unsigned int i, dir_len;
@@ -179,14 +184,30 @@ static BOOL is_chromium_browser( const WCHAR *app_name )
     if (!app_name) return FALSE;
     for (p = app_name; *p; p++) if (*p == '\\' || *p == '/') name = p + 1;
     dir_len = name - app_name;
-    for (i = 0; i < ARRAY_SIZE(markers); i++)
+    for (i = 0; i < count; i++)
     {
-        if (dir_len + lstrlenW( markers[i] ) >= MAX_PATH) continue;
+        if (dir_len + lstrlenW( names[i] ) >= MAX_PATH) continue;
         memcpy( path, app_name, dir_len * sizeof(WCHAR) );
-        lstrcpyW( path + dir_len, markers[i] );
+        lstrcpyW( path + dir_len, names[i] );
         if (GetFileAttributesW( path ) != INVALID_FILE_ATTRIBUTES) return TRUE;
     }
     return FALSE;
+}
+
+/* MetalSharp: a Chromium browser (CEF, Chrome, Edge/WebView2) has one of these next to its exe */
+static BOOL is_chromium_browser( const WCHAR *app_name )
+{
+    static const WCHAR *const markers[] = { L"libcef.dll", L"chrome_elf.dll", L"msedge_elf.dll" };
+
+    return has_file_beside( app_name, markers, ARRAY_SIZE(markers) );
+}
+
+/* MetalSharp: an Electron program has Chromium in its exe, and its own code in one of these */
+static BOOL is_electron_program( const WCHAR *app_name )
+{
+    static const WCHAR *const markers[] = { L"resources\\app.asar", L"resources\\app\\package.json" };
+
+    return has_file_beside( app_name, markers, ARRAY_SIZE(markers) );
 }
 
 const WCHAR *get_launcher_process_args( const WCHAR *app_name, const WCHAR *cmd_line )
@@ -212,6 +233,10 @@ const WCHAR *get_launcher_process_args( const WCHAR *app_name, const WCHAR *cmd_
     if (!string_contains_ci( cmd_line, L"--type=" ) && !cmd_line_has_arg( cmd_line, CHROMIUM_SOFTWARE_MARKER ) &&
         is_chromium_browser( app_name ))
         return CHROMIUM_SOFTWARE_ARGS;
+    /* MetalSharp: and any other Electron program, unless it draws without the GPU already. */
+    if (!string_contains_ci( cmd_line, L"--type=" ) && !cmd_line_has_arg( cmd_line, BATTLENET_MARKER ) &&
+        !cmd_line_has_arg( cmd_line, L"--disable-gpu" ) && is_electron_program( app_name ))
+        return ELECTRON_ARGS;
     return NULL;
 }
 
