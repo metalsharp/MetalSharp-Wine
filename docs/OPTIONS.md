@@ -199,6 +199,7 @@ Older `DXMT_` names still work: `DXMT_LOG_LEVEL` is read as `MULLION_LOG_LEVEL`.
 
 | Variable | Values | What it does |
 |---|---|---|
+| `MULLION_D3D9` | `0` off, default on | On the arm64 build, uses Wine's own Direct3D 9 instead of Mullion's for a program on the Mullion route. |
 | `MULLION_ASYNC_PSO` | `1` on, default off | Skips drawing an object while its shaders compile, so the game does not wait. |
 | `MULLION_COMPILER_THREADS` | A number; default twice the Mac's cores | Limits the threads that compile shaders. |
 | `MULLION_LOSSY_TEXTURES` | `1` on, default off | Halves the memory of large HDR textures, with a small loss of precision. M2 and later. |
@@ -377,7 +378,6 @@ OpenGL games use WineMetalGL on every lane.
 | `WINEMETALGL_STATS` | `1` on | Logs timing for each frame. |
 | `SharpGL_Switch` | `1` on | Uses Mesa's Zink (OpenGL on Vulkan) instead of WineMetalGL. |
 | `OPENGL_BACKEND` | `wine` | Uses Wine's own OpenGL instead of WineMetalGL. |
-| `MULLION_D3D9` | `0` off, default on | On the arm64 build, uses Wine's own Direct3D 9 instead of Mullion's for a program on the Mullion route. |
 
 The full list is in [WineMetalGL's environment table](https://github.com/metalsharp/WineMetalGL/blob/main/docs/building.md#environment).
 
