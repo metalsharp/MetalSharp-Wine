@@ -287,6 +287,10 @@ public:
     // times the bandwidth): storage gains it when such a view is first
     // needed. sRGB and swizzle views do not need it.
     bool formatViews = false;
+    // A draw sampled it while rendering to it (DrawState::prepareFeedbackTextures):
+    // its storage must not be compressed at all. Format views alone do not
+    // ensure that (an M6 still lost blocks of a depth texture with them).
+    bool uncompressed = false;
     GLint baseLevel = 0, maxLevel = 1000;
     GLenum swizzle[4] = {GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA};
     GLenum depthStencilMode = GL_DEPTH_COMPONENT;

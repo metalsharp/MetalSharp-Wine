@@ -2721,6 +2721,120 @@ GPU_TEST_VERSION(gpu_gl46_texture_feedback_reads_current_texels, 46) {
     glDeleteProgram(p);
 }
 
+GPU_TEST_VERSION(gpu_gl46_depth_sampled_while_attached_keeps_its_blocks, 46) {
+    // Ambient occlusion as Distant Horizons draws it: a pass reads the depth
+    // around each pixel while that depth texture is attached to the
+    // framebuffer it blends into, with the depth test off. In Minecraft,
+    // loading and storing the attachment lost 16x8 blocks of it now and then
+    // (sky through the water), so such a pass goes without it. This scene
+    // never lost any: it checks that the passes still draw and that the
+    // depth is kept.
+    constexpr int kWidth = 854, kHeight = 480, kFrames = 60;
+    const char* const vs = "#version 460 core\nvoid main() {\n"
+                           "    vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);\n"
+                           "    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n}\n";
+    // Water: a green grid of quads sloping away below the horizon (smooth
+    // depth compresses best, and only there were blocks lost), sky above it.
+    GLuint terrain = gpu::program("#version 460 core\nuniform float frame;\nvoid main() {\n"
+                                  "    const vec2 corner[6] = vec2[6](vec2(0, 0), vec2(1, 0), vec2(0, 1), vec2(0, 1), vec2(1, 0), vec2(1, 1));\n"
+                                  "    vec2 p = (vec2(gl_InstanceID % 64, gl_InstanceID / 64) + corner[gl_VertexID]) / 64.0;\n"
+                                  "    float w = mix(1.0, 40.0, p.y);\n"
+                                  "    gl_Position = vec4((p.x * 2.0 - 1.0) * w, -w + 1.0 * w * p.y, w - 0.5 - 0.001 * frame, w);\n}\n",
+                                  "#version 460 core\nout vec4 o;\nvoid main() { o = vec4(0.0, 1.0, 0.0, 1.0); }\n");
+    GLuint occlusion = gpu::program(vs, "#version 460 core\nuniform sampler2D depth;\nout vec4 o;\nvoid main() {\n"
+                                        "    ivec2 c = ivec2(gl_FragCoord.xy), s = textureSize(depth, 0) - 1;\n"
+                                        "    float sum = 0.0;\n"
+                                        "    for (int i = 0; i < 16; ++i)\n"
+                                        "        sum += texelFetch(depth, clamp(c + ivec2(i * 5 % 13 - 6, i * 7 % 13 - 6), ivec2(0), s), 0).r;\n"
+                                        "    o = vec4(sum < 15.9 ? 1.0 : 0.0);\n}\n");
+    GLuint apply = gpu::program(vs, "#version 460 core\nuniform sampler2D depth;\nlayout(binding = 1) uniform sampler2D ao;\n"
+                                    "out vec4 o;\nvoid main() {\n"
+                                    "    ivec2 c = ivec2(gl_FragCoord.xy), s = textureSize(depth, 0) - 1;\n"
+                                    "    float sum = 0.0, total = 0.0;\n"
+                                    "    for (int y = -2; y <= 2; ++y) for (int x = -2; x <= 2; ++x) {\n"
+                                    "        ivec2 n = clamp(c + ivec2(x, y), ivec2(0), s);\n"
+                                    "        float w = texelFetch(depth, n, 0).r < 1.0 ? 1.0 : 0.0;\n"
+                                    "        sum += w * texelFetch(ao, n, 0).r;\n"
+                                    "        total += w;\n"
+                                    "    }\n"
+                                    "    o = vec4(vec3(1.0), total > 0.0 ? sum / total : 0.0);\n}\n");
+    // Red where no terrain was drawn, by its depth or its color.
+    GLuint composite = gpu::program(vs, "#version 460 core\nuniform sampler2D depth;\nlayout(binding = 1) uniform sampler2D color;\n"
+                                        "layout(binding = 0, r32ui) uniform uimage2D missing;\nout vec4 o;\nvoid main() {\n"
+                                        "    ivec2 c = ivec2(gl_FragCoord.xy);\n"
+                                        "    bool lost = c.y < 230 && (texelFetch(depth, c, 0).r >= 1.0 || texelFetch(color, c, 0).g < 0.99);\n"
+                                        "    if (lost) imageAtomicAdd(missing, ivec2(0), 1u);\n"
+                                        "    o = vec4(lost ? 1.0 : 0.0, 0.0, 0.0, 1.0);\n}\n");
+    enum { kDepth, kColor, kAo, kOut, kMissing, kCount };
+    GLuint vao = 0, tex[kCount] = {}, fbo[3] = {};
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenTextures(kCount, tex);
+    const struct { GLenum internal, format, type; } formats[kCount] = {
+        {GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT, GL_FLOAT}, {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE},
+        {GL_R16F, GL_RED, GL_HALF_FLOAT}, {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE}, {GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT}};
+    for (int i = 0; i < kCount; ++i) {
+        glBindTexture(GL_TEXTURE_2D, tex[i]);
+        glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(formats[i].internal), i == kMissing ? 1 : kWidth, i == kMissing ? 1 : kHeight, 0,
+                     formats[i].format, formats[i].type, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    }
+    glCreateFramebuffers(3, fbo);
+    glNamedFramebufferTexture(fbo[0], GL_COLOR_ATTACHMENT0, tex[kColor], 0);
+    glNamedFramebufferTexture(fbo[0], GL_DEPTH_ATTACHMENT, tex[kDepth], 0);
+    glNamedFramebufferTexture(fbo[1], GL_COLOR_ATTACHMENT0, tex[kAo], 0);
+    glNamedFramebufferTexture(fbo[2], GL_COLOR_ATTACHMENT0, tex[kOut], 0);
+    const GLuint zero = 0;
+    glClearTexImage(tex[kMissing], 0, GL_RED_INTEGER, GL_UNSIGNED_INT, &zero);
+    glBindImageTexture(0, tex[kMissing], 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32UI);
+    glViewport(0, 0, kWidth, kHeight);
+    glBindTextureUnit(0, tex[kDepth]);
+    glDepthFunc(GL_LEQUAL);
+    for (int frame = 0; frame < kFrames; ++frame) {
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]);
+        glClearColor(0.67f, 0.8f, 1.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        glEnable(GL_DEPTH_TEST);
+        glUseProgram(terrain);
+        glUniform1f(glGetUniformLocation(terrain, "frame"), static_cast<float>(frame % 7));
+        glDrawArraysInstanced(GL_TRIANGLES, 0, 6, 64 * 64);
+        glDisable(GL_DEPTH_TEST);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo[1]);
+        glUseProgram(occlusion);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ZERO, GL_SRC_ALPHA);
+        glBindTextureUnit(1, tex[kAo]);
+        glUseProgram(apply);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glDisable(GL_BLEND);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo[2]);
+        glBindTextureUnit(1, tex[kColor]);
+        glUseProgram(composite);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glFlush();
+    }
+    glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+    GLuint missing = ~0u;
+    glGetTextureImage(tex[kMissing], 0, GL_RED_INTEGER, GL_UNSIGNED_INT, sizeof(missing), &missing);
+    if (missing) std::fprintf(stderr, "  %u pixels lost\n", missing);
+    CHECK_EQ(missing, 0u);
+    // The depth attachment itself is kept, for draws that test it later.
+    GLfloat depth = 0.0f;
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]);
+    glReadPixels(kWidth / 2, kHeight / 4, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
+    CHECK(depth > 0.0f && depth < 1.0f);
+    CHECK_GL();
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDepthFunc(GL_LESS);
+    glDeleteFramebuffers(3, fbo);
+    glDeleteTextures(kCount, tex);
+    glDeleteVertexArrays(1, &vao);
+    for (GLuint p : {terrain, occlusion, apply, composite}) glDeleteProgram(p);
+}
+
 // Vertex inputs aliased at one location read the same attribute (GL 4.6
 // section 11.1.1); Metal takes an attribute index once, so they become one
 // (mergeAliasedVertexInputs). SpaceEngine's orbits declare a vec3 and a vec2

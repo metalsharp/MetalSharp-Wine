@@ -185,9 +185,15 @@ private:
     // A draw that samples a texture its framebuffer renders to (a feedback
     // loop, which GL defines for disjoint texels and after glTextureBarrier)
     // reads stale texels from losslessly compressed storage: such a texture
-    // gets uncompressed storage (Texture::formatViews), contents copied,
+    // gets uncompressed storage (Texture::uncompressed), contents copied,
     // before the draw's pass starts. Once per texture.
-    void uncompressFeedbackTextures(LinkedProgram& program);
+    // A depth or stencil texture sampled by a draw that has those tests off
+    // (ambient occlusion, fog) is left out of the draw's pass instead: loading
+    // and storing it races the draw's reads, and blocks of it are lost.
+    void prepareFeedbackTextures(LinkedProgram& program);
+    bool depthStencilUnused() const;
+    void detachFeedbackDepth(RenderTargetDesc& target, TargetFormats& formats) const;
+    bool depthFeedback_ = false;  // the validated draw samples its depth or stencil attachment
     id<MTLRenderCommandEncoder> prepare(GLenum mode, MTLPrimitiveType& primitive);
     // Indirect draw commands in a buffer, read by the GPU: `count` of them,
     // `stride` bytes apart.
