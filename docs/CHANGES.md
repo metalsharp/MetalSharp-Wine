@@ -20,14 +20,15 @@ Both builds:
   - DLSS works in Vulkan 1.1 programs, presents wait for what a shader writes to the screen's image (the Metal HUD flickered), and the HUD names the driver.
 - **Windows' I/O rings** (patches 0381 for arm64, 0192 for x86_64, #329 and #330). NVIDIA's RTX IO reads Portal with RTX's texture packages through them. They run in user mode, as Windows' own do where the kernel has none. Tests in `kernelbase/tests/file.c`.
 - **DLSS for Vulkan programs** (patches 0382 for arm64, 0193 for x86_64, #331 and #332). With `METALSHARP_VULKAN_DLSS=1`, Wine has MetalVulkan's NGX core register itself as a program makes its Vulkan instance, so NVIDIA's NGX library finds it. On the arm64 build, native arm64 programs (Remix's renderer is one) now get the VKD3D lane's `nvngx.dll` too. Tried with Remix on the arm64 build; the x86_64 build's was only compiled.
+- **DOOM Eternal runs, with DLSS and ray tracing** (patches 0384 to 0386 for arm64, 0194 to 0197 for x86_64, #338 and #341):
+  - Its launcher was a gray window. It is an Electron program, and those now composite in software, as Battle.net's browser does. WebGL keeps the GPU.
+  - Vulkan names the RTX 4080 that Direct3D and Windows' device list already show a game that comes with DLSS. The launcher starts the game only on a GPU maker it knows, and the game offers DLSS only on NVIDIA's.
+  - The game is shown the extension by which it knows that a GPU has ray tracing.
+  - On the x86_64 build, `METALSHARP_VULKAN_DLSS=1` now has MetalVulkan's NGX core with every Direct3D backend. Only `GRAPHICS_BACKEND=vkd3d` did. The game itself was played on the arm64 build only.
 - **`NativeFullscreenCaptioned` works with `Decorated=N` set too** (patches 0378 for arm64, 0190 for x86_64, #318 and #319). It was ignored then, as macOS has to draw the title bar of a window it takes to full screen. It now does when the option is on (#306).
 
 arm64 build:
 
-- **DOOM Eternal runs, with DLSS and ray tracing** (patches 0384 to 0386, #338):
-  - Its launcher was a gray window. It is an Electron program, and those now composite in software, as Battle.net's browser does. WebGL keeps the GPU.
-  - Vulkan names the RTX 4080 that Direct3D and Windows' device list already show a game that comes with DLSS. The launcher starts the game only on a GPU maker it knows, and the game offers DLSS only on NVIDIA's.
-  - The game is shown the extension by which it knows that a GPU has ray tracing.
 - **Direct3D 9 on Mullion** (patch 0383, #335 and #336): programs on the Mullion route get Mullion's own `d3d9.dll`, 64-bit and 32-bit. `MULLION_D3D9=0` keeps Wine's. Tried with Portal, Portal 2 and Portal with RTX. Mullion is `6765ab90`, with upstream's open pull requests.
 - **32-bit programs no longer get a wrong integer from a float** (FEX patch 0153, #317). With reduced x87 precision, their default, storing a float as a 64-bit integer looked at the unused half of the register as well, and what was left there could turn a good number into 0x8000000000000000. Programs from older Microsoft compilers convert every float that way and read it as 0. 15.0, 15.5 and 16.0 have the bug. Found while looking into EverQuest's crash at character select (#306).
 - **Steam games on the Linux engine start again after Steam updates itself.** Their prefix kept the Steam libraries it was made with, which can't talk to a newer client: Rocket League closed with an error as it called Steam. `linuxhost` now renews them at each launch.
