@@ -1,7 +1,7 @@
 #!/bin/zsh
-# Mullion (DXMT fork, https://github.com/dttdrv/mullion): Direct3D 10/11/12 on Metal.
+# Mullion (DXMT fork, https://github.com/dttdrv/mullion): Direct3D 9/10/11/12 on Metal.
 # Builds ARM64X PE modules (native ARM64 and x86_64-through-FEX processes), i386 PE modules
-# (D3D10/11 only; Mullion's D3D12 is 64-bit only) and the arm64 unix side, then installs:
+# (D3D9/10/11 only; Mullion's D3D12 is 64-bit only) and the arm64 unix side, then installs:
 #   install/lib/mullion/{aarch64-windows,i386-windows,aarch64-unix}   the runtime
 #   install/lib/wine/{aarch64,i386}-windows/winemetal.dll, aarch64-unix/winemetal.so
 #   install/lib/wine/aarch64-windows/nvngx.dll     NGX core for DLSS on MetalFX, signed (see below)
@@ -18,7 +18,8 @@
 # NGX and Streamline look; nvapi64.dll loads only in a program Mullion shows an NVIDIA GPU (a DLSS game, which
 # MetalSharp Wine sets up), so Steam and other programs find no NVAPI, as on another vendor's GPU.
 # winemetal is a new module name for Wine, so wineboot creates its placeholder in every prefix;
-# d3d11/dxgi/... are routed to the runtime only for processes with GRAPHICS_BACKEND=dxmt.
+# d3d11/dxgi/... are routed to the runtime only for processes with GRAPHICS_BACKEND=dxmt; d3d9.dll too, which ntdll
+# loads from the runtime when it is there (MULLION_D3D9=0 keeps Wine's d3d9).
 set -e
 source ${0:A:h}/env.sh
 NGX_DIR=${MULLION_SIGNED_NGX_DIR:+${MULLION_SIGNED_NGX_DIR:A}}
@@ -51,13 +52,13 @@ build() {  # build <dir> <cross-file> [meson options]
   fi
   ninja -C $M/$dir -j$JOBS
 }
-build build-arm64ec build-arm64ec.txt -Denable_nvngx=true -Denable_nvapi=true
-build build-win32 build-win32.txt -Denable_d3d12=false
+build build-arm64ec build-arm64ec.txt -Denable_nvngx=true -Denable_nvapi=true -Denable_d3d9=true
+build build-win32 build-win32.txt -Denable_d3d12=false -Denable_d3d9=true
 
 R=$I/lib/mullion
 rm -rf $R; mkdir -p $R/aarch64-windows $R/i386-windows $R/aarch64-unix
 B=$M/build-arm64ec/src
-cp $B/d3d10/d3d10core.dll $B/d3d11/d3d11.dll $B/d3d12/d3d12.dll $B/d3d12/d3d12core.dll \
+cp $B/d3d9/d3d9.dll $B/d3d10/d3d10core.dll $B/d3d11/d3d11.dll $B/d3d12/d3d12.dll $B/d3d12/d3d12core.dll \
    $B/dxgi/dxgi.dll $B/winemetal/winemetal.dll $R/aarch64-windows/
 cp $B/winemetal/unix/winemetal.so $R/aarch64-unix/
 cp $B/nvapi/nvapi64.dll $R/aarch64-windows/
@@ -77,7 +78,8 @@ if [[ -n $MULLION_NGX_SIGNING_KEY_FILE || -n $NGX_DIR ]] &&
   exit 1
 fi
 B=$M/build-win32/src
-cp $B/d3d10/d3d10core.dll $B/d3d11/d3d11.dll $B/dxgi/dxgi.dll $B/winemetal/winemetal.dll $R/i386-windows/
+cp $B/d3d9/d3d9.dll $B/d3d10/d3d10core.dll $B/d3d11/d3d11.dll $B/dxgi/dxgi.dll $B/winemetal/winemetal.dll \
+   $R/i386-windows/
 cp $M/LICENSE $R/LICENSE
 echo "Mullion $(git -C $M rev-parse --short HEAD)" > $R/VERSION
 
