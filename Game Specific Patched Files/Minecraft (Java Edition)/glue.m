@@ -318,7 +318,12 @@ static void dump_frame(const struct window *w)
     void (*getIntegerv)(unsigned int, int *);
     void (*bindFramebuffer)(unsigned int, unsigned int);
     void (*readBuffer)(unsigned int);
-    int read_fb = 0, read_buffer = 0;
+    void (*bindBuffer)(unsigned int, unsigned int);
+    void (*pixelStorei)(unsigned int, int);
+    /* GL_PACK_ROW_LENGTH, GL_PACK_SKIP_ROWS, GL_PACK_SKIP_PIXELS, GL_PACK_ALIGNMENT */
+    static const unsigned int pack_name[4] = {0x0D02, 0x0D03, 0x0D04, 0x0D05};
+    static const int pack_dump[4] = {0, 0, 0, 4};
+    int read_fb = 0, read_buffer = 0, pack_buffer = 0, pack[4];
     char path[4096];
 
     if (!frame)
@@ -332,12 +337,24 @@ static void dump_frame(const struct window *w)
     getIntegerv = core.get_proc_address("glGetIntegerv");
     bindFramebuffer = core.get_proc_address("glBindFramebuffer");
     readBuffer = core.get_proc_address("glReadBuffer");
+    bindBuffer = core.get_proc_address("glBindBuffer");
+    pixelStorei = core.get_proc_address("glPixelStorei");
     getIntegerv(0x8CAA /* GL_READ_FRAMEBUFFER_BINDING */, &read_fb);
     getIntegerv(0x0C02 /* GL_READ_BUFFER */, &read_buffer);
     bindFramebuffer(0x8CA8 /* GL_READ_FRAMEBUFFER */, 0);
     readBuffer(0x0405 /* GL_BACK */);
+    /* Minecraft leaves its pixel pack buffer bound: the read would go there. */
+    getIntegerv(0x88ED /* GL_PIXEL_PACK_BUFFER_BINDING */, &pack_buffer);
+    bindBuffer(0x88EB /* GL_PIXEL_PACK_BUFFER */, 0);
+    for (int i = 0; i < 4; i++)
+    {
+        getIntegerv(pack_name[i], &pack[i]);
+        pixelStorei(pack_name[i], pack_dump[i]);
+    }
     unsigned char *pixels = malloc((size_t)w->width * w->height * 4);
     readPixels(0, 0, w->width, w->height, 0x1908 /* GL_RGBA */, 0x1401, pixels);
+    for (int i = 0; i < 4; i++) pixelStorei(pack_name[i], pack[i]);
+    bindBuffer(0x88EB, pack_buffer);
     bindFramebuffer(0x8CA8, read_fb);
     readBuffer(read_buffer);
     snprintf(path, sizeof(path), "%s/frame-%lu.ppm", dir, frame);
