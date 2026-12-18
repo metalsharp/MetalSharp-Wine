@@ -249,6 +249,8 @@ struct Key {
     uint8_t lights = 0, positional = 0, spot = 0;
     uint8_t clipPlanes = 0, fog = 0, fogMode = 0, fogFromCoord = 0, pointSize = 0, flat = 0, colorSum = 0;
     uint8_t wideLines = 0, stipple = 0;
+    // GL_ARB_color_buffer_float: vertex and fragment colors are not clamped to [0, 1].
+    uint8_t unclampedVertex = 0, unclampedFragment = 0;
     UnitKey units[FixedState::kTextureUnits];
 
     std::string bytes() const {
@@ -256,7 +258,7 @@ struct Key {
         auto put = [&](uint8_t v) { out.push_back(static_cast<char>(v)); };
         for (uint8_t v : {lighting, twoSide, localViewer, separateSpecular, normalize, rescale, colorMaterialMode,
                           colorMaterialFace, lights, positional, spot, clipPlanes, fog, fogMode, fogFromCoord, pointSize,
-                          flat, colorSum, wideLines, stipple})
+                          flat, colorSum, wideLines, stipple, unclampedVertex, unclampedFragment})
             put(v);
         for (const UnitKey& u : units) {
             for (uint8_t v : {u.target, u.format, u.shadow, u.mode, u.combineRGB, u.combineAlpha, u.scaleRGB, u.scaleAlpha,
@@ -421,6 +423,8 @@ Key buildKey(Context& ctx, GLenum mode) {
     const bool polygons = mode != GL_POINTS && mode != GL_LINES && mode != GL_LINE_STRIP && mode != GL_LINE_LOOP &&
                           mode != GL_LINES_ADJACENCY && mode != GL_LINE_STRIP_ADJACENCY;
     k.stipple = f.polygonStipple && polygons && s.polygonMode == GL_FILL;
+    k.unclampedVertex = !clampsColors(ctx, st.clampVertexColorMode);
+    k.unclampedFragment = !clampsColors(ctx, st.clampFragmentColorMode);
     for (int u = 0; u < FixedState::kTextureUnits; ++u) {
         UnitKey& uk = k.units[u];
         Texture* tex = unitTexture(ctx, u, uk.target);
@@ -517,11 +521,12 @@ std::string lightFace(const Key& k, bool back) {
              ".specular.rgb * matSpecular.rgb;\n";
         s += "        }\n";
     }
+    const auto lit = [&](const std::string& color) { return k.unclampedVertex ? color : "clamp(" + color + ", 0.0, 1.0)"; };
     if (k.separateSpecular) {
-        s += "        ff_" + std::string(back ? "back" : "front") + " = clamp(vec4(c, matDiffuse.a), 0.0, 1.0);\n";
-        s += "        ff_" + std::string(back ? "backSecondary" : "frontSecondary") + " = clamp(vec4(spec, 0.0), 0.0, 1.0);\n";
+        s += "        ff_" + std::string(back ? "back" : "front") + " = " + lit("vec4(c, matDiffuse.a)") + ";\n";
+        s += "        ff_" + std::string(back ? "backSecondary" : "frontSecondary") + " = " + lit("vec4(spec, 0.0)") + ";\n";
     } else {
-        s += "        ff_" + std::string(back ? "back" : "front") + " = clamp(vec4(c + spec, matDiffuse.a), 0.0, 1.0);\n";
+        s += "        ff_" + std::string(back ? "back" : "front") + " = " + lit("vec4(c + spec, matDiffuse.a)") + ";\n";
         s += "        ff_" + std::string(back ? "backSecondary" : "frontSecondary") + " = vec4(0.0);\n";
     }
     s += "    }\n";
@@ -559,8 +564,10 @@ std::string vertexSource(const Key& k) {
         s += lightFace(k, false);
         if (k.twoSide) s += lightFace(k, true);
     } else {
-        s += "    ff_front = clamp(gl_Color, 0.0, 1.0);\n";
-        s += k.colorSum ? "    ff_frontSecondary = clamp(gl_SecondaryColor, 0.0, 1.0);\n" : "    ff_frontSecondary = vec4(0.0);\n";
+        s += k.unclampedVertex ? "    ff_front = gl_Color;\n" : "    ff_front = clamp(gl_Color, 0.0, 1.0);\n";
+        s += !k.colorSum         ? "    ff_frontSecondary = vec4(0.0);\n"
+             : k.unclampedVertex ? "    ff_frontSecondary = gl_SecondaryColor;\n"
+                                 : "    ff_frontSecondary = clamp(gl_SecondaryColor, 0.0, 1.0);\n";
     }
     bool sphere = false, reflection = false;
     for (const UnitKey& u : k.units)
@@ -669,6 +676,10 @@ std::string fragmentSource(const Key& k) {
     for (int u = 0; u < FixedState::kTextureUnits; ++u)
         s += "    vec4 t" + str(u) + " = " + (k.units[u].target ? sample(k.units[u], u) : std::string("vec4(1.0)")) + ";\n";
     s += "    vec4 prev = primary;\n";
+    // Sums saturate, unless fragment colors are not clamped (GL_ARB_color_buffer_float).
+    const auto sum = [&](const std::string& value, const std::string& one) {
+        return k.unclampedFragment ? value : "min(" + value + ", " + one + ")";
+    };
     for (int u = 0; u < FixedState::kTextureUnits; ++u) {
         const UnitKey& uk = k.units[u];
         if (!uk.target) continue;
@@ -693,8 +704,8 @@ std::string fragmentSource(const Key& k) {
             else if (hasAlpha) s += "    prev.a *= " + t + ".a;\n";
             break;
         case 5:  // ADD
-            if (hasColor) s += "    prev.rgb = min(prev.rgb + " + t + ".rgb, vec3(1.0));\n";
-            if (intensity) s += "    prev.a = min(prev.a + " + t + ".a, 1.0);\n";
+            if (hasColor) s += "    prev.rgb = " + sum("prev.rgb + " + t + ".rgb", "vec3(1.0)") + ";\n";
+            if (intensity) s += "    prev.a = " + sum("prev.a + " + t + ".a", "1.0") + ";\n";
             else if (hasAlpha) s += "    prev.a *= " + t + ".a;\n";
             break;
         case 6: {  // COMBINE
@@ -708,7 +719,8 @@ std::string fragmentSource(const Key& k) {
                                                 combineSource(uk, u, 1, true), combineSource(uk, u, 2, true));
                 s += "        float a = " + a + ";\n";
             }
-            s += "        prev = clamp(vec4(rgb * " + str(uk.scaleRGB) + ".0, a * " + str(uk.scaleAlpha) + ".0), 0.0, 1.0);\n";
+            const std::string scaled = "vec4(rgb * " + str(uk.scaleRGB) + ".0, a * " + str(uk.scaleAlpha) + ".0)";
+            s += "        prev = " + (k.unclampedFragment ? scaled : "clamp(" + scaled + ", 0.0, 1.0)") + ";\n";
             s += "    }\n";
             break;
         }
@@ -718,7 +730,7 @@ std::string fragmentSource(const Key& k) {
             break;
         }
     }
-    if (k.colorSum) s += "    prev.rgb = min(prev.rgb + secondary.rgb, vec3(1.0));\n";
+    if (k.colorSum) s += "    prev.rgb = " + sum("prev.rgb + secondary.rgb", "vec3(1.0)") + ";\n";
     if (k.fog) {
         switch (k.fogMode) {
         case 0: s += "    float f = (gl_Fog.end - ff_fogCoord) * gl_Fog.scale;\n"; break;
@@ -732,6 +744,21 @@ std::string fragmentSource(const Key& k) {
 }
 
 }  // namespace
+
+bool floatColorBuffers(const Context& ctx) {
+    const Framebuffer* fb = ctx.state.drawFramebuffer.get();
+    if (!fb) return false;  // window surfaces are fixed-point
+    for (const GLenum buffer : fb->drawBuffers) {
+        const int index = static_cast<int>(buffer - GL_COLOR_ATTACHMENT0);
+        if (buffer == GL_NONE || index < 0 || index >= Framebuffer::kMaxColor) continue;
+        const Attachment& a = fb->color[index];
+        const FormatInfo* format = a.renderbuffer ? a.renderbuffer->format : a.texture ? a.texture->baseImage().format : nullptr;
+        if (format && format->isFloat()) return true;
+    }
+    return false;
+}
+
+bool clampsColors(const Context& ctx, GLenum mode) { return mode == GL_TRUE || (mode == GL_FIXED_ONLY && !floatColorBuffers(ctx)); }
 
 const std::vector<uint8_t>& fixedFunctionBlock(Context& ctx, uint64_t& generation) {
     static std::atomic<uint64_t> generations{0};
@@ -817,6 +844,7 @@ void fixedFunctionStage(Context& ctx, GLenum mode, bool vertex, const FixedStage
     if (vertex) {
         k = full;
         k.stipple = 0;
+        k.unclampedFragment = 0;
         k.fogMode = 0;
         for (int u = 0; u < FixedState::kTextureUnits; ++u) {
             UnitKey& uk = k.units[u];
@@ -838,6 +866,7 @@ void fixedFunctionStage(Context& ctx, GLenum mode, bool vertex, const FixedStage
         k.fog = full.fog;
         k.fogMode = full.fogMode;
         k.stipple = full.stipple;
+        k.unclampedFragment = full.unclampedFragment;
         k.colorSum = f.colorSum;  // a vertex program's colour sum follows COLOR_SUM alone
         k.twoSide = k.lighting = needs.twoSide;  // fragmentSource selects back colours for twoSide && lighting
         for (int u = 0; u < FixedState::kTextureUnits; ++u) {

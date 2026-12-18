@@ -1398,7 +1398,8 @@ void DrawState::bindUniforms(id<MTLRenderCommandEncoder> encoder, LinkedProgram&
         uint32_t clipFlags;  // see compiler.cpp addPointSize
         uint32_t clipEnables;
     } driver = {std::clamp(ctx_.state.pointSize, 1.0f, 511.0f), ctx_.state.programPointSize || ffPointSize_ ? 1u : 0u,
-                (ctx_.state.clipDepthMode == GL_ZERO_TO_ONE ? 1u : 0u) | (ctx_.state.clipOrigin == GL_UPPER_LEFT ? 2u : 0u),
+                (ctx_.state.clipDepthMode == GL_ZERO_TO_ONE ? 1u : 0u) | (ctx_.state.clipOrigin == GL_UPPER_LEFT ? 2u : 0u) |
+                    (ctx_.isCompat() && compat::clampsColors(ctx_, ctx_.state.clampVertexColorMode) ? 4u : 0u),
                 ctx_.state.clipDistanceEnables};
     static_assert(sizeof(driver) == sizeof(e.driver));
     if (!e.driverSet || std::memcmp(e.driver, &driver, sizeof(driver)) != 0) {
@@ -1846,8 +1847,10 @@ uint16_t DrawState::borderVariant(LinkedProgram& program, int stage) {
         // reference to [0, 1] (GL 4.6 section 8.23.1): beyond the far plane
         // of OpenMW's shadow maps everything compared as shadowed (issue #42).
         const bool compare = slot.shadow && params.compareMode == GL_COMPARE_REF_TO_TEXTURE;
-        const bool borders = params.wrapS == GL_CLAMP_TO_BORDER || params.wrapT == GL_CLAMP_TO_BORDER ||
-                             params.wrapR == GL_CLAMP_TO_BORDER;
+        const auto toBorder = [](GLenum wrap) {
+            return wrap == GL_CLAMP_TO_BORDER || wrap == GL_MIRROR_CLAMP_TO_BORDER_EXT || wrap == GL_MIRROR_CLAMP_EXT;
+        };
+        const bool borders = toBorder(params.wrapS) || toBorder(params.wrapT) || toBorder(params.wrapR);
         if (!bias && !borders && !compare) continue;
         if (!textureComplete(ctx_, *texture, &params)) continue;
         const FormatInfo* format = texture->baseImage().format;
@@ -2264,6 +2267,11 @@ id<MTLRenderCommandEncoder> DrawState::prepare(GLenum mode, MTLPrimitiveType& pr
                              : -1;
     if (advanced >= 0 && program->fragmentVariant(false, static_cast<unsigned>(advanced + 17), key.colorFormats))
         key.logicOp = static_cast<uint8_t>(advanced + 17);
+    // CLAMP_FRAGMENT_COLOR TRUE (GL_ARB_color_buffer_float): fixed-point
+    // attachments clamp alone, the fragment function clamps for the others.
+    if (!key.logicOp && ctx_.isCompat() && st.clampFragmentColorMode == GL_TRUE && compat::floatColorBuffers(ctx_) &&
+        program->fragmentVariant(false, shader::kClampColorOutputs, key.colorFormats))
+        key.logicOp = static_cast<uint8_t>(shader::kClampColorOutputs);
     for (int i = 0; i < 8; ++i) {
         if (!formats.color[i]) continue;
         PipelineKey::Blend& b = key.blend[i];

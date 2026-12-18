@@ -2125,6 +2125,29 @@ void CompilerMSL::extract_global_variables_from_function(uint32_t func_id, std::
 				break;
 			}
 
+			// WineMetalGL: the emulated scans and clusters (SPVFuncImplSubgroupEmulated) take the lane.
+			case OpGroupNonUniformFAdd: case OpGroupNonUniformFMul: case OpGroupNonUniformIAdd:
+			case OpGroupNonUniformIMul: case OpGroupNonUniformFMin: case OpGroupNonUniformFMax:
+			case OpGroupNonUniformSMin: case OpGroupNonUniformSMax: case OpGroupNonUniformUMin:
+			case OpGroupNonUniformUMax: case OpGroupNonUniformBitwiseAnd: case OpGroupNonUniformBitwiseOr:
+			case OpGroupNonUniformBitwiseXor: case OpGroupNonUniformLogicalAnd: case OpGroupNonUniformLogicalOr:
+			case OpGroupNonUniformLogicalXor:
+			{
+				const auto operation = static_cast<GroupOperation>(ops[3]);
+				const bool sum_or_product = op == OpGroupNonUniformFAdd || op == OpGroupNonUniformFMul ||
+				                            op == OpGroupNonUniformIAdd || op == OpGroupNonUniformIMul;
+				bool emulated = operation != GroupOperationReduce && operation != GroupOperationClusteredReduce &&
+				                !sum_or_product;
+				if (operation == GroupOperationClusteredReduce)
+				{
+					const uint32_t size = evaluate_constant_u32(ops[5]);
+					emulated = size != 1 && size != 4 && size < 32;
+				}
+				if (emulated)
+					added_arg_ids.insert(builtin_subgroup_invocation_id_id);
+				break;
+			}
+
 			case OpDemoteToHelperInvocation:
 				if (needs_manual_helper_invocation_updates() &&
 				    (active_input_builtins.get(BuiltInHelperInvocation) || needs_helper_invocation))
@@ -16693,6 +16716,41 @@ case OpGroupNonUniform##op: \
 		break; \
 	}
 
+	// WineMetalGL: Metal's and, or and xor take integers only, so booleans reduce as 0 and 1.
+#define MSL_GROUP_OP_LOGICAL(op, msl_op, fn) \
+case OpGroupNonUniform##op: \
+	{ \
+		const char *functor = fn; \
+		auto operation = static_cast<GroupOperation>(ops[op_idx++]); \
+		SPIRType as_uint = get<SPIRType>(result_type); \
+		as_uint.basetype = SPIRType::UInt; \
+		auto emit_logical = [&](const char *function) { \
+			emit_op(result_type, id, \
+			        join(type_to_glsl(get<SPIRType>(result_type)), "(", function, "(", type_to_glsl(as_uint), "(", \
+			             to_expression(ops[op_idx]), ")))"), should_forward(ops[op_idx])); \
+			inherit_expression_dependencies(id, ops[op_idx]); \
+		}; \
+		if (operation == GroupOperationReduce) \
+			emit_logical("simd_" #msl_op); \
+		else if (operation == GroupOperationInclusiveScan || operation == GroupOperationExclusiveScan) \
+			emit_emulated_group_op(functor, operation, SPIRType::Unknown); \
+		else if (operation == GroupOperationClusteredReduce) \
+		{ \
+			uint32_t cluster_size = native_cluster(); \
+			if (cluster_size == 4) \
+				emit_logical("quad_" #msl_op); \
+			else if (cluster_size >= 32) \
+				emit_logical("simd_" #msl_op); \
+			else if (cluster_size == 1) \
+				emit_cluster_of_one(); \
+			else \
+				emit_emulated_group_op(functor, operation, SPIRType::Unknown); \
+		} \
+		else \
+			SPIRV_CROSS_THROW("Invalid group operation."); \
+		break; \
+	}
+
 	MSL_GROUP_OP(FMin, min, "spvGroupMin")
 	MSL_GROUP_OP(FMax, max, "spvGroupMax")
 	MSL_GROUP_OP_CAST(SMin, min, int_type, "spvGroupMin")
@@ -16702,12 +16760,13 @@ case OpGroupNonUniform##op: \
 	MSL_GROUP_OP(BitwiseAnd, and, "spvGroupAnd")
 	MSL_GROUP_OP(BitwiseOr, or, "spvGroupOr")
 	MSL_GROUP_OP(BitwiseXor, xor, "spvGroupXor")
-	MSL_GROUP_OP(LogicalAnd, and, "spvGroupLogicalAnd")
-	MSL_GROUP_OP(LogicalOr, or, "spvGroupLogicalOr")
-	MSL_GROUP_OP(LogicalXor, xor, "spvGroupLogicalXor")
+	MSL_GROUP_OP_LOGICAL(LogicalAnd, and, "spvGroupLogicalAnd")
+	MSL_GROUP_OP_LOGICAL(LogicalOr, or, "spvGroupLogicalOr")
+	MSL_GROUP_OP_LOGICAL(LogicalXor, xor, "spvGroupLogicalXor")
 		// clang-format on
 #undef MSL_GROUP_OP
 #undef MSL_GROUP_OP_CAST
+#undef MSL_GROUP_OP_LOGICAL
 
 	case OpGroupNonUniformQuadSwap:
 		emit_binary_func_op(result_type, id, ops[op_idx], ops[op_idx + 1], "spvQuadSwap");

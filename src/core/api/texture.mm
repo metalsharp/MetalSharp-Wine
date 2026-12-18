@@ -1164,7 +1164,9 @@ bool isVectorParam(GLenum pname) { return pname == GL_TEXTURE_BORDER_COLOR || pn
 bool validWrap(GLenum v, Context& ctx) {
     return v == GL_CLAMP_TO_EDGE || v == GL_REPEAT || v == GL_MIRRORED_REPEAT || v == GL_CLAMP_TO_BORDER ||
            (ctx.isCompat() && v == GL_CLAMP) ||
-           (v == GL_MIRROR_CLAMP_TO_EDGE && (ctx.version() >= 44 || ctx.hasExtension("GL_ARB_texture_mirror_clamp_to_edge")));
+           (v == GL_MIRROR_CLAMP_TO_EDGE && (ctx.version() >= 44 || ctx.hasExtension("GL_ARB_texture_mirror_clamp_to_edge"))) ||
+           ((v == GL_MIRROR_CLAMP_EXT || v == GL_MIRROR_CLAMP_TO_EDGE_EXT || v == GL_MIRROR_CLAMP_TO_BORDER_EXT) &&
+            ctx.hasExtension("GL_EXT_texture_mirror_clamp"));
 }
 
 bool validCompareFunc(GLenum v) { return v >= GL_NEVER && v <= GL_ALWAYS; }
@@ -1326,6 +1328,10 @@ void texParameter(Context& ctx, GLenum target, GLenum pname, const ParamValues& 
             return ctx.setError(GL_INVALID_VALUE);
         tex->generateMipmap = v.kind == ParamValues::Float ? v.f[0] != 0.0 : v.i[0] != 0;
         return;
+    case GL_TEXTURE_PRIORITY:
+        if (!ctx.isCompat() || multisample) return ctx.setError(GL_INVALID_ENUM);
+        tex->priority = static_cast<GLfloat>(std::clamp(v.kind == ParamValues::Int ? v.i[0] / 2147483647.0 : v.f[0], 0.0, 1.0));
+        return;
     case GL_DEPTH_TEXTURE_MODE:
         // Compatibility profile only (OpenSceneGraph sets it on depth textures, issue #42).
         if (!ctx.isCompat() || multisample) return ctx.setError(GL_INVALID_ENUM);
@@ -1450,6 +1456,16 @@ void getTexParameter(Context& ctx, GLenum target, GLenum pname, T* params, Param
                                     : pname == GL_TEXTURE_VIEW_NUM_LEVELS ? tex->viewNumLevels
                                     : pname == GL_TEXTURE_VIEW_MIN_LAYER  ? tex->viewMinLayer
                                                                           : tex->viewNumLayers);
+        break;
+    case GL_TEXTURE_PRIORITY:
+        if (!ctx.isCompat() || multisample) return ctx.setError(GL_INVALID_ENUM);
+        if (call == ParamValues::Float) v.kind = ParamValues::Float, v.f[0] = tex->priority;
+        else v.i[0] = floatToNormalizedInt(tex->priority);
+        if (call == ParamValues::Float) return writeParam(v, pname, params, call);
+        break;
+    case GL_TEXTURE_RESIDENT:
+        if (!ctx.isCompat() || multisample) return ctx.setError(GL_INVALID_ENUM);
+        v.i[0] = GL_TRUE;
         break;
     case GL_DEPTH_TEXTURE_MODE:
         if (!ctx.isCompat() || multisample) return ctx.setError(GL_INVALID_ENUM);
@@ -1741,6 +1757,39 @@ GLboolean IsTexture(Context& ctx, GLuint texture) {
     ShareLock lock(ctx);
     return ctx.share().textures.exists(texture) ? GL_TRUE : GL_FALSE;
 }
+
+// Working sets (GL 1.1, compatibility profile): every texture is resident,
+// and priorities are kept for queries only.
+GLboolean AreTexturesResident(Context& ctx, GLsizei n, const GLuint* textures, GLboolean* residences) {
+    (void)residences;  // written only when a texture is not resident
+    if (!ctx.isCompat()) return ctx.setError(GL_INVALID_OPERATION), GL_FALSE;
+    if (n < 0) return ctx.setError(GL_INVALID_VALUE), GL_FALSE;
+    ShareLock lock(ctx);
+    for (GLsizei i = 0; i < n; ++i)
+        if (!textures[i] || !ctx.share().textures.get(textures[i])) return ctx.setError(GL_INVALID_VALUE), GL_FALSE;
+    return GL_TRUE;
+}
+
+void PrioritizeTextures(Context& ctx, GLsizei n, const GLuint* textures, const GLfloat* priorities) {
+    if (!ctx.isCompat()) return ctx.setError(GL_INVALID_OPERATION);
+    if (n < 0) return ctx.setError(GL_INVALID_VALUE);
+    ShareLock lock(ctx);
+    for (GLsizei i = 0; i < n; ++i)  // zero and names without a texture are ignored
+        if (Texture* tex = textures[i] ? ctx.share().textures.get(textures[i]) : nullptr)
+            tex->priority = std::clamp(priorities[i], 0.0f, 1.0f);
+}
+
+// GL_EXT_texture_object's own names of GL 1.1's commands (the registry
+// gives these no alias; glBindTextureEXT and glPrioritizeTexturesEXT have one).
+GLboolean AreTexturesResidentEXT(Context& ctx, GLsizei n, const GLuint* textures, GLboolean* residences) {
+    return AreTexturesResident(ctx, n, textures, residences);
+}
+
+void GenTexturesEXT(Context& ctx, GLsizei n, GLuint* textures) { GenTextures(ctx, n, textures); }
+
+void DeleteTexturesEXT(Context& ctx, GLsizei n, const GLuint* textures) { DeleteTextures(ctx, n, textures); }
+
+GLboolean IsTextureEXT(Context& ctx, GLuint texture) { return IsTexture(ctx, texture); }
 
 void BindTexture(Context& ctx, GLenum target, GLuint name) {
     if (!targetSupported(ctx, target)) return ctx.setError(GL_INVALID_ENUM);

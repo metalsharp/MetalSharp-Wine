@@ -558,6 +558,12 @@ std::string fragmentWithLogicOp(const std::string& msl, unsigned op, const Logic
 // stage has no output struct.
 std::string fragmentWithAdvancedBlend(const std::string& msl, unsigned equation);
 
+// A fragment function whose floating-point color outputs are clamped to
+// [0, 1] (CLAMP_FRAGMENT_COLOR, GL_ARB_color_buffer_float): variant
+// kClampColorOutputs of LinkedProgram::fragmentVariant's `logicOp`.
+constexpr unsigned kClampColorOutputs = 33;
+std::string fragmentWithClampedColors(const std::string& msl);
+
 // GL_SAMPLE_MASK / GL_SAMPLE_COVERAGE: the fragment function with a
 // [[sample_mask]] output, word 1 of buffer kSlotDriverUniforms, ANDed into
 // the mask the shader writes (gl_SampleMask) if it does (empty if the stage

@@ -764,6 +764,9 @@ bool borderEmulation(const Texture& tex, const SamplerParams& p, bool shadow, sh
         case GL_REPEAT: mode = 1; break;
         case GL_MIRRORED_REPEAT: mode = 2; break;
         case GL_MIRROR_CLAMP_TO_EDGE: mode = 4; break;
+        // GL_EXT_texture_mirror_clamp: Metal has no mirrored border mode.
+        case GL_MIRROR_CLAMP_TO_BORDER_EXT: mode = 5; out.axes |= 0x11u << a; break;
+        case GL_MIRROR_CLAMP_EXT: mode = 5; out.axes |= 0x111u << a; break;
         default: break;
         }
         out.wrap |= mode << (4 * a);
@@ -817,12 +820,13 @@ bool borderEmulation(const Texture& tex, const SamplerParams& p, bool shadow, sh
     // borders, and for shadow lookups whose border depth it has.
     const bool rect = tex.target == GL_TEXTURE_RECTANGLE;
     const float metal = f[3] == 0.0f ? 0.0f : (f[0] + f[1] + f[2]) > 1.5f ? 1.0f : 0.0f;
-    if (!rect && out.kind == 'f' && !always) {
+    const bool mirrored = (out.axes & 0x70u) != 0;
+    if (!rect && out.kind == 'f' && !always && !mirrored) {
         if (shadow && f[0] == metal) return false;
         const bool black = f[0] == 0.0f && f[1] == 0.0f && f[2] == 0.0f, white = f[0] == 1.0f && f[1] == 1.0f && f[2] == 1.0f;
         if (!shadow && identity && ((black && (f[3] == 0.0f || f[3] == 1.0f)) || (white && f[3] == 1.0f))) return false;
     }
-    if (!rect && out.kind != 'f' && !shadow && n[0] == 0 && n[1] == 0 && n[2] == 0 && n[3] == 0 && identity && !always)
+    if (!rect && out.kind != 'f' && !shadow && n[0] == 0 && n[1] == 0 && n[2] == 0 && n[3] == 0 && identity && !always && !mirrored)
         return false;
     const auto linear = [](GLenum filter) {
         return filter == GL_LINEAR || filter == GL_LINEAR_MIPMAP_NEAREST || filter == GL_LINEAR_MIPMAP_LINEAR;

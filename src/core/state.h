@@ -204,6 +204,8 @@ struct ContextState {
     PixelStore pack, unpack;
     bool clampReadColor = true;  // GL_FIXED_ONLY default handled at read time
     GLenum clampReadColorMode = GL_FIXED_ONLY;
+    // GL_ARB_color_buffer_float (compatibility profile; compat/fixed_function.h).
+    GLenum clampVertexColorMode = GL_TRUE, clampFragmentColorMode = GL_FIXED_ONLY;
 
     // Hints.
     GLenum hintGenerateMipmap = GL_DONT_CARE, hintLineSmooth = GL_DONT_CARE, hintPolygonSmooth = GL_DONT_CARE,

@@ -109,6 +109,7 @@ add_library(wmgl_portable STATIC
     src/core/format/vertex_decode.cpp
     src/core/gpu_family.cpp
     src/core/shader/border.cpp
+    src/core/shader/partitioned.cpp
     src/core/shader/compiler.cpp
     src/core/shader/fp64.cpp
     src/core/shader/geometry.cpp

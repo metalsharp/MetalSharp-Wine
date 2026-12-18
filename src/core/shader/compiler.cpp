@@ -28,6 +28,7 @@
 #include "core/shader/glsl_upgrade.h"
 #include "core/limits.h"
 #include "core/shader/geometry.h"
+#include "core/shader/partitioned.h"
 #include "core/shader/tessellation.h"
 #include "core/shader/spirv_passes.h"
 #include "core/shader/subroutines.h"
@@ -149,6 +150,9 @@ constexpr const char* kPreamble =
     "#define GL_ARB_compute_variable_group_size 1\n"
     "#define GL_EXT_vertex_attrib_64bit 1\n"
     "#define GL_EXT_shader_image_load_store 1\n"
+    "#define GL_AMD_vertex_shader_layer 1\n"
+    "#define GL_AMD_vertex_shader_viewport_index 1\n"
+    "#define GL_NV_shader_subgroup_partitioned 1\n"
     "#undef VULKAN\n";
 
 // Configures a shader for codegen: relaxed Vulkan rules, one default block.
@@ -282,6 +286,19 @@ void addPointSize(std::string& msl) {
     };
     for (const auto& [from, to] : clip)
         for (size_t at = main.find(from); at != std::string::npos; at = main.find(from, at + to.size())) main.replace(at, from.size(), to);
+    // Bit 2: the compatibility profile's vertex colors are clamped to [0, 1]
+    // (CLAMP_VERTEX_COLOR, GL_ARB_color_buffer_float): the legacy varyings
+    // (glsl_upgrade.cpp), and the generated programs' (core/compat).
+    std::string colors;
+    for (const char* name : {"wmgl_FrontColor", "wmgl_BackColor", "wmgl_FrontSecondaryColor", "wmgl_BackSecondaryColor",
+                             "ff_front", "ff_back", "ff_frontSecondary", "ff_backSecondary"})
+        if (patched.find(std::string(" ") + name + " [[user(") != std::string::npos)
+            colors += std::string("out.") + name + " = saturate(out." + name + "); ";
+    if (!colors.empty()) {
+        colors = "if ((wmgl_driver.clipFlags & 4u) != 0u) { " + colors + "} ";
+        for (size_t at = main.find("return out;"); at != std::string::npos; at = main.find("return out;", at + colors.size() + 11))
+            main.insert(at, colors);
+    }
     msl = patched + main;
 }
 
@@ -2458,7 +2475,7 @@ std::string raiseComputeVersion(Stage stage, const std::string& source) {
     // GLSL 4.50 only and no such extension, so the #extension line goes
     // (kPreamble defines the macro) and the shader becomes GLSL 4.50.
     const GlslVersion version = parseGlslVersion(raised);
-    bool cull = false, gpuShader4 = false, variableGroupSize = false, attrib64 = false, imageExt = false;
+    bool cull = false, gpuShader4 = false, variableGroupSize = false, attrib64 = false, imageExt = false, partitioned = false;
     for (size_t at = raised.find("#extension"); at != std::string::npos; at = raised.find("#extension", at + 1)) {
         const size_t end = raised.find('\n', at);
         const std::string line = raised.substr(at, end == std::string::npos ? std::string::npos : end - at);
@@ -2470,6 +2487,29 @@ std::string raiseComputeVersion(Stage stage, const std::string& source) {
         // (its atomicAdd and atomicExchange of floats, and more).
         if (name == "GL_NV_shader_atomic_float") {
             raised.replace(at + line.find(name), name.size(), "GL_EXT_shader_atomic_float");
+            continue;
+        }
+        // GL_AMD_vertex_shader_viewport_index and GL_AMD_vertex_shader_layer:
+        // both in GL_ARB_shader_viewport_layer_array.
+        if ((name == "GL_AMD_vertex_shader_viewport_index" || name == "GL_AMD_vertex_shader_layer") && !version.es) {
+            raised.replace(at + line.find(name), name.size(), "GL_ARB_shader_viewport_layer_array");
+            continue;
+        }
+        // GL_NV_shader_subgroup_partitioned: Metal has no partitioned
+        // operations, so its functions are defined over GL_KHR_shader_subgroup's
+        // (shader/partitioned.h).
+        if (name == "GL_NV_shader_subgroup_partitioned") {
+            const std::string behavior = line.find("require") != std::string::npos ? "require" : "enable";
+            std::string replacement;
+            for (const char* feature : {"basic", "vote", "arithmetic", "ballot", "shuffle"})
+                replacement += std::string(replacement.empty() ? "" : "\n") + "#extension GL_KHR_shader_subgroup_" + feature + " : " + behavior;
+            if (line.find("disable") != std::string::npos) {
+                raised.replace(at, line.size(), "");
+                continue;
+            }
+            raised.replace(at, line.size(), replacement);
+            at += replacement.size() - 1;
+            partitioned = true;
             continue;
         }
         // GL_ARB_compute_variable_group_size: glslang does not know it (below).
@@ -2534,6 +2574,7 @@ std::string raiseComputeVersion(Stage stage, const std::string& source) {
         const std::string legacy = legacyTextureFunctions(stage, raised);
         if (!legacy.empty()) raised = insertAfterDirectives(raised, legacy, version.number);
     }
+    if (partitioned) raised = insertAfterDirectives(raised, partitionedFunctions(raised), version.number);
     if (imageExt) raised = imageSizeQualifiersAsFormats(raised);
     // Doubles and images without formats need a profile in glslang: GLSL
     // 1.30 and 1.40 shaders of GL_EXT_vertex_attrib_64bit or
@@ -3222,6 +3263,25 @@ std::string checkEsLink(const std::vector<ShaderSource>& esShaders) {
 }
 
 // ---------------------------------------------------------------- link
+
+std::string fragmentWithClampedColors(const std::string& msl) {
+    const size_t structAt = msl.find("struct main0_out\n{\n"), fn = msl.find("fragment main0_out main0(");
+    if (structAt == std::string::npos || fn == std::string::npos || structAt > fn) return std::string();
+    std::string assign;
+    std::istringstream lines(msl.substr(structAt, msl.find("};", structAt) - structAt));
+    for (std::string line; std::getline(lines, line);) {
+        if (line.find(" [[color(") == std::string::npos) continue;
+        std::istringstream words(line);
+        std::string type, name;
+        words >> type >> name;
+        if (type.rfind("float", 0) == 0 || type.rfind("half", 0) == 0) assign += "out." + name + " = saturate(out." + name + "); ";
+    }
+    std::string out = msl;
+    if (assign.empty()) return out;
+    for (size_t at = out.find("return out;", fn); at != std::string::npos; at = out.find("return out;", at + assign.size() + 11))
+        out.insert(at, assign);
+    return out;
+}
 
 std::string fragmentWithAdvancedBlend(const std::string& msl, unsigned equation) {
     const std::string signature = "fragment main0_out main0(", member = "struct main0_out\n{\n";

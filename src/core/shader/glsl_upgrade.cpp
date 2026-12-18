@@ -325,6 +325,13 @@ UpgradeResult upgradeLegacyGlsl(Stage stage, const std::string& source, const Up
         {"texture3DGradARB", "textureGrad"}, {"textureCubeGradARB", "textureGrad"},
     };
     for (const auto& [from, to] : kTextureFunctions) rename[from] = to;
+    // GL_EXT_texture_array's, unless the source defines them
+    // (GL_EXT_gpu_shader4's of the same names: compiler.cpp).
+    for (const char* dimension : {"1D", "2D"})
+        for (const char* lod : {"", "Lod"}) {
+            const std::string name = std::string("texture") + dimension + "Array" + lod;
+            if (source.find("vec4 " + name + "(") == std::string::npos) rename[name] = std::string("texture") + lod;
+        }
     static const std::set<std::string> kGenericTextureFunctions = {"texture", "textureProj", "textureLod",
                                                                    "textureProjLod", "textureGrad"};
     // shadow*() returned vec4 in GLSL 1.x; texture() on shadow samplers
@@ -332,6 +339,8 @@ UpgradeResult upgradeLegacyGlsl(Stage stage, const std::string& source, const Up
     // helper function: several shader objects of a stage may use them.)
     static const std::map<std::string, std::string> kShadowFunctions = {
         {"shadow1D", "texture"}, {"shadow2D", "texture"}, {"shadow2DRect", "texture"},
+        // GL_EXT_texture_array
+        {"shadow1DArray", "texture"}, {"shadow2DArray", "texture"}, {"shadow1DArrayLod", "textureLod"},
         {"shadow1DProj", "textureProj"}, {"shadow2DProj", "textureProj"}, {"shadow2DRectProj", "textureProj"},
         {"shadow1DLod", "textureLod"}, {"shadow2DLod", "textureLod"},
         {"shadow1DProjLod", "textureProjLod"}, {"shadow2DProjLod", "textureProjLod"},

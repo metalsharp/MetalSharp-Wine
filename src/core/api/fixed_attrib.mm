@@ -78,6 +78,7 @@ void restore(GLbitfield mask, const ContextState& from, ContextState& to) {
         f.colorMaterialFace = g.colorMaterialFace;
         f.colorMaterialMode = g.colorMaterialMode;
         f.shadeModel = g.shadeModel;
+        to.clampVertexColorMode = from.clampVertexColorMode;
     }
     if (mask & GL_FOG_BIT) {
         f.fog = g.fog;
@@ -154,6 +155,9 @@ void restore(GLbitfield mask, const ContextState& from, ContextState& to) {
         to.depthClamp = from.depthClamp;
         to.framebufferSRGB = from.framebufferSRGB;
         to.primitiveRestart = from.primitiveRestart;
+        to.clampVertexColorMode = from.clampVertexColorMode;
+        to.clampFragmentColorMode = from.clampFragmentColorMode;
+        to.clampReadColorMode = from.clampReadColorMode;
     }
     if (mask & GL_COLOR_BUFFER_BIT) {
         f.alphaTest = g.alphaTest;
@@ -169,6 +173,8 @@ void restore(GLbitfield mask, const ContextState& from, ContextState& to) {
         std::copy(from.clearColor, from.clearColor + 4, to.clearColor);
         to.defaultDrawBuffer = from.defaultDrawBuffer;
         to.framebufferSRGB = from.framebufferSRGB;
+        to.clampFragmentColorMode = from.clampFragmentColorMode;
+        to.clampReadColorMode = from.clampReadColorMode;
     }
     if (mask & GL_HINT_BIT) {
         f.hintPerspective = g.hintPerspective;

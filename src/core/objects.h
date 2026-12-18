@@ -286,6 +286,8 @@ public:
     // returned to sampling, as GL_LUMINANCE (d, d, d, 1), GL_INTENSITY
     // (d, d, d, d), GL_ALPHA (0, 0, 0, d) or GL_RED (d, 0, 0, 1, the core profile's).
     GLenum depthTextureMode = GL_LUMINANCE;
+    // GL_TEXTURE_PRIORITY (compatibility profile): kept for queries.
+    GLfloat priority = 1.0f;
     // GL_GENERATE_MIPMAP (compatibility profile): changes to the base level
     // regenerate the levels below it.
     bool generateMipmap = false;

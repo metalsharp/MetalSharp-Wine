@@ -75,7 +75,8 @@ void BlendBarrier(Context& ctx) {
 // geometry shaders' output lies, a hint that is only kept for queries.
 void PrimitiveBoundingBox(Context& ctx, GLfloat minX, GLfloat minY, GLfloat minZ, GLfloat minW, GLfloat maxX, GLfloat maxY,
                           GLfloat maxZ, GLfloat maxW) {
-    if (!ctx.isEs() || ctx.esVersion() < 31) return ctx.unimplemented("glPrimitiveBoundingBox");
+    if (!(ctx.isEs() ? ctx.esVersion() >= 31 : ctx.hasExtension("GL_ARB_ES3_2_compatibility")))
+        return ctx.unimplemented("glPrimitiveBoundingBox");
     const GLfloat box[8] = {minX, minY, minZ, minW, maxX, maxY, maxZ, maxW};
     std::copy(box, box + 8, ctx.state.primitiveBoundingBox);
 }

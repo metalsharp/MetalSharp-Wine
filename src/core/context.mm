@@ -115,7 +115,8 @@ Context::~Context() {
 
 void Context::initStrings() {
     char buffer[128];
-    std::snprintf(buffer, sizeof(buffer), "%d.%d.0 WineMetalGL %s", config_.major, config_.minor,
+    // "<GL version> WineMetalGL <driver version> <profile>", as desktop drivers name theirs (issue #157).
+    std::snprintf(buffer, sizeof(buffer), "%d.%d.0 WineMetalGL " WMGL_VERSION " %s", config_.major, config_.minor,
                   config_.coreProfile ? "Core Profile" : "Compatibility Profile");
     versionString_ = buffer;
     glslVersionString_ = config_.major >= 4                                                ? "4." + std::to_string(config_.minor) + "0"
@@ -316,6 +317,22 @@ void Context::initStrings() {
     extensions_.push_back("GL_ARB_seamless_cubemap_per_texture");
     // Minimum and maximum filtering: MTLSamplerReductionMode (macOS 26).
     if (Device::get().caps().samplerReduction) extensions_.push_back("GL_ARB_texture_filter_minmax");
+    // The extensions of issue #157. First those of later versions.
+    if (version >= 41)
+        for (const char* name : {"GL_AMD_vertex_shader_layer", "GL_AMD_vertex_shader_viewport_index"}) extensions_.push_back(name);
+    if (version >= 42) extensions_.push_back("GL_EXT_shader_image_load_formatted");
+    if (version >= 43)
+        for (const char* name : {"GL_AMD_multi_draw_indirect", "GL_NV_shader_subgroup_partitioned"}) extensions_.push_back(name);
+    if (version >= 45) extensions_.push_back("GL_ARB_ES3_2_compatibility");
+    // The EXT and AMD names of features every context has (texture_lod's
+    // TEXTURE_BASE_LEVEL to TEXTURE_MAX_LOD are GL 1.2's).
+    for (const char* name : {"GL_AMD_seamless_cubemap_per_texture", "GL_EXT_texture_array", "GL_EXT_texture_buffer_object",
+                             "GL_EXT_texture_mirror_clamp", "GL_EXT_texture_swizzle"})
+        extensions_.push_back(name);
+    if (Device::get().caps().astcTextures) extensions_.push_back("GL_EXT_texture_sRGB_R8");  // Apple GPUs' R8Unorm_sRGB
+    if (!config_.coreProfile)
+        for (const char* name : {"GL_ARB_color_buffer_float", "GL_EXT_texture_lod", "GL_EXT_texture_object"})
+            extensions_.push_back(name);
     // Features gate on the desktop names (hasExtension); ES contexts
     // advertise the OpenGL ES names instead.
     featureExtensions_ = extensions_;

@@ -654,7 +654,9 @@ void ClampColor(Context& ctx, GLenum target, GLenum clamp) {
     if (target != GL_CLAMP_READ_COLOR && !(ctx.isCompat() && (target == GL_CLAMP_VERTEX_COLOR || target == GL_CLAMP_FRAGMENT_COLOR)))
         return ctx.setError(GL_INVALID_ENUM);
     if (clamp != GL_TRUE && clamp != GL_FALSE && clamp != GL_FIXED_ONLY) return ctx.setError(GL_INVALID_ENUM);
-    if (target == GL_CLAMP_READ_COLOR) ctx.state.clampReadColorMode = clamp;
+    (target == GL_CLAMP_READ_COLOR     ? ctx.state.clampReadColorMode
+     : target == GL_CLAMP_VERTEX_COLOR ? ctx.state.clampVertexColorMode
+                                       : ctx.state.clampFragmentColorMode) = clamp;
 }
 
 void Hint(Context& ctx, GLenum target, GLenum mode) {
@@ -807,13 +809,15 @@ const GLubyte* GetStringi(Context& ctx, GLenum name, GLuint index) {
         // "4N0 core" for every 4.N up to the context's, then the 3.x and 1.x
         // versions; "" is GLSL 1.10 without a #version directive; "300 es"
         // is GLSL ES 3.00 (GL_ARB_ES3_compatibility) and "310 es" GLSL ES
-        // 3.10 (GL 4.5, GL_ARB_ES3_1_compatibility).
+        // 3.10 (GL 4.5, GL_ARB_ES3_1_compatibility), "320 es" GLSL ES 3.20
+        // (GL_ARB_ES3_2_compatibility).
         static const char* const versions[] = {"460 core", "450 core", "440 core", "430 core", "420 core",
                                                "410 core", "400 core", "330 core", "150 core", "140",
                                                "130",      "120",      "110",      "",         "300 es",
-                                               "310 es"};
+                                               "310 es",   "320 es"};
         const GLuint skip = static_cast<GLuint>(46 - ctx.version());
-        const GLuint count = static_cast<GLuint>(std::size(versions)) - skip - (ctx.version() >= 45 ? 0 : 1);
+        const GLuint count = static_cast<GLuint>(std::size(versions)) - skip -
+                             (ctx.hasExtension("GL_ARB_ES3_2_compatibility") ? 0 : ctx.version() >= 45 ? 1 : 2);
         if (index >= count) {
             ctx.setError(GL_INVALID_VALUE);
             return nullptr;

@@ -69,6 +69,7 @@ MTLSamplerAddressMode mtlAddressMode(GLenum wrap) {
     case GL_CLAMP: return MTLSamplerAddressModeClampToEdge;  // compatibility; border texels are not supported
     case GL_CLAMP_TO_BORDER: return MTLSamplerAddressModeClampToBorderColor;
     case GL_MIRRORED_REPEAT: return MTLSamplerAddressModeMirrorRepeat;
+    case GL_MIRROR_CLAMP_EXT: case GL_MIRROR_CLAMP_TO_BORDER_EXT:  // the border is emulated (shader/border.h)
     case GL_MIRROR_CLAMP_TO_EDGE: return MTLSamplerAddressModeMirrorClampToEdge;
     default: return MTLSamplerAddressModeRepeat;
     }

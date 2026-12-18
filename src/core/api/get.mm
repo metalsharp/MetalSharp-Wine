@@ -203,7 +203,7 @@ bool getState(Context& ctx, GLenum pname, Value& out) {
     case GL_NUM_SHADING_LANGUAGE_VERSIONS:
         // The glGetStringi(GL_SHADING_LANGUAGE_VERSION) list (api/state.mm).
         if (ctx.version() < 43) return false;
-        out = ints({ctx.version() - 43 + 12 + (ctx.version() >= 45 ? 1 : 0)});
+        out = ints({ctx.version() - 43 + 12 + (ctx.version() >= 45 ? 1 : 0) + (ctx.hasExtension("GL_ARB_ES3_2_compatibility") ? 1 : 0)});
         return true;
     case GL_RESET_NOTIFICATION_STRATEGY: out = ints({ctx.config().resetNotification}); return true;
     case 0x90F3:  // GL_CONTEXT_ROBUST_ACCESS (GL_KHR_robustness)
@@ -331,7 +331,8 @@ bool getState(Context& ctx, GLenum pname, Value& out) {
             out = ints({GL_SUBGROUP_FEATURE_BASIC_BIT_KHR | GL_SUBGROUP_FEATURE_VOTE_BIT_KHR |
                         GL_SUBGROUP_FEATURE_ARITHMETIC_BIT_KHR | GL_SUBGROUP_FEATURE_BALLOT_BIT_KHR |
                         GL_SUBGROUP_FEATURE_SHUFFLE_BIT_KHR | GL_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT_KHR |
-                        GL_SUBGROUP_FEATURE_CLUSTERED_BIT_KHR | GL_SUBGROUP_FEATURE_QUAD_BIT_KHR});
+                        GL_SUBGROUP_FEATURE_CLUSTERED_BIT_KHR | GL_SUBGROUP_FEATURE_QUAD_BIT_KHR |
+                        (ctx.hasExtension("GL_NV_shader_subgroup_partitioned") ? GL_SUBGROUP_FEATURE_PARTITIONED_BIT_NV : 0)});
             break;
         default: out = bools({true}); break;  // GL_SUBGROUP_QUAD_ALL_STAGES_KHR
         }
@@ -601,6 +602,10 @@ bool getState(Context& ctx, GLenum pname, Value& out) {
         return true;
     case GL_SMOOTH_LINE_WIDTH_RANGE: out = floats({1.0, 1.0}); return true;
     case GL_SMOOTH_LINE_WIDTH_GRANULARITY: out = floats({0.125}); return true;
+    case GL_MULTISAMPLE_LINE_WIDTH_RANGE_ARB: case GL_MULTISAMPLE_LINE_WIDTH_GRANULARITY_ARB:  // as antialiased lines'
+        if (!ctx.hasExtension("GL_ARB_ES3_2_compatibility")) break;
+        out = pname == GL_MULTISAMPLE_LINE_WIDTH_RANGE_ARB ? floats({1.0, 1.0}) : floats({0.125});
+        return true;
     case GL_POINT_SIZE_RANGE: out = floats({1.0, 511.0}); return true;
     case GL_ALIASED_POINT_SIZE_RANGE:  // OpenGL ES's name for it (the compatibility profile's: compat/fixed_get.mm)
         if (!ctx.isEs()) break;
@@ -674,7 +679,7 @@ bool getState(Context& ctx, GLenum pname, Value& out) {
         out = bools({false});
         return true;
     case GL_PRIMITIVE_BOUNDING_BOX:
-        if (!ctx.isEs() || ctx.esVersion() < 31) return false;
+        if (!(ctx.isEs() ? ctx.esVersion() >= 31 : ctx.hasExtension("GL_ARB_ES3_2_compatibility"))) return false;
         out = floats({s.primitiveBoundingBox[0], s.primitiveBoundingBox[1], s.primitiveBoundingBox[2], s.primitiveBoundingBox[3],
                       s.primitiveBoundingBox[4], s.primitiveBoundingBox[5], s.primitiveBoundingBox[6], s.primitiveBoundingBox[7]});
         return true;
@@ -751,6 +756,14 @@ bool getState(Context& ctx, GLenum pname, Value& out) {
     case GL_SAMPLE_BUFFERS: out = ints({samples(ctx) > 0 ? 1 : 0}); return true;
     case GL_SAMPLES: out = ints({samples(ctx)}); return true;
     case GL_CLAMP_READ_COLOR: out = ints({s.clampReadColorMode}); return true;
+    case GL_CLAMP_VERTEX_COLOR: case GL_CLAMP_FRAGMENT_COLOR:
+        if (!ctx.isCompat()) return false;
+        out = ints({pname == GL_CLAMP_VERTEX_COLOR ? s.clampVertexColorMode : s.clampFragmentColorMode});
+        return true;
+    case GL_RGBA_FLOAT_MODE_ARB:  // GL_ARB_color_buffer_float
+        if (!ctx.isCompat()) return false;
+        out = bools({compat::floatColorBuffers(ctx)});
+        return true;
     // --- pixel store
     case GL_PACK_ALIGNMENT: out = ints({s.pack.alignment}); return true;
     case GL_UNPACK_ALIGNMENT: out = ints({s.unpack.alignment}); return true;

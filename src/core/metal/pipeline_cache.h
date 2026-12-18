@@ -46,7 +46,7 @@ struct PipelineKey {
     uint8_t sampleMask;     // fragment function writes the GL sample mask (LinkedProgram::fragmentVariant)
     uint8_t sampleShading;  // fragment function runs per sample (GL_SAMPLE_SHADING)
     uint8_t ignoreSampleMask;  // single-sample rasterization: gl_SampleMask writes are ignored
-    uint8_t logicOp;        // GL logical operation + 1 the fragment function applies (0: none; above 16: advanced blend + 17)
+    uint8_t logicOp;        // GL logical operation + 1 the fragment function applies (0: none; above 16: advanced blend + 17; shader::kClampColorOutputs)
     uint8_t rasterization;
     uint8_t topologyClass;  // MTLPrimitiveTopologyClass
     uint8_t geometryPass;   // vertex function: the geometry emulation's pass-through (1), kernel (2), input expansion (3) or strip rotation (4); 5: a mesh pipeline, the geometry shader as its mesh function; 6: one with the vertex stage in it too; 7: the program's own task and mesh stages (GL_EXT_mesh_shader: borders[0] is the mesh function's variant, vertexSignFlip the task function's)
