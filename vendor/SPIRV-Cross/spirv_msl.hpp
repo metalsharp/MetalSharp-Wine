@@ -1080,6 +1080,7 @@ protected:
 	Atomic64Mode atomic64_buffer_mode = Atomic64Mode::Locked;
 	void analyze_atomic64_mode();
 	bool needs_atomic64_locks = false;
+	bool needs_atomic64_fadd = false; // an OpAtomicFAddEXT of 64 bits (doubles lowered to ulong)
 	uint32_t atomic64_lock_buffer_id = 0;
 	void emit_entry_point_declarations() override;
 	bool uses_explicit_early_fragment_test();

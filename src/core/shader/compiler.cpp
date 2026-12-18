@@ -147,6 +147,7 @@ constexpr const char* kPreamble =
     "#define GL_ARB_cull_distance 1\n"
     "#define GL_EXT_gpu_shader4 1\n"
     "#define GL_NV_shader_atomic_float 1\n"
+    "#define GL_NV_shader_atomic_float64 1\n"
     "#define GL_ARB_compute_variable_group_size 1\n"
     "#define GL_EXT_vertex_attrib_64bit 1\n"
     "#define GL_EXT_shader_image_load_store 1\n"
@@ -2530,7 +2531,8 @@ std::string raiseComputeVersion(Stage stage, const std::string& source) {
         if (!name.empty() && name.back() == ':') name.pop_back();
         // GL_NV_shader_atomic_float is glslang's GL_EXT_shader_atomic_float
         // (its atomicAdd and atomicExchange of floats, and more).
-        if (name == "GL_NV_shader_atomic_float") {
+        // GL_NV_shader_atomic_float64's, of doubles, are in it too.
+        if (name == "GL_NV_shader_atomic_float" || name == "GL_NV_shader_atomic_float64") {
             raised.replace(at + line.find(name), name.size(), "GL_EXT_shader_atomic_float");
             continue;
         }
@@ -2814,7 +2816,7 @@ bool withoutGpuExtensions(std::string& source, std::string& log) {
     const bool metal3 = limits::metal3().load(), perVertex = limits::perVertexInputs().load();
     if (metal3 && perVertex) return true;
     static const std::regex kDirective(
-        R"(^[ \t]*#[ \t]*extension[ \t]+(GL_NV_shader_atomic_int64|GL_EXT_shader_atomic_int64|GL_ARB_bindless_texture|GL_NV_fragment_shader_barycentric|GL_EXT_fragment_shader_barycentric)[ \t]*:[ \t]*(\w+))");
+        R"(^[ \t]*#[ \t]*extension[ \t]+(GL_NV_shader_atomic_int64|GL_NV_shader_atomic_float64|GL_EXT_shader_atomic_int64|GL_ARB_bindless_texture|GL_NV_fragment_shader_barycentric|GL_EXT_fragment_shader_barycentric)[ \t]*:[ \t]*(\w+))");
     auto supported = [&](const std::string& name) {
         return name.find("barycentric") != std::string::npos ? perVertex : metal3;
     };

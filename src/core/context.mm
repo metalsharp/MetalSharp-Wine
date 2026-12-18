@@ -282,6 +282,7 @@ void Context::initStrings() {
         for (const char* name : {"GL_KHR_shader_subgroup", "GL_NV_shader_atomic_float"}) extensions_.push_back(name);
     // (Their emulation takes MSL 3.2's device fences: Metal 3 GPUs.)
     if (version >= 43 && Device::get().caps().metal3) extensions_.push_back("GL_NV_shader_atomic_int64");
+    if (version >= 43 && Device::get().caps().metal3) extensions_.push_back("GL_NV_shader_atomic_float64");
     // Sparse buffers (issue #137), allocated whole (api/buffer.mm).
     if (version >= 44) extensions_.push_back("GL_ARB_sparse_buffer");
     // Compute group sizes chosen per dispatch (issue #139): Metal takes the

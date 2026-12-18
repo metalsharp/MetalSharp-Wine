@@ -6026,7 +6026,11 @@ void CompilerMSL::emit_custom_functions()
 		{
 			statement("// 64-bit atomics emulated with a hashed spin lock; they return the previous value.");
 			statement("// op: 0 add, 1 sub, 2 smin, 3 umin, 4 smax, 5 umax, 6 and, 7 or, 8 xor, 9 exchange,");
-			statement("// 10 compare-exchange (a = value, b = comparator), 11 load, 12 store.");
+			statement("// 10 compare-exchange (a = value, b = comparator), 11 load, 12 store",
+			          needs_atomic64_fadd ? ", 13 add of doubles." : ".");
+			// wmgl::shader's soft-float addition (fp64.h: finishFp64Msl defines it).
+			if (needs_atomic64_fadd)
+				statement("static inline ulong wmgl_dadd(ulong a, ulong b);");
 			statement("static inline ulong spvAtomic64Op(ulong old, uint op, ulong a, ulong b)");
 			begin_scope();
 			statement("switch (op)");
@@ -6042,6 +6046,8 @@ void CompilerMSL::emit_custom_functions()
 			statement("case 8: return old ^ a;");
 			statement("case 10: return old == b ? a : old;");
 			statement("case 11: return old;");
+			if (needs_atomic64_fadd)
+				statement("case 13: return wmgl_dadd(old, a);");
 			statement("default: return a;");
 			end_scope();
 			end_scope();
@@ -10402,6 +10408,7 @@ void CompilerMSL::analyze_atomic64_mode()
 			case OpAtomicAnd: case OpAtomicOr: case OpAtomicXor:
 			case OpAtomicUMax: case OpAtomicUMin: case OpAtomicSMax: case OpAtomicSMin:
 			case OpAtomicExchange: case OpAtomicCompareExchange: case OpAtomicCompareExchangeWeak: case OpAtomicLoad:
+			case OpAtomicFAddEXT:
 				atomic = get<SPIRType>(ops[0]).width == 64;
 				break;
 			case OpAtomicStore:
@@ -10480,6 +10487,7 @@ bool CompilerMSL::maybe_emit_atomic64_op(Op opcode, const uint32_t *ops)
 	case OpAtomicCompareExchange: op_code = 10; a = ops[6]; b = ops[7]; break;
 	case OpAtomicLoad: op_code = 11; break;
 	case OpAtomicStore: op_code = 12; a = ops[3]; break;
+	case OpAtomicFAddEXT: op_code = 13; a = ops[5]; needs_atomic64_fadd = true; break;
 	default:
 		SPIRV_CROSS_THROW("Unsupported 64-bit atomic operation.");
 	}

@@ -763,3 +763,85 @@ TEST(gpu_shader_stencil_export) {
     CHECK_NEAR(pixel[0], 1, 0);
     CHECK_GL();
 }
+
+// GL_NV_shader_atomic_float64: sums and exchanges of doubles in buffers and
+// shared memory, exact where the doubles are.
+TEST(gpu_shader_atomic_float64) {
+    gpu::Fixture fixture(16, 16, false, 46);
+    if (!advertised("GL_NV_shader_atomic_float64")) return;
+    const GLuint p = linked({{GL_COMPUTE_SHADER, R"(#version 450
+#extension GL_NV_shader_atomic_float64 : require
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer B { double total; double pair[2]; double last; double groupSum; dvec2 vec; double before[]; } b;
+shared double sum;
+void main() {
+    double x = double(gl_GlobalInvocationID.x) + 0.000000000001lf;
+    b.before[gl_GlobalInvocationID.x] = atomicAdd(b.total, 1.0lf);
+    atomicAdd(b.pair[gl_GlobalInvocationID.x & 1u], x);
+    atomicAdd(b.vec.y, -x);
+    atomicExchange(b.last, x);
+    if (gl_LocalInvocationIndex == 0u) sum = 0.0lf;
+    barrier();
+    atomicAdd(sum, x);
+    barrier();
+    if (gl_LocalInvocationIndex == 0u) atomicAdd(b.groupSum, sum);
+})"}});
+    // Only an exchange, and no other arithmetic of doubles.
+    const GLuint exchange = linked({{GL_COMPUTE_SHADER, R"(#version 450
+#extension GL_NV_shader_atomic_float64 : require
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) buffer B { double a; double b; } v;
+void main() { v.b = atomicExchange(v.a, v.b); })"}});
+    // Only an addition.
+    const GLuint addition = linked({{GL_COMPUTE_SHADER, R"(#version 450
+#extension GL_NV_shader_atomic_float64 : require
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) buffer B { double a; double b; } v;
+void main() { atomicAdd(v.a, v.b); })"}});
+    constexpr int kCount = 1024;
+    struct Head {
+        double total, pair[2], last, groupSum, pad, vec[2];
+    } head = {0.5, {0, 0}, -1, 0, 0, {3, 0}};
+    static_assert(sizeof(Head) == 64);
+    std::vector<uint8_t> data(sizeof(Head) + kCount * 8);
+    std::memcpy(data.data(), &head, sizeof(head));
+    GLuint b = 0;
+    glGenBuffers(1, &b);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, b);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, static_cast<GLsizeiptr>(data.size()), data.data(), GL_DYNAMIC_COPY);
+    glUseProgram(p);
+    glDispatchCompute(kCount / 64, 1, 1);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, static_cast<GLsizeiptr>(data.size()), data.data());
+    std::memcpy(&head, data.data(), sizeof(head));
+    CHECK(head.total == 0.5 + kCount);
+    double even = 0, odd = 0;
+    for (int i = 0; i < kCount; ++i) (i & 1 ? odd : even) += i + 1e-12;
+    CHECK_NEAR(head.pair[0], even, 1e-9);
+    CHECK_NEAR(head.pair[1], odd, 1e-9);
+    CHECK_NEAR(head.groupSum, even + odd, 1e-9);
+    CHECK_NEAR(head.vec[0], 3, 0);
+    CHECK_NEAR(head.vec[1], -(even + odd), 1e-9);
+    CHECK(head.last >= 0 && head.last < kCount && std::fabs(head.last - std::round(head.last) - 1e-12) < 1e-13);
+    std::vector<double> before(kCount);
+    std::memcpy(before.data(), data.data() + sizeof(head), kCount * 8);
+    std::sort(before.begin(), before.end());
+    int wrong = 0;
+    for (int i = 0; i < kCount; ++i) wrong += before[static_cast<size_t>(i)] != i + 0.5;
+    CHECK_EQ(wrong, 0);  // every invocation saw a different sum
+    double two[2] = {1.25, 1e300};
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 16, two);
+    glUseProgram(exchange);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_ALL_BARRIER_BITS);
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 16, two);
+    CHECK(two[0] == 1e300 && two[1] == 1.25);
+    glUseProgram(addition);
+    two[0] = 1e16, two[1] = 3;
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 16, two);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_ALL_BARRIER_BITS);
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 16, two);
+    CHECK(two[0] == 1e16 + 3.0);
+    CHECK_GL();
+}
