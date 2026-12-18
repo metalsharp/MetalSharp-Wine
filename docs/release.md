@@ -50,6 +50,15 @@ pull requests, so a pull request's code never sees the signing secrets. A
 version that is already tagged releases nothing, and the workflow can be run
 again by hand (from `main`) when a step failed.
 
+When GitHub's macOS runners are busy, it can run on a Mac of your own: register
+a self-hosted runner for this repository with the label `winemetalgl-release`,
+and set the repository variable `WINEMETALGL_RELEASE_RUNNER` to `local` before
+the version reaches `main`. The Mac needs Xcode 26 or later with the iOS SDKs,
+Homebrew with CMake and Ninja, and a JDK (`JAVA_HOME` in the runner's `.env`).
+Start the runner for the release only and remove it afterwards: the repository
+is public, and while the runner is up, a pull request whose workflows are
+approved could run code on it.
+
 The notes come from `docs/release-notes/<version>.md` when that file exists,
 and are otherwise generated from the merged pull requests. Each release has
 archives for macOS (for use with or without Wine) and one for iOS, the install
