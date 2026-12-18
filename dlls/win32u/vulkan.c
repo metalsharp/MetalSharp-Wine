@@ -103,6 +103,7 @@ struct instance
     BOOL enable_win32_surface;
     BOOL shown_gpu;         /* MetalSharp: the program is shown the GPU below, not the host's */
     BOOL shown_nvx;         /* and VK_NVX_binary_import, which DLSS asks for */
+    BOOL shown_mesh;        /* and VK_NV_mesh_shader, by which DOOM Eternal knows an RTX GPU */
     unsigned int shown_device, shown_driver_version;
     const char *shown_name;
 
@@ -514,7 +515,7 @@ static BOOL can_export_timeline_semaphores( struct vulkan_instance *instance, Vk
 static void init_shown_gpu( struct instance *instance, const VkApplicationInfo *app_info )
 {
     static const char *const translators[] = { "DXVK", "vkd3d", "Damavand" };
-    const char *engine = app_info ? app_info->pEngineName : NULL, *dlss;
+    const char *engine = app_info ? app_info->pEngineName : NULL, *dlss, *mesh;
 
     for (int i = 0; engine && i < ARRAY_SIZE(translators); i++)
         if (!strncmp( engine, translators[i], strlen( translators[i] ) )) return;
@@ -523,6 +524,9 @@ static void init_shown_gpu( struct instance *instance, const VkApplicationInfo *
     /* NVIDIA's NGX library lists it, and VK_NVX_image_view_handle, which MetalVulkan has, as what DLSS needs; only
      * NVIDIA's own DLSS calls it, and MetalVulkan's NGX core, which runs DLSS on MetalFX, stands in for that */
     instance->shown_nvx = (dlss = getenv( "METALSHARP_VULKAN_DLSS" )) && !strcmp( dlss, "1" );
+    /* only where ntdll's env.c says that the program looks for the name and uses nothing of it: the host has no such
+     * mesh shaders */
+    instance->shown_mesh = (mesh = getenv( "METALSHARP_VULKAN_SHOW_NV_MESH_SHADER" )) && !strcmp( mesh, "1" );
     TRACE( "Engine %s is shown %s.\n", debugstr_a(engine), debugstr_a(instance->shown_name) );
 }
 
@@ -626,6 +630,7 @@ static VkResult init_physical_device( struct vulkan_physical_device *physical_de
                                               extensions.has_VK_KHR_external_semaphore_fd &&
                                               can_export_timeline_semaphores( instance, host_physical_device );
     if (CONTAINING_RECORD( instance, struct instance, obj )->shown_nvx) extensions.has_VK_NVX_binary_import = 1;
+    if (CONTAINING_RECORD( instance, struct instance, obj )->shown_mesh) extensions.has_VK_NV_mesh_shader = 1;
 
     /* filter out unsupported client device extensions */
 #define USE_VK_EXT(x) client_physical_device->extensions.has_ ## x = extensions.has_ ## x;
@@ -775,6 +780,7 @@ static VkResult convert_device_create_info( struct vulkan_physical_device *physi
     driver_funcs->p_map_device_extensions( &device->extensions );
     /* MetalSharp: shown to the program only (init_shown_gpu) */
     device->extensions.has_VK_NVX_binary_import &= physical_device->extensions.has_VK_NVX_binary_import;
+    device->extensions.has_VK_NV_mesh_shader &= physical_device->extensions.has_VK_NV_mesh_shader;
     device->extensions.has_VK_KHR_win32_keyed_mutex = 0;
     device->extensions.has_VK_KHR_external_memory_win32 = 0;
     device->extensions.has_VK_KHR_external_fence_win32 = 0;
