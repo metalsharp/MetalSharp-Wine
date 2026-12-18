@@ -41,8 +41,12 @@ static const char *get_dxmt_runtime_dir(void)
     return getenv( "DXMT_RUNTIME_DIR" );
 }
 
+/* d3d9.dll goes to Mullion only when its runtime has one (a build with its Direct3D 9 front end) and
+ * MULLION_D3D9 is not 0; otherwise Wine's own d3d9 stays. A game's own d3d9.dll (RTX Remix, a wrapper)
+ * still loads first: this list only decides which builtin is loaded. */
 static const char *const dxmt_module_names[] =
 {
+    "d3d9.dll",
     "dxgi.dll",
     "d3d10core.dll",
     "d3d11.dll",
@@ -130,6 +134,12 @@ char *resolve_dxmt_pe_path( const char *module, USHORT machine )
     else return NULL;
 
     name = name ? name + 1 : module;
+    if (!strcasecmp( name, "d3d9.dll" ))
+    {
+        const char *enabled = getenv( "MULLION_D3D9" );
+
+        if (enabled && !strcmp( enabled, "0" )) return NULL;
+    }
     if (asprintf( &resolved, "%s/%s/%s", runtime_dir, pe_dir, name ) == -1) return NULL;
     if (!access( resolved, R_OK )) return resolved;
     free( resolved );
