@@ -3,7 +3,7 @@
 # All dependency references become @rpath, absolute rpaths are removed, binaries are re-signed.
 set -e
 source ${0:A:h}/env.sh
-NAME=${1:-metalsharp-wine-16.0-arm64}
+NAME=${1:-metalsharp-wine-17.0-arm64}
 D=$ROOT/dist/$NAME
 # build-wine.sh install puts Wine's own opengl32.dll back in lib/wine: WineMetalGL's forwarder has to be there, and
 # Wine's in lib/wine-opengl, or OpenGL programs get Apple's OpenGL 2.1 and 4.1

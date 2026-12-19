@@ -1,0 +1,16 @@
+From bcaeb79175f73ebec6669f2986bbe5f81608a2bd Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Sat, 19 Dec 2026 08:40:00 -0700
+Subject: [PATCH 215/215] METALSHARP_VERSION: the number alone, as before
+
+---
+ METALSHARP_VERSION | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/METALSHARP_VERSION b/METALSHARP_VERSION
+index 9315eef353b..03b6389f32a 100644
+--- a/METALSHARP_VERSION
++++ b/METALSHARP_VERSION
+@@ -1 +1 @@
+-MetalSharp version 17.0
++17.0
