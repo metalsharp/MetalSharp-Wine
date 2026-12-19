@@ -2556,11 +2556,10 @@ static void fkeys_apply(void)
         macdrv_event* event;
         CGPoint pt;
 
-        if ([window isKindOfClass:[WineWindow class]])
-            point = [window convertPointToScreen:point];
-        else
+        /* an event without a window has its place on the screen */
+        if (window) point = [window convertPointToScreen:point];
+        if (![window isKindOfClass:[WineWindow class]])
         {
-            /* an event without a window has its place on the screen */
             window = (WineWindow*)[NSApp keyWindow];
             if (![window isKindOfClass:[WineWindow class]]) return;
         }
