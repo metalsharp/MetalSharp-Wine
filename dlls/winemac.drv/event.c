@@ -55,6 +55,8 @@ static const char *dbgstr_event(int type)
         "RELEASE_CAPTURE",
         "STATUS_ITEM_MOUSE_BUTTON",
         "STATUS_ITEM_MOUSE_MOVE",
+        "TABLET_POINT",
+        "TABLET_PROXIMITY",
         "WINDOW_BROUGHT_FORWARD",
         "WINDOW_CLOSE_REQUESTED",
         "WINDOW_DID_UNMINIMIZE",
@@ -104,6 +106,8 @@ static macdrv_event_mask get_event_mask(DWORD mask)
         event_mask |= event_mask_for_type(MOUSE_MOVED_RELATIVE);
         event_mask |= event_mask_for_type(MOUSE_MOVED_ABSOLUTE);
         event_mask |= event_mask_for_type(MOUSE_MOVED_RAW);
+        event_mask |= event_mask_for_type(TABLET_POINT);
+        event_mask |= event_mask_for_type(TABLET_PROXIMITY);
     }
 
     if (mask & QS_POSTMESSAGE)
@@ -369,6 +373,12 @@ void macdrv_handle_event(const macdrv_event *event)
         break;
     case STATUS_ITEM_MOUSE_MOVE:
         macdrv_status_item_mouse_move(event);
+        break;
+    case TABLET_POINT:
+        macdrv_tablet_point(hwnd, event);
+        break;
+    case TABLET_PROXIMITY:
+        macdrv_tablet_proximity(hwnd, event);
         break;
     case WINDOW_BROUGHT_FORWARD:
         macdrv_window_brought_forward(hwnd);
