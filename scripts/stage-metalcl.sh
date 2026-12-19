@@ -5,10 +5,10 @@
 #   stage-metalcl.sh
 set -e
 source ${0:A:h}/env.sh
-VERSION=1.3.1
+VERSION=1.4.0
 typeset -A SHA256=(
-  arm64  6c3e7fa05fd5ddfe1b0b9371a76eb2486d3db8ce7fcb85d3827d2029b7f56529
-  x86_64 b2931573507e97337ef4fbec83526a71d3dd260e8e98df85c919b5676909a42d
+  arm64  04f1952bb5624def064541732d954fee6c994fcf14710869d171151a597accb2
+  x86_64 28e2be4da3dfd4ae2155335fefed54198c3611c60759e0c8dd176f8819185663
 )
 O=$ROOT/deps/metalcl
 for arch in arm64 x86_64; do
