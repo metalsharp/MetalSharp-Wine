@@ -1920,13 +1920,32 @@ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
 
 
 /***********************************************************************
+ *           same_host_pages_after
+ *
+ * How many of the host pages after this one, limit at most, have only pages with the protection byte that
+ * every page of this one has: they get the host protection this one gets. A large range is mostly such
+ * pages, and looking at each one is what a large commit spent its time on.
+ */
+static size_t same_host_pages_after( char *addr, size_t limit )
+{
+    BYTE vprot;
+    size_t same;
+
+    if (!limit) return 0;
+    same = get_vprot_range_size( addr, (limit + 1) * host_page_size, 0xff, &vprot ) / host_page_size;
+    if (!same) return 0;
+    return min( same - 1, limit );
+}
+
+
+/***********************************************************************
  *           mprotect_range
  *
  * Call mprotect on a page range, applying the protections from the per-page byte.
  */
 static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
 {
-    size_t i, count;
+    size_t i, count, same, pages;
     char *addr = ROUND_ADDR( base, host_page_mask );
     int prot, next;
     BYTE vprot;
@@ -1936,12 +1955,20 @@ static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
     vprot = get_host_page_vprot( addr );
     prot = get_unix_prot( (vprot & ~clear) | set );
     if (is_host_page_write_mixed( addr )) prot &= ~PROT_WRITE;
-    for (count = i = 1; i < size / host_page_size; i++, count++)
+    pages = size / host_page_size;
+    count = i = 1 + same_host_pages_after( addr, pages > 1 ? pages - 1 : 0 );
+    for (; i < pages; i++, count++)
     {
         vprot = get_host_page_vprot( addr + count * host_page_size );
         next = get_unix_prot( (vprot & ~clear) | set );
         if (is_host_page_write_mixed( addr + count * host_page_size )) next &= ~PROT_WRITE;
-        if (next == prot) continue;
+        if (next == prot)
+        {
+            same = same_host_pages_after( addr + count * host_page_size, pages - i - 1 );
+            i += same;
+            count += same;
+            continue;
+        }
         if (mprotect_exec( addr, count * host_page_size, prot )) return -1;
         addr += count * host_page_size;
         prot = next;
