@@ -383,11 +383,21 @@ The full list is in [WineMetalGL's environment table](https://github.com/metalsh
 
 ## OpenCL
 
-[MetalCL](https://github.com/metalsharp/MetalCL) (OpenCL 3.1 on Metal) is the default, for 64-bit and 32-bit programs.
+[MetalCL](https://github.com/metalsharp/MetalCL) (OpenCL 3.1 on Metal) is the default, for 64-bit and 32-bit programs. On macOS 15, where MetalCL has not been run, 64-bit programs get Wine's own OpenCL unless `OPENCL_BACKEND=metalcl` is set.
 
 | Variable | Values | What it does |
 |---|---|---|
 | `OPENCL_BACKEND` | `wine` | Uses Wine's own OpenCL, which is Apple's OpenCL 1.2, instead of MetalCL. 64-bit programs only. |
+| `OPENCL_BACKEND` | `metalcl` | Uses MetalCL where it is not the default: 64-bit programs on macOS 15. |
+
+## Metal Reflex
+
+Frame pacing in the way of NVIDIA Reflex, done on Metal: for Vulkan (MoltenVK's `VK_NV_low_latency2`, which DXVK and VKD3D-Proton use) and for Mullion (NVAPI's Reflex calls in Direct3D 11 and 12). A game that has a Reflex setting uses it by itself; the variables force it for games that have none.
+
+| Variable | Values | What it does |
+|---|---|---|
+| `METALSHARP_REFLEX` | `1`, `2`, `off` | `1` paces every frame for low latency, `2` adds boost, `off` turns Metal Reflex off for games that ask for it. |
+| `METALSHARP_REFLEX_FPS` | a number | A frame rate limit kept by Metal Reflex. |
 
 ## MetalVR
 

@@ -1,0 +1,23 @@
+From e7ba4ec8d7900559b7dd1eda80c29616868b4872 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Sat, 19 Dec 2026 01:45:27 -0700
+Subject: [PATCH 207/207] ntdll: Start a heap without a kept subheap.
+
+RtlCreateHeap() sets a heap's fields one by one, and a heap made at an
+address the caller gives is not zeroed memory.
+---
+ dlls/ntdll/heap.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/dlls/ntdll/heap.c b/dlls/ntdll/heap.c
+index 9ab081bea72..9b9c3d1fbc5 100644
+--- a/dlls/ntdll/heap.c
++++ b/dlls/ntdll/heap.c
+@@ -1542,6 +1542,7 @@ HANDLE WINAPI RtlCreateHeap( ULONG flags, void *addr, SIZE_T total_size, SIZE_T
+     heap->magic         = HEAP_MAGIC;
+     heap->grow_size     = HEAP_INITIAL_GROW_SIZE;
+     heap->min_size      = commit_size;
++    heap->spare         = NULL;
+     list_init( &heap->subheap_list );
+     list_init( &heap->large_list );
+ 

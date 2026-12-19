@@ -1,0 +1,373 @@
+From fec9ca6f2ccd41987f86e4d7f46f19227214a86d Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 18 Dec 2026 21:33:57 -0700
+Subject: [PATCH 388/388] winemac: A game in the headset never has the focus
+
+MetalVR's SteamVR driver marks the window (__wine_metalsharp_vr_application). The focus goes back to the application that had it, and the cursor is not moved or confined.
+---
+ dlls/winemac.drv/cocoa_app.h    |   4 ++
+ dlls/winemac.drv/cocoa_app.m    | 103 ++++++++++++++++++++++++++++++++
+ dlls/winemac.drv/keyboard.c     |  27 +++++++++
+ dlls/winemac.drv/macdrv.h       |   1 +
+ dlls/winemac.drv/macdrv_cocoa.h |   1 +
+ dlls/winemac.drv/mouse.c        |  10 +++-
+ dlls/winemac.drv/window.c       |  29 ++++++++-
+ include/ntuser.h                |   6 ++
+ 8 files changed, 178 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/winemac.drv/cocoa_app.h b/dlls/winemac.drv/cocoa_app.h
+index f8ea8d2ac76..dfb3334c00b 100644
+--- a/dlls/winemac.drv/cocoa_app.h
++++ b/dlls/winemac.drv/cocoa_app.h
+@@ -104,6 +104,9 @@ extern CGFloat macdrv_primary_notch_strip(void);
+ 
+     BOOL beenActive;
+ 
++    BOOL vrApplication;
++    NSMutableArray* otherApplications;
++
+     NSMutableSet* windowsBeingDragged;
+ }
+ 
+@@ -118,6 +121,7 @@ extern CGFloat macdrv_primary_notch_strip(void);
+ 
+     - (void) transformProcessToForeground:(BOOL)activateIfTransformed;
+     - (void) tryToActivateIgnoringOtherApps:(BOOL)ignore;
++    - (void) becomeVRApplication;
+ 
+     - (BOOL) registerEventQueue:(WineEventQueue*)queue;
+     - (void) unregisterEventQueue:(WineEventQueue*)queue;
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index 93264d20e9c..658b8d90ecd 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -599,6 +599,7 @@ - (void) dealloc
+         [latentDisplayModes release];
+         [originalDisplayModes release];
+         [keyWindows release];
++        [otherApplications release];
+         [eventQueues release];
+         [eventQueuesLock release];
+         if (requestsManipQueue) dispatch_release(requestsManipQueue);
+@@ -2626,6 +2627,15 @@ - (void) setupObservations
+                    name:NSMenuDidBeginTrackingNotification
+                  object:nil];
+ 
++        /* MetalSharp: whom to give the activation back to (-giveUpActivation) */
++        [self noteOtherApplication:[[NSWorkspace sharedWorkspace] frontmostApplication]];
++        [wsnc addObserverForName:NSWorkspaceDidActivateApplicationNotification
++                          object:nil
++                           queue:nil
++                      usingBlock:^(NSNotification *note){
++            [self noteOtherApplication:note.userInfo[NSWorkspaceApplicationKey]];
++        }];
++
+         [dnc        addObserver:self
+                        selector:@selector(releaseMouseCapture)
+                            name:@"com.apple.HIToolbox.beginMenuTrackingNotification"
+@@ -2698,12 +2708,89 @@ - (void) otherWineAppWillActivate:(NSNotification *)note
+                                   options:0];
+     }
+ 
++    /*
++     * MetalSharp: a program that shows in a VR headset. Its window on the Mac is a mirror of the headset's picture, and
++     * while macOS has the program in front the headset's frames stall. So it is never the active application: it gives
++     * the activation back to the application that had it, and takes it neither for a window it shows nor for a click.
++     * Clicks, and the keys pressed after one, still reach its windows.
++     */
++    - (void) noteOtherApplication:(NSRunningApplication*)app
++    {
++        if (!app || app.processIdentifier == [[NSProcessInfo processInfo] processIdentifier])
++            return;
++        if (!otherApplications)
++            otherApplications = [[NSMutableArray alloc] init];
++        [otherApplications removeObject:app];
++        [otherApplications insertObject:app atIndex:0];
++        if ([otherApplications count] > 8)
++            [otherApplications removeLastObject];
++    }
++
++    /* The last application that was in front and has a window to see, else the one whose window is the next one down. */
++    - (NSRunningApplication*) applicationToActivateInstead
++    {
++        CFArrayRef windows = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
++                                                        kCGNullWindowID);
++        NSMutableOrderedSet* pids = [NSMutableOrderedSet orderedSet]; /* front to back */
++
++        for (NSDictionary* info in (NSArray*)windows)
++        {
++            if (![info[(NSString*)kCGWindowLayer] intValue])
++                [pids addObject:info[(NSString*)kCGWindowOwnerPID]];
++        }
++        if (windows) CFRelease(windows);
++
++        for (NSRunningApplication* app in otherApplications)
++        {
++            if (!app.terminated && !app.hidden && [pids containsObject:@(app.processIdentifier)])
++                return app;
++        }
++        for (NSNumber* pid in pids)
++        {
++            NSRunningApplication* app = [NSRunningApplication runningApplicationWithProcessIdentifier:[pid intValue]];
++            if (app.activationPolicy == NSApplicationActivationPolicyRegular && ![app isEqual:[NSRunningApplication currentApplication]])
++                return app;
++        }
++        return [[NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.finder"] firstObject];
++    }
++
++    - (void) giveUpActivation
++    {
++        NSRunningApplication* other;
++
++        if (!vrApplication || ![NSApp isActive])
++            return;
++        if (!(other = [self applicationToActivateInstead]))
++            return;
++        TRACE("giving the activation to pid %d\n", other.processIdentifier);
++
++        if ([NSApplication instancesRespondToSelector:@selector(yieldActivationToApplication:)])
++        {
++            [NSApp yieldActivationToApplication:other];
++            [other activateFromApplication:[NSRunningApplication currentApplication] options:0];
++        }
++        else
++            [other activateWithOptions:NSApplicationActivateIgnoringOtherApps];
++    }
++
++    - (void) becomeVRApplication
++    {
++        if (vrApplication)
++            return;
++        vrApplication = TRUE;
++        if (self.clippingCursor)
++            [self stopClippingCursor];
++        [self giveUpActivation];
++    }
++
+     - (void) tryToActivateIgnoringOtherApps:(BOOL)ignore
+     {
+         NSProcessInfo *processInfo;
+         NSString *configDir, *prefix;
+         NSDictionary *userInfo;
+ 
++        if (vrApplication) return;
++
+         if ([NSApp isActive]) return;  /* Nothing to do. */
+ 
+         if (!ignore ||
+@@ -2957,6 +3044,10 @@ - (void)applicationDidBecomeActive:(NSNotification *)notification
+         postedMouseLocationValid = FALSE;
+ 
+         macdrv_gcmouse_update_target(false);
++
++        /* brought to the front all the same, by the Dock or because the application in front quit */
++        if (vrApplication)
++            dispatch_async(dispatch_get_main_queue(), ^{ [self giveUpActivation]; });
+     }
+ 
+     - (void)applicationDidResignActive:(NSNotification *)notification
+@@ -3258,6 +3349,18 @@ int macdrv_get_cursor_position(CGPoint *pos)
+     return TRUE;
+ }
+ 
++/***********************************************************************
++ *              macdrv_set_vr_application
++ *
++ * The program shows in a VR headset: it is never the active application.
++ */
++void macdrv_set_vr_application(void)
++{
++    OnMainThreadAsync(^{
++        [[WineApplicationController sharedController] becomeVRApplication];
++    });
++}
++
+ /***********************************************************************
+  *              macdrv_set_cursor_position
+  *
+diff --git a/dlls/winemac.drv/keyboard.c b/dlls/winemac.drv/keyboard.c
+index 61519e42e98..06553f0d1d2 100644
+--- a/dlls/winemac.drv/keyboard.c
++++ b/dlls/winemac.drv/keyboard.c
+@@ -919,6 +919,15 @@ void macdrv_compute_keyboard_layout(struct macdrv_thread_data *thread_data)
+ }
+ 
+ 
++static BOOL is_foreground_process(void)
++{
++    DWORD pid = 0;
++
++    NtUserGetWindowThread(NtUserGetForegroundWindow(), &pid);
++    return pid == GetCurrentProcessId();
++}
++
++
+ /***********************************************************************
+  *              macdrv_send_keyboard_input
+  */
+@@ -936,6 +945,24 @@ static void macdrv_send_keyboard_input(HWND hwnd, WORD vkey, WORD scan, unsigned
+     input.ki.dwExtraInfo    = 0;
+ 
+     NtUserSendHardwareInput(hwnd, 0, &input, 0);
++
++    /* MetalSharp: a program that shows in a VR headset has no focus, and keys go to the one that has it. The window
++       that was clicked gets them as messages. */
++    if (hwnd && vr_application && !is_foreground_process())
++    {
++        LPARAM lparam = 1 | (scan & 0xff) << 16;
++        UINT msg = (flags & KEYEVENTF_KEYUP) ? WM_KEYUP : WM_KEYDOWN;
++
++        switch (vkey)
++        {
++        case VK_LSHIFT:   case VK_RSHIFT:   vkey = VK_SHIFT;   break;
++        case VK_LCONTROL: case VK_RCONTROL: vkey = VK_CONTROL; break;
++        case VK_LMENU:    case VK_RMENU:    vkey = VK_MENU;    break;
++        }
++        if (flags & KEYEVENTF_EXTENDEDKEY) lparam |= KF_EXTENDED << 16;
++        if (flags & KEYEVENTF_KEYUP) lparam |= (LPARAM)(KF_REPEAT | KF_UP) << 16;
++        NtUserPostMessage(hwnd, msg, vkey & 0xff, lparam);
++    }
+ }
+ 
+ 
+diff --git a/dlls/winemac.drv/macdrv.h b/dlls/winemac.drv/macdrv.h
+index a421cbbdf44..357d926ddb4 100644
+--- a/dlls/winemac.drv/macdrv.h
++++ b/dlls/winemac.drv/macdrv.h
+@@ -292,6 +292,7 @@ extern void macdrv_window_frame_changed(HWND hwnd, const macdrv_event *event);
+ extern void macdrv_window_got_focus(HWND hwnd, const macdrv_event *event);
+ extern void macdrv_window_lost_focus(HWND hwnd, const macdrv_event *event);
+ extern void macdrv_app_deactivated(void);
++extern bool vr_application;
+ extern void macdrv_app_quit_requested(const macdrv_event *event);
+ extern void macdrv_window_maximize_requested(HWND hwnd);
+ extern void macdrv_window_minimize_requested(HWND hwnd);
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index 9f57ca6b19c..59540a5ad77 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -252,6 +252,7 @@ extern void macdrv_set_cocoa_retina_mode(bool new_mode);
+ extern void macdrv_set_cursor(CFStringRef name, CFArrayRef frames);
+ extern int macdrv_get_cursor_position(CGPoint *pos);
+ extern int macdrv_set_cursor_position(CGPoint pos);
++extern void macdrv_set_vr_application(void);
+ extern int macdrv_clip_cursor(CGRect rect, WineWindow *owner);
+ 
+ 
+diff --git a/dlls/winemac.drv/mouse.c b/dlls/winemac.drv/mouse.c
+index e6ea187018e..d2ce9c16a97 100644
+--- a/dlls/winemac.drv/mouse.c
++++ b/dlls/winemac.drv/mouse.c
+@@ -671,6 +671,9 @@ BOOL macdrv_ClipCursor(const RECT *clip, BOOL reset)
+ 
+     TRACE("%s %u\n", wine_dbgstr_rect(clip), reset);
+ 
++    /* MetalSharp: a program that shows in a VR headset doesn't hold the Mac's cursor */
++    if (vr_application) reset = TRUE;
++
+     if (!reset && clip)
+     {
+         rect = CGRectMake(clip->left, clip->top, max(1, clip->right - clip->left),
+@@ -902,7 +905,12 @@ void macdrv_SetCursor(HWND hwnd, HCURSOR cursor)
+  */
+ BOOL macdrv_SetCursorPos(INT x, INT y)
+ {
+-    BOOL ret = macdrv_set_cursor_position(CGPointMake(x, y));
++    BOOL ret;
++
++    /* MetalSharp: nor does it move it */
++    if (vr_application) return TRUE;
++
++    ret = macdrv_set_cursor_position(CGPointMake(x, y));
+     if (ret)
+         TRACE("warped to %d,%d\n", x, y);
+     else
+diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+index b80f1019654..b51cd73b0e2 100644
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -82,11 +82,33 @@ static BOOL set_window_pos(HWND hwnd, HWND after, INT x, INT y, INT cx, INT cy,
+ }
+ 
+ 
++/* MetalSharp: the program shows in a VR headset, so it doesn't take the focus on the Mac (METALSHARP_VR_PROP) */
++bool vr_application = false;
++
++static void check_vr_application(HWND hwnd)
++{
++    UINT_PTR state = (UINT_PTR)NtUserGetProp(hwnd, METALSHARP_VR_PROP);
++    DWORD pid = 0;
++
++    if (state != METALSHARP_VR_SHOWN) return;
++    if (!vr_application)
++    {
++        TRACE("win %p shows in a VR headset\n", hwnd);
++        vr_application = true;
++        macdrv_set_vr_application();
++    }
++    NtUserSetProp(hwnd, METALSHARP_VR_PROP, (HANDLE)METALSHARP_VR_UNFOCUSED);
++
++    NtUserClipCursor(NULL);
++    NtUserGetWindowThread(NtUserGetForegroundWindow(), &pid);
++    if (pid == GetCurrentProcessId()) NtUserSetForegroundWindowInternal(NtUserGetDesktopWindow());
++}
++
+ static struct macdrv_window_features get_window_features_for_style(DWORD style, DWORD ex_style, BOOL shaped)
+ {
+     struct macdrv_window_features wf = {0};
+ 
+-    if (ex_style & WS_EX_NOACTIVATE) wf.prevents_app_activation = TRUE;
++    if (vr_application || (ex_style & WS_EX_NOACTIVATE)) wf.prevents_app_activation = TRUE;
+ 
+     if ((style & WS_CAPTION) == WS_CAPTION && !(ex_style & WS_EX_LAYERED))
+     {
+@@ -118,7 +140,7 @@ static struct macdrv_window_features get_cocoa_window_features(struct macdrv_win
+ {
+     struct macdrv_window_features wf = {0};
+ 
+-    if (ex_style & WS_EX_NOACTIVATE) wf.prevents_app_activation = TRUE;
++    if (vr_application || (ex_style & WS_EX_NOACTIVATE)) wf.prevents_app_activation = TRUE;
+     if (EqualRect(&data->rects.window, &data->rects.visible)) return wf;
+ 
+     return get_window_features_for_style(style, ex_style, data->shaped);
+@@ -707,6 +729,7 @@ static void set_focus(HWND hwnd, BOOL raise)
+ {
+     struct macdrv_win_data *data;
+ 
++    if (vr_application) return;
+     if (!(hwnd = NtUserGetAncestor(hwnd, GA_ROOT))) return;
+ 
+     if (raise && hwnd == NtUserGetForegroundWindow() && hwnd != NtUserGetDesktopWindow() && !is_all_the_way_front(hwnd))
+@@ -1524,6 +1547,7 @@ void macdrv_SetWindowStyle(HWND hwnd, INT offset, STYLESTRUCT *style)
+     TRACE("hwnd %p offset %d styleOld 0x%08x styleNew 0x%08x\n", hwnd, offset, style->styleOld, style->styleNew);
+ 
+     if (hwnd == NtUserGetDesktopWindow()) return;
++    if (offset == GWL_EXSTYLE) check_vr_application(hwnd);
+     if (!(data = get_win_data(hwnd))) return;
+ 
+     if (data->cocoa_window)
+@@ -2013,6 +2037,7 @@ void macdrv_window_got_focus(HWND hwnd, const macdrv_event *event)
+     unsigned int style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
+ 
+     if (!hwnd) return;
++    if (vr_application) return; /* it gets the keys (macdrv_send_keyboard_input), not the focus */
+ 
+     TRACE("win %p/%p serial %lu enabled %d visible %d style %08x focus %p active %p fg %p\n",
+           hwnd, event->window, event->window_got_focus.serial, NtUserIsWindowEnabled(hwnd),
+diff --git a/include/ntuser.h b/include/ntuser.h
+index 28abd6c1b64..7a94b4aaf05 100644
+--- a/include/ntuser.h
++++ b/include/ntuser.h
+@@ -665,6 +665,12 @@ enum wine_internal_message
+ #define METALSHARP_CONFINE_ON   1
+ #define METALSHARP_CONFINE_OFF  2
+ 
++/* MetalSharp: a toplevel window of a program that is showing in a VR headset. MetalVR sets it to _SHOWN (and then
++ * changes the window's extended style); the Mac driver answers with _UNFOCUSED */
++#define METALSHARP_VR_PROP u"__wine_metalsharp_vr_application"
++#define METALSHARP_VR_SHOWN      1
++#define METALSHARP_VR_UNFOCUSED  2
++
+ /* internal IME message */
+ #define WM_IME_INTERNAL 0x287
+ #define IME_INTERNAL_ACTIVATE   0x17
