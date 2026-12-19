@@ -19,6 +19,9 @@
 #include <GLFW/glfw3.h>
 #define GLFW_EXPOSE_NATIVE_COCOA
 #include <GLFW/glfw3native.h>
+#ifndef GLFW_SCALE_FRAMEBUFFER
+#define GLFW_SCALE_FRAMEBUFFER 0x0002200D
+#endif
 #include <dlfcn.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
@@ -57,6 +60,11 @@ static struct
     GLFWwindow *(*create_window)(int, int, const char *, GLFWmonitor *, GLFWwindow *);
     void (*destroy_window)(GLFWwindow *);
     int (*get_window_attrib)(GLFWwindow *, int);
+    void (*get_window_size)(GLFWwindow *, int *, int *);
+    void (*get_framebuffer_size)(GLFWwindow *, int *, int *);
+    void (*get_window_content_scale)(GLFWwindow *, float *, float *);
+    GLFWframebuffersizefun (*set_framebuffer_size_callback)(GLFWwindow *, GLFWframebuffersizefun);
+    GLFWwindowcontentscalefun (*set_window_content_scale_callback)(GLFWwindow *, GLFWwindowcontentscalefun);
     GLFWcursorposfun (*set_cursor_pos_callback)(GLFWwindow *, GLFWcursorposfun);
 } real;
 
@@ -124,6 +132,11 @@ __attribute__((constructor)) static void load_core(void)
     REAL(create_window, "glfwCreateWindow");
     REAL(destroy_window, "glfwDestroyWindow");
     REAL(get_window_attrib, "glfwGetWindowAttrib");
+    REAL(get_window_size, "glfwGetWindowSize");
+    REAL(get_framebuffer_size, "glfwGetFramebufferSize");
+    REAL(get_window_content_scale, "glfwGetWindowContentScale");
+    REAL(set_framebuffer_size_callback, "glfwSetFramebufferSizeCallback");
+    REAL(set_window_content_scale_callback, "glfwSetWindowContentScaleCallback");
     REAL(set_cursor_pos_callback, "glfwSetCursorPosCallback");
 #undef REAL
     TRACE("loaded %s, %u GL names", path, (unsigned int)NAME_COUNT);
@@ -134,6 +147,7 @@ static struct
 {
     int client_api, major, minor, profile, forward, debug;
     int red, green, blue, alpha, depth, stencil, samples, srgb;
+    int scale_framebuffer;
 } hints;
 
 static void reset_hints(void)
@@ -148,6 +162,7 @@ static void reset_hints(void)
     hints.stencil = 8;
     hints.samples = 0;
     hints.srgb = 0;
+    hints.scale_framebuffer = GLFW_TRUE;
 }
 
 __attribute__((constructor)) static void init_hints(void) { reset_hints(); }
@@ -176,6 +191,11 @@ void glfwWindowHint(int hint, int value)
     case GLFW_STENCIL_BITS: hints.stencil = value; return;
     case GLFW_SAMPLES: hints.samples = value; return;
     case GLFW_SRGB_CAPABLE: hints.srgb = value; return;
+    case GLFW_SCALE_FRAMEBUFFER:
+    case GLFW_COCOA_RETINA_FRAMEBUFFER:
+        hints.scale_framebuffer = value ? GLFW_TRUE : GLFW_FALSE;
+        real.window_hint(hint, value);
+        return;
     default: real.window_hint(hint, value); return;
     }
 }
@@ -187,7 +207,9 @@ struct window
     CAMetalLayer *layer;
     wmgl_surface *surface;
     wmgl_context *context;
-    int format, width, height, major, minor, profile, interval;
+    int format, width, height, major, minor, profile, interval, scale_framebuffer;
+    GLFWframebuffersizefun fb_size_callback;
+    GLFWwindowcontentscalefun content_scale_callback;
 };
 static struct window windows[8];
 static __thread struct window *current;
@@ -247,14 +269,16 @@ GLFWwindow *glfwCreateWindow(int width, int height, const char *title, GLFWmonit
     real.window_hint(GLFW_CLIENT_API, GLFW_OPENGL_API);
     if (!window) return NULL;
     NSWindow *nswindow = glfwGetCocoaWindow(window);
+    w->scale_framebuffer = hints.scale_framebuffer;
     w->format = choose_format(&pf);
-    glfwGetFramebufferSize(window, &w->width, &w->height);
+    if (w->scale_framebuffer) real.get_framebuffer_size(window, &w->width, &w->height);
+    else real.get_window_size(window, &w->width, &w->height);
     on_main(^{
         NSView *view = nswindow.contentView;
         view.wantsLayer = YES;
         layer = [CAMetalLayer layer];
         layer.device = MTLCreateSystemDefaultDevice();
-        layer.contentsScale = nswindow.backingScaleFactor;
+        layer.contentsScale = w->scale_framebuffer ? nswindow.backingScaleFactor : 1.0;
         layer.frame = view.layer.bounds;
         layer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
         [view.layer addSublayer:layer];
@@ -478,6 +502,72 @@ int glfwExtensionSupported(const char *extension)
     for (int i = 0; i < count; i++)
         if (!strcmp((const char *)getStringi(0x1F03 /* GL_EXTENSIONS */, i), extension)) return GLFW_TRUE;
     return GLFW_FALSE;
+}
+
+/* GLFW's Cocoa backend ignores GLFW_COCOA_RETINA_FRAMEBUFFER / GLFW_SCALE_FRAMEBUFFER
+ * when GLFW_CLIENT_API is GLFW_NO_API, so honour scale_framebuffer == GLFW_FALSE here. */
+void glfwGetFramebufferSize(GLFWwindow *window, int *width, int *height)
+{
+    struct window *w = find_window(window);
+
+    if (w && !w->scale_framebuffer)
+    {
+        real.get_window_size(window, width, height);
+        return;
+    }
+    real.get_framebuffer_size(window, width, height);
+}
+
+void glfwGetWindowContentScale(GLFWwindow *window, float *xscale, float *yscale)
+{
+    struct window *w = find_window(window);
+
+    if (w && !w->scale_framebuffer)
+    {
+        if (xscale) *xscale = 1.0f;
+        if (yscale) *yscale = 1.0f;
+        return;
+    }
+    real.get_window_content_scale(window, xscale, yscale);
+}
+
+static void framebuffer_size_callback(GLFWwindow *window, int width, int height)
+{
+    struct window *w = find_window(window);
+
+    if (!w || !w->fb_size_callback) return;
+    if (!w->scale_framebuffer) real.get_window_size(window, &width, &height);
+    w->fb_size_callback(window, width, height);
+}
+
+GLFWframebuffersizefun glfwSetFramebufferSizeCallback(GLFWwindow *window, GLFWframebuffersizefun callback)
+{
+    struct window *w = find_window(window);
+
+    if (!w) return real.set_framebuffer_size_callback(window, callback);
+    GLFWframebuffersizefun prev = w->fb_size_callback;
+    w->fb_size_callback = callback;
+    real.set_framebuffer_size_callback(window, callback ? framebuffer_size_callback : NULL);
+    return prev;
+}
+
+static void content_scale_callback(GLFWwindow *window, float xscale, float yscale)
+{
+    struct window *w = find_window(window);
+
+    if (!w || !w->content_scale_callback || !w->scale_framebuffer) return;
+    w->content_scale_callback(window, xscale, yscale);
+}
+
+GLFWwindowcontentscalefun glfwSetWindowContentScaleCallback(GLFWwindow *window, GLFWwindowcontentscalefun callback)
+{
+    struct window *w = find_window(window);
+
+    if (!w) return real.set_window_content_scale_callback(window, callback);
+    GLFWwindowcontentscalefun prev = w->content_scale_callback;
+    w->content_scale_callback = callback;
+    real.set_window_content_scale_callback(window, callback ? content_scale_callback : NULL);
+    return prev;
 }
 
 int glfwGetWindowAttrib(GLFWwindow *window, int attrib)
