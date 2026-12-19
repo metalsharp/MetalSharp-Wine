@@ -696,10 +696,27 @@ BOOL macdrv_ClipCursor(const RECT *clip, BOOL reset)
  */
 BOOL macdrv_GetCursorPos(LPPOINT pos)
 {
+    /* win32u asks here on every call while the pointer is at rest, and the answer comes from the main thread:
+     * a program that asks many times a frame gets, for a few milliseconds, the answer of the call before */
+    static pthread_mutex_t last_mutex = PTHREAD_MUTEX_INITIALIZER;
+    static uint64_t last_time;
+    static CGPoint last_pt;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     CGPoint pt;
     BOOL ret;
 
-    ret = macdrv_get_cursor_position(&pt);
+    pthread_mutex_lock(&last_mutex);
+    ret = last_time && now - last_time < 4000000;
+    pt = last_pt;
+    pthread_mutex_unlock(&last_mutex);
+
+    if (!ret && (ret = macdrv_get_cursor_position(&pt)))
+    {
+        pthread_mutex_lock(&last_mutex);
+        last_time = now;
+        last_pt = pt;
+        pthread_mutex_unlock(&last_mutex);
+    }
     if (ret)
     {
         TRACE("pointer at (%g,%g) server pos %d,%d\n", pt.x, pt.y, pos->x, pos->y);
