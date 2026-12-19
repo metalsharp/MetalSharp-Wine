@@ -18,6 +18,8 @@ concurrency:
 jobs:
   analyze:
     name: CodeQL (C, C++, Objective-C++)
+    # MetalSharp-Wine holds a copy of this source; it was analysed here.
+    if: github.repository != 'metalsharp/MetalSharp-Wine'
     runs-on: macos-15
     permissions:
       contents: read

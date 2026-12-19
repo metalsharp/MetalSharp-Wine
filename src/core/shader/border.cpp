@@ -9,6 +9,8 @@
 #include <mutex>
 #include <regex>
 #include <set>
+#include <string_view>
+#include <unordered_set>
 
 namespace wmgl::shader {
 namespace {
@@ -366,18 +368,37 @@ std::string hexBits(uint32_t bits) {
 }  // namespace
 
 void BorderMsl::renameMetalFunctionObjects() {
-    // metal_functional's class templates.
-    static const char* const kNames[] = {"plus", "minus", "multiplies", "divides", "modulus", "negate", "equal_to",
-                                         "not_equal_to", "greater", "less", "greater_equal", "less_equal", "logical_and",
-                                         "logical_or", "logical_not", "bit_and", "bit_or", "bit_xor", "bit_not"};
+    // metal_functional's class templates and metal_type_traits's class, alias,
+    // and variable templates (ambiguous with file-scope functions/structs under
+    // "using namespace metal;").
+    static const std::unordered_set<std::string_view> kNames = {
+        // metal_functional
+        "plus", "minus", "multiplies", "divides", "modulus", "negate", "equal_to", "not_equal_to", "greater", "less",
+        "greater_equal", "less_equal", "logical_and", "logical_or", "logical_not", "bit_and", "bit_or", "bit_xor",
+        "bit_not",
+        // metal_type_traits
+        "add_const", "add_const_t", "add_pointer", "add_pointer_t", "bool_constant", "common_type", "common_type_t",
+        "conditional", "conditional_t", "conjunction", "conjunction_v", "decay", "decay_t", "disjunction",
+        "disjunction_v", "enable_if", "enable_if_t", "false_type", "integral_constant", "is_abstract", "is_abstract_v",
+        "is_arithmetic", "is_arithmetic_v", "is_array", "is_array_v", "is_class", "is_class_v", "is_const",
+        "is_const_v", "is_constructible", "is_constructible_v", "is_convertible", "is_convertible_v",
+        "is_default_constructible", "is_default_constructible_v", "is_device_coherent", "is_device_coherent_v",
+        "is_enum", "is_enum_v", "is_floating_point", "is_floating_point_v", "is_function", "is_function_v",
+        "is_integral", "is_integral_v", "is_lvalue_reference", "is_lvalue_reference_v", "is_metal_buffer",
+        "is_metal_buffer_pointee", "is_metal_buffer_pointee_v", "is_metal_buffer_v", "is_nothrow_constructible",
+        "is_nothrow_constructible_v", "is_pointer", "is_pointer_v", "is_same", "is_same_v", "is_scalar", "is_scalar_v",
+        "is_signed", "is_signed_v", "is_unsigned", "is_unsigned_v", "is_vector", "is_vector_v", "is_volatile",
+        "is_volatile_v", "make_scalar", "make_scalar_t", "make_signed", "make_signed_t", "make_unsigned",
+        "make_unsigned_t", "negation", "negation_v", "remove_addrspace", "remove_addrspace_t", "remove_coherent",
+        "remove_coherent_t", "remove_const", "remove_const_t", "remove_cv", "remove_cv_t", "remove_extent",
+        "remove_extent_t", "remove_pointer", "remove_pointer_t", "remove_qualifiers", "remove_qualifiers_t",
+        "remove_reference", "remove_reference_t", "remove_volatile", "remove_volatile_t", "true_type", "type_identity",
+        "type_identity_t", "underlying_type", "underlying_type_t", "vec_elements", "vec_elements_v", "void_t",
+    };
     auto rename = [](std::string& alias) {
         // glslang names functions with their signature ("plus(").
-        const std::string base = alias.substr(0, alias.find('('));
-        for (const char* n : kNames)
-            if (base == n) {
-                alias = base + "0";
-                return;
-            }
+        const std::string_view base = std::string_view(alias).substr(0, alias.find('('));
+        if (kNames.count(base)) alias = std::string(base) + "0";
     };
     ir.for_each_typed_id<spirv_cross::SPIRFunction>([&](uint32_t self, spirv_cross::SPIRFunction&) {
         if (spirv_cross::Meta* meta = ir.find_meta(self)) rename(meta->decoration.alias);

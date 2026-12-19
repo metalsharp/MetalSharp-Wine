@@ -9,6 +9,8 @@
 #include "core/shader/compiler.h"
 #include "core/shader/glsl_upgrade.h"
 #include "core/shader/include.h"
+#include <mach-o/loader.h>
+
 #include "core/shader/link_file_cache.h"
 #include "test.h"
 
@@ -1114,6 +1116,39 @@ TEST(shader_link_results_round_trip) {
     }
 }
 
+// The cache tells builds apart by the core's image UUID (the linker's, kept by
+// copies of a build), not by the file's path and modification time.
+TEST(shader_cache_image_uuid) {
+    // A header with another load command before the UUID.
+    alignas(8) uint8_t image[sizeof(mach_header_64) + sizeof(symtab_command) + sizeof(uuid_command)] = {};
+    auto* header = reinterpret_cast<mach_header_64*>(image);
+    header->magic = MH_MAGIC_64;
+    header->ncmds = 2;
+    auto* other = reinterpret_cast<symtab_command*>(image + sizeof(mach_header_64));
+    other->cmd = LC_SYMTAB;
+    other->cmdsize = sizeof(symtab_command);
+    auto* uuid = reinterpret_cast<uuid_command*>(image + sizeof(mach_header_64) + sizeof(symtab_command));
+    uuid->cmd = LC_UUID;
+    uuid->cmdsize = sizeof(uuid_command);
+    for (int i = 0; i < 16; ++i) uuid->uuid[i] = static_cast<uint8_t>(0x10 * (i % 16) + i);
+    CHECK(imageUuid(image) == "00112233445566778899aabbccddeeff");
+    // No UUID command, a UUID command that is not there, and not a 64-bit Mach-O image.
+    header->ncmds = 1;
+    CHECK(imageUuid(image).empty());
+    header->ncmds = 2;
+    uuid->cmd = LC_SYMTAB;
+    CHECK(imageUuid(image).empty());
+    uuid->cmd = LC_UUID;
+    header->magic = MH_MAGIC;
+    CHECK(imageUuid(image).empty());
+    CHECK(imageUuid(nullptr).empty());
+    // The image this code is in has one (every linked image does), and it stays the same.
+    const std::string own = coreImageUuid();
+    CHECK(own.size() == 32);
+    CHECK(own.find_first_not_of("0123456789abcdef") == std::string::npos);
+    CHECK(own == coreImageUuid());
+}
+
 // Sampler arrays indexed by a variable below GLSL 4.00, which desktop drivers
 // accept (Foundry Mari's viewport shaders, issue #88).
 TEST(shader_variable_indexed_sampler_array_before_400) {
@@ -1151,6 +1186,30 @@ TEST(shader_msl_function_names_as_variables) {
     CHECK(msl.find(" dfdy = dfdy(") == std::string::npos);
     CHECK(msl.find(" rsqrt = rsqrt(") == std::string::npos);
     if (msl.find(" dfdx = dfdx(") != std::string::npos) std::fprintf(stderr, "%s\n", msl.c_str());
+}
+
+// Functions and structs named like Metal type traits (metal_type_traits:
+// disjunction, conjunction, conditional, decay, ...) are renamed so MSL does
+// not treat them as ambiguous with namespace metal.
+TEST(shader_msl_type_trait_names) {
+    LinkInput in;
+    in.shaders.push_back({Stage::Vertex, "#version 330 core\nin vec4 pos;\n"
+                                         "bvec3 disjunction(bvec3 a, bvec3 b) { return bvec3(a.x || b.x, a.y || b.y, a.z || b.z); }\n"
+                                         "struct decay { float k; };\n"
+                                         "float conditional(bool c, decay d) { return c ? d.k : 0.0; }\n"
+                                         "void main() {\n"
+                                         "    bool ok = all(disjunction(lessThan(pos.xyz, vec3(0.0)), greaterThan(pos.xyz, vec3(0.5))));\n"
+                                         "    gl_Position = vec4(pos.xy, conditional(ok, decay(1.0)), 1.0);\n"
+                                         "}\n"});
+    in.shaders.push_back({Stage::Fragment, "#version 330 core\nout vec4 color;\n"
+                                           "void main() { color = vec4(1.0); }\n"});
+    LinkResult r = link(in);
+    if (!r.ok) std::fprintf(stderr, "%s\n", r.log.c_str());
+    CHECK(r.ok);
+    const std::string& msl = r.stages[static_cast<int>(Stage::Vertex)].msl;
+    CHECK(msl.find("disjunction0(") != std::string::npos);
+    CHECK(msl.find("conditional0(") != std::string::npos);
+    CHECK(msl.find("struct decay0") != std::string::npos);
 }
 
 // The border variant of a draw's slots, remembered by the slots: the same id
