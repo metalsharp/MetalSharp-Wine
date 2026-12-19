@@ -1111,6 +1111,37 @@ static void add_mappings_file(const char *path)
         TRACE("Added %d mappings from %s\n", count, debugstr_a(path));
 }
 
+/* SDL's controller drivers that are off until asked for, and how a game sees the buttons.
+ * SDL_SetHint() leaves a hint alone that the environment sets, so SDL_JOYSTICK_HIDAPI_STEAM=0
+ * and the like still decide. */
+static void set_controller_hints(void)
+{
+    static const char *const hints[][2] =
+    {
+        /* Valve's Steam Controller, wired, on its dongle and on Bluetooth */
+        {"SDL_JOYSTICK_HIDAPI_STEAM", "1"},
+        /* Nintendo: Switch Pro, Joy-Cons (a pair is one gamepad), the NES, SNES, N64 and
+         * Genesis pads of Switch Online, Wii remotes and the GameCube adapter */
+        {"SDL_JOYSTICK_HIDAPI_SWITCH", "1"},
+        {"SDL_JOYSTICK_HIDAPI_JOY_CONS", "1"},
+        {"SDL_JOYSTICK_HIDAPI_COMBINE_JOY_CONS", "1"},
+        {"SDL_JOYSTICK_HIDAPI_NINTENDO_CLASSIC", "1"},
+        {"SDL_JOYSTICK_HIDAPI_WII", "1"},
+        {"SDL_JOYSTICK_HIDAPI_GAMECUBE", "1"},
+        /* Xbox 360 pads and the 8BitDo, PowerA and Hori ones that speak their protocol */
+        {"SDL_JOYSTICK_HIDAPI_XBOX_360", "1"},
+        {"SDL_JOYSTICK_HIDAPI_XBOX_360_WIRELESS", "1"},
+        /* XInput has no labels, only places: the bottom button is A on every pad, as on an
+         * Xbox one, and not the one a Nintendo pad prints "A" on */
+        {"SDL_GAMECONTROLLER_USE_BUTTON_LABELS", "0"},
+    };
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(hints); i++)
+        if (!pSDL_SetHint(hints[i][0], hints[i][1]))
+            TRACE("%s is set by the environment\n", hints[i][0]);
+}
+
 NTSTATUS sdl_bus_init(void *args)
 {
     const char *mapping;
@@ -1192,6 +1223,7 @@ NTSTATUS sdl_bus_init(void *args)
 
     /* SDL_QUIT does not stop winedevice; keep the existing signal handlers. */
     pSDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+    set_controller_hints();
     if (pSDL_Init(SDL_INIT_GAMECONTROLLER | SDL_INIT_HAPTIC) < 0)
     {
         ERR("could not init SDL: %s\n", pSDL_GetError());
