@@ -1,0 +1,59 @@
+From 5977615d0a5c095c263009fe07e7cbbdc149de8e Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Sat, 19 Dec 2026 07:32:06 -0700
+Subject: [PATCH 401/401] ntdll: On macOS 15, 64-bit programs keep Wine's own OpenCL.
+
+MetalCL is the default OpenCL, and it has only been run on macOS 27. On
+macOS 15 a 64-bit program gets Wine's own again, as before MetalCL was
+the default, unless OPENCL_BACKEND=metalcl asks for MetalCL. 32-bit
+programs never had a working OpenCL of Wine's, so they keep MetalCL.
+---
+ dlls/ntdll/unix/loader.c | 23 +++++++++++++++++++++--
+ 1 file changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index 1a2b737d896..00b1c062d5a 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -1426,20 +1426,39 @@ static char *opengl32_override_path( USHORT machine, BOOL *wine_opengl )
+     return NULL;
+ }
+ 
++/* MetalSharp: macOS's major version (15, 26, ...), 0 if it cannot be read */
++static int macos_major_version(void)
++{
++    static int major = -1;
++
++    if (major < 0)
++    {
++        char version[32] = "";
++        size_t size = sizeof(version) - 1;
++
++        major = sysctlbyname( "kern.osproductversion", version, &size, NULL, 0 ) ? 0 : atoi( version );
++    }
++    return major;
++}
++
+ /***********************************************************************
+  *           wine_opencl_path
+  *
+  * MetalCL (OpenCL 3.1 on Metal) is the default OpenCL when it is bundled, the way WineMetalGL is the
+  * default OpenGL: its opencl.dll, a forwarder to the builtin metalcl.dll, is installed as the
+  * builtin opencl.dll in lib/wine, and Wine's own is kept in lib/wine-opencl.
+- * OPENCL_BACKEND=wine selects Wine's, which passes macOS's OpenCL 1.2 through.
++ * OPENCL_BACKEND=wine selects Wine's, which passes macOS's OpenCL 1.2 through, and OPENCL_BACKEND=metalcl
++ * MetalCL where it is not the default.
+  */
+ static char *wine_opencl_path( USHORT machine )
+ {
+     const char *backend = getenv( "OPENCL_BACKEND" ), *pe_dir;
+     char *path;
+ 
+-    if (!backend || strcmp( backend, "wine" )) return NULL;
++    /* MetalCL has not been run on macOS 15: there, 64-bit programs keep Wine's own, which they had before, unless
++     * OPENCL_BACKEND=metalcl asks for MetalCL. 32-bit programs never had a working one, so they get MetalCL. */
++    if (backend ? strcmp( backend, "wine" ) : (machine == IMAGE_FILE_MACHINE_I386 || macos_major_version() >= 26))
++        return NULL;
+     if (machine == IMAGE_FILE_MACHINE_I386) pe_dir = "i386-windows";
+     else if (machine == IMAGE_FILE_MACHINE_AMD64 || machine == IMAGE_FILE_MACHINE_ARM64)
+         pe_dir = "aarch64-windows";  /* ARM64X */

@@ -1,0 +1,33 @@
+From 40bba5da5273f6170c94b85fdd47a9d1263967fd Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Sat, 19 Dec 2026 01:59:36 -0700
+Subject: [PATCH 399/399] ntdll: Give a kept large block out zeroed, as a new one is.
+
+A new large block is made of new pages, on Windows too, so a program may
+read zeros from it without asking for them. What the kept block held
+before is cleared when it is given out again.
+
+HeapAlloc + touching every page + HeapFree on an M6 under FEX is now
+1 MB 96 us -> 9.7 us and 8 MB 755 us -> 78 us; the figures of the commit
+before were without the clearing.
+---
+ dlls/ntdll/heap.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/ntdll/heap.c b/dlls/ntdll/heap.c
+index 3c95e04fd23..8b93659a867 100644
+--- a/dlls/ntdll/heap.c
++++ b/dlls/ntdll/heap.c
+@@ -1059,9 +1059,9 @@ static NTSTATUS heap_allocate_large( struct heap *heap, ULONG flags, SIZE_T bloc
+     if ((arena = heap_take_spare_large( heap, flags, total_size )))
+     {
+         total_size = arena_large_total_size( arena );
+-        /* as in a new block, the bytes up to the block's alignment are zero too */
+-        if (flags & HEAP_ZERO_MEMORY)
+-            memset( &arena->block + 1, 0, min( ROUND_SIZE( size, BLOCK_ALIGN - 1 ), total_size - sizeof(*arena) ) );
++        /* a new large block is made of new pages, on Windows too, and a program may count on reading zeros
++         * from it without asking for them: clear what the block held before */
++        memset( &arena->block + 1, 0, min( ROUND_SIZE( arena->data_size, BLOCK_ALIGN - 1 ), total_size - sizeof(*arena) ) );
+     }
+     else if (!(arena = allocate_region( heap, flags, &total_size, &total_size ))) return STATUS_NO_MEMORY;
+ 

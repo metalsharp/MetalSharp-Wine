@@ -1,0 +1,31 @@
+From 99f20c7b29218e95dfd00ad21219af0c566e40f1 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Sat, 19 Dec 2026 01:46:59 -0700
+Subject: [PATCH 397/397] winemac.drv: Take a pen's place from the window its event
+ names.
+
+An event for a window that is not a Wine window had its place read as
+if it were on the screen.
+---
+ dlls/winemac.drv/cocoa_app.m | 7 +++----
+ 1 file changed, 3 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index d120536837a..1d62001f655 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -2557,11 +2557,10 @@ - (void) handleTabletEvent:(NSEvent*)anEvent proximity:(BOOL)proximity
+         macdrv_event* event;
+         CGPoint pt;
+ 
+-        if ([window isKindOfClass:[WineWindow class]])
+-            point = [window convertPointToScreen:point];
+-        else
++        /* an event without a window has its place on the screen */
++        if (window) point = [window convertPointToScreen:point];
++        if (![window isKindOfClass:[WineWindow class]])
+         {
+-            /* an event without a window has its place on the screen */
+             window = (WineWindow*)[NSApp keyWindow];
+             if (![window isKindOfClass:[WineWindow class]]) return;
+         }

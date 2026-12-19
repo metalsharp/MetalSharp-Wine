@@ -1,0 +1,357 @@
+From f596f6616190de6558bbb6415facda4c21a30ab8 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 18 Dec 2026 21:33:57 -0700
+Subject: [PATCH 387/387] winecoreaudio: A VR game's sound goes to the headset
+
+---
+ dlls/winecoreaudio.drv/coreaudio.c | 254 ++++++++++++++++++++++++-----
+ 1 file changed, 212 insertions(+), 42 deletions(-)
+
+diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaudio.c
+index 163faff8bb8..77f2f0f270e 100644
+--- a/dlls/winecoreaudio.drv/coreaudio.c
++++ b/dlls/winecoreaudio.drv/coreaudio.c
+@@ -33,12 +33,17 @@
+ 
+ #include <errno.h>
+ #include <limits.h>
++#include <math.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/types.h>
+ #include <sys/stat.h>
+ #include <sys/ioctl.h>
++#include <sys/socket.h>
++#include <netinet/in.h>
++#include <arpa/inet.h>
++#include <mach/mach_time.h>
+ #include <fcntl.h>
+ #include <fenv.h>
+ #include <unistd.h>
+@@ -102,6 +107,10 @@ struct coreaudio_stream
+     INT32 getbuf_last;
+     WAVEFORMATEX *fmt;
+     BYTE *local_buffer, *cap_buffer, *wrap_buffer, *resamp_buffer, *tmp_buffer;
++
++    int headset_socket; /* to MetalVR's server, -1 without */
++    UINT64 headset_asked, headset_answered; /* mach_absolute_time */
++    float headset_volumes[8];
+ };
+ 
+ static ULONG_PTR zero_bits = 0;
+@@ -379,62 +388,212 @@ static void ca_silence_buffer(AudioBufferList *data, struct coreaudio_stream *st
+         silence_buffer(stream, (BYTE *)data->mBuffers[0].mData + start_frame * stream->fmt->nBlockAlign, n_frames);
+ }
+ 
+-/* Mixer units need canonical non-interleaved Float32 format */
+-static void convert_to_canonical(const struct coreaudio_stream *stream, const BYTE *src,
+-                                 AudioBufferList *data, UINT32 src_frames, UINT32 dst_offset_frames)
++/* Reads one channel as Float32; FALSE for a format that is not plain PCM or floating point */
++static BOOL read_channel(const struct coreaudio_stream *stream, const BYTE *src, UINT32 ch, float *dst,
++                         UINT32 src_frames)
+ {
+     WAVEFORMATEXTENSIBLE *fmtex = (WAVEFORMATEXTENSIBLE *)stream->fmt;
+-    UINT32 ch, i, n_channels = stream->fmt->nChannels;
++    UINT32 i, n_channels = stream->fmt->nChannels;
+     WORD bits = stream->fmt->wBitsPerSample;
+-    BOOL is_float;
++    BOOL is_float, is_pcm;
+ 
+     is_float = stream->fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT ||
+                (stream->fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
+                IsEqualGUID(&fmtex->SubFormat, &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT));
+-
+-    for(ch = 0; ch < n_channels; ++ch){
+-        float *dst = (float *)data->mBuffers[ch].mData + dst_offset_frames;
+-
+-        if(is_float){
+-            if(bits == 32){
+-                const float *src_float = (const float *)src + ch;
+-                for(i = 0; i < src_frames; ++i){
+-                    dst[i] = *src_float;
+-                    src_float += n_channels;
+-                }
+-            }else if(bits == 64){
+-                const double *src_double = (const double *)src + ch;
+-                for(i = 0; i < src_frames; ++i){
+-                    dst[i] = *src_double;
+-                    src_double += n_channels;
+-                }
+-            }
+-        }else if (bits == 8){
+-            const UINT8 *src_u8 = (const UINT8 *)src + ch;
+-            for(i = 0; i < src_frames; ++i){
+-                dst[i] = (*src_u8 - 128) / 128.0f;
+-                src_u8 += n_channels;
+-            }
+-        }else if (bits == 16){
+-            const INT16 *src_i16 = (const INT16 *)src + ch;
++    is_pcm = stream->fmt->wFormatTag == WAVE_FORMAT_PCM ||
++             (stream->fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
++             IsEqualGUID(&fmtex->SubFormat, &KSDATAFORMAT_SUBTYPE_PCM));
++    if(!is_float && !is_pcm) return FALSE;
++
++    if(is_float){
++        if(bits == 32){
++            const float *src_float = (const float *)src + ch;
+             for(i = 0; i < src_frames; ++i){
+-                dst[i] = *src_i16 / 32768.0f;
+-                src_i16 += n_channels;
++                dst[i] = *src_float;
++                src_float += n_channels;
+             }
+-        }else if (bits == 24){
++        }else if(bits == 64){
++            const double *src_double = (const double *)src + ch;
+             for(i = 0; i < src_frames; ++i){
+-                const BYTE *p = src + (i * n_channels + ch) * 3;
+-                INT32 val = (INT32)(((UINT32)p[0] << 8) | ((UINT32)p[1] << 16) | ((UINT32)p[2] << 24));
+-                dst[i] = val / 2147483648.0f;
++                dst[i] = *src_double;
++                src_double += n_channels;
+             }
+-        }else if (bits == 32){
+-            const INT32 *src_i32 = (const INT32 *)src + ch;
+-            for(i = 0; i < src_frames; ++i){
+-                dst[i] = *src_i32 / 2147483648.0f;
+-                src_i32 += n_channels;
++        }else
++            return FALSE;
++    }else if (bits == 8){
++        const UINT8 *src_u8 = (const UINT8 *)src + ch;
++        for(i = 0; i < src_frames; ++i){
++            dst[i] = (*src_u8 - 128) / 128.0f;
++            src_u8 += n_channels;
++        }
++    }else if (bits == 16){
++        const INT16 *src_i16 = (const INT16 *)src + ch;
++        for(i = 0; i < src_frames; ++i){
++            dst[i] = *src_i16 / 32768.0f;
++            src_i16 += n_channels;
++        }
++    }else if (bits == 24){
++        for(i = 0; i < src_frames; ++i){
++            const BYTE *p = src + (i * n_channels + ch) * 3;
++            INT32 val = (INT32)(((UINT32)p[0] << 8) | ((UINT32)p[1] << 16) | ((UINT32)p[2] << 24));
++            dst[i] = val / 2147483648.0f;
++        }
++    }else if (bits == 32){
++        const INT32 *src_i32 = (const INT32 *)src + ch;
++        for(i = 0; i < src_frames; ++i){
++            dst[i] = *src_i32 / 2147483648.0f;
++            src_i32 += n_channels;
++        }
++    }else
++        return FALSE;
++
++    return TRUE;
++}
++
++/* Mixer units need canonical non-interleaved Float32 format */
++static void convert_to_canonical(const struct coreaudio_stream *stream, const BYTE *src,
++                                 AudioBufferList *data, UINT32 src_frames, UINT32 dst_offset_frames)
++{
++    UINT32 ch;
++
++    for(ch = 0; ch < stream->fmt->nChannels; ++ch)
++        read_channel(stream, src, ch, (float *)data->mBuffers[ch].mData + dst_offset_frames, src_frames);
++}
++
++/* MetalVR streams to a headset that has no Mac sound device (a Meta Quest). Its server takes what a stream plays over
++ * UDP on the loopback interface, while such a headset is connected, and the stream is then silent on the Mac.
++ * The packets are described in MetalVR's daemon/headset_audio.h. */
++#define HEADSET_AUDIO_MAGIC 0x4152564d
++#define HEADSET_AUDIO_VERSION 1
++#define HEADSET_AUDIO_FRAMES 1024
++
++enum headset_audio_type
++{
++    HEADSET_AUDIO_HELLO,
++    HEADSET_AUDIO_SOUND,
++    HEADSET_AUDIO_TAKEN,
++};
++
++struct headset_audio_packet
++{
++    UINT32 magic;
++    UINT16 version;
++    UINT16 type;
++    UINT32 process;
++    UINT32 stream;
++    UINT32 rate;
++    UINT32 frames;
++};
++
++static int headset_audio_open(void)
++{
++    const char *env = getenv("METALVR_PORT");
++    int port = env ? atoi(env) : 0, fd;
++    struct sockaddr_in addr;
++
++    if((fd = socket(AF_INET, SOCK_DGRAM, 0)) == -1) return -1;
++
++    memset(&addr, 0, sizeof(addr));
++    addr.sin_family = AF_INET;
++    addr.sin_port = htons(port > 0 && port < 65536 ? port : 37913);
++    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++    if(connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == -1 ||
++       fcntl(fd, F_SETFL, O_NONBLOCK) == -1 || fcntl(fd, F_SETFD, FD_CLOEXEC) == -1){
++        close(fd);
++        return -1;
++    }
++    return fd;
++}
++
++static UINT64 headset_audio_ticks(UINT32 ms)
++{
++    static mach_timebase_info_data_t timebase;
++
++    if(!timebase.denom) mach_timebase_info(&timebase);
++    return (UINT64)ms * 1000000 * timebase.denom / timebase.numer;
++}
++
++/* whether MetalVR's server takes the sound now; asks it a few times a second */
++static BOOL headset_audio_taken(struct coreaudio_stream *stream, struct headset_audio_packet *packet)
++{
++    UINT64 now = mach_absolute_time();
++    struct headset_audio_packet answer;
++
++    while(recv(stream->headset_socket, &answer, sizeof(answer), 0) == sizeof(answer))
++        if(answer.magic == HEADSET_AUDIO_MAGIC && answer.type == HEADSET_AUDIO_TAKEN)
++            stream->headset_answered = now;
++
++    if(!stream->headset_asked || now - stream->headset_asked > headset_audio_ticks(250)){
++        stream->headset_asked = now;
++        packet->type = HEADSET_AUDIO_HELLO;
++        send(stream->headset_socket, packet, sizeof(*packet), 0);
++    }
++
++    return stream->headset_answered && now - stream->headset_answered < headset_audio_ticks(1000);
++}
++
++/* how much of a channel goes to the left and the right, for the usual orders of 1 to 8 channels */
++static void headset_audio_weights(UINT32 channels, UINT32 ch, float *left, float *right)
++{
++    if(channels == 1 || (channels >= 6 && ch == 2)){
++        *left = *right = channels == 1 ? 1.0f : 0.707f;
++    }else if(channels >= 6 && ch == 3){
++        *left = *right = 0.0f; /* LFE */
++    }else{
++        float weight = ch < 2 ? 1.0f : 0.707f;
++        *left = ch & 1 ? 0.0f : weight;
++        *right = ch & 1 ? weight : 0.0f;
++    }
++}
++
++/* gives what was rendered to MetalVR's server, and the Mac silence when it is taken */
++static void headset_audio_render(struct coreaudio_stream *stream, AudioBufferList *data, UINT32 nframes)
++{
++    struct
++    {
++        struct headset_audio_packet packet;
++        INT16 samples[HEADSET_AUDIO_FRAMES * 2];
++    } sound;
++    UINT32 channels = stream->fmt->nChannels, ch, i, done, frames;
++    float mixed[HEADSET_AUDIO_FRAMES * 2], channel[HEADSET_AUDIO_FRAMES];
++
++    if(stream->headset_socket == -1) return;
++
++    sound.packet.magic = HEADSET_AUDIO_MAGIC;
++    sound.packet.version = HEADSET_AUDIO_VERSION;
++    sound.packet.process = getpid();
++    sound.packet.stream = (UINT32)((UINT_PTR)stream >> 4);
++    sound.packet.rate = stream->fmt->nSamplesPerSec;
++    sound.packet.frames = 0;
++    if(!headset_audio_taken(stream, &sound.packet)) return;
++
++    sound.packet.type = HEADSET_AUDIO_SOUND;
++    for(done = 0; stream->playing && done < nframes; done += frames){
++        frames = min(nframes - done, HEADSET_AUDIO_FRAMES);
++        memset(mixed, 0, frames * 2 * sizeof(*mixed));
++        for(ch = 0; ch < channels; ++ch){
++            float left, right, volume = ch < ARRAY_SIZE(stream->headset_volumes) ? stream->headset_volumes[ch] : 1.0f;
++            const float *src = channel;
++
++            if(stream->mixer_unit)
++                src = (const float *)data->mBuffers[ch].mData + done;
++            else if(!read_channel(stream, (const BYTE *)data->mBuffers[0].mData + done * stream->fmt->nBlockAlign,
++                                  ch, channel, frames))
++                return; /* a format only Core Audio reads stays on the Mac */
++
++            headset_audio_weights(channels, ch, &left, &right);
++            for(i = 0; i < frames; ++i){
++                mixed[i * 2] += src[i] * left * volume;
++                mixed[i * 2 + 1] += src[i] * right * volume;
+             }
+         }
++        for(i = 0; i < frames * 2; ++i)
++            sound.samples[i] = (INT16)lrintf(max(-1.0f, min(1.0f, mixed[i])) * 32767.0f);
++        sound.packet.frames = frames;
++        send(stream->headset_socket, &sound, sizeof(sound.packet) + frames * 4, 0);
+     }
++
++    ca_silence_buffer(data, stream, 0, nframes);
+ }
+ 
+ /* CA is pulling data from us */
+@@ -478,6 +637,8 @@ static OSStatus ca_render_cb(void *user, AudioUnitRenderActionFlags *flags,
+     if(nframes > to_copy_frames)
+         ca_silence_buffer(data, stream, to_copy_frames, nframes - to_copy_frames);
+ 
++    headset_audio_render(stream, data, nframes);
++
+     os_unfair_lock_unlock(&stream->lock);
+ 
+     return noErr;
+@@ -1247,6 +1408,7 @@ static NTSTATUS unix_create_stream(void *args)
+     AURenderCallbackStruct input;
+     OSStatus sc;
+     SIZE_T size;
++    UINT32 i;
+ 
+     params->result = S_OK;
+ 
+@@ -1254,6 +1416,8 @@ static NTSTATUS unix_create_stream(void *args)
+         params->result = E_OUTOFMEMORY;
+         return STATUS_SUCCESS;
+     }
++    stream->headset_socket = -1;
++    for(i = 0; i < ARRAY_SIZE(stream->headset_volumes); ++i) stream->headset_volumes[i] = 1.0f;
+ 
+     stream->fmt = clone_format(params->fmt);
+     if(!stream->fmt){
+@@ -1304,6 +1468,7 @@ static NTSTATUS unix_create_stream(void *args)
+                                   kAudioUnitScope_Output, 1, &input, sizeof(input));
+     }else{
+         AudioComponentInstance input_unit = stream->mixer_unit ? stream->mixer_unit : stream->unit;
++        stream->headset_socket = headset_audio_open();
+         input.inputProc = ca_render_cb;
+         sc = AudioUnitSetProperty(input_unit, kAudioUnitProperty_SetRenderCallback,
+                                   kAudioUnitScope_Input, 0, &input, sizeof(input));
+@@ -1349,6 +1514,7 @@ static NTSTATUS unix_create_stream(void *args)
+         if(stream->converter) AudioConverterDispose(stream->converter);
+         if(stream->unit) AudioComponentInstanceDispose(stream->unit);
+         if(stream->mixer_unit) AudioComponentInstanceDispose(stream->mixer_unit);
++        if(stream->headset_socket != -1) close(stream->headset_socket);
+         free(stream->fmt);
+         free(stream);
+     } else {
+@@ -1378,6 +1544,7 @@ static NTSTATUS unix_release_stream( void *args )
+ 
+     if(stream->mixer_unit) AudioComponentInstanceDispose(stream->mixer_unit);
+     if(stream->converter) AudioConverterDispose(stream->converter);
++    if(stream->headset_socket != -1) close(stream->headset_socket);
+     free(stream->resamp_buffer);
+     free(stream->wrap_buffer);
+     free(stream->cap_buffer);
+@@ -2156,6 +2323,9 @@ static NTSTATUS unix_set_volumes(void *args)
+     for (i = 1; i <= stream->fmt->nChannels; ++i) {
+         const float vol = level * params->session_volumes[i - 1] * params->volumes[i - 1];
+ 
++        if (i <= ARRAY_SIZE(stream->headset_volumes))
++            stream->headset_volumes[i - 1] = params->session_volumes[i - 1] * params->volumes[i - 1];
++
+         prop_addr.mElement = i;
+ 
+         sc = AudioObjectSetPropertyData(stream->dev_id, &prop_addr, 0, NULL, sizeof(float), &vol);

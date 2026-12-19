@@ -139,7 +139,10 @@ def commit_range(repo, base, head, upstream=None):
     """Non-merge commits head has and base hasn't, without the upstream's, oldest first, or None
     if there are more than MAX_EXPORT of them."""
     commits = compare_commits(repo, base, head)
-    if commits is not None and upstream:
+    # An upstream the old pin already holds has none of the commits the move brings in, so there is
+    # nothing to take out (and a tree with more than 250 commits of its own can't be listed).
+    if commits is not None and upstream and \
+            api(f'repos/{repo}/compare/{upstream}...{base}?per_page=1')['status'] not in ('ahead', 'identical'):
         own = compare_commits(repo, upstream, head)
         if own is None:
             return None
