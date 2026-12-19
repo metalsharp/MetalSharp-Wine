@@ -498,6 +498,21 @@ static DWORD check_bus_option(const WCHAR *option, DWORD default_value)
     return default_value;
 }
 
+extern void CDECL wine_get_host_version(const char **sysname, const char **release);
+
+static BOOL host_is_mac(void)
+{
+    static int mac = -1;
+    const char *sysname = NULL, *release = NULL;
+
+    if (mac < 0)
+    {
+        wine_get_host_version(&sysname, &release);
+        mac = sysname && !strcmp(sysname, "Darwin");
+    }
+    return mac;
+}
+
 static BOOL is_hidraw_enabled(WORD vid, WORD pid, const USAGE_AND_PAGE *usages, UINT buttons)
 {
     char buffer[FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data[1024])];
@@ -573,6 +588,11 @@ static BOOL is_hidraw_enabled(WORD vid, WORD pid, const USAGE_AND_PAGE *usages, 
         if (pid == 0xbef0) prefer_hidraw = TRUE; /* Winwing Orion Combat Rudder Pedals */
         break;
     case 0x057e:
+        /* On a Mac nothing above Wine speaks Nintendo's protocol for a game (there is no
+         * Steam Input for the raw device), and its raw reports are not a gamepad's: buttons
+         * land in the wrong places and there is no rumble. SDL's driver makes it an XInput
+         * gamepad. EnableHidraw in the registry still gives a program the raw device. */
+        if (host_is_mac()) break;
         if (pid == 0x2006) prefer_hidraw = TRUE; /* Joy-Con L */
         if (pid == 0x2007) prefer_hidraw = TRUE; /* Joy-Con R */
         if (pid == 0x2009) prefer_hidraw = TRUE; /* Pro Controller */

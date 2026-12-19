@@ -330,6 +330,8 @@ enum {
     RELEASE_CAPTURE,
     STATUS_ITEM_MOUSE_BUTTON,
     STATUS_ITEM_MOUSE_MOVE,
+    TABLET_POINT,       /* MetalSharp: a pen on a tablet moved or pressed (wintab.c) */
+    TABLET_PROXIMITY,   /* MetalSharp: a pen came within the tablet's reach, or left it */
     WINDOW_BROUGHT_FORWARD,
     WINDOW_CLOSE_REQUESTED,
     WINDOW_DID_UNMINIMIZE,
@@ -352,6 +354,13 @@ enum {
 };
 
 typedef uint64_t macdrv_event_mask;
+
+/* MetalSharp: what a tablet event came from (wintab.c) */
+enum macdrv_tablet_pointer {
+    MACDRV_TABLET_PEN,
+    MACDRV_TABLET_ERASER,
+    MACDRV_TABLET_PUCK,
+};
 
 typedef struct macdrv_event {
     int                 refs;
@@ -394,6 +403,19 @@ typedef struct macdrv_event {
             bool            toggle_confine; /* MetalSharp: a Cmd+left click, not passed to Windows */
             bool            clipping;
         }                                           mouse_button;
+        struct {
+            int             x;          /* Windows screen position, in 1/8 of a pixel */
+            int             y;
+            int             pressure;   /* 0 to 65535 */
+            int             tilt_x;     /* -1000 to 1000, right and up */
+            int             tilt_y;
+            int             rotation;   /* tenths of a degree */
+            int             tangential; /* 0 to 1023, the wheel of an airbrush */
+            unsigned int    buttons;    /* bit 0 the tip, bits 1 and 2 the side buttons */
+            int             pointer;    /* enum macdrv_tablet_pointer */
+            bool            entering;   /* TABLET_PROXIMITY */
+            unsigned long   time_ms;
+        }                                           tablet;
         struct {
             int             x;
             int             y;
