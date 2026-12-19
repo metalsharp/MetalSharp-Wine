@@ -447,13 +447,15 @@ static void handle_DeviceMatchingCallback(void *context, IOReturn result, void *
         TRACE("HID device %p (vid %04x, pid %04x): vendor-defined usage page %04x\n",
               IOHIDDevice, desc.vid, desc.pid, usages.UsagePage);
     else if (usages.UsagePage != HID_USAGE_PAGE_GENERIC ||
-        !(usages.Usage == HID_USAGE_GENERIC_JOYSTICK || usages.Usage == HID_USAGE_GENERIC_GAMEPAD))
+        !(usages.Usage == HID_USAGE_GENERIC_JOYSTICK || usages.Usage == HID_USAGE_GENERIC_GAMEPAD ||
+          usages.Usage == HID_USAGE_GENERIC_MULTI_AXIS_CONTROLLER))
     {
-        /* winebus isn't currently meant to handle anything but these, and
+        /* winebus isn't currently meant to handle anything but these (a multi-axis
+         * controller is a 3D mouse, which CAD programs read as a HID device), and
          * opening keyboards, mice, or the Touch Bar on older MacBooks triggers
          * a permissions dialog for input monitoring.
          */
-        WARN("Ignoring HID device %p (vid %04x, pid %04x): not a joystick or gamepad\n", IOHIDDevice, desc.vid, desc.pid);
+        WARN("Ignoring HID device %p (vid %04x, pid %04x): not a joystick, gamepad or 3D mouse\n", IOHIDDevice, desc.vid, desc.pid);
         return;
     }
 
