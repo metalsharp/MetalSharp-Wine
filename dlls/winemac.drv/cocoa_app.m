@@ -2546,10 +2546,89 @@ static void fkeys_apply(void)
     // Returns TRUE if the event was handled and caller should do nothing more
     // with it.  Returns FALSE if the caller should process it as normal and
     // then call -didSendEvent:.
+    /* MetalSharp: a pen's place, pressure and tilt, for Wintab programs (wintab.c). The mouse events
+     * the pen also makes are handled as before. */
+    - (void) handleTabletEvent:(NSEvent*)anEvent proximity:(BOOL)proximity
+    {
+        static int pointer = MACDRV_TABLET_PEN;
+        WineWindow* window = (WineWindow*)[anEvent window];
+        NSPoint point = [anEvent locationInWindow];
+        macdrv_event* event;
+        CGPoint pt;
+
+        if ([window isKindOfClass:[WineWindow class]])
+            point = [window convertPointToScreen:point];
+        else
+        {
+            /* an event without a window has its place on the screen */
+            window = (WineWindow*)[NSApp keyWindow];
+            if (![window isKindOfClass:[WineWindow class]]) return;
+        }
+        pt = cgpoint_win_from_mac_screen(NSPointToCGPoint(point));
+
+        @try
+        {
+            if (proximity)
+            {
+                switch ([anEvent pointingDeviceType])
+                {
+                    case NSPointingDeviceTypeEraser: pointer = MACDRV_TABLET_ERASER; break;
+                    case NSPointingDeviceTypeCursor: pointer = MACDRV_TABLET_PUCK; break;
+                    default:                         pointer = MACDRV_TABLET_PEN; break;
+                }
+            }
+
+            event = macdrv_create_event(proximity ? TABLET_PROXIMITY : TABLET_POINT, window);
+            event->tablet.x = lround(pt.x * 8);
+            event->tablet.y = lround(pt.y * 8);
+            event->tablet.pointer = pointer;
+            event->tablet.time_ms = [self ticksForEventTime:[anEvent timestamp]];
+            if (proximity)
+                event->tablet.entering = [anEvent isEnteringProximity];
+            else
+            {
+                NSPoint tilt = [anEvent tilt];
+                double rotation = fmod([anEvent rotation], 360.0);
+
+                if (rotation < 0) rotation += 360.0;
+                event->tablet.pressure = lround(MAX(0.0, MIN(1.0, (double)[anEvent pressure])) * 65535);
+                event->tablet.tilt_x = lround(MAX(-1.0, MIN(1.0, tilt.x)) * 1000);
+                event->tablet.tilt_y = lround(MAX(-1.0, MIN(1.0, tilt.y)) * 1000);
+                event->tablet.rotation = lround(rotation * 10);
+                event->tablet.tangential = lround((MAX(-1.0, MIN(1.0, (double)[anEvent tangentialPressure])) + 1) / 2 * 1023);
+                event->tablet.buttons = [anEvent buttonMask] & 7;
+            }
+            [window.queue postEvent:event];
+            macdrv_release_event(event);
+        }
+        @catch (NSException* exception)
+        {
+            /* not a tablet event after all */
+        }
+    }
+
     - (BOOL) handleEvent:(NSEvent*)anEvent
     {
         BOOL ret = FALSE;
         NSEventType type = [anEvent type];
+
+        if (type == NSEventTypeTabletPoint)
+            [self handleTabletEvent:anEvent proximity:FALSE];
+        else if (type == NSEventTypeTabletProximity)
+            [self handleTabletEvent:anEvent proximity:TRUE];
+        else if (type == NSEventTypeMouseMoved || type == NSEventTypeLeftMouseDragged ||
+                 type == NSEventTypeRightMouseDragged || type == NSEventTypeOtherMouseDragged ||
+                 type == NSEventTypeLeftMouseDown || type == NSEventTypeLeftMouseUp ||
+                 type == NSEventTypeRightMouseDown || type == NSEventTypeRightMouseUp ||
+                 type == NSEventTypeOtherMouseDown || type == NSEventTypeOtherMouseUp)
+        {
+            NSEventSubtype subtype = [anEvent subtype];
+
+            if (subtype == NSEventSubtypeTabletPoint)
+                [self handleTabletEvent:anEvent proximity:FALSE];
+            else if (subtype == NSEventSubtypeTabletProximity)
+                [self handleTabletEvent:anEvent proximity:TRUE];
+        }
 
         if (type == NSEventTypeFlagsChanged)
             self.lastFlagsChanged = anEvent;

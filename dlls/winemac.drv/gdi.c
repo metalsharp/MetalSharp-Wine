@@ -290,6 +290,7 @@ static const struct user_driver_funcs macdrv_funcs =
     .pCreateD3DKMTResource = macdrv_CreateD3DKMTResource,
     .pCreateWindowSurface = macdrv_CreateWindowSurface,
     .pVulkanInit = macdrv_VulkanInit,
+    .pWintabProc = macdrv_WintabProc,
     .pOpenGLInit = macdrv_OpenGLInit,
 };
 
