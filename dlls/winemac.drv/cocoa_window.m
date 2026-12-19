@@ -34,6 +34,7 @@
 
 #import "cocoa_app.h"
 #import "cocoa_event.h"
+#import "cocoa_headset.h"
 #import "cocoa_opengl.h"
 #import "d3dmetal_objc.h" /* MS HACK 22435 */
 
@@ -470,6 +471,26 @@ static inline BOOL stage_manager_enabled(void)
         [surface retain];
         [_ioSurface release];
         _ioSurface = surface;
+    }
+
+    /* MetalSharp: what a headset shows of the view (cocoa_headset.m) */
+    - (void) headsetSurface:(void (^)(IOSurfaceRef surface, CGRect rect, BOOL opaque))block
+    {
+        CGRect rect;
+
+        if (!_ioSurface) return;
+        rect.origin = surfaceRect.origin;
+        rect.size = cgsize_mac_from_win(CGSizeMake([_ioSurface width], [_ioSurface height]));
+        block((IOSurfaceRef)_ioSurface, rect, !_hasShape && !((WineWindow*)self.window).usePerPixelAlpha);
+    }
+
+    - (void) headsetHosts:(void (^)(unsigned int context_id, CGRect rect))block
+    {
+        for (CALayer* layer in [self.layer sublayers])
+        {
+            if ([layer isKindOfClass:[CALayerHost class]] && !layer.hidden)
+                block([(CALayerHost*)layer contextId], layer.frame);
+        }
     }
 
     - (void) setHasShape:(BOOL)has_shape
@@ -4056,6 +4077,7 @@ void macdrv_view_release_metal_view(WineMetalView *view)
         return nil;
     }
 
+    macdrv_headset_share_layer(offscreen_layer, context_id);
     macdrv_create_remote_layer(hwnd, context_id);
     return self;
 }
@@ -4180,6 +4202,7 @@ void macdrv_remote_child_set_image(macdrv_remote_child c, CGImageRef image)
         child->layer.position = CGPointZero;
         child->layer.contents = (id)image;
         [CATransaction commit];
+        macdrv_headset_share_image(child->layer, child->contextId, image);
         CGImageRelease(image);
         [child release];
     });
@@ -4368,4 +4391,14 @@ void macdrv_clear_ime_text(void)
         if (window)
             [[window contentView] clearMarkedText];
     });
+}
+
+void macdrv_headset_content_view_surface(WineContentView* view, void (^block)(IOSurfaceRef surface, CGRect rect, BOOL opaque))
+{
+    [view headsetSurface:block];
+}
+
+void macdrv_headset_content_view_hosts(WineContentView* view, void (^block)(unsigned int context_id, CGRect rect))
+{
+    [view headsetHosts:block];
 }

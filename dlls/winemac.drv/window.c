@@ -2101,6 +2101,35 @@ void macdrv_window_close_requested(HWND hwnd)
 
 
 /***********************************************************************
+ *              macdrv_window_on_headset
+ *
+ * MetalSharp: Handler for WINDOW_ON_HEADSET events. While a headset shows the window on a screen of its own, it covers
+ * no other program's window there, whatever it covers on the Mac: dwmapi tells the others that it is cloaked, or
+ * Chromium (Steam's windows) would stop drawing what is behind it.
+ */
+void macdrv_window_on_headset(HWND hwnd, const macdrv_event *event)
+{
+    static const WCHAR on_headsetW[] = {'_','_','w','i','n','e','_','o','n','_','h','e','a','d','s','e','t',0};
+    BOOL shown = NtUserGetProp(hwnd, on_headsetW) != NULL;
+
+    TRACE("win %p shown %d redraw %d\n", hwnd, event->window_on_headset.shown, event->window_on_headset.redraw);
+
+    if (event->window_on_headset.shown && !shown)
+    {
+        NtUserSetProp(hwnd, on_headsetW, ULongToHandle(1));
+        NtUserNotifyWinEvent(EVENT_OBJECT_CLOAKED, hwnd, OBJID_WINDOW, 0);
+    }
+    else if (!event->window_on_headset.shown && shown)
+    {
+        NtUserRemoveProp(hwnd, on_headsetW);
+        NtUserNotifyWinEvent(EVENT_OBJECT_UNCLOAKED, hwnd, OBJID_WINDOW, 0);
+    }
+    if (event->window_on_headset.redraw)
+        NtUserRedrawWindow(hwnd, NULL, 0, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+}
+
+
+/***********************************************************************
  *              macdrv_window_frame_changed
  *
  * Handler for WINDOW_FRAME_CHANGED events.
