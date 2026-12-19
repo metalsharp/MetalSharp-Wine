@@ -598,6 +598,7 @@ static void fkeys_apply(void)
         [latentDisplayModes release];
         [originalDisplayModes release];
         [keyWindows release];
+        [otherApplications release];
         [eventQueues release];
         [eventQueuesLock release];
         if (requestsManipQueue) dispatch_release(requestsManipQueue);
@@ -2625,6 +2626,15 @@ static void fkeys_apply(void)
                    name:NSMenuDidBeginTrackingNotification
                  object:nil];
 
+        /* MetalSharp: whom to give the activation back to (-giveUpActivation) */
+        [self noteOtherApplication:[[NSWorkspace sharedWorkspace] frontmostApplication]];
+        [wsnc addObserverForName:NSWorkspaceDidActivateApplicationNotification
+                          object:nil
+                           queue:nil
+                      usingBlock:^(NSNotification *note){
+            [self noteOtherApplication:note.userInfo[NSWorkspaceApplicationKey]];
+        }];
+
         [dnc        addObserver:self
                        selector:@selector(releaseMouseCapture)
                            name:@"com.apple.HIToolbox.beginMenuTrackingNotification"
@@ -2697,11 +2707,88 @@ static void fkeys_apply(void)
                                   options:0];
     }
 
+    /*
+     * MetalSharp: a program that shows in a VR headset. Its window on the Mac is a mirror of the headset's picture, and
+     * while macOS has the program in front the headset's frames stall. So it is never the active application: it gives
+     * the activation back to the application that had it, and takes it neither for a window it shows nor for a click.
+     * Clicks, and the keys pressed after one, still reach its windows.
+     */
+    - (void) noteOtherApplication:(NSRunningApplication*)app
+    {
+        if (!app || app.processIdentifier == [[NSProcessInfo processInfo] processIdentifier])
+            return;
+        if (!otherApplications)
+            otherApplications = [[NSMutableArray alloc] init];
+        [otherApplications removeObject:app];
+        [otherApplications insertObject:app atIndex:0];
+        if ([otherApplications count] > 8)
+            [otherApplications removeLastObject];
+    }
+
+    /* The last application that was in front and has a window to see, else the one whose window is the next one down. */
+    - (NSRunningApplication*) applicationToActivateInstead
+    {
+        CFArrayRef windows = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+                                                        kCGNullWindowID);
+        NSMutableOrderedSet* pids = [NSMutableOrderedSet orderedSet]; /* front to back */
+
+        for (NSDictionary* info in (NSArray*)windows)
+        {
+            if (![info[(NSString*)kCGWindowLayer] intValue])
+                [pids addObject:info[(NSString*)kCGWindowOwnerPID]];
+        }
+        if (windows) CFRelease(windows);
+
+        for (NSRunningApplication* app in otherApplications)
+        {
+            if (!app.terminated && !app.hidden && [pids containsObject:@(app.processIdentifier)])
+                return app;
+        }
+        for (NSNumber* pid in pids)
+        {
+            NSRunningApplication* app = [NSRunningApplication runningApplicationWithProcessIdentifier:[pid intValue]];
+            if (app.activationPolicy == NSApplicationActivationPolicyRegular && ![app isEqual:[NSRunningApplication currentApplication]])
+                return app;
+        }
+        return [[NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.finder"] firstObject];
+    }
+
+    - (void) giveUpActivation
+    {
+        NSRunningApplication* other;
+
+        if (!vrApplication || ![NSApp isActive])
+            return;
+        if (!(other = [self applicationToActivateInstead]))
+            return;
+        TRACE("giving the activation to pid %d\n", other.processIdentifier);
+
+        if ([NSApplication instancesRespondToSelector:@selector(yieldActivationToApplication:)])
+        {
+            [NSApp yieldActivationToApplication:other];
+            [other activateFromApplication:[NSRunningApplication currentApplication] options:0];
+        }
+        else
+            [other activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+    }
+
+    - (void) becomeVRApplication
+    {
+        if (vrApplication)
+            return;
+        vrApplication = TRUE;
+        if (self.clippingCursor)
+            [self stopClippingCursor];
+        [self giveUpActivation];
+    }
+
     - (void) tryToActivateIgnoringOtherApps:(BOOL)ignore
     {
         NSProcessInfo *processInfo;
         NSString *configDir, *prefix;
         NSDictionary *userInfo;
+
+        if (vrApplication) return;
 
         if ([NSApp isActive]) return;  /* Nothing to do. */
 
@@ -2956,6 +3043,10 @@ static void fkeys_apply(void)
         postedMouseLocationValid = FALSE;
 
         macdrv_gcmouse_update_target(false);
+
+        /* brought to the front all the same, by the Dock or because the application in front quit */
+        if (vrApplication)
+            dispatch_async(dispatch_get_main_queue(), ^{ [self giveUpActivation]; });
     }
 
     - (void)applicationDidResignActive:(NSNotification *)notification
@@ -3245,6 +3336,18 @@ int macdrv_get_cursor_position(CGPoint *pos)
     });
 
     return TRUE;
+}
+
+/***********************************************************************
+ *              macdrv_set_vr_application
+ *
+ * The program shows in a VR headset: it is never the active application.
+ */
+void macdrv_set_vr_application(void)
+{
+    OnMainThreadAsync(^{
+        [[WineApplicationController sharedController] becomeVRApplication];
+    });
 }
 
 /***********************************************************************
