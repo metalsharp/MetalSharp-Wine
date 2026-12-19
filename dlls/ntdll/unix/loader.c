@@ -1555,15 +1555,34 @@ static char *winemetalgl_opengl32_path( USHORT machine )
     return NULL;
 }
 
+/* MetalSharp: macOS's major version (15, 26, ...), 0 if it cannot be read */
+static int macos_major_version(void)
+{
+    static int major = -1;
+
+    if (major < 0)
+    {
+        char version[32] = "";
+        size_t size = sizeof(version) - 1;
+
+        major = sysctlbyname( "kern.osproductversion", version, &size, NULL, 0 ) ? 0 : atoi( version );
+    }
+    return major;
+}
+
 /* MetalSharp: MetalCL (OpenCL 3.1 on Metal) is the default OpenCL, as on MetalSharp Wine: its opencl.dll, a forwarder
  * to the builtin metalcl.dll, is the builtin opencl.dll in <dll_dir>, and Wine's own is in <dll_dir>/../wine-opencl.
- * OPENCL_BACKEND=wine selects Wine's, which passes macOS's OpenCL 1.2 through. */
+ * OPENCL_BACKEND=wine selects Wine's, which passes macOS's OpenCL 1.2 through, and OPENCL_BACKEND=metalcl MetalCL
+ * where it is not the default. */
 static char *wine_opencl_path( USHORT machine )
 {
     const char *backend = getenv( "OPENCL_BACKEND" ), *pe_dir;
     char *path;
 
-    if (!backend || strcmp( backend, "wine" )) return NULL;
+    /* MetalCL has not been run on macOS 15: there, 64-bit programs keep Wine's own, which they had before, unless
+     * OPENCL_BACKEND=metalcl asks for MetalCL. 32-bit programs never had a working one, so they get MetalCL. */
+    if (backend ? strcmp( backend, "wine" ) : (machine == IMAGE_FILE_MACHINE_I386 || macos_major_version() >= 26))
+        return NULL;
     if (machine == IMAGE_FILE_MACHINE_AMD64) pe_dir = "x86_64-windows";
     else if (machine == IMAGE_FILE_MACHINE_I386) pe_dir = "i386-windows";
     else return NULL;
