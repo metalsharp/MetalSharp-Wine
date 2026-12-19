@@ -314,6 +314,9 @@ extern bool query_min_max_info(HWND hwnd);
 
 extern void macdrv_mouse_button(HWND hwnd, const macdrv_event *event);
 extern void macdrv_mouse_moved(HWND hwnd, const macdrv_event *event);
+extern void macdrv_tablet_point(HWND hwnd, const macdrv_event *event);
+extern void macdrv_tablet_proximity(HWND hwnd, const macdrv_event *event);
+extern LRESULT macdrv_WintabProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, void *buffer);
 extern void macdrv_mouse_scroll(HWND hwnd, const macdrv_event *event);
 extern void macdrv_release_capture(HWND hwnd, const macdrv_event *event);
 
