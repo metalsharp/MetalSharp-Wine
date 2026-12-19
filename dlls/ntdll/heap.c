@@ -167,6 +167,8 @@ C_ASSERT( HEAP_MAX_FREE_BLOCK_SIZE >= HEAP_MAX_BLOCK_REGION_SIZE );
 
 /* minimum size to start allocating large blocks */
 #define HEAP_MIN_LARGE_BLOCK_SIZE  (HEAP_MAX_USED_BLOCK_SIZE - 0x1000)
+/* what a subheap keeps committed after its last used block */
+#define SUBHEAP_KEEP_COMMITTED     ROUND_SIZE( HEAP_MIN_LARGE_BLOCK_SIZE, REGION_ALIGN - 1 )
 
 #define FREE_LIST_LINEAR_BITS 2
 #define FREE_LIST_LINEAR_MASK ((1 << FREE_LIST_LINEAR_BITS) - 1)
@@ -295,6 +297,7 @@ struct heap
     SIZE_T           grow_size;     /* Size of next subheap for growing heap */
     SIZE_T           min_size;      /* Minimum committed size */
     SUBHEAP         *spare;         /* Sub-heap kept when it became empty */
+    void            *spare_large;   /* Large block kept when it was freed */
     DWORD            magic;         /* Magic number */
     DWORD            pending_pos;   /* Position in pending free requests ring */
     struct block   **pending_free;  /* Ring buffer for pending free requests */
@@ -958,8 +961,9 @@ static NTSTATUS heap_free_block( struct heap *heap, ULONG flags, struct block *b
     block_init_free( block, flags, subheap, block_size );
     insert_free_block( heap, flags, subheap, block );
 
-    /* keep room for a full committed block as hysteresis */
-    if (!next) subheap_decommit( heap, subheap, (char *)((struct entry *)block + 1) + REGION_ALIGN );
+    /* keep room for the largest block a subheap holds committed as hysteresis: a program that frees and
+     * allocates such a block again would otherwise decommit and commit its pages each time */
+    if (!next) subheap_decommit( heap, subheap, (char *)((struct entry *)block + 1) + SUBHEAP_KEEP_COMMITTED );
 
     return STATUS_SUCCESS;
 }
@@ -1014,6 +1018,36 @@ static void *allocate_region( struct heap *heap, ULONG flags, SIZE_T *region_siz
 }
 
 
+/* A program that takes and frees a large block again and again, a buffer for each frame for one, pays for
+ * the mapping and for every page of it each time. The last large block a heap frees is kept, and is given
+ * to the next request that it fits without wasting more than half of it. */
+#define LARGE_SPARE_MAX_SIZE (8 * 0x100000 + REGION_ALIGN)
+#define LARGE_SPARE_NO_FLAGS (HEAP_TAIL_CHECKING_ENABLED | HEAP_FREE_CHECKING_ENABLED | HEAP_CHECKING_ENABLED | \
+                              HEAP_VALIDATE | HEAP_VALIDATE_ALL | HEAP_VALIDATE_PARAMS | HEAP_PAGE_ALLOCS)
+
+static SIZE_T arena_large_total_size( const ARENA_LARGE *arena )
+{
+    return offsetof( ARENA_LARGE, block ) + arena->block_size;
+}
+
+static ARENA_LARGE *heap_take_spare_large( struct heap *heap, ULONG flags, SIZE_T total_size )
+{
+    ARENA_LARGE *arena;
+    SIZE_T spare_size;
+
+    if ((flags | heap->flags) & LARGE_SPARE_NO_FLAGS) return NULL;
+
+    heap_lock( heap, flags );
+    if ((arena = heap->spare_large))
+    {
+        spare_size = arena_large_total_size( arena );
+        if (spare_size >= total_size && spare_size / 2 <= total_size) heap->spare_large = NULL;
+        else arena = NULL;
+    }
+    heap_unlock( heap, flags );
+    return arena;
+}
+
 static NTSTATUS heap_allocate_large( struct heap *heap, ULONG flags, SIZE_T block_size,
                                      SIZE_T size, void **ret )
 {
@@ -1022,7 +1056,14 @@ static NTSTATUS heap_allocate_large( struct heap *heap, ULONG flags, SIZE_T bloc
     struct block *block;
 
     if (total_size < size) return STATUS_NO_MEMORY;  /* overflow */
-    if (!(arena = allocate_region( heap, flags, &total_size, &total_size ))) return STATUS_NO_MEMORY;
+    if ((arena = heap_take_spare_large( heap, flags, total_size )))
+    {
+        total_size = arena_large_total_size( arena );
+        /* as in a new block, the bytes up to the block's alignment are zero too */
+        if (flags & HEAP_ZERO_MEMORY)
+            memset( &arena->block + 1, 0, min( ROUND_SIZE( size, BLOCK_ALIGN - 1 ), total_size - sizeof(*arena) ) );
+    }
+    else if (!(arena = allocate_region( heap, flags, &total_size, &total_size ))) return STATUS_NO_MEMORY;
 
     block = &arena->block;
     arena->data_size = size;
@@ -1053,8 +1094,15 @@ static NTSTATUS heap_free_large( struct heap *heap, ULONG flags, struct block *b
 
     heap_lock( heap, flags );
     list_remove( &arena->entry );
+    if (!((flags | heap->flags) & LARGE_SPARE_NO_FLAGS) && arena_large_total_size( arena ) <= LARGE_SPARE_MAX_SIZE)
+    {
+        /* the block freed last is the one to keep */
+        address = heap->spare_large;
+        heap->spare_large = arena;
+    }
     heap_unlock( heap, flags );
 
+    if (!address) return STATUS_SUCCESS;
     return NtFreeVirtualMemory( NtCurrentProcess(), &address, &size, MEM_RELEASE );
 }
 
@@ -1543,6 +1591,7 @@ HANDLE WINAPI RtlCreateHeap( ULONG flags, void *addr, SIZE_T total_size, SIZE_T 
     heap->grow_size     = HEAP_INITIAL_GROW_SIZE;
     heap->min_size      = commit_size;
     heap->spare         = NULL;
+    heap->spare_large   = NULL;
     list_init( &heap->subheap_list );
     list_init( &heap->large_list );
 
@@ -1673,6 +1722,11 @@ HANDLE WINAPI RtlDestroyHeap( HANDLE handle )
         list_remove( &arena->entry );
         size = 0;
         addr = arena;
+        NtFreeVirtualMemory( NtCurrentProcess(), &addr, &size, MEM_RELEASE );
+    }
+    if ((addr = heap->spare_large))
+    {
+        size = 0;
         NtFreeVirtualMemory( NtCurrentProcess(), &addr, &size, MEM_RELEASE );
     }
     LIST_FOR_EACH_ENTRY_SAFE( subheap, next, &heap->subheap_list, SUBHEAP, entry )
