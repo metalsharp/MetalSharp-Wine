@@ -1188,6 +1188,30 @@ TEST(shader_msl_function_names_as_variables) {
     if (msl.find(" dfdx = dfdx(") != std::string::npos) std::fprintf(stderr, "%s\n", msl.c_str());
 }
 
+// Functions and structs named like Metal type traits (metal_type_traits:
+// disjunction, conjunction, conditional, decay, ...) are renamed so MSL does
+// not treat them as ambiguous with namespace metal.
+TEST(shader_msl_type_trait_names) {
+    LinkInput in;
+    in.shaders.push_back({Stage::Vertex, "#version 330 core\nin vec4 pos;\n"
+                                         "bvec3 disjunction(bvec3 a, bvec3 b) { return bvec3(a.x || b.x, a.y || b.y, a.z || b.z); }\n"
+                                         "struct decay { float k; };\n"
+                                         "float conditional(bool c, decay d) { return c ? d.k : 0.0; }\n"
+                                         "void main() {\n"
+                                         "    bool ok = all(disjunction(lessThan(pos.xyz, vec3(0.0)), greaterThan(pos.xyz, vec3(0.5))));\n"
+                                         "    gl_Position = vec4(pos.xy, conditional(ok, decay(1.0)), 1.0);\n"
+                                         "}\n"});
+    in.shaders.push_back({Stage::Fragment, "#version 330 core\nout vec4 color;\n"
+                                           "void main() { color = vec4(1.0); }\n"});
+    LinkResult r = link(in);
+    if (!r.ok) std::fprintf(stderr, "%s\n", r.log.c_str());
+    CHECK(r.ok);
+    const std::string& msl = r.stages[static_cast<int>(Stage::Vertex)].msl;
+    CHECK(msl.find("disjunction0(") != std::string::npos);
+    CHECK(msl.find("conditional0(") != std::string::npos);
+    CHECK(msl.find("struct decay0") != std::string::npos);
+}
+
 // The border variant of a draw's slots, remembered by the slots: the same id
 // as the definitions it stands for, per stage, every time; other slots,
 // another id.

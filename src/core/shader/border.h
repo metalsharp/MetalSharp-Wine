@@ -36,9 +36,10 @@ public:
     using CompilerMSL::CompilerMSL;
     // Metal texture index of each non-array sampled image variable.
     std::unordered_map<uint32_t, uint32_t> textureSlots;
-    // Renames the functions and structs named like the Metal standard
-    // library's function objects (plus, minus, less, ...), which MSL finds
-    // ambiguous with metal::plus once "using namespace metal" is in effect.
+    // Renames functions and structs named like Metal standard library class,
+    // alias, or variable templates (metal_functional's plus, minus, less, ...
+    // and metal_type_traits's disjunction, conjunction, conditional, decay, ...),
+    // which MSL finds ambiguous once "using namespace metal" is in effect.
     void renameMetalFunctionObjects();
     // An upper bound of the bytes the stage's shared (Workgroup) variables
     // take in MSL, each rounded up to 32: float3 takes 16 (12 in the arrays
