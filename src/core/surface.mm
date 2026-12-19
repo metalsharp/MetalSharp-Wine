@@ -221,6 +221,7 @@ Surface::Surface(CAMetalLayer* layer, int format, int width, int height)
 // Swap interval 0 (see surface.h).
 struct Surface::Mailbox {
     static constexpr int kSlots = 3;
+    static constexpr int kMaxPending = 2;
     enum State { Free, Pending, Ready, Presenting };
     std::mutex mutex;
     std::condition_variable changed;
@@ -888,11 +889,31 @@ bool Surface::swapMailbox(CommandStream& stream, id<MTLTexture> directSource) {
                 box->changed.notify_all();
                 @autoreleasepool {
                     id<CAMetalDrawable> drawable = [layer nextDrawable];
-                    id<MTLCommandBuffer> commandBuffer = [box->queue commandBuffer];
-                    if (drawable) {
-                        encodePresent(commandBuffer, box->slots[slot], drawable.texture);
-                        [commandBuffer presentDrawable:drawable];
+                    {
+                        // Frames that finished while nextDrawable waited are fresher
+                        // than the one reserved above: switch to the newest Ready slot.
+                        std::lock_guard<std::mutex> lock(box->mutex);
+                        if (box->stop || !drawable) {
+                            box->state[slot] = Mailbox::Free;
+                            box->changed.notify_all();
+                            if (box->stop) return;
+                            continue;
+                        }
+                        int newer = slot;
+                        for (int i = 0; i < Mailbox::kSlots; ++i)
+                            if (box->state[i] == Mailbox::Ready && box->sequence[i] > box->sequence[newer]) newer = i;
+                        if (newer != slot) {
+                            box->state[slot] = Mailbox::Free;
+                            for (int i = 0; i < Mailbox::kSlots; ++i)
+                                if (i != newer && box->state[i] == Mailbox::Ready) box->state[i] = Mailbox::Free;
+                            box->state[newer] = Mailbox::Presenting;
+                            slot = newer;
+                            box->changed.notify_all();
+                        }
                     }
+                    id<MTLCommandBuffer> commandBuffer = [box->queue commandBuffer];
+                    encodePresent(commandBuffer, box->slots[slot], drawable.texture);
+                    [commandBuffer presentDrawable:drawable];
                     [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer>) {
                         // Notify under the lock: once it is released, stopMailbox()
                         // may see no work left and free the mailbox.
@@ -945,6 +966,19 @@ bool Surface::swapMailbox(CommandStream& stream, id<MTLTexture> directSource) {
         box->changed.notify_all();
     }];
     stream.flush();
+    {
+        // Keep at most kMaxPending frames in flight on the GPU: wait after
+        // flushing so the frame just submitted reaches the GPU before waiting
+        // for the oldest one to finish.
+        stats::Timer drawableTimer(&stats::Frame::drawableNanos);
+        std::unique_lock<std::mutex> lock(box->mutex);
+        box->changed.wait(lock, [&] {
+            int pending = 0;
+            for (int i = 0; i < Mailbox::kSlots; ++i)
+                if (box->state[i] == Mailbox::Pending) ++pending;
+            return pending <= Mailbox::kMaxPending;
+        });
+    }
     return true;
 }
 

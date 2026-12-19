@@ -16,6 +16,8 @@ concurrency:
 jobs:
   cmake-build:
     name: CMake macOS 15+ x86_64 build
+    # MetalSharp-Wine holds a copy of this source; there the arm64 and Wine module jobs are enough.
+    if: github.repository != 'metalsharp/MetalSharp-Wine'
     runs-on: macos-15
     env:
       CMAKE_BUILD_PARALLEL_LEVEL: 4
@@ -85,6 +87,8 @@ jobs:
 
   ios-core:
     name: iOS core (device and simulator, build only)
+    # MetalSharp-Wine holds a copy of this source; there the arm64 and Wine module jobs are enough.
+    if: github.repository != 'metalsharp/MetalSharp-Wine'
     # The iOS deployment target needs Xcode 26's SDK, as in the release.
     runs-on: macos-26
     env:
@@ -154,6 +158,8 @@ jobs:
 
   settings-app:
     name: WineMetalGL Settings (app and disk image, ad hoc)
+    # MetalSharp-Wine holds a copy of this source; there the arm64 and Wine module jobs are enough.
+    if: github.repository != 'metalsharp/MetalSharp-Wine'
     # Liquid Glass needs Xcode 26, as in the release.
     runs-on: macos-26
     steps:

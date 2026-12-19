@@ -1,8 +1,12 @@
 // Framebuffer objects, blits, buffer clears and copies.
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include "gpu.h"
@@ -731,6 +735,214 @@ TEST(gpu_window_surface_direct_blit_and_mailbox) {
     CHECK_GL();
     wmgl_make_current(fixture.context, fixture.surface, fixture.surface);
     wmgl_surface_destroy(win);
+}
+
+namespace {
+
+struct MailboxLayerState {
+    std::mutex mu;
+    std::condition_variable cv;
+    int blockOnCall = 0;
+    int calls = 0;
+    int returnedCalls = 0;
+    void* firstTexture = nullptr;
+    void* superClass = nullptr;
+    void* msgSend = nullptr;
+    void* msgSendSuper = nullptr;
+    void* selNextDrawable = nullptr;
+    void* selSetFramebufferOnly = nullptr;
+    void* selTexture = nullptr;
+    void* selRetain = nullptr;
+};
+
+MailboxLayerState g_mailboxLayer;
+
+struct ObjcSuper {
+    void* receiver;
+    void* superClass;
+};
+
+void testLayerSetFramebufferOnly(void* self, void* sel, signed char /*flag*/) {
+    ObjcSuper sup{self, g_mailboxLayer.superClass};
+    reinterpret_cast<void (*)(ObjcSuper*, void*, signed char)>(g_mailboxLayer.msgSendSuper)(&sup, sel, 0);
+}
+
+void* testLayerNextDrawable(void* self, void* sel) {
+    int myCall = 0;
+    {
+        std::unique_lock<std::mutex> lock(g_mailboxLayer.mu);
+        myCall = ++g_mailboxLayer.calls;
+        g_mailboxLayer.cv.notify_all();
+        g_mailboxLayer.cv.wait(lock, [&] { return g_mailboxLayer.blockOnCall != myCall; });
+    }
+    ObjcSuper sup{self, g_mailboxLayer.superClass};
+    void* drawable = reinterpret_cast<void* (*)(ObjcSuper*, void*)>(g_mailboxLayer.msgSendSuper)(&sup, sel);
+    {
+        std::lock_guard<std::mutex> lock(g_mailboxLayer.mu);
+        if (myCall == 1 && drawable && !g_mailboxLayer.firstTexture) {
+            void* tex = reinterpret_cast<void* (*)(void*, void*)>(g_mailboxLayer.msgSend)(drawable, g_mailboxLayer.selTexture);
+            if (tex) {
+                g_mailboxLayer.firstTexture =
+                    reinterpret_cast<void* (*)(void*, void*)>(g_mailboxLayer.msgSend)(tex, g_mailboxLayer.selRetain);
+            }
+        }
+        ++g_mailboxLayer.returnedCalls;
+        g_mailboxLayer.cv.notify_all();
+    }
+    return drawable;
+}
+
+}  // namespace
+
+// Interval 0 mailbox presentation must switch to the newest Ready frame that
+// completed while nextDrawable waited, rather than presenting the stale frame
+// reserved before the wait, and must handle rapid swap bursts cleanly.
+TEST(gpu_mailbox_presents_newest_after_next_drawable) {
+    gpu::Fixture fixture(64, 64, true, 45);
+    CHECK(fixture.ok);
+    if (!fixture.ok) return;
+
+    auto getClass = reinterpret_cast<void* (*)(const char*)>(dlsym(RTLD_DEFAULT, "objc_getClass"));
+    auto selName = reinterpret_cast<void* (*)(const char*)>(dlsym(RTLD_DEFAULT, "sel_registerName"));
+    auto allocClass = reinterpret_cast<void* (*)(void*, const char*, size_t)>(dlsym(RTLD_DEFAULT, "objc_allocateClassPair"));
+    auto addMethod =
+        reinterpret_cast<signed char (*)(void*, void*, void*, const char*)>(dlsym(RTLD_DEFAULT, "class_addMethod"));
+    auto regClass = reinterpret_cast<void (*)(void*)>(dlsym(RTLD_DEFAULT, "objc_registerClassPair"));
+    void* msgSend = dlsym(RTLD_DEFAULT, "objc_msgSend");
+    void* msgSendSuper = dlsym(RTLD_DEFAULT, "objc_msgSendSuper");
+    CHECK(getClass && selName && allocClass && addMethod && regClass && msgSend && msgSendSuper);
+    if (!getClass || !selName || !allocClass || !addMethod || !regClass || !msgSend || !msgSendSuper) return;
+
+    static void* layerClass = [&]() -> void* {
+        void* base = getClass("CAMetalLayer");
+        if (!base) return nullptr;
+        g_mailboxLayer.superClass = base;
+        g_mailboxLayer.msgSend = msgSend;
+        g_mailboxLayer.msgSendSuper = msgSendSuper;
+        g_mailboxLayer.selNextDrawable = selName("nextDrawable");
+        g_mailboxLayer.selSetFramebufferOnly = selName("setFramebufferOnly:");
+        g_mailboxLayer.selTexture = selName("texture");
+        g_mailboxLayer.selRetain = selName("retain");
+        void* sub = allocClass(base, "WMGLTestBlockingMetalLayer", 0);
+        if (!sub) return nullptr;
+        addMethod(sub, g_mailboxLayer.selSetFramebufferOnly, reinterpret_cast<void*>(&testLayerSetFramebufferOnly), "v@:B");
+        addMethod(sub, g_mailboxLayer.selNextDrawable, reinterpret_cast<void*>(&testLayerNextDrawable), "@@:");
+        regClass(sub);
+        return sub;
+    }();
+    CHECK(layerClass != nullptr);
+    if (!layerClass) return;
+
+    {
+        std::lock_guard<std::mutex> lock(g_mailboxLayer.mu);
+        g_mailboxLayer.blockOnCall = 1;
+        g_mailboxLayer.calls = 0;
+        g_mailboxLayer.returnedCalls = 0;
+        g_mailboxLayer.firstTexture = nullptr;
+    }
+
+    void* layer = reinterpret_cast<void* (*)(void*, void*)>(msgSend)(layerClass, selName("layer"));
+    CHECK(layer != nullptr);
+    if (!layer) return;
+
+    wmgl_surface* win = wmgl_surface_create_window(layer, 1, 64, 64);
+    CHECK(win != nullptr);
+    if (!win) return;
+    CHECK(wmgl_make_current(fixture.context, win, win) != 0);
+    wmgl_surface_flush(win, WMGL_FLUSH_INTERVAL, 64, 64, 0);
+
+    // Frame 1 (red): presenter reserves it and blocks inside nextDrawable().
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    CHECK(wmgl_surface_swap(win) != 0);
+    {
+        std::unique_lock<std::mutex> lock(g_mailboxLayer.mu);
+        const bool entered = g_mailboxLayer.cv.wait_for(
+            lock, std::chrono::seconds(2), [] { return g_mailboxLayer.calls >= 1; });
+        CHECK(entered);
+    }
+
+    // Frames 2 (green) and 3 (blue) finish while nextDrawable() is blocked.
+    glClearColor(0.0f, 1.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    CHECK(wmgl_surface_swap(win) != 0);
+
+    glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    CHECK(wmgl_surface_swap(win) != 0);
+    glFinish();
+    // Ensure Frame 3's mailbox completion handler has marked its slot Ready.
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    // Release call #1 (blocking call #2) so the presenter encodes Frame 3.
+    {
+        std::lock_guard<std::mutex> lock(g_mailboxLayer.mu);
+        g_mailboxLayer.blockOnCall = 2;
+    }
+    g_mailboxLayer.cv.notify_all();
+    {
+        std::unique_lock<std::mutex> lock(g_mailboxLayer.mu);
+        const bool finished = g_mailboxLayer.cv.wait_for(
+            lock, std::chrono::seconds(2), [] { return g_mailboxLayer.returnedCalls >= 1; });
+        CHECK(finished);
+    }
+
+    // Frame 4 drives the presenter into call #2, proving call #1 committed its present.
+    glClearColor(1.0f, 1.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    CHECK(wmgl_surface_swap(win) != 0);
+    {
+        std::unique_lock<std::mutex> lock(g_mailboxLayer.mu);
+        const bool entered2 = g_mailboxLayer.cv.wait_for(
+            lock, std::chrono::seconds(2), [] { return g_mailboxLayer.calls >= 2; });
+        CHECK(entered2);
+        g_mailboxLayer.blockOnCall = 0;
+    }
+    g_mailboxLayer.cv.notify_all();
+
+    CHECK_GL();
+    wmgl_make_current(fixture.context, fixture.surface, fixture.surface);
+    // Waits for call #1's present to complete on the GPU before reading its drawable.
+    wmgl_surface_destroy(win);
+
+    // Call #1's BGRA8 drawable must hold Frame 3 (blue: B=255, G=0, R=0), not stale Frame 1 (red).
+    void* tex = g_mailboxLayer.firstTexture;
+    CHECK(tex != nullptr);
+    if (tex) {
+        struct MtlOrigin { size_t x, y, z; };
+        struct MtlSize { size_t w, h, d; };
+        struct MtlRegion { MtlOrigin origin; MtlSize size; };
+        uint8_t bgra[4] = {};
+        const MtlRegion region{{32, 32, 0}, {1, 1, 1}};
+        reinterpret_cast<void (*)(void*, void*, void*, size_t, MtlRegion, size_t)>(msgSend)(
+            tex, selName("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), bgra, 4, region, 0);
+        const uint8_t wantBlueBgra[4] = {255, 0, 0, 255};
+        CHECK(gpu::near(bgra, wantBlueBgra));
+        reinterpret_cast<void (*)(void*, void*)>(msgSend)(tex, selName("release"));
+        g_mailboxLayer.firstTexture = nullptr;
+    }
+
+    // Rapid interval-0 burst on a fresh headless layer to exercise the bounded-pending path.
+    void* burstLayer = reinterpret_cast<void* (*)(void*, void*)>(msgSend)(getClass("CAMetalLayer"), selName("layer"));
+    CHECK(burstLayer != nullptr);
+    if (burstLayer) {
+        wmgl_surface* burstWin = wmgl_surface_create_window(burstLayer, 1, 64, 64);
+        CHECK(burstWin != nullptr);
+        if (burstWin) {
+            CHECK(wmgl_make_current(fixture.context, burstWin, burstWin) != 0);
+            wmgl_surface_flush(burstWin, WMGL_FLUSH_INTERVAL, 64, 64, 0);
+            for (int i = 0; i < 16; ++i) {
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                glClearColor(static_cast<float>(i) / 16.0f, 0.25f, 0.75f, 1.0f);
+                glClear(GL_COLOR_BUFFER_BIT);
+                CHECK(wmgl_surface_swap(burstWin) != 0);
+            }
+            CHECK_GL();
+            wmgl_make_current(fixture.context, fixture.surface, fixture.surface);
+            wmgl_surface_destroy(burstWin);
+        }
+    }
 }
 
 // Per-attachment pending clears: clearing multiple FBOs up front merges each

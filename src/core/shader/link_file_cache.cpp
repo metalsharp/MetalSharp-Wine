@@ -6,6 +6,7 @@
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <mach-o/loader.h>
 #include <pwd.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -274,15 +275,17 @@ uint64_t fnv1a(const void* data, size_t n, uint64_t h = 1469598103934665603ull) 
     return h;
 }
 
-// What results depend on besides the key: the compiler (this build: the
-// file it is in, by its size and modification time), the format, and the
-// settings the shader compiler reads.
+// What results depend on besides the key: the compiler (this build: its image
+// UUID, else the file it is in, by its size and modification time), the format,
+// and the settings the shader compiler reads.
 const std::string& buildIdentity() {
     static const std::string identity = [] {
         std::string id = "format " + std::to_string(kFormat);
         Dl_info info;
         struct stat st;
-        if (dladdr(reinterpret_cast<const void*>(&cacheDirectory), &info) && info.dli_fname && ::stat(info.dli_fname, &st) == 0)
+        if (const std::string uuid = coreImageUuid(); !uuid.empty())
+            id += " uuid " + uuid;
+        else if (dladdr(reinterpret_cast<const void*>(&cacheDirectory), &info) && info.dli_fname && ::stat(info.dli_fname, &st) == 0)
             id += " " + std::string(info.dli_fname) + " " + std::to_string(st.st_size) + " " +
                   std::to_string(st.st_mtimespec.tv_sec) + "." + std::to_string(st.st_mtimespec.tv_nsec);
         else
@@ -433,6 +436,29 @@ void storeLinkResult(const std::string& key, const LinkResult& result) {
     }
     ::close(fd);
     if (done != w.bytes.size() || ::rename(temporary.c_str(), path.c_str()) != 0) ::unlink(temporary.c_str());
+}
+
+std::string imageUuid(const void* machHeader) {
+    const auto* header = static_cast<const mach_header_64*>(machHeader);
+    if (!header || header->magic != MH_MAGIC_64) return std::string();
+    const auto* command = reinterpret_cast<const load_command*>(header + 1);
+    for (uint32_t i = 0; i < header->ncmds; ++i) {
+        if (command->cmd == LC_UUID) {
+            const auto* u = reinterpret_cast<const uuid_command*>(command);
+            char text[33];
+            for (int b = 0; b < 16; ++b) std::snprintf(text + 2 * b, 3, "%02x", u->uuid[b]);
+            return std::string(text);
+        }
+        if (command->cmdsize < sizeof(load_command)) break;
+        command = reinterpret_cast<const load_command*>(reinterpret_cast<const uint8_t*>(command) + command->cmdsize);
+    }
+    return std::string();
+}
+
+std::string coreImageUuid() {
+    Dl_info info;
+    if (!dladdr(reinterpret_cast<const void*>(&coreImageUuid), &info) || !info.dli_fbase) return std::string();
+    return imageUuid(info.dli_fbase);
 }
 
 }  // namespace wmgl::shader

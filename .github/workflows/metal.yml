@@ -27,6 +27,8 @@ jobs:
     # covered by the host tests (tests/host/gpu_family_tests.cpp).
     # 4.7.0 crashed on M1 to M4 with macOS 26 (#141), which no job ran.
     name: Metal GPU tests (${{ matrix.os }})
+    # MetalSharp-Wine holds a copy of this source; it was tested here.
+    if: github.repository != 'metalsharp/MetalSharp-Wine'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
