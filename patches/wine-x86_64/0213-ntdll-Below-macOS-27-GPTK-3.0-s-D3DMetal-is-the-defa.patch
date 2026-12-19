@@ -1,0 +1,51 @@
+From 670f58411828c4a27623a0a6a81a3fbdb39f01d6 Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Sat, 19 Dec 2026 07:56:03 -0700
+Subject: [PATCH 213/213] ntdll: Below macOS 27, GPTK 3.0's D3DMetal is the default.
+
+A process with no D3DMETAL_RUNTIME_DIR looked only for GPTK 4.0's D3DMetal,
+which is macOS 27's. A game that the Steam client starts could have none from
+MetalSharp, and ran on GPTK 4.0 beta 4 on macOS 26 (metalsharp/MetalSharp#921).
+Below macOS 27 the GPTK 3.0 runtime now comes first, as MetalSharp chooses it.
+---
+ dlls/ntdll/unix/loader.c | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index 1720cd7beec..33602de1966 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -323,6 +323,8 @@ static char *metalsharp_runtime_dir( const char *const *candidates, const char *
+     return NULL;
+ }
+ 
++static int macos_major_version(void);
++
+ /* MetalSharp: as on MetalSharp Wine, every process finds Mullion (lib/dxmt), WFDXCompat (the launcher companion the
+  * Rockstar Games Launcher and SocialClubHelper run with) and D3DMetal by itself, in a new prefix or one Steam started,
+  * not only when the backend's route names them: the runtimes installed next to Wine (~/.metalsharp/runtime/...) or
+@@ -334,6 +336,14 @@ static void set_metalsharp_runtime_defaults(void)
+     static const char *const d3dmetal[] = { "../../../d3dmetal-gptk4-beta4", "../../../d3dmetal-gptk4-beta3",
+                                             "../../../d3dmetal-gptk4-beta2",
+                                             "../../share/metalsharp/runtime/d3dmetal-gptk4-beta4", NULL };
++    /* GPTK 4.0's D3DMetal is macOS 27's: below it, GPTK 3.0's comes first, as MetalSharp chooses it. Without this a
++     * game that the Steam client starts, with no D3DMETAL_RUNTIME_DIR from MetalSharp, ran on GPTK 4.0's there. */
++    static const char *const d3dmetal_before_27[] = { "../../../d3dmetal-gptk3",
++                                                      "../../share/metalsharp/runtime/d3dmetal-gptk3",
++                                                      "../../../d3dmetal-gptk4-beta4", "../../../d3dmetal-gptk4-beta3",
++                                                      "../../../d3dmetal-gptk4-beta2",
++                                                      "../../share/metalsharp/runtime/d3dmetal-gptk4-beta4", NULL };
++    int macos = macos_major_version();
+     char *dir;
+ 
+     if (!dll_dir) return;
+@@ -353,7 +363,8 @@ static void set_metalsharp_runtime_defaults(void)
+         free( dir );
+     }
+     if ((!getenv( "D3DMETAL_RUNTIME_DIR" ) || !getenv( "D3DMETAL_RUNTIME_DIR" )[0]) &&
+-        (dir = metalsharp_runtime_dir( d3dmetal, "external/D3DMetal.framework/D3DMetal" )))
++        (dir = metalsharp_runtime_dir( macos > 0 && macos < 27 ? d3dmetal_before_27 : d3dmetal,
++                                       "external/D3DMetal.framework/D3DMetal" )))
+     {
+         setenv( "D3DMETAL_RUNTIME_DIR", dir, 1 );
+         free( dir );
