@@ -63,6 +63,7 @@ static const char *dbgstr_event(int type)
         "WINDOW_FRAME_CHANGED",
         "WINDOW_GOT_FOCUS",
         "WINDOW_LOST_FOCUS",
+        "WINDOW_ON_HEADSET",
         "WINDOW_RESIZE_ENDED",
         "WINDOW_RESTORE_REQUESTED",
     };
@@ -118,6 +119,7 @@ static macdrv_event_mask get_event_mask(DWORD mask)
         event_mask |= event_mask_for_type(WINDOW_FRAME_CHANGED);
         event_mask |= event_mask_for_type(WINDOW_GOT_FOCUS);
         event_mask |= event_mask_for_type(WINDOW_LOST_FOCUS);
+        event_mask |= event_mask_for_type(WINDOW_ON_HEADSET);
     }
 
     if (mask & QS_SENDMESSAGE)
@@ -391,6 +393,9 @@ void macdrv_handle_event(const macdrv_event *event)
         break;
     case WINDOW_LOST_FOCUS:
         macdrv_window_lost_focus(hwnd, event);
+        break;
+    case WINDOW_ON_HEADSET:
+        macdrv_window_on_headset(hwnd, event);
         break;
     case WINDOW_RESIZE_ENDED:
         macdrv_window_resize_ended(hwnd);

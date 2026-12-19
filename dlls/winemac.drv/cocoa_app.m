@@ -26,6 +26,7 @@
 #import "cocoa_app.h"
 #import "cocoa_cursorclipping.h"
 #import "cocoa_event.h"
+#import "cocoa_headset.h"
 #import "cocoa_window.h"
 #import "cocoa_fullscreen.h"
 #include <IOKit/hidsystem/IOHIDLib.h>
@@ -599,6 +600,7 @@ static void fkeys_apply(void)
         [latentDisplayModes release];
         [originalDisplayModes release];
         [keyWindows release];
+        [otherApplications release];
         [eventQueues release];
         [eventQueuesLock release];
         if (requestsManipQueue) dispatch_release(requestsManipQueue);
@@ -1879,6 +1881,106 @@ static void fkeys_apply(void)
         macdrv_release_event(event);
     }
 
+    /*
+     * MetalSharp: a headset's controllers point at the program's window on its screen there (cocoa_headset.m). The
+     * cursor is where they point until they point elsewhere, or the Mac's mouse moves.
+     */
+    - (BOOL) getHeadsetPointer:(CGPoint*)pos
+    {
+        if (headsetPointerValid && !NSEqualPoints([NSEvent mouseLocation], mouseAtHeadsetPointer))
+            headsetPointerValid = FALSE;
+        if (headsetPointerValid)
+            *pos = cgpoint_win_from_mac_screen(headsetPointer);
+        return headsetPointerValid;
+    }
+
+    - (void) headsetPointerLeft
+    {
+        headsetPointerValid = FALSE;
+    }
+
+    - (WineWindow*) headsetTarget:(WineWindow*)window
+    {
+        return mouseCaptureWindow ? mouseCaptureWindow : window;
+    }
+
+    - (void) headsetPointerAt:(CGPoint)point in:(WineWindow*)window
+    {
+        CGPoint pt = cgpoint_win_from_mac_screen(point);
+        macdrv_event* event;
+
+        window = [self headsetTarget:window];
+        if (!headsetPointerValid || !CGPointEqualToPoint(point, headsetPointer))
+        {
+            event = macdrv_create_event(MOUSE_MOVED_ABSOLUTE, window);
+            event->mouse_moved.x = floor(pt.x);
+            event->mouse_moved.y = floor(pt.y);
+            event->mouse_moved.raw_x = headsetPointerValid ? lround(point.x - headsetPointer.x) : 0;
+            event->mouse_moved.raw_y = headsetPointerValid ? lround(point.y - headsetPointer.y) : 0;
+            event->mouse_moved.has_origin = FALSE;
+            event->mouse_moved.drag = FALSE;
+            event->mouse_moved.time_ms = [self ticksForEventTime:[[NSProcessInfo processInfo] systemUptime]];
+            [window.queue postEvent:event];
+            macdrv_release_event(event);
+        }
+        /* the Mac's next move is not relative to what the program last heard */
+        forceNextMouseMoveAbsolute = TRUE;
+        headsetPointer = point;
+        headsetPointerValid = TRUE;
+        mouseAtHeadsetPointer = [NSEvent mouseLocation];
+    }
+
+    - (void) headsetButton:(int)button pressed:(BOOL)pressed in:(WineWindow*)window
+    {
+        CGPoint pt = cgpoint_win_from_mac_screen(headsetPointer);
+        macdrv_event* event;
+
+        window = [self headsetTarget:window];
+        event = macdrv_create_event(MOUSE_BUTTON, window);
+        event->mouse_button.button = button;
+        event->mouse_button.pressed = pressed;
+        event->mouse_button.x = floor(pt.x);
+        event->mouse_button.y = floor(pt.y);
+        event->mouse_button.toggle_confine = FALSE;
+        event->mouse_button.time_ms = [self ticksForEventTime:[[NSProcessInfo processInfo] systemUptime]];
+        [window.queue postEvent:event];
+        macdrv_release_event(event);
+    }
+
+    - (void) headsetScrollX:(int)x y:(int)y in:(WineWindow*)window
+    {
+        CGPoint pt = cgpoint_win_from_mac_screen(headsetPointer);
+        macdrv_event* event;
+
+        window = [self headsetTarget:window];
+        event = macdrv_create_event(MOUSE_SCROLL, window);
+        event->mouse_scroll.x_scroll = x;
+        event->mouse_scroll.y_scroll = y;
+        event->mouse_scroll.x = floor(pt.x);
+        event->mouse_scroll.y = floor(pt.y);
+        event->mouse_scroll.time_ms = [self ticksForEventTime:[[NSProcessInfo processInfo] systemUptime]];
+        [window.queue postEvent:event];
+        macdrv_release_event(event);
+    }
+
+    - (void) headsetEscapeIn:(WineWindow*)window
+    {
+        for (int pressed = 1; pressed >= 0; pressed--)
+        {
+            macdrv_event* event = macdrv_create_event(pressed ? KEY_PRESS : KEY_RELEASE, window);
+            event->key.keycode = 53; /* kVK_Escape */
+            event->key.modifiers = 0;
+            event->key.time_ms = [self ticksForEventTime:[[NSProcessInfo processInfo] systemUptime]];
+            [window.queue postEvent:event];
+            macdrv_release_event(event);
+        }
+    }
+
+    - (BOOL) isVRApplication
+    {
+        return vrApplication;
+    }
+
     - (void) handleMouseMove:(NSEvent*)anEvent
     {
         WineWindow* targetWindow;
@@ -2626,6 +2728,15 @@ static void fkeys_apply(void)
                    name:NSMenuDidBeginTrackingNotification
                  object:nil];
 
+        /* MetalSharp: whom to give the activation back to (-giveUpActivation) */
+        [self noteOtherApplication:[[NSWorkspace sharedWorkspace] frontmostApplication]];
+        [wsnc addObserverForName:NSWorkspaceDidActivateApplicationNotification
+                          object:nil
+                           queue:nil
+                      usingBlock:^(NSNotification *note){
+            [self noteOtherApplication:note.userInfo[NSWorkspaceApplicationKey]];
+        }];
+
         [dnc        addObserver:self
                        selector:@selector(releaseMouseCapture)
                            name:@"com.apple.HIToolbox.beginMenuTrackingNotification"
@@ -2698,11 +2809,88 @@ static void fkeys_apply(void)
                                   options:0];
     }
 
+    /*
+     * MetalSharp: a program that shows in a VR headset. Its window on the Mac is a mirror of the headset's picture, and
+     * while macOS has the program in front the headset's frames stall. So it is never the active application: it gives
+     * the activation back to the application that had it, and takes it neither for a window it shows nor for a click.
+     * Clicks, and the keys pressed after one, still reach its windows.
+     */
+    - (void) noteOtherApplication:(NSRunningApplication*)app
+    {
+        if (!app || app.processIdentifier == [[NSProcessInfo processInfo] processIdentifier])
+            return;
+        if (!otherApplications)
+            otherApplications = [[NSMutableArray alloc] init];
+        [otherApplications removeObject:app];
+        [otherApplications insertObject:app atIndex:0];
+        if ([otherApplications count] > 8)
+            [otherApplications removeLastObject];
+    }
+
+    /* The last application that was in front and has a window to see, else the one whose window is the next one down. */
+    - (NSRunningApplication*) applicationToActivateInstead
+    {
+        CFArrayRef windows = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+                                                        kCGNullWindowID);
+        NSMutableOrderedSet* pids = [NSMutableOrderedSet orderedSet]; /* front to back */
+
+        for (NSDictionary* info in (NSArray*)windows)
+        {
+            if (![info[(NSString*)kCGWindowLayer] intValue])
+                [pids addObject:info[(NSString*)kCGWindowOwnerPID]];
+        }
+        if (windows) CFRelease(windows);
+
+        for (NSRunningApplication* app in otherApplications)
+        {
+            if (!app.terminated && !app.hidden && [pids containsObject:@(app.processIdentifier)])
+                return app;
+        }
+        for (NSNumber* pid in pids)
+        {
+            NSRunningApplication* app = [NSRunningApplication runningApplicationWithProcessIdentifier:[pid intValue]];
+            if (app.activationPolicy == NSApplicationActivationPolicyRegular && ![app isEqual:[NSRunningApplication currentApplication]])
+                return app;
+        }
+        return [[NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.finder"] firstObject];
+    }
+
+    - (void) giveUpActivation
+    {
+        NSRunningApplication* other;
+
+        if (!vrApplication || ![NSApp isActive])
+            return;
+        if (!(other = [self applicationToActivateInstead]))
+            return;
+        TRACE("giving the activation to pid %d\n", other.processIdentifier);
+
+        if ([NSApplication instancesRespondToSelector:@selector(yieldActivationToApplication:)])
+        {
+            [NSApp yieldActivationToApplication:other];
+            [other activateFromApplication:[NSRunningApplication currentApplication] options:0];
+        }
+        else
+            [other activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+    }
+
+    - (void) becomeVRApplication
+    {
+        if (vrApplication)
+            return;
+        vrApplication = TRUE;
+        if (self.clippingCursor)
+            [self stopClippingCursor];
+        [self giveUpActivation];
+    }
+
     - (void) tryToActivateIgnoringOtherApps:(BOOL)ignore
     {
         NSProcessInfo *processInfo;
         NSString *configDir, *prefix;
         NSDictionary *userInfo;
+
+        if (vrApplication) return;
 
         if ([NSApp isActive]) return;  /* Nothing to do. */
 
@@ -2957,6 +3145,10 @@ static void fkeys_apply(void)
         postedMouseLocationValid = FALSE;
 
         macdrv_gcmouse_update_target(false);
+
+        /* brought to the front all the same, by the Dock or because the application in front quit */
+        if (vrApplication)
+            dispatch_async(dispatch_get_main_queue(), ^{ [self giveUpActivation]; });
     }
 
     - (void)applicationDidResignActive:(NSNotification *)notification
@@ -3251,11 +3443,30 @@ int macdrv_get_cursor_position(CGPoint *pos)
 {
     OnMainThread(^{
         NSPoint location = [NSEvent mouseLocation];
+        if ([[WineApplicationController sharedController] getHeadsetPointer:pos])
+            return;
         location = [[WineApplicationController sharedController] flippedMouseLocation:location];
         *pos = cgpoint_win_from_mac_screen(NSPointToCGPoint(location));
     });
 
     return TRUE;
+}
+
+BOOL macdrv_headset_hides_program(void)
+{
+    return [[WineApplicationController sharedController] isVRApplication];
+}
+
+/***********************************************************************
+ *              macdrv_set_vr_application
+ *
+ * The program shows in a VR headset: it is never the active application.
+ */
+void macdrv_set_vr_application(void)
+{
+    OnMainThreadAsync(^{
+        [[WineApplicationController sharedController] becomeVRApplication];
+    });
 }
 
 /***********************************************************************
