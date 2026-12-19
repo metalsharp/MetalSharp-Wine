@@ -82,11 +82,33 @@ static BOOL set_window_pos(HWND hwnd, HWND after, INT x, INT y, INT cx, INT cy, 
 }
 
 
+/* MetalSharp: the program shows in a VR headset, so it doesn't take the focus on the Mac (METALSHARP_VR_PROP) */
+bool vr_application = false;
+
+static void check_vr_application(HWND hwnd)
+{
+    UINT_PTR state = (UINT_PTR)NtUserGetProp(hwnd, METALSHARP_VR_PROP);
+    DWORD pid = 0;
+
+    if (state != METALSHARP_VR_SHOWN) return;
+    if (!vr_application)
+    {
+        TRACE("win %p shows in a VR headset\n", hwnd);
+        vr_application = true;
+        macdrv_set_vr_application();
+    }
+    NtUserSetProp(hwnd, METALSHARP_VR_PROP, (HANDLE)METALSHARP_VR_UNFOCUSED);
+
+    NtUserClipCursor(NULL);
+    NtUserGetWindowThread(NtUserGetForegroundWindow(), &pid);
+    if (pid == GetCurrentProcessId()) NtUserSetForegroundWindowInternal(NtUserGetDesktopWindow());
+}
+
 static struct macdrv_window_features get_window_features_for_style(DWORD style, DWORD ex_style, BOOL shaped)
 {
     struct macdrv_window_features wf = {0};
 
-    if (ex_style & WS_EX_NOACTIVATE) wf.prevents_app_activation = TRUE;
+    if (vr_application || (ex_style & WS_EX_NOACTIVATE)) wf.prevents_app_activation = TRUE;
 
     if ((style & WS_CAPTION) == WS_CAPTION && !(ex_style & WS_EX_LAYERED))
     {
@@ -118,7 +140,7 @@ static struct macdrv_window_features get_cocoa_window_features(struct macdrv_win
 {
     struct macdrv_window_features wf = {0};
 
-    if (ex_style & WS_EX_NOACTIVATE) wf.prevents_app_activation = TRUE;
+    if (vr_application || (ex_style & WS_EX_NOACTIVATE)) wf.prevents_app_activation = TRUE;
     if (EqualRect(&data->rects.window, &data->rects.visible)) return wf;
 
     return get_window_features_for_style(style, ex_style, data->shaped);
@@ -707,6 +729,7 @@ static void set_focus(HWND hwnd, BOOL raise)
 {
     struct macdrv_win_data *data;
 
+    if (vr_application) return;
     if (!(hwnd = NtUserGetAncestor(hwnd, GA_ROOT))) return;
 
     if (raise && hwnd == NtUserGetForegroundWindow() && hwnd != NtUserGetDesktopWindow() && !is_all_the_way_front(hwnd))
@@ -1524,6 +1547,7 @@ void macdrv_SetWindowStyle(HWND hwnd, INT offset, STYLESTRUCT *style)
     TRACE("hwnd %p offset %d styleOld 0x%08x styleNew 0x%08x\n", hwnd, offset, style->styleOld, style->styleNew);
 
     if (hwnd == NtUserGetDesktopWindow()) return;
+    if (offset == GWL_EXSTYLE) check_vr_application(hwnd);
     if (!(data = get_win_data(hwnd))) return;
 
     if (data->cocoa_window)
@@ -2013,6 +2037,7 @@ void macdrv_window_got_focus(HWND hwnd, const macdrv_event *event)
     unsigned int style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
 
     if (!hwnd) return;
+    if (vr_application) return; /* it gets the keys (macdrv_send_keyboard_input), not the focus */
 
     TRACE("win %p/%p serial %lu enabled %d visible %d style %08x focus %p active %p fg %p\n",
           hwnd, event->window, event->window_got_focus.serial, NtUserIsWindowEnabled(hwnd),

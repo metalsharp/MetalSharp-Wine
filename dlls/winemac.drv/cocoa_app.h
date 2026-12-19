@@ -104,6 +104,9 @@ extern CGFloat macdrv_primary_notch_strip(void);
 
     BOOL beenActive;
 
+    BOOL vrApplication;
+    NSMutableArray* otherApplications;
+
     NSMutableSet* windowsBeingDragged;
 }
 
@@ -118,6 +121,7 @@ extern CGFloat macdrv_primary_notch_strip(void);
 
     - (void) transformProcessToForeground:(BOOL)activateIfTransformed;
     - (void) tryToActivateIgnoringOtherApps:(BOOL)ignore;
+    - (void) becomeVRApplication;
 
     - (BOOL) registerEventQueue:(WineEventQueue*)queue;
     - (void) unregisterEventQueue:(WineEventQueue*)queue;

@@ -665,6 +665,12 @@ enum wine_internal_message
 #define METALSHARP_CONFINE_ON   1
 #define METALSHARP_CONFINE_OFF  2
 
+/* MetalSharp: a toplevel window of a program that is showing in a VR headset. MetalVR sets it to _SHOWN (and then
+ * changes the window's extended style); the Mac driver answers with _UNFOCUSED */
+#define METALSHARP_VR_PROP u"__wine_metalsharp_vr_application"
+#define METALSHARP_VR_SHOWN      1
+#define METALSHARP_VR_UNFOCUSED  2
+
 /* internal IME message */
 #define WM_IME_INTERNAL 0x287
 #define IME_INTERNAL_ACTIVATE   0x17

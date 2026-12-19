@@ -919,6 +919,15 @@ void macdrv_compute_keyboard_layout(struct macdrv_thread_data *thread_data)
 }
 
 
+static BOOL is_foreground_process(void)
+{
+    DWORD pid = 0;
+
+    NtUserGetWindowThread(NtUserGetForegroundWindow(), &pid);
+    return pid == GetCurrentProcessId();
+}
+
+
 /***********************************************************************
  *              macdrv_send_keyboard_input
  */
@@ -936,6 +945,24 @@ static void macdrv_send_keyboard_input(HWND hwnd, WORD vkey, WORD scan, unsigned
     input.ki.dwExtraInfo    = 0;
 
     NtUserSendHardwareInput(hwnd, 0, &input, 0);
+
+    /* MetalSharp: a program that shows in a VR headset has no focus, and keys go to the one that has it. The window
+       that was clicked gets them as messages. */
+    if (hwnd && vr_application && !is_foreground_process())
+    {
+        LPARAM lparam = 1 | (scan & 0xff) << 16;
+        UINT msg = (flags & KEYEVENTF_KEYUP) ? WM_KEYUP : WM_KEYDOWN;
+
+        switch (vkey)
+        {
+        case VK_LSHIFT:   case VK_RSHIFT:   vkey = VK_SHIFT;   break;
+        case VK_LCONTROL: case VK_RCONTROL: vkey = VK_CONTROL; break;
+        case VK_LMENU:    case VK_RMENU:    vkey = VK_MENU;    break;
+        }
+        if (flags & KEYEVENTF_EXTENDEDKEY) lparam |= KF_EXTENDED << 16;
+        if (flags & KEYEVENTF_KEYUP) lparam |= (LPARAM)(KF_REPEAT | KF_UP) << 16;
+        NtUserPostMessage(hwnd, msg, vkey & 0xff, lparam);
+    }
 }
 
 
