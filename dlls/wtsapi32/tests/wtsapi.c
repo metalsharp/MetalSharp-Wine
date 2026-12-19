@@ -208,6 +208,9 @@ static void test_WTSQuerySessionInformation(void)
     WTS_CONNECTSTATE_CLASS *state;
     WTSINFOW *wtsinfoW;
     WTSINFOA *wtsinfoA;
+    WTSINFOEXW *infoexW;
+    WTSINFOEXA *infoexA;
+    BOOLEAN *remote;
     USHORT *protocol;
     LONGLONG t1, t2;
     BOOL ret;
@@ -384,6 +387,64 @@ static void test_WTSQuerySessionInformation(void)
             "out of order %s %s\n",
             wine_dbgstr_longlong(wtsinfoA->CurrentTime.QuadPart), wine_dbgstr_longlong(t2));
     WTSFreeMemory(wtsinfoA);
+
+    count = 0;
+    infoexW = NULL;
+    ret = WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSSessionInfoEx,
+                                      (WCHAR **)&infoexW, &count);
+    ok(ret, "got %lu\n", GetLastError());
+    ok(count == sizeof(*infoexW), "got %lu\n", count);
+    ok(infoexW->Level == 1, "got %lu\n", infoexW->Level);
+    ok(infoexW->Data.WTSInfoExLevel1.SessionId == sessionId, "expected %lu, got %lu\n",
+            sessionId, infoexW->Data.WTSInfoExLevel1.SessionId);
+    ok(infoexW->Data.WTSInfoExLevel1.SessionState == WTSActive, "got %d\n",
+            infoexW->Data.WTSInfoExLevel1.SessionState);
+    ok(infoexW->Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_UNLOCK
+            || broken(infoexW->Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK) /* Windows 7 */,
+            "got %#lx\n", infoexW->Data.WTSInfoExLevel1.SessionFlags);
+    ok(!wcsicmp(infoexW->Data.WTSInfoExLevel1.UserName, usernameW), "got %s\n",
+            debugstr_w(infoexW->Data.WTSInfoExLevel1.UserName));
+    ok(!wcsicmp(infoexW->Data.WTSInfoExLevel1.DomainName, computernameW), "got %s\n",
+            debugstr_w(infoexW->Data.WTSInfoExLevel1.DomainName));
+    WTSFreeMemory(infoexW);
+
+    count = 0;
+    infoexA = NULL;
+    ret = WTSQuerySessionInformationA(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSSessionInfoEx,
+                                      (char **)&infoexA, &count);
+    ok(ret, "got %lu\n", GetLastError());
+    ok(count == sizeof(*infoexA), "got %lu\n", count);
+    ok(infoexA->Level == 1, "got %lu\n", infoexA->Level);
+    ok(infoexA->Data.WTSInfoExLevel1.SessionId == sessionId, "expected %lu, got %lu\n",
+            sessionId, infoexA->Data.WTSInfoExLevel1.SessionId);
+    ok(infoexA->Data.WTSInfoExLevel1.SessionState == WTSActive, "got %d\n",
+            infoexA->Data.WTSInfoExLevel1.SessionState);
+    ok(infoexA->Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_UNLOCK
+            || broken(infoexA->Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK) /* Windows 7 */,
+            "got %#lx\n", infoexA->Data.WTSInfoExLevel1.SessionFlags);
+    ok(!stricmp(infoexA->Data.WTSInfoExLevel1.UserName, username), "got %s\n",
+            debugstr_a(infoexA->Data.WTSInfoExLevel1.UserName));
+    ok(!stricmp(infoexA->Data.WTSInfoExLevel1.DomainName, computername), "got %s\n",
+            debugstr_a(infoexA->Data.WTSInfoExLevel1.DomainName));
+    WTSFreeMemory(infoexA);
+
+    count = 0;
+    remote = NULL;
+    ret = WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSIsRemoteSession,
+                                      (WCHAR **)&remote, &count);
+    ok(ret, "got %lu\n", GetLastError());
+    ok(count == sizeof(*remote), "got %lu\n", count);
+    ok(*remote == FALSE, "got %d\n", *remote);
+    WTSFreeMemory(remote);
+
+    count = 0;
+    remote = NULL;
+    ret = WTSQuerySessionInformationA(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSIsRemoteSession,
+                                      (char **)&remote, &count);
+    ok(ret, "got %lu\n", GetLastError());
+    ok(count == sizeof(*remote), "got %lu\n", count);
+    ok(*remote == FALSE, "got %d\n", *remote);
+    WTSFreeMemory(remote);
 }
 
 static void test_WTSQueryUserToken(void)
