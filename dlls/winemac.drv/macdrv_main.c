@@ -271,6 +271,22 @@ static inline DWORD get_config_key(HKEY defkey, HKEY appkey, const char *name,
 
 
 /***********************************************************************
+ *              start_headset_screens
+ *
+ * MetalSharp: shows the program's window in a VR headset (cocoa_headset.m).
+ */
+static void start_headset_screens(void)
+{
+    const WCHAR *path = RtlGetCurrentPeb()->ProcessParameters->ImagePathName.Buffer, *p;
+    char name[MAX_PATH] = {0};
+
+    if ((p = wcsrchr(path, '\\'))) path = p + 1;
+    ntdll_wcstoumbs(path, lstrlenW(path), name, sizeof(name) - 1, FALSE);
+    macdrv_start_headset_screens(name);
+}
+
+
+/***********************************************************************
  *              setup_options
  *
  * Set up the Mac driver options.
@@ -496,6 +512,7 @@ static NTSTATUS macdrv_init(void *arg)
     }
 
     macdrv_start_gcmouse_input();
+    start_headset_screens();
     init_user_driver();
     return STATUS_SUCCESS;
 }

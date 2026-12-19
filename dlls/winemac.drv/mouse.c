@@ -671,6 +671,9 @@ BOOL macdrv_ClipCursor(const RECT *clip, BOOL reset)
 
     TRACE("%s %u\n", wine_dbgstr_rect(clip), reset);
 
+    /* MetalSharp: a program that shows in a VR headset doesn't hold the Mac's cursor */
+    if (vr_application) reset = TRUE;
+
     if (!reset && clip)
     {
         rect = CGRectMake(clip->left, clip->top, max(1, clip->right - clip->left),
@@ -902,7 +905,12 @@ done:
  */
 BOOL macdrv_SetCursorPos(INT x, INT y)
 {
-    BOOL ret = macdrv_set_cursor_position(CGPointMake(x, y));
+    BOOL ret;
+
+    /* MetalSharp: nor does it move it */
+    if (vr_application) return TRUE;
+
+    ret = macdrv_set_cursor_position(CGPointMake(x, y));
     if (ret)
         TRACE("warped to %d,%d\n", x, y);
     else

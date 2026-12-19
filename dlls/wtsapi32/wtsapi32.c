@@ -466,7 +466,7 @@ BOOL WINAPI WTSQuerySessionInformationA(HANDLE server, DWORD session_id, WTS_INF
         return FALSE;
     }
 
-    if (class == WTSClientProtocolType || class == WTSConnectState)
+    if (class == WTSClientProtocolType || class == WTSConnectState || class == WTSIsRemoteSession)
         return WTSQuerySessionInformationW(server, session_id, class, (WCHAR **)buffer, count);
 
     if (class == WTSSessionInfo)
@@ -508,6 +508,43 @@ BOOL WINAPI WTSQuerySessionInformationA(HANDLE server, DWORD session_id, WTS_INF
             return FALSE;
         }
         info->CurrentTime = infoW->CurrentTime;
+        WTSFreeMemory(infoW);
+        *buffer = (char *)info;
+        *count = sizeof(*info);
+        return TRUE;
+    }
+
+    if (class == WTSSessionInfoEx)
+    {
+        const WTSINFOEX_LEVEL1_W *src;
+        WTSINFOEX_LEVEL1_A *dst;
+        WTSINFOEXA *info;
+        WTSINFOEXW *infoW;
+        DWORD size;
+
+        if (!WTSQuerySessionInformationW(server, session_id, class, (WCHAR **)&infoW, &size))
+            return FALSE;
+
+        if (!(info = calloc(1, sizeof(*info))))
+        {
+            WTSFreeMemory(infoW);
+            return FALSE;
+        }
+        src = &infoW->Data.WTSInfoExLevel1;
+        dst = &info->Data.WTSInfoExLevel1;
+        info->Level = infoW->Level;
+        dst->SessionId = src->SessionId;
+        dst->SessionState = src->SessionState;
+        dst->SessionFlags = src->SessionFlags;
+        dst->CurrentTime = src->CurrentTime;
+        if (!WideCharToMultiByte(CP_ACP, 0, src->WinStationName, -1, dst->WinStationName, sizeof(dst->WinStationName), NULL, NULL)
+            || !WideCharToMultiByte(CP_ACP, 0, src->UserName, -1, dst->UserName, sizeof(dst->UserName), NULL, NULL)
+            || !WideCharToMultiByte(CP_ACP, 0, src->DomainName, -1, dst->DomainName, sizeof(dst->DomainName), NULL, NULL))
+        {
+            WTSFreeMemory(infoW);
+            free(info);
+            return FALSE;
+        }
         WTSFreeMemory(infoW);
         *buffer = (char *)info;
         *count = sizeof(*info);
@@ -629,6 +666,56 @@ BOOL WINAPI WTSQuerySessionInformationW(HANDLE server, DWORD session_id, WTS_INF
         /* TODO: fill remaining timestamps with real data */
         *buffer = (WCHAR *)info;
         *count = sizeof(*info);
+        return TRUE;
+    }
+
+    if (class == WTSSessionInfoEx)
+    {
+        WTSINFOEX_LEVEL1_W *level1;
+        RTL_OSVERSIONINFOEXW version;
+        WTSINFOEXW *info;
+        FILETIME ft;
+        DWORD size;
+
+        if (!(info = calloc(1, sizeof(*info)))) return FALSE;
+        level1 = &info->Data.WTSInfoExLevel1;
+        info->Level = 1;
+        level1->SessionState = WTSActive;
+        if (!ProcessIdToSessionId(GetCurrentProcessId(), &level1->SessionId))
+        {
+            free(info);
+            return FALSE;
+        }
+        /* The session is never locked here. A program that asks whether it is (SteamVR does, and hides the headset's
+         * pose from games while it is) takes a failure for a locked one. Windows 7 has the two values swapped, and
+         * programs allow for it. */
+        version.dwOSVersionInfoSize = sizeof(version);
+        RtlGetVersion(&version);
+        if (version.dwMajorVersion == 6 && version.dwMinorVersion == 1)
+            level1->SessionFlags = WTS_SESSIONSTATE_LOCK;
+        else
+            level1->SessionFlags = WTS_SESSIONSTATE_UNLOCK;
+        wcscpy(level1->WinStationName, L"Console");
+        size = ARRAY_SIZE(level1->UserName);
+        GetUserNameW(level1->UserName, &size);
+        size = ARRAY_SIZE(level1->DomainName);
+        GetComputerNameW(level1->DomainName, &size);
+        GetSystemTimeAsFileTime(&ft);
+        level1->CurrentTime.u.LowPart = ft.dwLowDateTime;
+        level1->CurrentTime.u.HighPart = ft.dwHighDateTime;
+        *buffer = (WCHAR *)info;
+        *count = sizeof(*info);
+        return TRUE;
+    }
+
+    if (class == WTSIsRemoteSession)
+    {
+        BOOLEAN *remote;
+
+        if (!(remote = malloc(sizeof(*remote)))) return FALSE;
+        *remote = FALSE;
+        *buffer = (WCHAR *)remote;
+        *count = sizeof(*remote);
         return TRUE;
     }
 

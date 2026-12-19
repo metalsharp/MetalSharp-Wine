@@ -103,6 +103,12 @@ extern CGFloat macdrv_primary_notch_strip(void);
 
     BOOL beenActive;
 
+    BOOL vrApplication;
+    CGPoint headsetPointer;
+    BOOL headsetPointerValid;
+    NSPoint mouseAtHeadsetPointer;
+    NSMutableArray* otherApplications;
+
     NSMutableSet* windowsBeingDragged;
 }
 
@@ -117,6 +123,9 @@ extern CGFloat macdrv_primary_notch_strip(void);
 
     - (void) transformProcessToForeground:(BOOL)activateIfTransformed;
     - (void) tryToActivateIgnoringOtherApps:(BOOL)ignore;
+    - (void) becomeVRApplication;
+    - (BOOL) isVRApplication;
+    - (BOOL) getHeadsetPointer:(CGPoint*)pos;
 
     - (BOOL) registerEventQueue:(WineEventQueue*)queue;
     - (void) unregisterEventQueue:(WineEventQueue*)queue;

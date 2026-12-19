@@ -261,6 +261,8 @@ extern void macdrv_set_cocoa_retina_mode(bool new_mode);
 extern void macdrv_set_cursor(CFStringRef name, CFArrayRef frames);
 extern int macdrv_get_cursor_position(CGPoint *pos);
 extern int macdrv_set_cursor_position(CGPoint pos);
+extern void macdrv_set_vr_application(void);
+extern void macdrv_start_headset_screens(const char *program);
 extern int macdrv_clip_cursor(CGRect rect, WineWindow *owner);
 
 
@@ -342,6 +344,7 @@ enum {
     WINDOW_DRAG_BEGIN,
     WINDOW_DRAG_END,
     WINDOW_FRAME_CHANGED,
+    WINDOW_ON_HEADSET,  /* MetalSharp: the window is on a screen of its own in a headset, or no more (cocoa_headset.m) */
     WINDOW_RESIZE_ENDED,
     WINDOW_RESTORE_REQUESTED,
     NUM_EVENT_TYPES
@@ -440,6 +443,10 @@ typedef struct macdrv_event {
             bool    in_resize;
             bool    skip_size_move_loop;
         }                                           window_frame_changed;
+        struct {
+            int     shown;
+            int     redraw; /* what it drew before is not known */
+        }                                           window_on_headset;
         struct {
             bool    keep_frame;
             CGRect  frame;
