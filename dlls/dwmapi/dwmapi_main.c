@@ -217,6 +217,23 @@ HRESULT WINAPI DwmGetWindowAttribute(HWND hwnd, DWORD attribute, PVOID pv_attrib
         SetThreadDpiAwarenessContext(context);
         break;
     }
+    case DWMWA_CLOAKED:
+    {
+        DWORD pid;
+
+        /* MetalSharp: a window that a headset shows on a screen of its own covers no other program's (winemac.drv's
+         * macdrv_window_on_headset) */
+        if (GetPropW(hwnd, L"__wine_on_headset") && GetWindowThreadProcessId(hwnd, &pid) && pid != GetCurrentProcessId())
+        {
+            if (!pv_attribute)
+                return E_INVALIDARG;
+            if (size < sizeof(DWORD))
+                return E_NOT_SUFFICIENT_BUFFER;
+            *(DWORD *)pv_attribute = DWM_CLOAKED_SHELL;
+            return S_OK;
+        }
+    }
+    /* fall through */
     default:
         FIXME("attribute %ld not implemented.\n", attribute);
         hr = E_NOTIMPL;
