@@ -2,7 +2,7 @@
 
 Every option here is optional. Most games need only a [graphics lane](USAGE.md#graphics-lanes), and many need nothing.
 
-This page covers MetalSharp Wine 16.0. Options can change between releases.
+This page covers MetalSharp Wine 17.0. Options can change between releases.
 
 **Using the MetalSharp app?** Use its **Game Settings** instead. The variables on this page also go in **Game Settings > Advanced > Environment variables**. MetalSharp's own [list](https://github.com/metalsharp/MetalSharp/blob/main/docs/environment-variables.md) says which ones have a setting.
 
