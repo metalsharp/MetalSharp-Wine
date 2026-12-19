@@ -12,10 +12,14 @@ permissions:
 jobs:
   scripts:
     name: Script syntax
-    runs-on: macos-15
+    # Nothing here needs a Mac, and GitHub's are slow to get. main requires this check by its name.
+    runs-on: ubuntu-latest
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+
+      - name: Install zsh
+        run: sudo apt-get update -q && sudo apt-get install -y -q zsh
 
       - name: Shell syntax of the build scripts, each in the shell its first line names
         run: |
