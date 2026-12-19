@@ -221,9 +221,13 @@ float length_squared(vec3 v) { return dot(v, v); }
 float distance_squared(vec3 a, vec3 b) { return length_squared(a - b); }
 float log10(float x) { return log(x) * 0.4342944819; }
 float max3(vec3 v) { return max(v.x, max(v.y, v.z)); }
+bvec3 disjunction(bvec3 a, bvec3 b) { return bvec3(a.x || b.x, a.y || b.y, a.z || b.z); }
+struct decay { float k; };
+float conditional(bool c, decay d) { return c ? d.k : 0.0; }
 out vec4 o;
 void main() {
-    o = vec4(length_squared(vec2(0.5, 0.5)), distance_squared(vec3(1.0), vec3(0.5, 1.0, 1.0)), log10(10.0) * max3(vec3(0.1, 0.75, 0.3)), 1.0);
+    bool ok = all(disjunction(bvec3(true, false, true), bvec3(false, true, false)));
+    o = vec4(length_squared(vec2(0.5, 0.5)), distance_squared(vec3(1.0), vec3(0.5, 1.0, 1.0)), log10(10.0) * max3(vec3(0.1, 0.75, 0.3)), conditional(ok, decay(1.0)));
 })";
     GLuint p = gpu::program(kQuadVs, fs);
     glUseProgram(p);
@@ -232,7 +236,7 @@ void main() {
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     const uint8_t want[4] = {128, 64, 191, 255};
     const std::vector<uint8_t> px = gpu::readRGBA8(32, 32, 1, 1);
-    std::fprintf(stderr, "  %u %u %u\n", px[0], px[1], px[2]);
+    std::fprintf(stderr, "  %u %u %u %u\n", px[0], px[1], px[2], px[3]);
     CHECK(gpu::near(px.data(), want));
     CHECK_GL();
     glDeleteVertexArrays(1, &vao);
