@@ -381,6 +381,29 @@ static void test_HeapCreate(void)
     ret = HeapFree( heap, 0, ptr );
     ok( ret, "HeapFree failed, error %lu\n", GetLastError() );
 
+    /* A large block may be reused after an in-place shrink. Its old tail must be zeroed too. */
+    size = 4 * 1024 * 1024;
+    ptr = HeapAlloc( heap, 0, size );
+    ok( !!ptr, "HeapAlloc failed, error %lu\n", GetLastError() );
+    if (ptr)
+    {
+        memset( ptr, 0x5a, size );
+        ptr1 = HeapReAlloc( heap, HEAP_REALLOC_IN_PLACE_ONLY, ptr, size / 2 );
+        ok( ptr1 == ptr, "HeapReAlloc failed, error %lu\n", GetLastError() );
+        ret = HeapFree( heap, 0, ptr );
+        ok( ret, "HeapFree failed, error %lu\n", GetLastError() );
+    }
+
+    ptr = HeapAlloc( heap, HEAP_ZERO_MEMORY, size );
+    ok( !!ptr, "HeapAlloc failed, error %lu\n", GetLastError() );
+    if (ptr)
+    {
+        for (i = 0; i < size; ++i) if (ptr[i]) break;
+        ok( i == size, "Nonzero byte at offset %#Ix after shrinking a large block.\n", i );
+        ret = HeapFree( heap, 0, ptr );
+        ok( ret, "HeapFree failed, error %lu\n", GetLastError() );
+    }
+
     ptr = HeapAlloc( heap, HEAP_ZERO_MEMORY, alloc_size );
     ok( !!ptr, "HeapAlloc failed, error %lu\n", GetLastError() );
     size = HeapSize( heap, 0, ptr );
