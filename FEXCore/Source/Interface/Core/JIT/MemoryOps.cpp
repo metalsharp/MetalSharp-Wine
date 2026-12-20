@@ -913,7 +913,7 @@ DEF_OP(LoadMemTSO) {
     }
     default: LOGMAN_MSG_A_FMT("Unhandled LoadMemTSO size: {}", OpSize); break;
     }
-    if (CTX->IsVectorAtomicTSOEnabled()) {
+    if (CTX->IsVectorAtomicTSOEnabled() && GetVectorBarrierMode(Node) != IR::VectorBarrierMode::Skip) {
       // Half-barrier.
       dmb(ARMEmitter::BarrierScope::ISHLD);
     }
@@ -1460,7 +1460,7 @@ DEF_OP(VLoadVectorElement) {
   }
 
   // Emit a half-barrier if TSO is enabled.
-  if (CTX->IsVectorAtomicTSOEnabled()) {
+  if (CTX->IsVectorAtomicTSOEnabled() && GetVectorBarrierMode(Node) != IR::VectorBarrierMode::Skip) {
     dmb(ARMEmitter::BarrierScope::ISHLD);
   }
 }
@@ -1482,7 +1482,16 @@ DEF_OP(VStoreVectorElement) {
 
   // Emit a half-barrier if TSO is enabled.
   if (CTX->IsVectorAtomicTSOEnabled()) {
-    dmb(ARMEmitter::BarrierScope::ISH);
+    switch (GetVectorBarrierMode(Node)) {
+    case IR::VectorBarrierMode::Default:
+      dmb(ARMEmitter::BarrierScope::ISH);
+      break;
+    case IR::VectorBarrierMode::WeakenToStore:
+      dmb(ARMEmitter::BarrierScope::ISHST);
+      break;
+    case IR::VectorBarrierMode::Skip:
+      break;
+    }
   }
 
   if (Is256Bit) {
@@ -1541,7 +1550,7 @@ DEF_OP(VBroadcastFromMem) {
   }
 
   // Emit a half-barrier if TSO is enabled.
-  if (CTX->IsVectorAtomicTSOEnabled()) {
+  if (CTX->IsVectorAtomicTSOEnabled() && GetVectorBarrierMode(Node) != IR::VectorBarrierMode::Skip) {
     dmb(ARMEmitter::BarrierScope::ISHLD);
   }
 }
@@ -1907,8 +1916,17 @@ DEF_OP(StoreMemTSO) {
     }
   } else {
     if (CTX->IsVectorAtomicTSOEnabled()) {
-      // Half-Barrier.
-      dmb(ARMEmitter::BarrierScope::ISH);
+      switch (GetVectorBarrierMode(Node)) {
+      case IR::VectorBarrierMode::Default:
+        // Half-Barrier.
+        dmb(ARMEmitter::BarrierScope::ISH);
+        break;
+      case IR::VectorBarrierMode::WeakenToStore:
+        dmb(ARMEmitter::BarrierScope::ISHST);
+        break;
+      case IR::VectorBarrierMode::Skip:
+        break;
+      }
     }
     const auto Src = GetVReg(Op->Value);
     const auto MemSrc = GenerateMemOperand(OpSize, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);

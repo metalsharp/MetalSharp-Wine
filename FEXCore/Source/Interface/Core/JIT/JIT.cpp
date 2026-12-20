@@ -704,6 +704,9 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
 
   RAPass = Thread->PassManager->GetPass<IR::RegisterAllocationPass>("RA");
 
+  FEX_CONFIG_OPT(DisablePasses, O0);
+  DisableBarrierOpt = DisablePasses();
+
   RAPass->AddRegisters(IR::RegClass::GPR, GeneralRegisters.size());
   RAPass->AddRegisters(IR::RegClass::GPRFixed, StaticRegisters.size());
   RAPass->AddRegisters(IR::RegClass::FPR, GeneralFPRegisters.size());
@@ -1059,6 +1062,12 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
 #endif
     },
     BlockOrder, SuspendAnalysis);
+
+  if (!DisableBarrierOpt && CTX->IsVectorAtomicTSOEnabled()) {
+    (void)IR::AnalyzeVectorTSOBarriers(IR, BarrierAnalysis);
+  } else {
+    BarrierAnalysis.Clear();
+  }
 
   // Prepare restart via long jump in case branch encoding fails.
   // This uses UncheckedLongJump since we don't implement std::longjmp in WoA setups

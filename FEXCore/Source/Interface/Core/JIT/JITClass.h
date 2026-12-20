@@ -14,6 +14,7 @@ $end_info$
 #include "Interface/Core/JIT/SuspendAnalysis.h"
 #include "Interface/IR/IR.h"
 #include "Interface/IR/IntrusiveIRList.h"
+#include "Interface/IR/Passes/RedundantBarrierElimination.h"
 #include "Interface/IR/RegisterAllocationData.h"
 
 #include <FEXCore/Config/Config.h>
@@ -175,6 +176,14 @@ private:
   fextl::vector<PendingExternalEntryStub> PendingExternalEntryStubs;
   MultiblockSuspendAnalysis SuspendAnalysis;
 #endif
+
+  IR::BarrierAnalysisResult BarrierAnalysis;
+  bool DisableBarrierOpt {};
+
+  [[nodiscard]]
+  IR::VectorBarrierMode GetVectorBarrierMode(IR::Ref Node) const {
+    return BarrierAnalysis.GetMode(IR->GetID(Node));
+  }
 
   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
 
