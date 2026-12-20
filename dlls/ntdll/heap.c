@@ -103,6 +103,7 @@ C_ASSERT( sizeof(struct block) == 8 );
 #define BLOCK_FLAG_PREV_FREE   0x02
 #define BLOCK_FLAG_FREE_LINK   0x03
 #define BLOCK_FLAG_LARGE       0x04
+#define BLOCK_FLAG_DECOMMITTED 0x10 /* free block has decommitted interior pages */
 #define BLOCK_FLAG_LFH         0x80 /* block is handled by the LFH frontend */
 #define BLOCK_FLAG_USER_INFO   0x08 /* user flags bits 3-6 */
 #define BLOCK_FLAG_USER_MASK   0x78
@@ -168,7 +169,13 @@ C_ASSERT( HEAP_MAX_FREE_BLOCK_SIZE >= HEAP_MAX_BLOCK_REGION_SIZE );
 /* minimum size to start allocating large blocks */
 #define HEAP_MIN_LARGE_BLOCK_SIZE  (HEAP_MAX_USED_BLOCK_SIZE - 0x1000)
 /* what a subheap keeps committed after its last used block */
-#define SUBHEAP_KEEP_COMMITTED     ROUND_SIZE( HEAP_MIN_LARGE_BLOCK_SIZE, REGION_ALIGN - 1 )
+#define SUBHEAP_KEEP_COMMITTED              ROUND_SIZE( HEAP_MIN_LARGE_BLOCK_SIZE, REGION_ALIGN - 1 )
+/* Mesh-inspired transparent interior free-page decommit (preserves all live pointers) */
+#define SUBHEAP_INTERIOR_DECOMMIT_MIN       (2 * REGION_ALIGN)
+#define SUBHEAP_INTERIOR_DECOMMIT_THRESHOLD (2 * SUBHEAP_KEEP_COMMITTED)
+#define HEAP_COMPACT_NO_FLAGS               (HEAP_TAIL_CHECKING_ENABLED | HEAP_FREE_CHECKING_ENABLED | \
+                                             HEAP_CHECKING_ENABLED | HEAP_VALIDATE | HEAP_VALIDATE_ALL | \
+                                             HEAP_VALIDATE_PARAMS | HEAP_PAGE_ALLOCS)
 
 #define FREE_LIST_LINEAR_BITS 2
 #define FREE_LIST_LINEAR_MASK ((1 << FREE_LIST_LINEAR_BITS) - 1)
@@ -298,6 +305,7 @@ struct heap
     SIZE_T           min_size;      /* Minimum committed size */
     SUBHEAP         *spare;         /* Sub-heap kept when it became empty */
     void            *spare_large;   /* Large block kept when it was freed */
+    SIZE_T           pending_decommit_bytes; /* Interior free bytes accumulated since last decommit */
     DWORD            magic;         /* Magic number */
     DWORD            pending_pos;   /* Position in pending free requests ring */
     struct block   **pending_free;  /* Ring buffer for pending free requests */
@@ -853,6 +861,117 @@ static inline BOOL subheap_decommit( const struct heap *heap, SUBHEAP *subheap, 
     return TRUE;
 }
 
+static inline BOOL heap_can_decommit_interior( const struct heap *heap, ULONG flags )
+{
+    return (heap->flags & HEAP_GROWABLE) && !((flags | heap->flags) & HEAP_COMPACT_NO_FLAGS);
+}
+
+/* Compute the REGION_ALIGN-aligned interior range of a free block that can be safely
+ * decommitted without touching the free entry header, the next block's back pointer,
+ * any live allocation, or the main subheap's initial min_size. */
+static BOOL free_block_decommit_range( const struct heap *heap, const SUBHEAP *subheap,
+                                       const struct block *block, const struct block *next,
+                                       char **start_out, char **end_out )
+{
+    const char *commit_end = subheap_commit_end( subheap );
+    char *header_end = (char *)((const struct entry *)block + 1);
+    char *usable_end = (char *)block + block_get_size( block );
+    char *p_start, *p_end;
+
+    if (next) usable_end -= sizeof(struct block *);
+    if (usable_end > commit_end) usable_end = (char *)commit_end;
+    if (usable_end <= header_end || (SIZE_T)(usable_end - header_end) < REGION_ALIGN) return FALSE;
+
+    p_start = ROUND_ADDR( header_end + REGION_ALIGN - 1, REGION_ALIGN - 1 );
+    if (subheap == &heap->subheap)
+    {
+        char *min_end = (char *)subheap_base( subheap ) + heap->min_size;
+        min_end = ROUND_ADDR( min_end + REGION_ALIGN - 1, REGION_ALIGN - 1 );
+        if (p_start < min_end) p_start = min_end;
+    }
+    p_end = ROUND_ADDR( usable_end, REGION_ALIGN - 1 );
+    if (p_start >= p_end) return FALSE;
+
+    *start_out = p_start;
+    *end_out = p_end;
+    return TRUE;
+}
+
+static SIZE_T subheap_decommit_free_block( const struct heap *heap, SUBHEAP *subheap,
+                                           struct block *block, const struct block *next, ULONG flags )
+{
+    char *p_start, *p_end;
+    SIZE_T size;
+    void *addr;
+
+    if (!heap_can_decommit_interior( heap, flags )) return 0;
+    if (!free_block_decommit_range( heap, subheap, block, next, &p_start, &p_end )) return 0;
+
+    addr = p_start;
+    size = p_end - p_start;
+    if (NtFreeVirtualMemory( NtCurrentProcess(), &addr, &size, MEM_DECOMMIT ))
+    {
+        WARN( "Could not decommit interior %#Ix bytes at %p for heap %p\n", size, addr, heap );
+        return 0;
+    }
+
+    block_set_flags( block, 0, BLOCK_FLAG_DECOMMITTED );
+    return size;
+}
+
+static BOOL subheap_commit_free_block( const struct heap *heap, SUBHEAP *subheap,
+                                       const struct block *block, const struct block *next, SIZE_T commit_len )
+{
+    char *p_start, *p_end, *need_end;
+    SIZE_T size;
+    void *addr;
+
+    if (!(block_get_flags( block ) & BLOCK_FLAG_DECOMMITTED)) return TRUE;
+    if (!free_block_decommit_range( heap, subheap, block, next, &p_start, &p_end )) return TRUE;
+
+    need_end = (char *)block + commit_len;
+    if (need_end <= p_start) return TRUE;
+    if (need_end > p_end) need_end = p_end;
+    else need_end = ROUND_ADDR( need_end + REGION_ALIGN - 1, REGION_ALIGN - 1 );
+    if (need_end > p_end) need_end = p_end;
+    if (p_start >= need_end) return TRUE;
+
+    addr = p_start;
+    size = need_end - p_start;
+    if (NtAllocateVirtualMemory( NtCurrentProcess(), &addr, 0, &size, MEM_COMMIT,
+                                 get_protection_type( heap->flags ) ))
+    {
+        WARN( "Could not recommit interior %#Ix bytes at %p for heap %p\n", size, addr, heap );
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+static void heap_maybe_decommit_interior( struct heap *heap, SUBHEAP *subheap, struct block *block,
+                                          const struct block *next, SIZE_T freed_size,
+                                          BOOL was_decommitted, ULONG flags )
+{
+    SIZE_T block_size = block_get_size( block );
+
+    if (!heap_can_decommit_interior( heap, flags )) return;
+    if (block_size < SUBHEAP_INTERIOR_DECOMMIT_MIN) return;
+
+    if (!was_decommitted && block_size >= SUBHEAP_KEEP_COMMITTED)
+    {
+        if (subheap_decommit_free_block( heap, subheap, block, next, flags ))
+            heap->pending_decommit_bytes = 0;
+        return;
+    }
+
+    heap->pending_decommit_bytes += freed_size;
+    if (heap->pending_decommit_bytes >= SUBHEAP_INTERIOR_DECOMMIT_THRESHOLD)
+    {
+        if (subheap_decommit_free_block( heap, subheap, block, next, flags ))
+            heap->pending_decommit_bytes = 0;
+    }
+}
+
 static void block_init_free( struct block *block, ULONG flags, SUBHEAP *subheap, SIZE_T block_size )
 {
     const char *end = (char *)block + block_size, *commit_end = subheap_commit_end( subheap );
@@ -919,7 +1038,9 @@ static BOOL subheap_is_empty( const SUBHEAP *subheap )
 static NTSTATUS heap_free_block( struct heap *heap, ULONG flags, struct block *block )
 {
     SUBHEAP *subheap = block_get_subheap( heap, block );
-    SIZE_T block_size = block_get_size( block );
+    SIZE_T freed_size = block_get_size( block ), block_size = freed_size;
+    BOOL was_decommitted = FALSE;
+    char *p_start, *p_end;
     struct entry *entry;
     struct block *next;
 
@@ -927,6 +1048,7 @@ static NTSTATUS heap_free_block( struct heap *heap, ULONG flags, struct block *b
     {
         /* merge with next block if it is free */
         entry = (struct entry *)next;
+        if (block_get_flags( next ) & BLOCK_FLAG_DECOMMITTED) was_decommitted = TRUE;
         block_size += block_get_size( &entry->block );
         list_remove( &entry->entry );
         next = next_block( subheap, next );
@@ -936,6 +1058,7 @@ static NTSTATUS heap_free_block( struct heap *heap, ULONG flags, struct block *b
     {
         /* merge with previous block if it is free */
         entry = *((struct entry **)block - 1);
+        if (block_get_flags( &entry->block ) & BLOCK_FLAG_DECOMMITTED) was_decommitted = TRUE;
         block_size += block_get_size( &entry->block );
         list_remove( &entry->entry );
         block = &entry->block;
@@ -959,11 +1082,23 @@ static NTSTATUS heap_free_block( struct heap *heap, ULONG flags, struct block *b
     }
 
     block_init_free( block, flags, subheap, block_size );
+    if (was_decommitted && free_block_decommit_range( heap, subheap, block, next, &p_start, &p_end ))
+        block_set_flags( block, 0, BLOCK_FLAG_DECOMMITTED );
     insert_free_block( heap, flags, subheap, block );
 
     /* keep room for the largest block a subheap holds committed as hysteresis: a program that frees and
      * allocates such a block again would otherwise decommit and commit its pages each time */
-    if (!next) subheap_decommit( heap, subheap, (char *)((struct entry *)block + 1) + SUBHEAP_KEEP_COMMITTED );
+    if (!next)
+    {
+        subheap_decommit( heap, subheap, (char *)((struct entry *)block + 1) + SUBHEAP_KEEP_COMMITTED );
+        if ((block_get_flags( block ) & BLOCK_FLAG_DECOMMITTED) &&
+            !free_block_decommit_range( heap, subheap, block, NULL, &p_start, &p_end ))
+            block_set_flags( block, BLOCK_FLAG_DECOMMITTED, 0 );
+    }
+    else
+    {
+        heap_maybe_decommit_interior( heap, subheap, block, next, freed_size, was_decommitted, flags );
+    }
 
     return STATUS_SUCCESS;
 }
@@ -1185,7 +1320,13 @@ static struct block *find_free_block( struct heap *heap, ULONG flags, SIZE_T blo
         if (block_get_flags( block ) == BLOCK_FLAG_FREE_LINK) continue;
         if (block_get_size( block ) >= block_size)
         {
-            if (!subheap_commit( heap, block_get_subheap( heap, block ), block, block_size )) return NULL;
+            SIZE_T old_block_size = block_get_size( block );
+            SIZE_T commit_len = (old_block_size >= block_size + HEAP_MIN_BLOCK_SIZE)
+                                ? (block_size + sizeof(struct entry)) : old_block_size;
+            subheap = block_get_subheap( heap, block );
+            if (!subheap_commit_free_block( heap, subheap, block, next_block( subheap, block ), commit_len ))
+                return NULL;
+            if (!subheap_commit( heap, subheap, block, block_size )) return NULL;
             list_remove( &entry->entry );
             return block;
         }
@@ -1531,8 +1672,14 @@ static void heap_set_debug_flags( HANDLE handle )
             {
                 if (block_get_flags( block ) & BLOCK_FLAG_FREE)
                 {
+                    struct block *next = next_block( subheap, block );
                     char *data = (char *)block + block_get_overhead( block ), *end = (char *)block + block_get_size( block );
-                    if (next_block( subheap, block )) end -= sizeof(struct block *);
+                    if (block_get_flags( block ) & BLOCK_FLAG_DECOMMITTED)
+                    {
+                        if (!subheap_commit_free_block( heap, subheap, block, next, block_get_size( block ) )) continue;
+                        block_set_flags( block, BLOCK_FLAG_DECOMMITTED, 0 );
+                    }
+                    if (next) end -= sizeof(struct block *);
                     if (end > commit_end) mark_block_free( data, commit_end - data, flags );
                     else mark_block_free( data, end - data, flags );
                 }
@@ -1593,6 +1740,7 @@ HANDLE WINAPI RtlCreateHeap( ULONG flags, void *addr, SIZE_T total_size, SIZE_T 
     heap->min_size      = commit_size;
     heap->spare         = NULL;
     heap->spare_large   = NULL;
+    heap->pending_decommit_bytes = 0;
     list_init( &heap->subheap_list );
     list_init( &heap->large_list );
 
@@ -1774,19 +1922,24 @@ static SIZE_T heap_get_block_size( const struct heap *heap, ULONG flags, SIZE_T 
 static NTSTATUS heap_allocate_block( struct heap *heap, ULONG flags, SIZE_T block_size, SIZE_T size, void **ret )
 {
     struct block *block, *next;
+    BOOL was_decommitted;
     SIZE_T old_block_size;
+    char *p_start, *p_end;
     SUBHEAP *subheap;
 
     /* Locate a suitable free block */
 
     if (!(block = find_free_block( heap, flags, block_size ))) return STATUS_NO_MEMORY;
     /* read the free block size, changing block type or flags may alter it */
+    was_decommitted = (block_get_flags( block ) & BLOCK_FLAG_DECOMMITTED) != 0;
     old_block_size = block_get_size( block );
     subheap = block_get_subheap( heap, block );
 
     if ((next = split_block( heap, flags, block, old_block_size, block_size )))
     {
         block_init_free( next, flags, subheap, old_block_size - block_size );
+        if (was_decommitted && free_block_decommit_range( heap, subheap, next, next_block( subheap, next ), &p_start, &p_end ))
+            block_set_flags( next, 0, BLOCK_FLAG_DECOMMITTED );
         insert_free_block( heap, flags, subheap, next );
     }
 
@@ -2206,18 +2359,30 @@ static NTSTATUS heap_resize_block( struct heap *heap, ULONG flags, struct block 
                                    SIZE_T size, SIZE_T old_block_size, SIZE_T *old_size, void **ret )
 {
     SUBHEAP *subheap = block_get_subheap( heap, block );
+    BOOL next_decommitted = FALSE;
+    char *p_start, *p_end;
     struct block *next;
+
+    if ((next = next_block( subheap, block )) && (block_get_flags( next ) & BLOCK_FLAG_FREE))
+        next_decommitted = (block_get_flags( next ) & BLOCK_FLAG_DECOMMITTED) != 0;
 
     if (block_size > old_block_size)
     {
+        SIZE_T merged_size, commit_len;
+
         /* need to grow block, make sure it's followed by large enough free block */
-        if (!(next = next_block( subheap, block ))) return STATUS_NO_MEMORY;
-        if (!(block_get_flags( next ) & BLOCK_FLAG_FREE)) return STATUS_NO_MEMORY;
-        if (block_size > old_block_size + block_get_size( next )) return STATUS_NO_MEMORY;
+        if (!next || !(block_get_flags( next ) & BLOCK_FLAG_FREE)) return STATUS_NO_MEMORY;
+        merged_size = old_block_size + block_get_size( next );
+        if (block_size > merged_size) return STATUS_NO_MEMORY;
+        commit_len = (merged_size >= block_size + HEAP_MIN_BLOCK_SIZE)
+                     ? (block_size + sizeof(struct entry)) : merged_size;
+        if (next_decommitted &&
+            !subheap_commit_free_block( heap, subheap, next, next_block( subheap, next ), commit_len - old_block_size ))
+            return STATUS_NO_MEMORY;
         if (!subheap_commit( heap, subheap, block, block_size )) return STATUS_NO_MEMORY;
     }
 
-    if ((next = next_block( subheap, block )) && (block_get_flags( next ) & BLOCK_FLAG_FREE))
+    if (next && (block_get_flags( next ) & BLOCK_FLAG_FREE))
     {
         /* merge with next block if it is free */
         struct entry *entry = (struct entry *)next;
@@ -2228,6 +2393,8 @@ static NTSTATUS heap_resize_block( struct heap *heap, ULONG flags, struct block 
     if ((next = split_block( heap, flags, block, old_block_size, block_size )))
     {
         block_init_free( next, flags, subheap, old_block_size - block_size );
+        if (next_decommitted && free_block_decommit_range( heap, subheap, next, next_block( subheap, next ), &p_start, &p_end ))
+            block_set_flags( next, 0, BLOCK_FLAG_DECOMMITTED );
         insert_free_block( heap, flags, subheap, next );
     }
 
@@ -2336,23 +2503,101 @@ void *WINAPI RtlReAllocateHeap( HANDLE handle, ULONG flags, void *ptr, SIZE_T si
 /***********************************************************************
  *           RtlCompactHeap   (NTDLL.@)
  *
- * Compact the free space in a Heap.
+ * Compact the free space in a Heap by releasing cached/empty subheaps and
+ * decommitting free page ranges without relocating live allocations.
  *
  * PARAMS
- *  heap  [I] Heap that block was allocated from
+ *  heap  [I] Heap to compact
  *  flags [I] HEAP_ flags from "winnt.h"
  *
  * RETURNS
- *  The number of bytes compacted.
- *
- * NOTES
- *  This function is a harmless stub.
+ *  The size in bytes of the largest committed free block in the heap, or 0 on error.
  */
 ULONG WINAPI RtlCompactHeap( HANDLE handle, ULONG flags )
 {
-    static BOOL reported;
-    if (!reported++) FIXME( "handle %p, flags %#lx stub!\n", handle, flags );
-    return 0;
+    SUBHEAP *subheap, *subheap_next;
+    ARENA_LARGE *spare_large = NULL;
+    struct heap *heap;
+    ULONG heap_flags;
+    SIZE_T max_free = 0;
+
+    TRACE( "handle %p, flags %#lx\n", handle, flags );
+
+    if (!(heap = unsafe_heap_from_handle( handle, flags, &heap_flags )))
+    {
+        heap_set_status( NULL, flags, STATUS_INVALID_HANDLE );
+        return 0;
+    }
+
+    heap_lock( heap, heap_flags );
+
+    if (heap->spare_large)
+    {
+        spare_large = heap->spare_large;
+        heap->spare_large = NULL;
+    }
+
+    LIST_FOR_EACH_ENTRY_SAFE( subheap, subheap_next, &heap->subheap_list, SUBHEAP, entry )
+    {
+        struct block *block;
+
+        if (!check_subheap( subheap, heap )) break;
+
+        if (subheap != &heap->subheap && subheap_is_empty( subheap ))
+        {
+            struct entry *entry = first_block( subheap );
+            void *addr = subheap_base( subheap );
+            SIZE_T size = 0;
+
+            list_remove( &entry->entry );
+            list_remove( &subheap->entry );
+            if (heap->spare == subheap) heap->spare = NULL;
+            NtFreeVirtualMemory( NtCurrentProcess(), &addr, &size, MEM_RELEASE );
+            continue;
+        }
+
+        for (block = first_block( subheap ); block; block = next_block( subheap, block ))
+        {
+            struct block *next = next_block( subheap, block );
+            const char *commit_end, *data_start, *block_end;
+            SIZE_T avail;
+
+            if (!(block_get_flags( block ) & BLOCK_FLAG_FREE)) continue;
+
+            if (!next)
+            {
+                char *p_start, *p_end;
+                subheap_decommit( heap, subheap, (char *)((struct entry *)block + 1) );
+                if ((block_get_flags( block ) & BLOCK_FLAG_DECOMMITTED) &&
+                    !free_block_decommit_range( heap, subheap, block, NULL, &p_start, &p_end ))
+                    block_set_flags( block, BLOCK_FLAG_DECOMMITTED, 0 );
+            }
+            else
+            {
+                subheap_decommit_free_block( heap, subheap, block, next, heap_flags );
+            }
+
+            commit_end = subheap_commit_end( subheap );
+            data_start = (const char *)block + block_get_overhead( block );
+            block_end = (const char *)block + block_get_size( block );
+            if (block_end > commit_end) block_end = commit_end;
+            avail = (block_end > data_start) ? (SIZE_T)(block_end - data_start) : 0;
+            if (avail > max_free) max_free = avail;
+        }
+    }
+
+    heap->pending_decommit_bytes = 0;
+    heap_unlock( heap, heap_flags );
+
+    if (spare_large)
+    {
+        void *addr = spare_large;
+        SIZE_T size = 0;
+        NtFreeVirtualMemory( NtCurrentProcess(), &addr, &size, MEM_RELEASE );
+    }
+
+    if (!max_free) RtlSetLastWin32Error( ERROR_SUCCESS );
+    return (max_free > ~(ULONG)0) ? ~(ULONG)0 : (ULONG)max_free;
 }
 
 
