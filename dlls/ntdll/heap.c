@@ -1060,8 +1060,9 @@ static NTSTATUS heap_allocate_large( struct heap *heap, ULONG flags, SIZE_T bloc
     {
         total_size = arena_large_total_size( arena );
         /* a new large block is made of new pages, on Windows too, and a program may count on reading zeros
-         * from it without asking for them: clear what the block held before */
-        memset( &arena->block + 1, 0, min( ROUND_SIZE( arena->data_size, BLOCK_ALIGN - 1 ), total_size - sizeof(*arena) ) );
+         * from it without asking for them. A previous in-place shrink may have left data beyond
+         * arena->data_size, so clear the entire retained payload */
+        memset( &arena->block + 1, 0, total_size - sizeof(*arena) );
     }
     else if (!(arena = allocate_region( heap, flags, &total_size, &total_size ))) return STATUS_NO_MEMORY;
 
