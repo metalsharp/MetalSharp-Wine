@@ -3885,6 +3885,101 @@ static void test_HeapSummary(void)
     HeapDestroy( heap );
 }
 
+static void test_heap_compact(void)
+{
+    unsigned char *head, *tail, *mid[16], *re1, *re2, *large;
+    PROCESS_HEAP_ENTRY walk_entry;
+    HANDLE heap;
+    SIZE_T compact_ret;
+    unsigned int i;
+    BOOL ret;
+
+    SetLastError( 0xdeadbeef );
+    compact_ret = HeapCompact( NULL, 0 );
+    ok( compact_ret == 0, "got %#Ix\n", compact_ret );
+
+    heap = HeapCreate( 0, 0, 0 );
+    ok( heap != NULL, "HeapCreate failed\n" );
+
+    /* Pin both ends of a subheap and create an interior free hole spanning multiple 64 KB regions. */
+    head = HeapAlloc( heap, 0, 0x8000 );
+    ok( head != NULL, "HeapAlloc head failed\n" );
+    memset( head, 0x5a, 0x8000 );
+
+    for (i = 0; i < ARRAY_SIZE(mid); i++)
+    {
+        mid[i] = HeapAlloc( heap, 0, 0x10000 );
+        ok( mid[i] != NULL, "HeapAlloc mid[%u] failed\n", i );
+        memset( mid[i], (unsigned char)(0x10 + i), 0x10000 );
+    }
+
+    tail = HeapAlloc( heap, 0, 0x8000 );
+    ok( tail != NULL, "HeapAlloc tail failed\n" );
+    memset( tail, 0xa5, 0x8000 );
+
+    for (i = 0; i < ARRAY_SIZE(mid); i++)
+    {
+        ret = HeapFree( heap, 0, mid[i] );
+        ok( ret, "HeapFree mid[%u] failed\n", i );
+    }
+
+    /* Also exercise releasing a cached large block on HeapCompact. */
+    large = HeapAlloc( heap, 0, 0x200000 );
+    ok( large != NULL, "HeapAlloc large failed\n" );
+    memset( large, 0x33, 0x1000 );
+    ret = HeapFree( heap, 0, large );
+    ok( ret, "HeapFree large failed\n" );
+
+    compact_ret = HeapCompact( heap, 0 );
+    ok( compact_ret > 0, "HeapCompact returned 0\n" );
+
+    ret = HeapValidate( heap, 0, NULL );
+    ok( ret, "HeapValidate failed after HeapCompact\n" );
+
+    /* Live pointers and contents must stay intact. */
+    for (i = 0; i < 0x8000; i++)
+    {
+        if (head[i] != 0x5a) { ok( 0, "head[%u] corrupted: %#x\n", i, head[i] ); break; }
+        if (tail[i] != 0xa5) { ok( 0, "tail[%u] corrupted: %#x\n", i, tail[i] ); break; }
+    }
+
+    /* HeapWalk must remain valid after interior decommit. */
+    memset( &walk_entry, 0, sizeof(walk_entry) );
+    while (HeapWalk( heap, &walk_entry )) {}
+    ok( GetLastError() == ERROR_NO_MORE_ITEMS, "HeapWalk ended with error %lu\n", GetLastError() );
+
+    /* Reallocate, grow, and shrink across the decommitted interior free hole. */
+    re1 = HeapAlloc( heap, HEAP_ZERO_MEMORY, 0x20000 );
+    ok( re1 != NULL, "HeapAlloc re1 failed\n" );
+    for (i = 0; i < 0x20000; i += 0x1000)
+        ok( re1[i] == 0, "re1[%#x] = %#x\n", i, re1[i] );
+    memset( re1, 0x7c, 0x20000 );
+
+    re2 = HeapReAlloc( heap, HEAP_ZERO_MEMORY, re1, 0x60000 );
+    ok( re2 != NULL, "HeapReAlloc grow failed\n" );
+    ok( re2[0] == 0x7c && re2[0x1ffff] == 0x7c, "re2 prefix corrupted\n" );
+    ok( re2[0x20000] == 0 && re2[0x5ffff] == 0, "re2 grown tail not zeroed\n" );
+    memset( re2 + 0x20000, 0x42, 0x40000 );
+
+    re2 = HeapReAlloc( heap, HEAP_REALLOC_IN_PLACE_ONLY, re2, 0x10000 );
+    ok( re2 != NULL, "HeapReAlloc shrink failed\n" );
+    ok( re2[0] == 0x7c && re2[0xffff] == 0x7c, "re2 shrunk data corrupted\n" );
+
+    ret = HeapValidate( heap, 0, NULL );
+    ok( ret, "HeapValidate failed after realloc across decommitted hole\n" );
+
+    HeapFree( heap, 0, re2 );
+    HeapFree( heap, 0, head );
+    HeapFree( heap, 0, tail );
+
+    compact_ret = HeapCompact( heap, 0 );
+    ok( compact_ret > 0, "HeapCompact after full free returned 0\n" );
+    ret = HeapValidate( heap, 0, NULL );
+    ok( ret, "HeapValidate failed after final HeapCompact\n" );
+
+    HeapDestroy( heap );
+}
+
 START_TEST(heap)
 {
     int argc;
@@ -3906,6 +4001,7 @@ START_TEST(heap)
     test_GetPhysicallyInstalledSystemMemory();
     test_GlobalMemoryStatus();
     test_HeapSummary();
+    test_heap_compact();
     test_heap_tail_zeroing( 0 );
 
     if (pRtlGetNtGlobalFlags)
