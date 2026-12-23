@@ -98,6 +98,8 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
     } else if (XIntervals.Intersect(ProtInterval)) {
       XIntervals.Remove(ProtInterval);
       RWXIntervals.Remove(ProtInterval);
+      InlineSMCIntervals.Remove(ProtInterval);
+      ClearRWXPageFaultCountsLocked(AlignedBase, AlignedBase + AlignedSize);
       if (DEPDisabled) {
         DEPPromotedIntervals.Remove(ProtInterval);
       }
@@ -227,6 +229,7 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
     RWXIntervals.Remove({SectionBase, SectionBase + SectionSize});
     InlineSMCIntervals.Remove({SectionBase, SectionBase + SectionSize});
     DEPPromotedIntervals.Remove({SectionBase, SectionBase + SectionSize});
+    ClearRWXPageFaultCountsLocked(SectionBase, SectionBase + SectionSize);
     UnmappingSections[GetCurrentThreadId()] = {SectionBase, SectionBase + SectionSize};
   }
   InvalidateIntervalInternalLocked(SectionBase, SectionSize);
@@ -280,6 +283,7 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
     // for writes without its execute permission (Mono's JIT reuses freed pages this way).
     DEPPromotedIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
     InlineSMCIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+    ClearRWXPageFaultCountsLocked(AlignedBase, AlignedBase + AlignedSize);
   }
   InvalidateIntervalInternalLocked(AlignedBase, AlignedSize);
 }
@@ -324,6 +328,7 @@ void InvalidationTracker::BeginFree(uint64_t Address, uint64_t Size) {
       Take(RWXIntervals, Freeing.RWX);
       Take(InlineSMCIntervals, Freeing.InlineSMC);
       Take(DEPPromotedIntervals, Freeing.DEPPromoted);
+      ClearRWXPageFaultCountsLocked(Base, End);
     }
     InvalidateIntervalInternalLocked(Base, End - Base);
   }
@@ -373,11 +378,30 @@ void InvalidationTracker::ReprotectRWXIntervals(uint64_t Address, uint64_t Size)
   ProtectRWXIntervalsInternal(Address, Size, false);
 }
 
+void InvalidationTracker::ClearRWXPageFaultCountsLocked(uint64_t Begin, uint64_t End) {
+  for (auto It = RWXPageFaultCounts.begin(); It != RWXPageFaultCounts.end();) {
+    if (It->first >= Begin && It->first < End) {
+      It = RWXPageFaultCounts.erase(It);
+    } else {
+      ++It;
+    }
+  }
+}
+
 bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPc, uint64_t FaultAddress) {
+  const uint64_t PageBase = FaultAddress & FEXCore::Utils::FEX_PAGE_MASK;
   const auto [NeedsInvalidate, UntrapProt] = [&](uint64_t Address) -> std::pair<bool, ULONG> {
-    std::shared_lock Lock(IntervalsLock);
+    std::unique_lock Lock(IntervalsLock);
     if (!RWXIntervals.Query(Address).Enclosed) {
       return {false, 0};
+    }
+    if (!SMCDetectionDisabled && !InlineSMCIntervals.Query(PageBase).Enclosed) {
+      const uint32_t Count = ++RWXPageFaultCounts[PageBase];
+      if (Count >= kInlineSMCPromotionThreshold) {
+        InlineSMCIntervals.Insert({PageBase, PageBase + FEXCore::Utils::FEX_PAGE_SIZE});
+        RWXPageFaultCounts.erase(PageBase);
+        LogMan::Msg::IFmt("Promoting thrashing RWX page {:X} to inline SMC checks", PageBase);
+      }
     }
     return {true, GetUntrapProt(Address)};
   }(FaultAddress);
@@ -387,7 +411,7 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
     {
       std::scoped_lock Lock(CTX.GetCodeInvalidationMutex());
 
-      InvalidateIntervalInternalLocked(FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE);
+      InvalidateIntervalInternalLocked(PageBase, FEXCore::Utils::FEX_PAGE_SIZE);
 
       // Invalidate, then unprotect the faulting page with the compilation lock held to ensure that any racing invalidations are not dropped.
       ULONG TmpProt;
@@ -524,12 +548,12 @@ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::ClipToInlineSMCIntervals(
   if (InlineResult.Enclosed && Range.Writable) {
     const auto ClippedBase = std::max(Range.Base, InlineResult.Interval.Offset);
     const auto ClippedEnd = std::min(End, InlineResult.Interval.End);
-    return {ClippedBase, ClippedEnd - ClippedBase, true, true};
+    return {ClippedBase, ClippedEnd - ClippedBase, true, Range.Validate, true};
   }
 
   // A non-writable range may begin below writable pages that precede Address, so start at Address.
   const auto ClippedEnd = (!InlineResult.Enclosed && InlineResult.Size) ? std::min(End, Address + InlineResult.Size) : End;
-  return {Address, ClippedEnd - Address, Range.Writable};
+  return {Address, ClippedEnd - Address, Range.Writable, Range.Validate, false};
 }
 
 void InvalidationTracker::HandleDataSectionMap(HANDLE Section, uint64_t Address, uint64_t Size, uint64_t Offset) {

@@ -118,7 +118,9 @@ public:
 
   void ResetExecutableRangeCache() {
     ExecutableRangeBase = ExecutableRangeEnd = 0;
+    ExecutableRangeWritable = false;
     ExecutableRangeValidate = false;
+    ExecutableRangeNeedsInlineSMCChecks = false;
   }
 
 private:

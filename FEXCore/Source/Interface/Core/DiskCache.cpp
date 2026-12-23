@@ -506,7 +506,7 @@ namespace DiskCache {
     }
   }
 
-  uint64_t DiskCache::MakeLookupKey(Core::InternalThreadState* Thread, const uint64_t CodeKey, bool Writable, bool MonoBackpatcher) {
+  uint64_t DiskCache::MakeLookupKey(Core::InternalThreadState* Thread, const uint64_t CodeKey, bool Writable, bool MonoBackpatcher, bool InlineSMC) {
     struct __attribute__((packed)) {
       uint64_t CodeKey;
       XXH128_hash_t BucketHash;
@@ -524,6 +524,9 @@ namespace DiskCache {
     }
     if (MonoBackpatcher) {
       BlobKeyBytes.Flags |= 1 << 3;
+    }
+    if (InlineSMC) {
+      BlobKeyBytes.Flags |= 1 << 4;
     }
 
     return XXH3_64bits(&BlobKeyBytes, sizeof(BlobKeyBytes));
@@ -643,8 +646,9 @@ namespace DiskCache {
     }
     uint64_t Available = RangeInfo.Base + RangeInfo.Size - GuestRIP;
 
+    const bool InlineSMC = RangeInfo.NeedsInlineSMCChecks || RangeInfo.Validate;
     uint64_t LookupKey =
-      MakeLookupKey(Thread, *GuestCodeKey, RangeInfo.Writable, GuestRIP == CTX->GetMonoBackPatcherBlock().load(std::memory_order_relaxed));
+      MakeLookupKey(Thread, *GuestCodeKey, RangeInfo.Writable, GuestRIP == CTX->GetMonoBackPatcherBlock().load(std::memory_order_relaxed), InlineSMC);
 
     XXH128_hash_t LiveGuestHash;
     uint64_t LastFootprintHashed = 0;
@@ -1271,8 +1275,15 @@ namespace DiskCache {
     memcpy(BlobData + HeaderOffset, &Header, sizeof(Header));
 
     auto RangeInfo = CTX->SyscallHandler->QueryGuestExecutableRange(Thread, GuestRIP);
+    const bool InlineSMC = RangeInfo.NeedsInlineSMCChecks || RangeInfo.Validate;
+    for (auto CodePage : DecodedBlockInfo->CodePages) {
+      auto PageRange = CTX->SyscallHandler->QueryGuestExecutableRange(Thread, CodePage);
+      if ((PageRange.NeedsInlineSMCChecks || PageRange.Validate) != InlineSMC) {
+        return false;
+      }
+    }
     uint64_t LookupKey =
-      MakeLookupKey(Thread, GuestCodeKey, RangeInfo.Writable, GuestRIP == CTX->GetMonoBackPatcherBlock().load(std::memory_order_relaxed));
+      MakeLookupKey(Thread, GuestCodeKey, RangeInfo.Writable, GuestRIP == CTX->GetMonoBackPatcherBlock().load(std::memory_order_relaxed), InlineSMC);
 
     // blob done, publish to index as in-memory for now, flush to disk below
     auto BlobRef = fextl::make_shared<fextl::vector<uint8_t>>(std::move(Blob));

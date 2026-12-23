@@ -90,10 +90,16 @@ private:
   // NOTE: Must be called with IntervalsLock held.
   FEXCore::HLE::ExecutableRangeInfo ClipToInlineSMCIntervals(uint64_t Address, FEXCore::HLE::ExecutableRangeInfo Range) const;
 
+  // Removes per-page RWX fault counters overlapping [Begin, End). Must be called with IntervalsLock held exclusively.
+  void ClearRWXPageFaultCountsLocked(uint64_t Begin, uint64_t End);
+
+  static constexpr uint32_t kInlineSMCPromotionThreshold = 8;
+
   FEXCore::IntervalList<uint64_t> XIntervals;
   FEXCore::IntervalList<uint64_t> RWXIntervals;
   // Writable code ranges that are never trapped, code from them is validated inline instead.
   FEXCore::IntervalList<uint64_t> InlineSMCIntervals;
+  std::unordered_map<uint64_t, uint32_t> RWXPageFaultCounts; // Protected by IntervalsLock
   std::shared_mutex IntervalsLock;
   FEXCore::Context::Context& CTX;
   const std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*>& Threads;
