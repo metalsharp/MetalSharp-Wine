@@ -134,9 +134,8 @@ In Wine:
 
 **App payloads carried in `share/metalsharp/`** (`scripts/stage-metalsharp-assets.sh`, 134 MB) keep the bundles' layout; the MetalSharp app stages them into games and prefixes:
 - `goldberg/` and `assets/goldberg`: two Goldberg Steam emulator builds.
-- `steam/`: the Steam installer and the CEF wrapper.
+- `steam/`: the Steam installer.
 - `assets/{fna-kickstart,xna,fnalibs,unity-mono,sdl3,shims,prebuilt-launchers}`.
-- `tools/cef`: the CEF launcher hooks.
 - `assets/wine/etc/dxmt.conf`.
 - `etc/mscompatdb_rules.toml`: the compat rules, which already use `graphics_backend = "dxvk"`.
 
