@@ -2129,6 +2129,36 @@ void signal_init_process( TEB *teb )
 
 
 /***********************************************************************
+ *           syscall_dispatcher_return_emulation
+ *
+ * Return from a syscall to emulated code as usr2_handler does, but without the signal, which is slow on macOS.
+ * KiUserEmulationDispatcher takes every register from the context at the stack pointer.
+ */
+void syscall_dispatcher_return_emulation( struct syscall_frame *frame )
+{
+    TEB *teb = get_thread_data()->teb;
+    CONTEXT *user_context = (CONTEXT *)((frame->sp - sizeof(CONTEXT)) & ~15);
+    BOOL in_stack = (void *)user_context >= teb->Tib.StackLimit && (void *)frame->sp <= teb->Tib.StackBase;
+
+    /* The flag may be left from before the pc was changed to native code. With an unusable stack, a fault here would
+     * return through this function again, forever: leave it to the signal handler, where it ends the process. */
+    if (!is_emulated_code( frame->pc ) ||
+        (!in_stack && !virtual_check_buffer_for_write( user_context, sizeof(*user_context) )))
+    {
+        raise( SIGUSR2 );
+        return;
+    }
+    teb->ChpeV2CpuAreaInfo->InSimulation = 1;
+    user_context->ContextFlags = CONTEXT_FULL;
+    NtGetContextThread( GetCurrentThread(), user_context );
+    frame->sp = (ULONG_PTR)user_context;
+    frame->pc = (ULONG_PTR)pKiUserEmulationDispatcher;
+    frame->restore_flags = (frame->restore_flags & ~RESTORE_FLAGS_EMULATION) | CONTEXT_CONTROL | CONTEXT_INTEGER;
+    syscall_frame_fixup_for_fastpath( frame );
+}
+
+
+/***********************************************************************
  *           syscall_dispatcher_return_slowpath
  */
 void syscall_dispatcher_return_slowpath(void)
@@ -2330,7 +2360,9 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") ":\n\t"
                    "ldr w16, [sp, #0x10c]\n\t"  /* frame->restore_flags */
                    "tbz x16, #16, 1f\n\t"       /* RESTORE_FLAGS_EMULATION */
-                   "bl " __ASM_NAME("syscall_dispatcher_return_slowpath") "\n"
+                   "mov x0, sp\n\t"
+                   "bl " __ASM_NAME("syscall_dispatcher_return_emulation") "\n\t"
+                   "ldr w16, [sp, #0x10c]\n"   /* frame->restore_flags */
                    "1:\ttbz x16, #1, 2f\n"      /* CONTEXT_INTEGER */
                    "ldp x12, x13, [sp, #0x80]\n\t" /* frame->x[16..17] */
                    "ldp x14, x15, [sp, #0xf8]\n\t" /* frame->sp, frame->pc */
