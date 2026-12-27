@@ -1344,6 +1344,82 @@ void NotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After, 
   }
 }
 
+namespace {
+// Wine's ARM64EC DLLs export many functions as a bare x64 `jmp [rip+disp32]` (FF 25), which some x64 programs do not
+// accept at the start of an export. Rewrite each as 48 FF 25, the REX.W form of the same jump.
+void RewriteExportThunks(uint64_t Address) {
+  if (reinterpret_cast<IMAGE_DOS_HEADER*>(Address)->e_magic != IMAGE_DOS_SIGNATURE) {
+    return;
+  }
+  auto* Nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(Address + reinterpret_cast<IMAGE_DOS_HEADER*>(Address)->e_lfanew);
+  if (Nt->Signature != IMAGE_NT_SIGNATURE || Nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+    return;
+  }
+  bool HasThunks = false;
+  const auto* Section = IMAGE_FIRST_SECTION(Nt);
+  for (int i = 0; i < Nt->FileHeader.NumberOfSections; i++, Section++) {
+    if (!memcmp(Section->Name, ".hexpthk", 8)) {
+      HasThunks = true;
+    }
+  }
+  const auto& Dir = Nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+  if (!HasThunks || !Dir.VirtualAddress || !Dir.Size) {
+    return;
+  }
+  const auto* Exports = reinterpret_cast<IMAGE_EXPORT_DIRECTORY*>(Address + Dir.VirtualAddress);
+  const auto* Functions = reinterpret_cast<const uint32_t*>(Address + Exports->AddressOfFunctions);
+  for (uint32_t i = 0; i < Exports->NumberOfFunctions; i++) {
+    const uint32_t Rva = Functions[i];
+    if (!Rva || (Rva >= Dir.VirtualAddress && Rva < Dir.VirtualAddress + Dir.Size) || Rva >= Nt->OptionalHeader.SizeOfImage) {
+      continue;
+    }
+    auto* Code = reinterpret_cast<uint8_t*>(Address + Rva);
+    if (Code[0] != 0xff || Code[1] != 0x25) {
+      continue;
+    }
+    // Only rewrite when the byte after the 6-byte jump is padding, so nothing that follows is overwritten.
+    if (Code[6] != 0x00 && Code[6] != 0xcc && Code[6] != 0x90) {
+      continue;
+    }
+    // The longer form must also stay inside an executable section: FEX only runs code within a section's
+    // VirtualSize, and the last thunk of a section can end exactly there (kernelbase .text does).
+    bool InSection = false;
+    Section = IMAGE_FIRST_SECTION(Nt);
+    for (int j = 0; j < Nt->FileHeader.NumberOfSections; j++, Section++) {
+      if ((Section->Characteristics & IMAGE_SCN_MEM_EXECUTE) && Rva >= Section->VirtualAddress &&
+          Rva + 7 <= Section->VirtualAddress + Section->Misc.VirtualSize) {
+        InSection = true;
+      }
+    }
+    if (!InSection) {
+      continue;
+    }
+    int32_t Disp;
+    memcpy(&Disp, Code + 2, sizeof(Disp));
+    Disp -= 1;
+    uint8_t New[7] = {0x48, 0xff, 0x25};
+    memcpy(New + 3, &Disp, sizeof(Disp));
+    void* ProtAddress = Code;
+    SIZE_T ProtSize = sizeof(New);
+    ULONG Prot;
+    if (NtProtectVirtualMemoryNative(NtCurrentProcess(), &ProtAddress, &ProtSize, PAGE_EXECUTE_READWRITE, &Prot)) {
+      continue;
+    }
+    memcpy(Code, New, sizeof(New));
+    NtProtectVirtualMemoryNative(NtCurrentProcess(), &ProtAddress, &ProtSize, Prot, &Prot);
+  }
+}
+
+void RewriteLoadedExportThunks() {
+  auto* Ldr = reinterpret_cast<__TEB*>(NtCurrentTeb())->Peb->LdrData;
+  auto* Head = &Ldr->InMemoryOrderModuleList;
+  for (auto* Entry = Head->Flink; Entry != Head; Entry = Entry->Flink) {
+    const auto Base = reinterpret_cast<uint64_t>(CONTAINING_RECORD(Entry, LDR_DATA_TABLE_ENTRY, InMemoryOrderLinks)->DllBase);
+    RewriteExportThunks(Base);
+  }
+}
+} // namespace
+
 NTSTATUS NotifyMapViewOfSection(void* Unk1, void* Address, void* Unk2, SIZE_T Size, ULONG AllocType, ULONG Prot) {
   if (!InvalidationTracker || !GetCPUArea().ThreadState()) {
     return STATUS_SUCCESS;
@@ -1358,6 +1434,12 @@ NTSTATUS NotifyMapViewOfSection(void* Unk1, void* Address, void* Unk2, SIZE_T Si
                                                 reinterpret_cast<uint64_t>(Unk2));
     } else {
       HandleImageMap(reinterpret_cast<uint64_t>(Address));
+      // Images only: a file mapped as data has no export at its RVA.
+      static bool LoadedImagesDone = false;
+      if (!std::exchange(LoadedImagesDone, true)) {
+        RewriteLoadedExportThunks();
+      }
+      RewriteExportThunks(reinterpret_cast<uint64_t>(Address));
     }
   }
 
