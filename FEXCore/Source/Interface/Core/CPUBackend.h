@@ -153,6 +153,13 @@ namespace CPU {
     [[nodiscard]]
     fextl::shared_ptr<CodeBuffer> CheckCodeBufferUpdate();
 
+    const CodeBuffer* GetCurrentCodeBufferPtr() const {
+      return CurrentCodeBuffer.get();
+    }
+    uint64_t GetCurrentCodeBufferGeneration() const {
+      return CurrentCodeBuffer ? CurrentCodeBuffer->Generation : 0;
+    }
+
   protected:
     // Max spill slot size in bytes. We need at most 32 bytes
     // to be able to handle a 256-bit vector store to a slot.

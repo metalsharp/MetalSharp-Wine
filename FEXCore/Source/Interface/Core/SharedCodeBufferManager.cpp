@@ -2,6 +2,8 @@
 #include "Interface/Core/LookupCache.h"
 #include "Interface/Core/SharedCodeBufferManager.h"
 
+#include <atomic>
+
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/fextl/memory.h>
 #include <FEXCore/Utils/AllocatorHooks.h>
@@ -176,6 +178,8 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNewLocked(size_t 
 #endif
 
   auto Buffer = fextl::make_shared<CodeBuffer>(Size, NameJITBuffers);
+  static std::atomic<uint64_t> NextGeneration {1};
+  Buffer->Generation = NextGeneration.fetch_add(1, std::memory_order_relaxed);
 
   // Replacing an existing generation: ask for the older generations to be retired at the next safe point.
   const bool Replacing = !!Latest;
