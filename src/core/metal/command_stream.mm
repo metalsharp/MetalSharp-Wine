@@ -858,10 +858,18 @@ id<MTLBlitCommandEncoder> CommandStream::blit(bool keepPendingClear) {
 }
 
 id<MTLCommandBuffer> CommandStream::preludeInit() {
+    if (preludeInitBuffer_ && initPasses_ == kInitPasses) {
+        // Ahead of everything recorded so far, as at the next commit: all
+        // that uses the new storage is in command buffers committed later.
+        [preludeInitBuffer_ commit];
+        preludeInitBuffer_ = nil;
+    }
     if (!preludeInitBuffer_) {
         preludeInitBuffer_ = [queue_.mtl() commandBuffer];
         preludeInitBuffer_.label = @"WineMetalGL prelude (new storage)";
+        initPasses_ = 0;
     }
+    ++initPasses_;
     return preludeInitBuffer_;
 }
 

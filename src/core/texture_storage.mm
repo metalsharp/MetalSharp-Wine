@@ -112,8 +112,6 @@ bool baseDimensions(const Texture& tex, GLsizei& w0, GLsizei& h0, GLsizei& d0, c
 //   blurs heightmaps with SRC_ALPHA/ONE_MINUS_SRC_ALPHA into fresh R32F
 //   textures, and dst * 0 is NaN when the old memory held NaN (issue #12).
 void initStorage(Context& ctx, id<MTLTexture> texture, MTLClearColor color) {
-    // Committed ahead of the next commit, with other new storage.
-    id<MTLCommandBuffer> commandBuffer = ctx.stream().preludeInit();
     const bool volume = texture.textureType == MTLTextureType3D;
     const NSUInteger faces = texture.textureType == MTLTextureTypeCube        ? 6
                              : texture.textureType == MTLTextureTypeCubeArray ? 6 * texture.arrayLength
@@ -131,7 +129,8 @@ void initStorage(Context& ctx, id<MTLTexture> texture, MTLClearColor color) {
             pass.colorAttachments[0].loadAction = MTLLoadActionClear;
             pass.colorAttachments[0].clearColor = color;
             pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-            [[commandBuffer renderCommandEncoderWithDescriptor:pass] endEncoding];
+            // Committed ahead of the next commit, with other new storage.
+            [[ctx.stream().preludeInit() renderCommandEncoderWithDescriptor:pass] endEncoding];
         }
     }
 }
