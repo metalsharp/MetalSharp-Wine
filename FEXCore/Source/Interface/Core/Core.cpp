@@ -155,14 +155,14 @@ static bool HashGuestRange(uint64_t& H, uint64_t Entry, uint64_t Size) {
   return true;
 }
 
-// Returns 0 if the code can't be read (any more).
+// Returns 0 if the code can't be read (any more), like HashRanges below.
 static uint64_t HashDecodedBlocks(const FEXCore::Frontend::Decoder::DecodedBlockInformation* BlockInfo) {
   uint64_t H = 0x9E3779B97F4A7C15ULL ^ BlockInfo->Blocks.size();
   for (const auto& Block : BlockInfo->Blocks) {
     if (!HashGuestRange(H, Block.Entry, Block.Size)) {
       return 0;
     }
-    // Identical bytes can require different code after a page loses executable permission.
+    // Identical bytes can require different code after a page becomes volatile or loses executable permission.
     HashMix(H, Block.ForceFullSMCDetection);
     HashMix(H, static_cast<uint64_t>(Block.BlockStatus));
     HashMix(H, Block.FailExaminedSize);
@@ -172,6 +172,17 @@ static uint64_t HashDecodedBlocks(const FEXCore::Frontend::Decoder::DecodedBlock
         (Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::INVALID_INST ||
          Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::UNIMPLEMENTED_INST) &&
         !HashGuestRange(H, Block.Entry, Block.FailExaminedSize)) {
+      return 0;
+    }
+  }
+  return H ? H : 1;
+}
+
+// Hash the stored guest byte ranges; the compile's decode policy is checked separately.
+static uint64_t HashRanges(const fextl::vector<std::pair<uint64_t, uint32_t>>& Ranges) {
+  uint64_t H = 0x9E3779B97F4A7C15ULL ^ Ranges.size();
+  for (const auto& [Entry, Size] : Ranges) {
+    if (!HashGuestRange(H, Entry, Size)) {
       return 0;
     }
   }
@@ -209,8 +220,15 @@ bool ContextImpl::IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* T
   return InlineTail && InlineTail->SingleInst;
 }
 
+bool ContextImpl::IsLastVolatileBlock(FEXCore::Core::InternalThreadState* Thread, const CPU::CPUBackend::JITCodeTail* Tail) const {
+  return Thread->VolatileEntryHost && GetBlockInfoFromHostPC(Thread, Thread->VolatileEntryHost).InlineTail == Tail;
+}
+
 uint64_t ContextImpl::GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
   auto [_, InlineTail] = GetBlockInfoFromHostPC(Thread, HostPC);
+  if (InlineTail && IsLastVolatileBlock(Thread, InlineTail)) {
+    return Thread->VolatileEntryRIP;
+  }
   return InlineTail ? InlineTail->RIP : 0;
 }
 
@@ -225,6 +243,11 @@ uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* T
 
     uint64_t StartingHostPC = BlockBegin;
     uint64_t StartingGuestRIP = InlineTail->RIP;
+
+    if (IsLastVolatileBlock(Thread, InlineTail)) {
+      // Shared volatile block: its tail names the slot it was first compiled for.
+      StartingGuestRIP = Thread->VolatileEntryRIP;
+    }
 
     for (uint32_t i = 0; i < InlineTail->NumberOfRIPEntries; ++i) {
       auto Offset = FEXCore::Utils::vl64pair::Decode(RIPEntry);
@@ -1146,6 +1169,389 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
   };
 }
 
+bool ContextImpl::IsVolatileCode(uint64_t Address, uint64_t Size) const {
+  const uint32_t N = NumVolatileCodeRegions.load(std::memory_order_acquire);
+  for (uint32_t i = 0; i < N; i++) {
+    const uint64_t Base = VolatileCodeRegions[i].Base;
+    const uint64_t End = VolatileCodeRegions[i].End;
+    if (Base != End && Base < Address + Size && Address < End) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void ContextImpl::AddVolatileCodeRegion(uint64_t Base, uint64_t Size) {
+  std::scoped_lock lk(VolatileCodeMutex);
+  if (IsVolatileCode(Base)) {
+    return;
+  }
+  const uint32_t N = NumVolatileCodeRegions.load(std::memory_order_relaxed);
+  uint32_t Slot = N;
+  for (uint32_t i = 0; i < N; i++) {
+    if (VolatileCodeRegions[i].Base == VolatileCodeRegions[i].End) {
+      Slot = std::min(Slot, i); // Left by RemoveVolatileCode
+    }
+  }
+  if (Slot >= MaxVolatileCodeRegions) {
+    return;
+  }
+  auto& Region = VolatileCodeRegions[Slot];
+  Region.Base = Base;
+  Region.End = Base + Size;
+  NumVolatileCodeRegions.store(std::max(N, Slot + 1), std::memory_order_release);
+}
+
+void ContextImpl::RemoveVolatileCode(uint64_t Base, uint64_t End) {
+  std::scoped_lock lk(VolatileCodeMutex);
+  const uint32_t N = NumVolatileCodeRegions.load(std::memory_order_relaxed);
+  for (uint32_t i = 0; i < N; i++) {
+    auto& Region = VolatileCodeRegions[i];
+    // Freeing a part of an allocation changes nothing for the rest: its code is still checked on every entry.
+    if (Base <= Region.Base && Region.End <= End) {
+      Region.End = Region.Base.load();
+    }
+  }
+}
+
+// The Target of a content-cache key for a block whose exit target is only known at run time. No direct
+// jmp can produce it (it would be a jump to the last byte of the address space).
+static constexpr uint64_t VolatileDynamicTarget = ~0ULL;
+
+static uint64_t VolatileKeyHash(const uint8_t* Bytes, uint8_t Len, uint64_t Target) {
+  uint64_t H = 0xcbf29ce484222325ULL ^ Target;
+  for (uint8_t i = 0; i < Len; i++) {
+    H = (H ^ Bytes[i]) * 0x100000001b3ULL;
+  }
+  return H ^ (H >> 29);
+}
+
+static uint64_t VolatileRipSlot(uint64_t RIP) {
+  uint64_t H = RIP * 0x9E3779B97F4A7C15ULL;
+  return H ^ (H >> 29);
+}
+
+// A block in a volatile region. It is never added to the lookup caches, so this runs on every visit. Blocks of the
+// form [one position-independent instruction][jmp rel8/rel32 out of the region] produce the same host code wherever they
+// are (the JIT resolves the exit to an absolute target), so they are cached by content for the thread's current code
+// buffer. Anything else is compiled for this one visit.
+uintptr_t ContextImpl::CompileVolatileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP) {
+  Thread->VolatileEntryRIP = GuestRIP;
+
+  // Ordinary code is compiled in multiblocks like any other code (loops stay inside one block). A block is identified by
+  // its RIP and the hash of the bytes of all its sub-blocks, which is checked again on every entry. A private region can
+  // also hold slots, code the guest writes and runs one instruction at a time: those are compiled as they are.
+  bool Ordinary = false;
+  uint64_t VolatileMaxInst = 2;
+  // Hardware breakpoints are compiled into the block like single-step checks are, and are not part of its bytes.
+  const bool TFSet = Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC] || SyscallHandler->HasGuestBreakpoints();
+
+  // Fast path: hash the bytes of each cached version of this RIP directly, without decoding.
+  if (!TFSet) {
+    const auto Range = SyscallHandler->QueryGuestExecutableRange(Thread, GuestRIP);
+    const void* Buffer = Thread->CPUBackend->GetCurrentCodeBufferPtr();
+    const uint64_t Generation = Thread->CPUBackend->GetCurrentCodeBufferGeneration();
+    uintptr_t Host = 0;
+    if (Range.Size && GuestRIP >= Range.Base) {
+      const uint64_t RangeEnd = Range.Base + Range.Size;
+      std::shared_lock lk(VolatileRipMutex);
+      if (!VolatileRipCache.empty()) {
+        const uint64_t H = VolatileRipSlot(GuestRIP);
+        // Versions of one function mostly cover the same bytes: read and hash those once.
+        const decltype(VolatileRipEntry::Ranges)* Hashed = nullptr;
+        uint64_t LiveHash = 0;
+        for (size_t i = 0; i < 16; i++) {
+          const auto& E = VolatileRipCache[(H + i) & (VolatileRipCache.size() - 1)];
+          if (!E.Host || E.RIP != GuestRIP || E.Buffer != Buffer || E.Generation != Generation || E.Ranges.empty()) {
+            continue;
+          }
+          // Every byte the block was compiled from must still be in the executable range of its entry.
+          bool InRange = true;
+          for (const auto& [Entry, Size] : E.Ranges) {
+            if (Entry < Range.Base || Entry + Size > RangeEnd) {
+              InRange = false;
+              break;
+            }
+          }
+          if (!InRange) {
+            continue;
+          }
+          if (!Hashed || *Hashed != E.Ranges) {
+            Hashed = &E.Ranges;
+            LiveHash = HashRanges(E.Ranges);
+          }
+          if (LiveHash == E.Hash) {
+            Host = E.Host;
+            break;
+          }
+        }
+      }
+    }
+    if (Host) {
+      return Host;
+    }
+  }
+
+  Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, VolatileMaxInst);
+  Thread->FrontendDecoder->DecodeLoop(reinterpret_cast<const uint8_t*>(GuestRIP));
+  const auto* BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
+
+  if (BlockInfo->Blocks.size() == 1 && BlockInfo->Blocks[0].NumInstructions == VolatileMaxInst) {
+    const auto& Last = BlockInfo->Blocks[0].DecodedInstructions[VolatileMaxInst - 1];
+    if (BlockInfo->Blocks[0].BlockStatus == FEXCore::Frontend::Decoder::DecodedBlockStatus::SUCCESS && Last.TableInfo &&
+        !(Last.TableInfo->Flags & (FEXCore::X86Tables::InstFlags::FLAGS_SETS_RIP | FEXCore::X86Tables::InstFlags::FLAGS_BLOCK_END))) {
+      // The limit cut it off, so it is not a slot.
+      Ordinary = true;
+      VolatileMaxInst = 1000;
+      Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, VolatileMaxInst);
+      Thread->FrontendDecoder->DecodeLoop(reinterpret_cast<const uint8_t*>(GuestRIP));
+      BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
+    }
+  }
+
+  bool Eligible = false;
+  uint8_t Len = 0;
+  uint8_t Bytes[15] {};
+  uint64_t Target = 0;
+  // Code compiled with the trap flag set (single-step checks) or with full SMC checks (they embed the guest address of
+  // every instruction) is not the same wherever it sits, so neither is shared by content.
+  const bool ShareByContent = !TFSet && Config.SMCChecks != FEXCore::Config::CONFIG_SMC_FULL;
+  if (!Ordinary && BlockInfo->Blocks.size() == 1 && !BlockInfo->Blocks[0].ForceFullSMCDetection) {
+    const auto& Block = BlockInfo->Blocks[0];
+    auto PositionDependent = [](const FEXCore::X86Tables::DecodedOperand& Op) {
+      return Op.IsRIPRelative() || Op.IsRIPRelativeRelocation() || Op.IsLiteralRelocation() || Op.IsGPRIndirectRelocation() ||
+             Op.IsSIBRelocation() || Op.IsLiteralPatchable();
+    };
+    // The code of these holds the guest address of the instruction, for the exception it can raise.
+    auto RaisesAtOwnAddress = [](const FEXCore::X86Tables::DecodedInst& I) {
+      const auto Dispatch = I.TableInfo->OpcodeDispatcher.OpDispatch;
+      return Dispatch == &IR::OpDispatchBuilder::DIVOp || Dispatch == &IR::OpDispatchBuilder::IDIVOp || Dispatch == &IR::OpDispatchBuilder::INTOp;
+    };
+    // A lone instruction whose exit target comes from the guest state at run time: ret / ret imm16 (the
+    // stack) or jmp r/m without a RIP-relative operand. Its host code reads nothing of its own address (RETOp pops the
+    // target and exits through the call-ret stack or the dispatcher; JUMPAbsoluteOp exits through the dispatcher), so
+    // every copy of the same bytes shares one translation, keyed by the bytes and the dynamic-target sentinel.
+    auto DynamicExit = [&](const FEXCore::X86Tables::DecodedInst& I) {
+      if (!I.TableInfo || I.PC != GuestRIP || I.InstSize == 0 || I.InstSize > 15 || Block.Size != I.InstSize) {
+        return false;
+      }
+      const auto Dispatch = I.TableInfo->OpcodeDispatcher.OpDispatch;
+      if (Dispatch == &IR::OpDispatchBuilder::RETOp) {
+        return true;
+      }
+      if (Dispatch == &IR::OpDispatchBuilder::JUMPAbsoluteOp) {
+        return !PositionDependent(I.Dest) && !PositionDependent(I.Src[0]) && !PositionDependent(I.Src[1]) && !PositionDependent(I.Src[2]);
+      }
+      return false;
+    };
+    if (Block.Entry == GuestRIP && Block.BlockStatus == FEXCore::Frontend::Decoder::DecodedBlockStatus::SUCCESS && Block.NumInstructions == 2) {
+      const auto& I0 = Block.DecodedInstructions[0];
+      const auto& I1 = Block.DecodedInstructions[1];
+      const auto* P0 = reinterpret_cast<const uint8_t*>(GuestRIP);
+      if (I0.TableInfo && I1.TableInfo && I0.PC == GuestRIP && I0.InstSize > 0 && I0.InstSize <= 15 &&
+          !(I0.TableInfo->Flags & (FEXCore::X86Tables::InstFlags::FLAGS_SETS_RIP | FEXCore::X86Tables::InstFlags::FLAGS_BLOCK_END)) &&
+          !PositionDependent(I0.Dest) && !PositionDependent(I0.Src[0]) && !PositionDependent(I0.Src[1]) &&
+          !PositionDependent(I0.Src[2]) && !(I0.OPRaw >= 0xD8 && I0.OPRaw <= 0xDF) && !RaisesAtOwnAddress(I0)) {
+        const auto* P1 = P0 + I0.InstSize;
+        int64_t Disp = 0;
+        bool IsJmp = false;
+        if (I1.InstSize == 5 && P1[0] == 0xE9) {
+          int32_t D;
+          memcpy(&D, P1 + 1, sizeof(D));
+          Disp = D;
+          IsJmp = true;
+        } else if (I1.InstSize == 2 && P1[0] == 0xEB) {
+          Disp = static_cast<int8_t>(P1[1]);
+          IsJmp = true;
+        }
+        if (IsJmp) {
+          Target = GuestRIP + I0.InstSize + I1.InstSize + Disp;
+          Len = I0.InstSize;
+          memcpy(Bytes, P0, Len);
+          // The host code is [translate(I0)][exit to Target]; given the bytes of I0 (position independent) and the
+          // absolute Target it is the same wherever the block sits, so it is shared by content. A volatile Target is
+          // fine too: an exit to volatile code is never backpatched (see ExitFunctionLink), so it re-resolves Target
+          // through the dispatcher on every execution, exactly as a fresh compile would. A jump back into the block is
+          // no exit at all.
+          Eligible = ShareByContent && Target - GuestRIP >= Block.Size;
+        } else if (I1.TableInfo->OpcodeDispatcher.OpDispatch == &IR::OpDispatchBuilder::RETOp && I0.InstSize + I1.InstSize <= sizeof(Bytes)) {
+          // A function of one instruction: the same as a lone ret, with both instructions in the key.
+          Len = I0.InstSize + I1.InstSize;
+          memcpy(Bytes, P0, Len);
+          Target = VolatileDynamicTarget;
+          Eligible = ShareByContent;
+        }
+      }
+    } else if (Block.Entry == GuestRIP && Block.BlockStatus == FEXCore::Frontend::Decoder::DecodedBlockStatus::SUCCESS &&
+               Block.NumInstructions == 1 && DynamicExit(Block.DecodedInstructions[0])) {
+      Len = static_cast<uint8_t>(Block.DecodedInstructions[0].InstSize);
+      memcpy(Bytes, reinterpret_cast<const uint8_t*>(GuestRIP), Len);
+      Target = VolatileDynamicTarget;
+      Eligible = ShareByContent;
+    }
+  }
+
+  // The decode the key was taken from. The compile below decodes again, and only a translation of the
+  // same bytes may go into the cache under this key (another thread can rewrite a slot in between).
+  const uint64_t ClassifyDecodeHash = Eligible ? HashDecodedBlocks(BlockInfo) : 0;
+
+  if (Eligible) {
+    const void* Buffer = Thread->CPUBackend->GetCurrentCodeBufferPtr();
+    const uint64_t Generation = Thread->CPUBackend->GetCurrentCodeBufferGeneration();
+    uintptr_t Host = 0;
+    {
+      std::shared_lock lk(VolatileCacheMutex);
+      if (!VolatileCache.empty()) {
+        const uint64_t H = VolatileKeyHash(Bytes, Len, Target);
+        for (size_t i = 0; i < 8; i++) {
+          const auto& E = VolatileCache[(H + i) & (VolatileCache.size() - 1)];
+          if (E.Host && E.Buffer == Buffer && E.Generation == Generation && E.Target == Target && E.Len == Len &&
+              !memcmp(E.Bytes, Bytes, Len)) {
+            Host = E.Host;
+            break;
+          }
+        }
+      }
+    }
+    if (Host) {
+      Thread->FrontendDecoder->DelayedDisownBuffer();
+      Thread->FrontendDecoder->ValidateDisownedOrFree();
+      Thread->OpDispatcher->ValidateDisownedOrFree();
+      return Host;
+    }
+  }
+
+  // Any other volatile block goes into the RIP cache after it is compiled. A block that ends in an invalid
+  // instruction (a trap the guest placed on purpose) is as cacheable as any other: its code depends on its bytes only.
+  bool RipCacheable = false;
+  uint64_t ProbeDecodeHash = 0;
+  uint64_t ProbeHash = 0;
+  fextl::vector<std::pair<uint64_t, uint32_t>> ProbeRanges;
+  // Not slots, blocks that end in a direct jmp: they hold a new instruction at a new address on almost every visit and
+  // would only flush the cache.
+  auto IsSlot = [&]() {
+    const auto& Block = BlockInfo->Blocks[0];
+    const auto OP = Block.NumInstructions ? Block.DecodedInstructions[Block.NumInstructions - 1].OPRaw : 0;
+    return !Ordinary && (OP == 0xE9 || OP == 0xEB);
+  };
+  if (!Eligible && !TFSet && !BlockInfo->Blocks.empty() && BlockInfo->Blocks.size() <= 256 &&
+      BlockInfo->Blocks[0].Entry == GuestRIP && !IsSlot()) {
+    using Status = FEXCore::Frontend::Decoder::DecodedBlockStatus;
+    const auto Range = SyscallHandler->QueryGuestExecutableRange(Thread, GuestRIP);
+    const uint64_t RangeEnd = Range.Base + Range.Size;
+    RipCacheable = Range.Size && GuestRIP >= Range.Base;
+    for (const auto& Block : BlockInfo->Blocks) {
+      if (!RipCacheable) {
+        break;
+      }
+      if (Block.Size >= 65536 || !(Block.BlockStatus == Status::SUCCESS || Block.BlockStatus == Status::INVALID_INST ||
+                                   Block.BlockStatus == Status::UNIMPLEMENTED_INST)) {
+        RipCacheable = false;
+        break;
+      }
+      if (Block.Size) {
+        ProbeRanges.emplace_back(Block.Entry, static_cast<uint32_t>(Block.Size));
+      }
+      if (Block.BlockStatus != Status::SUCCESS && Block.Entry == GuestRIP && Block.NumInstructions == 1) {
+        // The entry starts with an instruction FEX could not decode: a trap the guest placed on purpose, compiled as an
+        // exception raised at the entry. That depends on exactly the bytes the decoder examined to reject it, which
+        // therefore belong to the block's identity. The bytes after them do not, and must stay out: they can change on
+        // every visit while the trap itself stays the same.
+        // An invalid instruction after other instructions only ends the block; the exit there is compiled on its own.
+        const uint64_t Len = Block.FailExaminedSize ? Block.FailExaminedSize : 15;
+        if (GuestRIP + Len > RangeEnd) {
+          RipCacheable = false;
+          break;
+        }
+        ProbeRanges.emplace_back(GuestRIP, static_cast<uint32_t>(Len));
+      }
+    }
+    if (RipCacheable && !ProbeRanges.empty()) {
+      ProbeDecodeHash = HashDecodedBlocks(BlockInfo);
+      ProbeHash = HashRanges(ProbeRanges);
+    }
+    RipCacheable = ProbeDecodeHash && ProbeHash;
+  }
+
+  // Compile for this visit only: no lookup cache entry, no executable-range tracking (so no write trap).
+  Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, VolatileMaxInst);
+  FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITCount, 1);
+  auto [CompiledCode, DebugData, StartAddr, Length, NeedsAddGuestCodeRanges] = CompileCode(Thread, GuestRIP, VolatileMaxInst);
+  auto CodePtr = CompiledCode.EntryPoints[GuestRIP];
+  if (CodePtr == nullptr) {
+    return 0;
+  } else if (!DebugData) {
+    return reinterpret_cast<uintptr_t>(CodePtr);
+  }
+  if (!CodeCache.IsGeneratingCache) {
+    Thread->CPUBackend->ClearRelocations();
+  }
+  Thread->FrontendDecoder->ValidateDisownedOrFree();
+  Thread->OpDispatcher->ValidateDisownedOrFree();
+
+  if (Eligible && (!ClassifyDecodeHash || Thread->ReuseDecodeHash != ClassifyDecodeHash)) {
+    // The bytes changed between the classification and the compile: correct for this visit, not for the key.
+    return reinterpret_cast<uintptr_t>(CodePtr);
+  }
+
+  if (Eligible) {
+    const void* Buffer = Thread->CPUBackend->GetCurrentCodeBufferPtr();
+    const uint64_t Generation = Thread->CPUBackend->GetCurrentCodeBufferGeneration();
+    std::scoped_lock lk(VolatileCacheMutex);
+    if (VolatileCache.empty()) {
+      VolatileCache.resize(8192);
+    }
+    const uint64_t H = VolatileKeyHash(Bytes, Len, Target);
+    size_t Slot = H & (VolatileCache.size() - 1);
+    for (size_t i = 0; i < 8; i++) {
+      const size_t Idx = (H + i) & (VolatileCache.size() - 1);
+      const auto& E = VolatileCache[Idx];
+      if (!E.Host || E.Buffer != Buffer || E.Generation != Generation ||
+          (E.Target == Target && E.Len == Len && !memcmp(E.Bytes, Bytes, Len))) {
+        Slot = Idx;
+        break;
+      }
+    }
+    auto& E = VolatileCache[Slot];
+    E.Buffer = Buffer;
+    E.Generation = Generation;
+    E.Target = Target;
+    E.Host = reinterpret_cast<uintptr_t>(CodePtr);
+    E.Len = Len;
+    memcpy(E.Bytes, Bytes, Len);
+  } else {
+    // Thread->ReuseDecodeHash is the hash of the decode CompileCode just compiled (GenerateIR sets it); a different
+    // value means the bytes changed in between, and the code is not kept.
+    if (RipCacheable && Thread->ReuseDecodeHash == ProbeDecodeHash && HashRanges(ProbeRanges) == ProbeHash) {
+      const void* Buffer = Thread->CPUBackend->GetCurrentCodeBufferPtr();
+      const uint64_t Generation = Thread->CPUBackend->GetCurrentCodeBufferGeneration();
+      std::unique_lock lk(VolatileRipMutex);
+      if (VolatileRipCache.empty()) {
+        VolatileRipCache.resize(65536);
+      }
+      const uint64_t H = VolatileRipSlot(GuestRIP);
+      // Prefer a free or stale slot, or this exact version; otherwise replace the last slot probed.
+      size_t Slot = (H + 15) & (VolatileRipCache.size() - 1);
+      for (size_t i = 0; i < 16; i++) {
+        const size_t Idx = (H + i) & (VolatileRipCache.size() - 1);
+        const auto& E = VolatileRipCache[Idx];
+        if (!E.Host || E.Buffer != Buffer || E.Generation != Generation || (E.RIP == GuestRIP && E.Hash == ProbeHash && E.Ranges == ProbeRanges)) {
+          Slot = Idx;
+          break;
+        }
+      }
+      auto& E = VolatileRipCache[Slot];
+      E.Buffer = Buffer;
+      E.Generation = Generation;
+      E.RIP = GuestRIP;
+      E.Hash = ProbeHash;
+      E.Host = reinterpret_cast<uintptr_t>(CodePtr);
+      E.Ranges = std::move(ProbeRanges);
+    }
+  }
+  return reinterpret_cast<uintptr_t>(CodePtr);
+}
+
 // Puts back the translation of GuestRIP from the current code buffer when the guest bytes it was compiled from are back
 // (same decode, same hash). Returns 0 (decoder reset for a normal compile) otherwise.
 uintptr_t ContextImpl::TryReuseBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst) {
@@ -1233,6 +1639,10 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
     return HostCode;
   }
 
+  if (IsVolatileCode(GuestRIP)) {
+    return Thread->VolatileEntryHost = CompileVolatileBlock(Thread, GuestRIP);
+  }
+
   // Threads running the same code miss on the same entry at the same time. If they each compile it, the copies fill the code
   // buffer and the clear that follows makes all of them miss together again. So take turns, and look again when it's our turn.
   // No fork can see this held: forking takes CodeInvalidationMutex exclusively.
@@ -1257,7 +1667,9 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
     if (!SyscallHandler->HasGuestBreakpoints()) {
       Hit = DiskCache.Lookup(Thread, Region, GuestRIP, DiskCacheGuestCodeKey);
     }
-    if (Hit && !DiskCache.IsValidating()) {
+    // Persisted code can predate volatile-page promotion and omit the decoder's boundary/SMC policy.
+    if (Hit && !DiskCache.IsValidating() &&
+        std::none_of(Hit->GuestPages.begin(), Hit->GuestPages.end(), [&](auto Page) { return IsVolatileCode(Page); })) {
       auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit->HostCode);
       if (LoadedCode.BlockBegin) {
         for (auto& CodePage : Hit->GuestPages) {

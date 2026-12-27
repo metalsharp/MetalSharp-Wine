@@ -114,6 +114,10 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
   // The low address of the call-ret stack allocation (not including guard pages)
   void* CallRetStackBase {};
 
+  // Guest RIP of the volatile-region block this thread entered last (see ContextImpl::CompileVolatileBlock).
+  uint64_t VolatileEntryRIP {};
+  // The host code returned for it: the RIP above belongs to that block only.
+  uintptr_t VolatileEntryHost {};
   // Hash of the guest bytes of the last decoded compile unit (see ContextImpl::TryReuseBlock).
   uint64_t ReuseDecodeHash {};
 
