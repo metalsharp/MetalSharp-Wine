@@ -135,27 +135,33 @@ static inline void HashMix(uint64_t& H, uint64_t V) {
   H ^= H >> 32;
 }
 
-static inline void HashGuestRange(uint64_t& H, uint64_t Entry, uint64_t Size) {
+// Returns false if the code can't be read (any more).
+static bool HashGuestRange(uint64_t& H, uint64_t Entry, uint64_t Size) {
   HashMix(H, Entry);
   HashMix(H, Size);
   const auto* P = reinterpret_cast<const uint8_t*>(Entry);
-  uint64_t i = 0;
-  for (; i + 8 <= Size; i += 8) {
-    uint64_t V;
-    memcpy(&V, P + i, sizeof(V));
-    HashMix(H, V);
+  while (Size) {
+    uint64_t Words[32] {};
+    const auto Length = std::min<uint64_t>(Size, sizeof(Words));
+    if (!GuestCodeRead::Read(Words, P, Length)) {
+      return false;
+    }
+    for (uint64_t i = 0; i * 8 < Length; ++i) {
+      HashMix(H, Words[i]);
+    }
+    P += Length;
+    Size -= Length;
   }
-  uint64_t Tail = 0;
-  if (i < Size) {
-    memcpy(&Tail, P + i, Size - i);
-  }
-  HashMix(H, Tail ^ (Size - i) << 56);
+  return true;
 }
 
+// Returns 0 if the code can't be read (any more).
 static uint64_t HashDecodedBlocks(const FEXCore::Frontend::Decoder::DecodedBlockInformation* BlockInfo) {
   uint64_t H = 0x9E3779B97F4A7C15ULL ^ BlockInfo->Blocks.size();
   for (const auto& Block : BlockInfo->Blocks) {
-    HashGuestRange(H, Block.Entry, Block.Size);
+    if (!HashGuestRange(H, Block.Entry, Block.Size)) {
+      return 0;
+    }
     // Identical bytes can require different code after a page loses executable permission.
     HashMix(H, Block.ForceFullSMCDetection);
     HashMix(H, static_cast<uint64_t>(Block.BlockStatus));
@@ -164,11 +170,12 @@ static uint64_t HashDecodedBlocks(const FEXCore::Frontend::Decoder::DecodedBlock
     // NOEXEC/PARTIAL_DECODE bytes may be inaccessible and must not be read here.
     if (!Block.Size && Block.FailExaminedSize &&
         (Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::INVALID_INST ||
-         Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::UNIMPLEMENTED_INST)) {
-      HashGuestRange(H, Block.Entry, Block.FailExaminedSize);
+         Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::UNIMPLEMENTED_INST) &&
+        !HashGuestRange(H, Block.Entry, Block.FailExaminedSize)) {
+      return 0;
     }
   }
-  return H;
+  return H ? H : 1;
 }
 
 ContextImpl::JITBlockInfo ContextImpl::GetBlockInfoFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) const {
@@ -1158,6 +1165,13 @@ uintptr_t ContextImpl::TryReuseBlock(FEXCore::Core::InternalThreadState* Thread,
 
   Thread->FrontendDecoder->DecodeLoop(reinterpret_cast<const uint8_t*>(GuestRIP));
   const auto* BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
+  // Protect the pages before the bytes are compared, like GenerateIR does before its last decode: a write from then on
+  // faults and waits for CodeInvalidationMutex, then invalidates the block that is put back here.
+  for (auto CodePage : BlockInfo->CodePages) {
+    if (!Thread->LookupCache->HasCodeInPage(CodePage) && SyscallHandler->QueryGuestExecutableRange(Thread, CodePage).Writable) {
+      SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+    }
+  }
   if (HashDecodedBlocks(BlockInfo) != Entry.Hash) {
     Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst);
     return 0;
@@ -1394,8 +1408,8 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
   }
 
   // Remember translations of code that can be rewritten, for TryReuseBlock.
-  if (NeedsAddGuestCodeRanges && !SyscallHandler->HasGuestBreakpoints() && !Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC] &&
-      SyscallHandler->QueryGuestExecutableRange(Thread, GuestRIP).Writable) {
+  if (NeedsAddGuestCodeRanges && Thread->ReuseDecodeHash && !SyscallHandler->HasGuestBreakpoints() &&
+      !Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC] && SyscallHandler->QueryGuestExecutableRange(Thread, GuestRIP).Writable) {
     std::scoped_lock lk(ReuseCacheMutex);
     if (ReuseCache.size() >= 262144) {
       ReuseCache.clear();
