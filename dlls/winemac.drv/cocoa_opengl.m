@@ -271,7 +271,7 @@ void macdrv_make_context_current(WineOpenGLContext *context, WineContentView *vi
         if ([currentContext isKindOfClass:[WineOpenGLContext class]])
         {
             [WineOpenGLContext clearCurrentContext];
-            if (currentContext != context)
+            if (!context)
                 [currentContext removeFromViews:YES];
         }
 

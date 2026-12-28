@@ -1150,7 +1150,7 @@ static void framebuffer_surface_flush( struct opengl_drawable *drawable, UINT fl
     {
         SIZE size = drawable->virtual_size;
 
-        make_thread_context_current( surface->root_context, NULL );
+        make_thread_context_current( surface->root_context, surface->target );
 
         TRACE( "Resizing drawable %p/%u to %s\n", drawable, drawable->read_fbo, debugstr_size( &size ) );
         resize_framebuffer( drawable, drawable->read_fbo, TRUE, size );
@@ -1195,7 +1195,7 @@ static BOOL framebuffer_surface_swap( struct opengl_drawable *drawable )
     {
         GLint front, back;
 
-        make_thread_context_current( surface->root_context, NULL );
+        make_thread_context_current( surface->root_context, surface->target );
 
         if (drawable->draw_fbo != drawable->read_fbo)
         {
@@ -1231,7 +1231,8 @@ static BOOL framebuffer_surface_swap( struct opengl_drawable *drawable )
 
     if (surface->target)
     {
-        make_thread_context_current( surface->root_context, surface->target );
+        if (!drawable->doublebuffer)
+            make_thread_context_current( surface->root_context, surface->target );
         blit_framebuffer_surface( drawable );
         if (!surface->swapchain) opengl_drawable_swap( surface->target );
     }
