@@ -207,7 +207,7 @@ struct window
     CAMetalLayer *layer;
     wmgl_surface *surface;
     wmgl_context *context;
-    int format, width, height, major, minor, profile, interval, scale_framebuffer;
+    int format, width, height, major, minor, profile, forward, debug, interval, scale_framebuffer;
     GLFWframebuffersizefun fb_size_callback;
     GLFWwindowcontentscalefun content_scale_callback;
 };
@@ -251,6 +251,40 @@ static void on_main(dispatch_block_t block)
 {
     if ([NSThread isMainThread]) block();
     else dispatch_sync(dispatch_get_main_queue(), block);
+}
+
+/* Query the actual version, profile, and flags of the newly created context
+ * (matching GLFW's _glfwRefreshContextAttribs), rather than echoing the
+ * minimum hints requested before creation. */
+static void refresh_context_attribs(struct window *w)
+{
+    void (*getIntegerv)(unsigned int, int *) = core.get_proc_address("glGetIntegerv");
+    struct window *prev = current;
+    int major = 0, minor = 0, profile = 0, flags = 0;
+
+    if (!getIntegerv || !core.make_current(w->context, NULL, NULL)) return;
+    getIntegerv(0x821B /* GL_MAJOR_VERSION */, &major);
+    getIntegerv(0x821C /* GL_MINOR_VERSION */, &minor);
+    if (major > 0)
+    {
+        w->major = major;
+        w->minor = minor;
+    }
+    if (w->major > 3 || (w->major == 3 && w->minor >= 2))
+    {
+        getIntegerv(0x9126 /* GL_CONTEXT_PROFILE_MASK */, &profile);
+        if (profile & 1 /* GL_CONTEXT_CORE_PROFILE_BIT */) w->profile = GLFW_OPENGL_CORE_PROFILE;
+        else if (profile & 2 /* GL_CONTEXT_COMPATIBILITY_PROFILE_BIT */) w->profile = GLFW_OPENGL_COMPAT_PROFILE;
+        else w->profile = GLFW_OPENGL_ANY_PROFILE;
+    }
+    if (w->major >= 3)
+    {
+        getIntegerv(0x821E /* GL_CONTEXT_FLAGS */, &flags);
+        w->forward = (flags & 1 /* GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT */) ? GLFW_TRUE : GLFW_FALSE;
+        w->debug = (flags & 2 /* GL_CONTEXT_FLAG_DEBUG_BIT */) ? GLFW_TRUE : GLFW_FALSE;
+    }
+    if (prev) core.make_current(prev->context, prev->surface, prev->surface);
+    else core.make_current(NULL, NULL, NULL);
 }
 
 GLFWwindow *glfwCreateWindow(int width, int height, const char *title, GLFWmonitor *monitor, GLFWwindow *share)
@@ -313,10 +347,14 @@ GLFWwindow *glfwCreateWindow(int width, int height, const char *title, GLFWmonit
     w->major = hints.major;
     w->minor = hints.minor;
     w->profile = hints.profile;
+    w->forward = hints.forward ? GLFW_TRUE : GLFW_FALSE;
+    w->debug = hints.debug ? GLFW_TRUE : GLFW_FALSE;
     w->interval = 0;
+    refresh_context_attribs(w);
     core.surface_flush(w->surface, WMGL_FLUSH_INTERVAL, w->width, w->height, w->interval);
-    TRACE("glfwCreateWindow %dx%d: OpenGL %d.%d profile 0x%x -> window %p, surface %p, context %p", width, height,
-          hints.major, hints.minor, hints.profile, (void *)window, (void *)w->surface, (void *)w->context);
+    TRACE("glfwCreateWindow %dx%d: OpenGL %d.%d (requested %d.%d) profile 0x%x -> window %p, surface %p, context %p",
+          width, height, w->major, w->minor, hints.major, hints.minor, w->profile, (void *)window, (void *)w->surface,
+          (void *)w->context);
     return window;
 }
 
@@ -583,6 +621,8 @@ int glfwGetWindowAttrib(GLFWwindow *window, int attrib)
         case GLFW_CONTEXT_VERSION_MAJOR: return w->major;
         case GLFW_CONTEXT_VERSION_MINOR: return w->minor;
         case GLFW_OPENGL_PROFILE: return w->profile;
+        case GLFW_OPENGL_FORWARD_COMPAT: return w->forward;
+        case GLFW_CONTEXT_DEBUG: return w->debug;
         default: break;
         }
     }
