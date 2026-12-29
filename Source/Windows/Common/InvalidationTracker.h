@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <bitset>
 #include <FEXCore/Utils/IntervalList.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <mutex>
@@ -93,13 +94,20 @@ private:
   // Removes per-page RWX fault counters overlapping [Begin, End). Must be called with IntervalsLock held exclusively.
   void ClearRWXPageFaultCountsLocked(uint64_t Begin, uint64_t End);
 
-  static constexpr uint32_t kInlineSMCPromotionThreshold = 8;
+  // Write faults on a page with code. A JIT fills a page once, writing each place a single time, and its code is slower
+  // with inline checks, so only the faults on a place that was written before count towards them.
+  struct RWXPageFaults {
+    std::bitset<FEXCore::Utils::FEX_PAGE_SIZE / 16> Written;
+    uint32_t Repeats {};
+  };
+
+  static constexpr uint32_t kInlineSMCPromotionThreshold = 32;
 
   FEXCore::IntervalList<uint64_t> XIntervals;
   FEXCore::IntervalList<uint64_t> RWXIntervals;
   // Writable code ranges that are never trapped, code from them is validated inline instead.
   FEXCore::IntervalList<uint64_t> InlineSMCIntervals;
-  std::unordered_map<uint64_t, uint32_t> RWXPageFaultCounts; // Protected by IntervalsLock
+  std::unordered_map<uint64_t, RWXPageFaults> RWXPageFaultCounts; // Protected by IntervalsLock
   std::shared_mutex IntervalsLock;
   FEXCore::Context::Context& CTX;
   const std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*>& Threads;
