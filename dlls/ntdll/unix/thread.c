@@ -593,8 +593,11 @@ static NTSTATUS context_to_server( struct context_data *to, USHORT to_machine, c
             to->integer.arm64_regs.x19[11] = from->Lr;
             to->ctl.arm64_regs.sp     = from->Sp;
             to->ctl.arm64_regs.pc     = from->Pc;
+            to->ctl.arm64_regs.pstate = from->Cpsr & cpsr_user_mask;
+#ifdef __aarch64__
             /* bits 16-19 carry the x86 PF, AF and DF of emulated code (see eflags_to_cpsr) */
-            to->ctl.arm64_regs.pstate = from->Cpsr & (cpsr_user_mask | 0x000f0000);
+            if (is_emulated_code( from->Pc )) to->ctl.arm64_regs.pstate |= from->Cpsr & 0x000f0000;
+#endif
         }
         if (flags & CONTEXT_ARM64_INTEGER)
         {
