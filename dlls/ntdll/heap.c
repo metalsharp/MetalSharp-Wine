@@ -2051,6 +2051,18 @@ static inline struct block *group_pop_free_block( struct group *group, SIZE_T bl
     return group_get_block( group, block_size, i );
 }
 
+static inline BOOL group_has_remote_frees( const struct group *group )
+{
+#ifdef _WIN64
+    return ReadNoFence64( &group->thread_free ) != 0;
+#else
+    /* On i386, Wine's ReadNoFence64 uses x87 fildq/fistpq, which rounds 64-bit
+     * bitmasks to 53-bit doubles under reduced-precision x87 emulators (FEX WoW64). */
+    const LONG *words = (const LONG *)&group->thread_free;
+    return (ReadNoFence( &words[0] ) | ReadNoFence( &words[1] )) != 0;
+#endif
+}
+
 /* mimalloc-style temporal cadence collection: promote local_free_bits and batch-harvest
  * concurrent remote frees from thread_free once free_bits is exhausted */
 static inline ULONG64 group_collect( struct group *group )
@@ -2058,7 +2070,7 @@ static inline ULONG64 group_collect( struct group *group )
     ULONG64 free_bits = group->local_free_bits;
 
     group->local_free_bits = 0;
-    if (!free_bits || ReadNoFence64( &group->thread_free ))
+    if (!free_bits || group_has_remote_frees( group ))
         free_bits |= (ULONG64)InterlockedAnd64( &group->thread_free, 0 );
 
     group->free_bits = free_bits;
@@ -2140,9 +2152,11 @@ static inline ULONG heap_current_thread_affinity(void)
 
     if (affinity) return affinity;
 
+    used = InterlockedCompareExchange64( &lfh_exclusive_slots_used, 0, 0 );
     for (;;)
     {
-        used = ReadNoFence64( &lfh_exclusive_slots_used );
+        LONG64 prev;
+
         free_slots = ~(ULONG64)used & all_slots_mask;
         if (!free_slots)
         {
@@ -2150,12 +2164,14 @@ static inline ULONG heap_current_thread_affinity(void)
             break;
         }
         bit = group_ctz64( free_slots );
-        if (InterlockedCompareExchange64( &lfh_exclusive_slots_used,
-                                          used | ((LONG64)1 << bit), used ) == used)
+        prev = InterlockedCompareExchange64( &lfh_exclusive_slots_used,
+                                             used | ((LONG64)1 << bit), used );
+        if (prev == used)
         {
             affinity = bit + 1;
             break;
         }
+        used = prev;
     }
 
     NtCurrentTeb()->HeapVirtualAffinity = affinity;
