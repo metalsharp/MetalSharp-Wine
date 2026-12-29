@@ -789,7 +789,7 @@ static BOOL handle_syscall_fault( struct thread_data *data, ucontext_t *context,
         TRACE( "returning to handler\n" );
         REGn_sig(0, context) = (DWORD)data->jmp_buf;
         REGn_sig(1, context) = 1;
-        PC_sig(context)      = (DWORD)longjmp;
+        PC_sig(context)      = (DWORD)_longjmp;
         data->jmp_buf = NULL;
     }
     else if ((frame = get_syscall_frame( data )))

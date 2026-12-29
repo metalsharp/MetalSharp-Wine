@@ -1861,7 +1861,7 @@ static BOOL handle_syscall_fault( struct thread_data *data, ucontext_t *sigconte
         *(--stack) = (DWORD)data->jmp_buf;
         *(--stack) = 0xdeadbabe;  /* return address */
         ESP_sig(sigcontext) = (DWORD)stack;
-        EIP_sig(sigcontext) = (DWORD)longjmp;
+        EIP_sig(sigcontext) = (DWORD)_longjmp;
         data->jmp_buf = NULL;
         return TRUE;
     }
