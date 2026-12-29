@@ -638,7 +638,7 @@
       "StrictInProcessSplitLocks": {
         "Type": "bool",
         "Default": "false",
-        "AffectsCodeGen": "false",
+        "AffectsCodeGen": "true",
         "Desc": [
           "Strict global lock when handling an unaligned atomic that crosses a 16-byte or cacheline granularity",
           "This is required to ensure a split-lock doesn't tear inside the process"
