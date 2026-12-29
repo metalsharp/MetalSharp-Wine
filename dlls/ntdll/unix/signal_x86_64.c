@@ -30,6 +30,7 @@
 #include <assert.h>
 #include <pthread.h>
 #include <signal.h>
+#include <dlfcn.h>
 #include <stdlib.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -499,6 +500,7 @@ struct amd64_thread_data
      * where the program had the trap flag set itself; and where the resume flag lets a breakpoint pass once */
     DWORD_PTR             bp_step;       /* 0348 */
     DWORD_PTR             bp_resume;     /* 0350 */
+    DWORD                 sigtramp_faults; /* 0358 faults in a row at the signal trampoline (Rosetta) */
 };
 
 C_ASSERT( sizeof(struct amd64_thread_data) <= sizeof(((struct teb_data *)0)->cpu_data) );
@@ -2735,6 +2737,29 @@ static inline BOOL check_invalid_gsbase( struct thread_data *data, ucontext_t *u
 }
 
 
+#ifdef __APPLE__
+static void *sigtramp;  /* libsystem's signal trampoline */
+
+/* Under Rosetta, a thread that gets a second signal while a fault's is being delivered can fault at the first
+ * instruction of the signal trampoline. The kernel has the trampoline's registers and stack in place already, so
+ * returning runs it again. A thread that never gets past it is left to the exception code, which ends it. */
+static BOOL retry_signal_delivery( struct thread_data *data, ucontext_t *sigcontext )
+{
+    struct amd64_thread_data *amd64_data;
+
+    if (is_foreign_thread( data ) || !(amd64_data = amd64_thread_data( data ))) return FALSE;
+    if (!sigtramp || (void *)RIP_sig(sigcontext) != sigtramp ||
+        !is_inside_signal_stack( data, (void *)RSP_sig(sigcontext) ))
+    {
+        amd64_data->sigtramp_faults = 0;
+        return FALSE;
+    }
+    if (amd64_data->sigtramp_faults >= 1000) return FALSE;
+    amd64_data->sigtramp_faults++;
+    return TRUE;
+}
+#endif
+
 /**********************************************************************
  *		segv_handler
  *
@@ -2748,6 +2773,11 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)RIP_sig(sigcontext) };
 
 #ifdef __APPLE__
+    if (retry_signal_delivery( data, sigcontext ))
+    {
+        leave_handler( data, sigcontext );
+        return;
+    }
     switch (bp_fault( data, siginfo, sigcontext ))
     {
     case -1:
@@ -3426,6 +3456,7 @@ void signal_init_process( TEB *teb )
 
 #ifdef __APPLE__
     if (__builtin_available( macOS 15.0, * )) sequoia_or_later = TRUE;
+    sigtramp = dlsym( RTLD_DEFAULT, "_sigtramp" );
 #endif
 
     sig_act.sa_mask = server_block_set;
