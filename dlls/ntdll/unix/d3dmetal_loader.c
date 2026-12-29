@@ -135,6 +135,7 @@ char *resolve_d3dmetal_unixlib_path( const char *path )
  * macOS 27: where they don't load there is no DLL either, and ntdll takes FEX. */
 char *resolve_crossarchitecture_pe_path( const char *name )
 {
+    static BOOL fixed;
     char *unixlib;
     void *handle;
 
@@ -142,6 +143,16 @@ char *resolve_crossarchitecture_pe_path( const char *name )
     if (!(unixlib = d3dmetal_runtime_file( "wine/aarch64-unix", "libcrossarchitecture.so" ))) return NULL;
     if (!(handle = dlopen( unixlib, RTLD_NOW ))) ERR( "failed to load %s: %s\n", debugstr_a(unixlib), dlerror() );
     free( unixlib );
+#ifdef __aarch64__
+    if (handle && !fixed)
+    {
+        void *func = dlsym( handle, "convert_to_x86_context" );
+        Dl_info info;
+
+        if (func && dladdr( func, &info )) fix_crossarchitecture_leak( info.dli_fbase );
+        fixed = TRUE;
+    }
+#endif
     return handle ? d3dmetal_runtime_file( "wine/aarch64-windows", "libcrossarchitecture.dll" ) : NULL;
 }
 

@@ -50,6 +50,7 @@ SOURCES = \
 	threadpool.c \
 	time.c \
 	unix/alpc.c \
+	unix/crossarchitecture.c \
 	unix/debug.c \
 	unix/env.c \
 	unix/d3dmetal_loader.c \
