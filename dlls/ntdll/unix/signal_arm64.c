@@ -1210,7 +1210,7 @@ static BOOL handle_syscall_fault( struct thread_data *data, ucontext_t *context,
         TRACE( "returning to handler\n" );
         REGn_sig(0, context) = (ULONG_PTR)data->jmp_buf;
         REGn_sig(1, context) = 1;
-        PC_sig(context)      = (ULONG_PTR)longjmp;
+        PC_sig(context)      = (ULONG_PTR)_longjmp;
         data->jmp_buf = NULL;
         return TRUE;
     }

@@ -2572,7 +2572,7 @@ static BOOL handle_syscall_fault( struct thread_data *data, ucontext_t *sigconte
         TRACE_(seh)( "returning to handler\n" );
         RDI_sig(sigcontext) = (ULONG_PTR)data->jmp_buf;
         RSI_sig(sigcontext) = 1;
-        RIP_sig(sigcontext) = (ULONG_PTR)longjmp;
+        RIP_sig(sigcontext) = (ULONG_PTR)_longjmp;
         data->jmp_buf = NULL;
         return TRUE;
     }
