@@ -56,6 +56,8 @@ $end_info$
 #include <type_traits>
 #include <atomic>
 #include <mutex>
+#include <set>
+#include <shared_mutex>
 #include <utility>
 #include <unordered_map>
 #include <ntstatus.h>
@@ -197,8 +199,61 @@ void HandleImageUnmap(uint64_t Address, uint64_t Size) {
 }
 } // namespace
 
-namespace Context {
+// MetalSharp: every address any thread has set an instruction breakpoint on (see the ARM64EC frontend). Code there is
+// compiled with a check of the running thread's debug registers. Addresses stay listed once added.
+namespace Breakpoints {
+alignas(16) std::shared_mutex Lock;
+alignas(16) std::set<uint64_t> Addresses;
+alignas(16) std::atomic<uint64_t> Any {0};
 
+// A thread's debug registers live in its WOW64 context, which wow64.dll reads and writes; take over the ones it holds.
+static void Load(FEXCore::Core::CPUState& State, const WOW64_CONTEXT* Context) {
+  using FEXCore::Core::CPUState;
+  const uint32_t Dr[CPUState::NUM_DEBUG_ADDRESSES] {Context->Dr0, Context->Dr1, Context->Dr2, Context->Dr3};
+  State.Dr6 = Context->Dr6;
+  if (State.Dr7 != Context->Dr7 || State.Dr[0] != Dr[0] || State.Dr[1] != Dr[1] || State.Dr[2] != Dr[2] || State.Dr[3] != Dr[3]) [[unlikely]] {
+    uint64_t New[CPUState::NUM_DEBUG_ADDRESSES] {};
+    State.Dr7 = Context->Dr7;
+    for (size_t i = 0; i < CPUState::NUM_DEBUG_ADDRESSES; ++i) {
+      State.Dr[i] = Dr[i];
+      const uint64_t Address = CPUState::IsInstructionBreakpointEnabled(i, Context->Dr7) ? Dr[i] : 0;
+      State.BreakpointAddress[i] = Address;
+      if (Address) {
+        std::unique_lock BPLock(Lock);
+        if (Addresses.insert(Address).second) {
+          New[i] = Address;
+        }
+      }
+    }
+    if (New[0] || New[1] || New[2] || New[3]) {
+      Any.store(1, std::memory_order_relaxed);
+      // Code translated before the breakpoint was set has no check.
+      std::scoped_lock ThreadsLock(ThreadCreationMutex);
+      for (auto Address : New) {
+        if (Address) {
+          InvalidationTracker->InvalidateAlignedInterval(Address, 1, false);
+        }
+      }
+    }
+  }
+
+  if (Any.load(std::memory_order_relaxed)) [[unlikely]] {
+    // RF (EFLAGS bit 16): resume at a breakpoint without hitting it again.
+    State.BreakpointResumeRIP = (Context->EFlags & 0x10000) ? Context->Eip : 0;
+  }
+}
+
+static void Store(WOW64_CONTEXT* Context, const FEXCore::Core::CPUState& State) {
+  Context->Dr0 = State.Dr[0];
+  Context->Dr1 = State.Dr[1];
+  Context->Dr2 = State.Dr[2];
+  Context->Dr3 = State.Dr[3];
+  Context->Dr6 = State.Dr6;
+  Context->Dr7 = State.Dr7;
+}
+} // namespace Breakpoints
+
+namespace Context {
 void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread);
 enum class NeedStateSave {
   True,
@@ -284,6 +339,9 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
   State.flags[FEXCore::X86State::X87FLAG_C3_LOC] = (XSave->StatusWord >> 14) & 1;
   State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = (XSave->StatusWord >> 11) & 0b111;
   State.AbridgedFTW = XSave->TagWord;
+  State.FIP = XSave->ErrorOffset;
+
+  Breakpoints::Load(State, Context);
 }
 
 void StoreWowContextFromState(WOW64_CONTEXT* Context) {
@@ -334,6 +392,8 @@ void StoreWowContextFromState(WOW64_CONTEXT* Context) {
   }
   XSave->TagWord = State.AbridgedFTW;
 
+  XSave->ErrorOffset = State.FIP;
+
   Context->FloatSave.ControlWord = XSave->ControlWord;
   Context->FloatSave.StatusWord = XSave->StatusWord;
   Context->FloatSave.TagWord = FEXCore::FPState::ConvertFromAbridgedFTW(XSave->StatusWord, State.mm, XSave->TagWord);
@@ -342,6 +402,8 @@ void StoreWowContextFromState(WOW64_CONTEXT* Context) {
   Context->FloatSave.DataOffset = XSave->DataOffset;
   Context->FloatSave.DataSelector = XSave->DataSelector;
   Context->FloatSave.Cr0NpxState = XSave->StatusWord | 0xffff0000;
+
+  Breakpoints::Store(Context, State);
 }
 
 void FlushThreadStateContext() {
@@ -567,6 +629,15 @@ public:
 
   void PreCompile() override {
     Wow64ProcessPendingCrossProcessItems();
+  }
+
+  bool IsGuestBreakpointAddress(uint64_t Address) override {
+    std::shared_lock Lock(Breakpoints::Lock);
+    return Breakpoints::Addresses.contains(Address);
+  }
+
+  bool HasGuestBreakpoints() override {
+    return Breakpoints::Any.load(std::memory_order_relaxed) != 0;
   }
 };
 
