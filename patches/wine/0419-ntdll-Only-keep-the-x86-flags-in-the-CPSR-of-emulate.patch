@@ -1,0 +1,47 @@
+From 0d5de6fa896ca9cfe43b66930ce92d3233e3095c Mon Sep 17 00:00:00 2001
+From: Avery Felts <260091788+aaf2tbz@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 16:52:57 -0700
+Subject: [PATCH 419/419] ntdll: Only keep the x86 flags in the CPSR of emulated code.
+
+Bits 16-19 were kept for every context set in another thread, so an ARM64
+program could set bits that Windows leaves alone (ntdll:exception, line 7880).
+is_emulated_code() also read the code map before it checked that there is one.
+---
+ dlls/ntdll/unix/thread.c  | 5 ++++-
+ dlls/ntdll/unix/virtual.c | 4 +++-
+ 2 files changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index c70c14e4a6c..60b5822ccd8 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -593,8 +593,11 @@ static NTSTATUS context_to_server( struct context_data *to, USHORT to_machine, c
+             to->integer.arm64_regs.x19[11] = from->Lr;
+             to->ctl.arm64_regs.sp     = from->Sp;
+             to->ctl.arm64_regs.pc     = from->Pc;
++            to->ctl.arm64_regs.pstate = from->Cpsr & cpsr_user_mask;
++#ifdef __aarch64__
+             /* bits 16-19 carry the x86 PF, AF and DF of emulated code (see eflags_to_cpsr) */
+-            to->ctl.arm64_regs.pstate = from->Cpsr & (cpsr_user_mask | 0x000f0000);
++            if (is_emulated_code( from->Pc )) to->ctl.arm64_regs.pstate |= from->Cpsr & 0x000f0000;
++#endif
+         }
+         if (flags & CONTEXT_ARM64_INTEGER)
+         {
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 881b3aedaf8..a8f182b6e4b 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -2995,9 +2995,11 @@ static BOOL is_write_exec_disallowed( void *addr )
+  */
+ BOOL is_emulated_code( ULONG_PTR ptr )
+ {
+-    const UINT64 *map = arm64ec_view->base;
+     ULONG_PTR page = ptr / page_size;
++    const UINT64 *map;
++
+     if (!is_arm64ec() || ptr >= (ULONG_PTR)user_space_limit) return FALSE;
++    map = arm64ec_view->base;
+     return !((map[page / 64] >> (page & 63)) & 1);
+ }
+ 

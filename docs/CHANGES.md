@@ -2,6 +2,37 @@
 
 The [release notes](https://github.com/metalsharp/MetalSharp-Wine/releases) have the full list for each release.
 
+## Unreleased
+
+Both builds:
+
+- **C++ time zones** (patches 0415 for arm64, 0216 for x86_64): `__std_tzdb_get_sys_info` on ICU, for programs that use `std::chrono`'s time zones.
+- **A fault in a system call leaves other threads' signals alone** (0416, 0218; #364). It returned with `longjmp()`, which on macOS restores the signal mask of the whole process, so a thread could take a signal while it held a lock.
+- **Sound follows the default output device** (0418, 0217, by Adam Franke; #386): shared streams move to the new one. Not yet tried with a real change of device.
+- **Sound capture** reads in bounds after its buffer overflowed (0409, 0222, #380), and a server timeout far in the future no longer overflows (0414, 0221, by Piotr Caban, #390).
+
+The arm64 build:
+
+- **System calls return to emulated code without a signal** (0407, 0408 and 0419, #371), which is slow on macOS.
+- **ARM64EC code uses acquire and release accesses** in `winnt.h` (0417, #377).
+- **Heap**: remote frees are batched and unused pages inside a heap are given back (0404 to 0406, #359 to #361), and 32-bit programs no longer lose bits of the 64-bit bitmaps (0412, #388).
+- **Windows and pads**: OpenGL surfaces stay attached between frames (0410, #383), native full screen windows keep a normal level (0411, #384), and xusb gamepads stay where hidraw is preferred (0413, #389).
+- **FEX**:
+  - 64-bit integers that 32-bit programs copy through x87 keep all their bits (0159). With reduced precision, the default there, they kept 53.
+  - A translation is reused when the same code comes back (0156, 0157, #374), and a page that a program keeps rewriting is checked inline rather than by faults (0158 and 0160, #382).
+  - x64 export thunks start with a REX.W jump, as on Windows (0155, #373), and redundant barriers within a block are left out (0154, #362).
+
+The x86_64 build:
+
+- **Threads that fault while they are suspended** keep running (0219, #365): a signal whose delivery faults under Rosetta is run again.
+- **Execute breakpoints that another thread sets** stop the thread (0220, #367), in 64-bit programs. Rosetta can't step over a 32-bit call without damage to the stack, so 32-bit programs are as before.
+
+The parts:
+
+- **Mullion `452d2870`** (from `aaa41972`): Direct3D 9 accepts any SDK version, such as EverQuest's 31 (aaf2tbz/mullion#40, #306). Not yet tried in the game.
+- **MetalVulkan `e3e177ae`** (from `06d72111`, metalsharp/MetalVulkan#84 and metalsharp/MetalVulkan#85): works where Wine has opened its own MoltenVK first, and DXVK reports a missing Vulkan device rather than crash.
+- **MetalVR `2867a478`** (from `49aebedc`, metalsharp/MetalVR#23 to metalsharp/MetalVR#27, by maerten): swapchain images are protected while Metal still reads them, the head pose is taken after the drawable, and several lighthouse tracking fixes.
+
 ## 17.0
 
 Both builds:

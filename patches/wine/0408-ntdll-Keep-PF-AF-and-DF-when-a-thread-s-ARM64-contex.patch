@@ -1,0 +1,27 @@
+From af116adc2579e7a3cd1c89b69a9bc13940097870 Mon Sep 17 00:00:00 2001
+From: rescosta <40706333+rescosta@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 16:15:40 -0300
+Subject: [PATCH 408/408] ntdll: Keep PF, AF and DF when a thread's ARM64 context goes
+ to the server.
+
+FEX keeps these x86 flags of emulated code in bits 16-19 of CPSR, and
+context_to_server() masked them out, so suspending and resuming a thread
+could change them.
+---
+ dlls/ntdll/unix/thread.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index 9c9e842e318..c70c14e4a6c 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -593,7 +593,8 @@ static NTSTATUS context_to_server( struct context_data *to, USHORT to_machine, c
+             to->integer.arm64_regs.x19[11] = from->Lr;
+             to->ctl.arm64_regs.sp     = from->Sp;
+             to->ctl.arm64_regs.pc     = from->Pc;
+-            to->ctl.arm64_regs.pstate = from->Cpsr & cpsr_user_mask;
++            /* bits 16-19 carry the x86 PF, AF and DF of emulated code (see eflags_to_cpsr) */
++            to->ctl.arm64_regs.pstate = from->Cpsr & (cpsr_user_mask | 0x000f0000);
+         }
+         if (flags & CONTEXT_ARM64_INTEGER)
+         {

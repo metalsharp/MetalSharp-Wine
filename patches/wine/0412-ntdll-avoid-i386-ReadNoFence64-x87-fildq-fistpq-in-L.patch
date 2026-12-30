@@ -1,0 +1,75 @@
+From 137cec2ad9e74dfc59bc47f201bd606f343ef3b2 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Jos=C3=A9=20Luis=20Huertas?= <jhuertas@ingsw.com>
+Date: Tue, 29 Dec 2026 08:31:32 -0300
+Subject: [PATCH 412/412] ntdll: avoid i386 ReadNoFence64 (x87 fildq/fistpq) in LFH
+ 64-bit bitmasks
+
+On i386, Wine's ReadNoFence64 uses x87 fildq/fistpq. Under reduced-precision x87 emulation (FEX WoW64's default FEX_X87REDUCEDPRECISION=1), 64-bit bitmasks above bit 52 get rounded to 53-bit doubles, causing the InterlockedCompareExchange64 CAS loop in heap_current_thread_affinity to spin at 100% CPU once more than 53 concurrent threads allocate from the LFH.
+
+Initialize used via InterlockedCompareExchange64(&lfh_exclusive_slots_used, 0, 0) and reuse the previous value returned on CAS failure, and check group->thread_free on 32-bit using two 32-bit ReadNoFence loads in group_has_remote_frees.
+---
+ dlls/ntdll/heap.c | 24 ++++++++++++++++++++----
+ 1 file changed, 20 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/ntdll/heap.c b/dlls/ntdll/heap.c
+index 9f714943b1b..1a1b4d29bfb 100644
+--- a/dlls/ntdll/heap.c
++++ b/dlls/ntdll/heap.c
+@@ -2051,6 +2051,18 @@ static inline struct block *group_pop_free_block( struct group *group, SIZE_T bl
+     return group_get_block( group, block_size, i );
+ }
+ 
++static inline BOOL group_has_remote_frees( const struct group *group )
++{
++#ifdef _WIN64
++    return ReadNoFence64( &group->thread_free ) != 0;
++#else
++    /* On i386, Wine's ReadNoFence64 uses x87 fildq/fistpq, which rounds 64-bit
++     * bitmasks to 53-bit doubles under reduced-precision x87 emulators (FEX WoW64). */
++    const LONG *words = (const LONG *)&group->thread_free;
++    return (ReadNoFence( &words[0] ) | ReadNoFence( &words[1] )) != 0;
++#endif
++}
++
+ /* mimalloc-style temporal cadence collection: promote local_free_bits and batch-harvest
+  * concurrent remote frees from thread_free once free_bits is exhausted */
+ static inline ULONG64 group_collect( struct group *group )
+@@ -2058,7 +2070,7 @@ static inline ULONG64 group_collect( struct group *group )
+     ULONG64 free_bits = group->local_free_bits;
+ 
+     group->local_free_bits = 0;
+-    if (!free_bits || ReadNoFence64( &group->thread_free ))
++    if (!free_bits || group_has_remote_frees( group ))
+         free_bits |= (ULONG64)InterlockedAnd64( &group->thread_free, 0 );
+ 
+     group->free_bits = free_bits;
+@@ -2140,9 +2152,11 @@ static inline ULONG heap_current_thread_affinity(void)
+ 
+     if (affinity) return affinity;
+ 
++    used = InterlockedCompareExchange64( &lfh_exclusive_slots_used, 0, 0 );
+     for (;;)
+     {
+-        used = ReadNoFence64( &lfh_exclusive_slots_used );
++        LONG64 prev;
++
+         free_slots = ~(ULONG64)used & all_slots_mask;
+         if (!free_slots)
+         {
+@@ -2150,12 +2164,14 @@ static inline ULONG heap_current_thread_affinity(void)
+             break;
+         }
+         bit = group_ctz64( free_slots );
+-        if (InterlockedCompareExchange64( &lfh_exclusive_slots_used,
+-                                          used | ((LONG64)1 << bit), used ) == used)
++        prev = InterlockedCompareExchange64( &lfh_exclusive_slots_used,
++                                             used | ((LONG64)1 << bit), used );
++        if (prev == used)
+         {
+             affinity = bit + 1;
+             break;
+         }
++        used = prev;
+     }
+ 
+     NtCurrentTeb()->HeapVirtualAffinity = affinity;

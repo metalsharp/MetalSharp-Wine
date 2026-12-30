@@ -1,0 +1,35 @@
+From 57b3da7f4ca4cd751a401c1553755d5f670f7b55 Mon Sep 17 00:00:00 2001
+From: Avery Felts <260091788+aaf2tbz@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 16:35:33 -0700
+Subject: [PATCH 417/417] include: Use acquire and release accesses in ARM64EC code.
+
+ARM64EC defines __x86_64__, so ReadAcquire(), WriteRelease() and the pointer
+and 64-bit forms were plain accesses with a compiler barrier, which is enough
+on x86 only. Locks built on them, such as RtlWakeAddressAll()'s wait queue,
+could be read out of order.
+---
+ include/winnt.h | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/include/winnt.h b/include/winnt.h
+index 624a87be8fa..afdaaf570fb 100644
+--- a/include/winnt.h
++++ b/include/winnt.h
+@@ -8951,7 +8951,7 @@ static FORCEINLINE LONGLONG WINAPI InterlockedXorRelease64( LONGLONG volatile *d
+ 
+ #endif  /* defined(__arm__) || defined(__aarch64__) */
+ 
+-#if defined(__x86_64__) || defined(__i386__)
++#if (defined(__x86_64__) && !defined(__arm64ec__)) || defined(__i386__)
+ /* On x86, Support old GCC with either no or buggy (GCC BZ#81316) __atomic_* support */
+ #define __WINE_ATOMIC_LOAD_ACQUIRE(ptr, ret) do { C_ASSERT(sizeof(*(ptr)) <= sizeof(void *)); *(ret) = *(ptr); __asm__ __volatile__( "" ::: "memory" ); } while (0)
+ #define __WINE_ATOMIC_LOAD_RELAXED(ptr, ret) do { C_ASSERT(sizeof(*(ptr)) <= sizeof(void *)); *(ret) = *(ptr); } while (0)
+@@ -8962,7 +8962,7 @@ static FORCEINLINE LONGLONG WINAPI InterlockedXorRelease64( LONGLONG volatile *d
+ #define __WINE_ATOMIC_LOAD_RELAXED(ptr, ret) __atomic_load(ptr, ret, __ATOMIC_RELAXED)
+ #define __WINE_ATOMIC_STORE_RELEASE(ptr, val) __atomic_store(ptr, val, __ATOMIC_RELEASE)
+ #define __WINE_ATOMIC_STORE_RELAXED(ptr, val) __atomic_store(ptr, val, __ATOMIC_RELAXED)
+-#endif  /* defined(__x86_64__) || defined(__i386__) */
++#endif  /* (defined(__x86_64__) && !defined(__arm64ec__)) || defined(__i386__) */
+ 
+ static FORCEINLINE CHAR ReadAcquire8( CHAR const volatile *src )
+ {

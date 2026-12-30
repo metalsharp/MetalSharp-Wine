@@ -1,0 +1,234 @@
+From f6fefdbc35f9890ea7d2138c966b32b39ef76e52 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Jos=C3=A9=20Luis=20Huertas?= <jhuertas@ingsw.com>
+Date: Wed, 23 Dec 2026 11:15:37 -0300
+Subject: [PATCH 158/158] Windows/SMC: auto-promote thrashing RWX pages to inline SMC
+ checks
+
+Track per-page RWX write-trap faults and promote hot pages (>= 8 faults) to InlineSMCIntervals so self-modifying and JIT code stop thrashing through kernel page-protection traps.
+
+Also fix ExecutableRangeInfo field initialization in ClipToInlineSMCIntervals so NeedsInlineSMCChecks is set without clobbering Validate (preserving single-view and shared SectionViews), include InlineSMC in DiskCache::MakeLookupKey (and skip caching hybrid cross-boundary multiblocks), skip redundant double-decoding on promoted pages in Core.cpp, and reset ExecutableRangeWritable/ExecutableRangeNeedsInlineSMCChecks in Frontend::ResetExecutableRangeCache.
+---
+ FEXCore/Source/Interface/Core/Core.cpp        | 12 ++++---
+ FEXCore/Source/Interface/Core/DiskCache.cpp   | 17 ++++++++--
+ FEXCore/Source/Interface/Core/DiskCache.h     |  2 +-
+ FEXCore/Source/Interface/Core/Frontend.h      |  2 ++
+ Source/Windows/Common/InvalidationTracker.cpp | 32 ++++++++++++++++---
+ Source/Windows/Common/InvalidationTracker.h   |  6 ++++
+ 6 files changed, 58 insertions(+), 13 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 9af344a7188..0b182a58d9f 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -610,11 +610,13 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+         for (;;) {
+           bool Fresh = false;
+           for (auto CodePage : Thread->FrontendDecoder->GetDecodedBlockInfo()->CodePages) {
+-            if (!Protected.contains(CodePage) && !Thread->LookupCache->HasCodeInPage(CodePage) &&
+-                SyscallHandler->QueryGuestExecutableRange(Thread, CodePage).Writable) {
+-              SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+-              Protected.insert(CodePage);
+-              Fresh = true;
++            if (!Protected.contains(CodePage) && !Thread->LookupCache->HasCodeInPage(CodePage)) {
++              const auto PageRange = SyscallHandler->QueryGuestExecutableRange(Thread, CodePage);
++              if (PageRange.Writable && !PageRange.NeedsInlineSMCChecks) {
++                SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
++                Protected.insert(CodePage);
++                Fresh = true;
++              }
+             }
+           }
+           if (!Fresh) {
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.cpp b/FEXCore/Source/Interface/Core/DiskCache.cpp
+index ecffb303baf..0d79ed71c56 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.cpp
++++ b/FEXCore/Source/Interface/Core/DiskCache.cpp
+@@ -506,7 +506,7 @@ namespace DiskCache {
+     }
+   }
+ 
+-  uint64_t DiskCache::MakeLookupKey(Core::InternalThreadState* Thread, const uint64_t CodeKey, bool Writable, bool MonoBackpatcher) {
++  uint64_t DiskCache::MakeLookupKey(Core::InternalThreadState* Thread, const uint64_t CodeKey, bool Writable, bool MonoBackpatcher, bool InlineSMC) {
+     struct __attribute__((packed)) {
+       uint64_t CodeKey;
+       XXH128_hash_t BucketHash;
+@@ -525,6 +525,9 @@ namespace DiskCache {
+     if (MonoBackpatcher) {
+       BlobKeyBytes.Flags |= 1 << 3;
+     }
++    if (InlineSMC) {
++      BlobKeyBytes.Flags |= 1 << 4;
++    }
+ 
+     return XXH3_64bits(&BlobKeyBytes, sizeof(BlobKeyBytes));
+   }
+@@ -643,8 +646,9 @@ namespace DiskCache {
+     }
+     uint64_t Available = RangeInfo.Base + RangeInfo.Size - GuestRIP;
+ 
++    const bool InlineSMC = RangeInfo.NeedsInlineSMCChecks || RangeInfo.Validate;
+     uint64_t LookupKey =
+-      MakeLookupKey(Thread, *GuestCodeKey, RangeInfo.Writable, GuestRIP == CTX->GetMonoBackPatcherBlock().load(std::memory_order_relaxed));
++      MakeLookupKey(Thread, *GuestCodeKey, RangeInfo.Writable, GuestRIP == CTX->GetMonoBackPatcherBlock().load(std::memory_order_relaxed), InlineSMC);
+ 
+     XXH128_hash_t LiveGuestHash;
+     uint64_t LastFootprintHashed = 0;
+@@ -1271,8 +1275,15 @@ namespace DiskCache {
+     memcpy(BlobData + HeaderOffset, &Header, sizeof(Header));
+ 
+     auto RangeInfo = CTX->SyscallHandler->QueryGuestExecutableRange(Thread, GuestRIP);
++    const bool InlineSMC = RangeInfo.NeedsInlineSMCChecks || RangeInfo.Validate;
++    for (auto CodePage : DecodedBlockInfo->CodePages) {
++      auto PageRange = CTX->SyscallHandler->QueryGuestExecutableRange(Thread, CodePage);
++      if ((PageRange.NeedsInlineSMCChecks || PageRange.Validate) != InlineSMC) {
++        return false;
++      }
++    }
+     uint64_t LookupKey =
+-      MakeLookupKey(Thread, GuestCodeKey, RangeInfo.Writable, GuestRIP == CTX->GetMonoBackPatcherBlock().load(std::memory_order_relaxed));
++      MakeLookupKey(Thread, GuestCodeKey, RangeInfo.Writable, GuestRIP == CTX->GetMonoBackPatcherBlock().load(std::memory_order_relaxed), InlineSMC);
+ 
+     // blob done, publish to index as in-memory for now, flush to disk below
+     auto BlobRef = fextl::make_shared<fextl::vector<uint8_t>>(std::move(Blob));
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index e20a94f0c13..44884af5464 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -227,7 +227,7 @@ namespace DiskCache {
+ 
+   private:
+     bool OpenCacheDB(const fextl::string& CacheDBName, bool ReadOnly);
+-    uint64_t MakeLookupKey(Core::InternalThreadState* Thread, const uint64_t ModuleOffset, bool Writable, bool MonoBackpatcher);
++    uint64_t MakeLookupKey(Core::InternalThreadState* Thread, const uint64_t ModuleOffset, bool Writable, bool MonoBackpatcher, bool InlineSMC);
+     IndexEntry* LookupLocked(const uint64_t LookupKey, const XXH128_hash_t& GuestHash, const uint64_t GuestFootprint);
+ 
+     bool Initialized {};
+diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
+index bb411ea05d5..5a81419b8ad 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEXCore/Source/Interface/Core/Frontend.h
+@@ -118,7 +118,9 @@ class Decoder final {
+ 
+   void ResetExecutableRangeCache() {
+     ExecutableRangeBase = ExecutableRangeEnd = 0;
++    ExecutableRangeWritable = false;
+     ExecutableRangeValidate = false;
++    ExecutableRangeNeedsInlineSMCChecks = false;
+   }
+ 
+ private:
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 24d95521a23..4a23bb3d8c2 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -98,6 +98,8 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
+     } else if (XIntervals.Intersect(ProtInterval)) {
+       XIntervals.Remove(ProtInterval);
+       RWXIntervals.Remove(ProtInterval);
++      InlineSMCIntervals.Remove(ProtInterval);
++      ClearRWXPageFaultCountsLocked(AlignedBase, AlignedBase + AlignedSize);
+       if (DEPDisabled) {
+         DEPPromotedIntervals.Remove(ProtInterval);
+       }
+@@ -227,6 +229,7 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
+     RWXIntervals.Remove({SectionBase, SectionBase + SectionSize});
+     InlineSMCIntervals.Remove({SectionBase, SectionBase + SectionSize});
+     DEPPromotedIntervals.Remove({SectionBase, SectionBase + SectionSize});
++    ClearRWXPageFaultCountsLocked(SectionBase, SectionBase + SectionSize);
+     UnmappingSections[GetCurrentThreadId()] = {SectionBase, SectionBase + SectionSize};
+   }
+   InvalidateIntervalInternalLocked(SectionBase, SectionSize);
+@@ -280,6 +283,7 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
+     // for writes without its execute permission (Mono's JIT reuses freed pages this way).
+     DEPPromotedIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+     InlineSMCIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
++    ClearRWXPageFaultCountsLocked(AlignedBase, AlignedBase + AlignedSize);
+   }
+   InvalidateIntervalInternalLocked(AlignedBase, AlignedSize);
+ }
+@@ -324,6 +328,7 @@ void InvalidationTracker::BeginFree(uint64_t Address, uint64_t Size) {
+       Take(RWXIntervals, Freeing.RWX);
+       Take(InlineSMCIntervals, Freeing.InlineSMC);
+       Take(DEPPromotedIntervals, Freeing.DEPPromoted);
++      ClearRWXPageFaultCountsLocked(Base, End);
+     }
+     InvalidateIntervalInternalLocked(Base, End - Base);
+   }
+@@ -373,12 +378,31 @@ void InvalidationTracker::ReprotectRWXIntervals(uint64_t Address, uint64_t Size)
+   ProtectRWXIntervalsInternal(Address, Size, false);
+ }
+ 
++void InvalidationTracker::ClearRWXPageFaultCountsLocked(uint64_t Begin, uint64_t End) {
++  for (auto It = RWXPageFaultCounts.begin(); It != RWXPageFaultCounts.end();) {
++    if (It->first >= Begin && It->first < End) {
++      It = RWXPageFaultCounts.erase(It);
++    } else {
++      ++It;
++    }
++  }
++}
++
+ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPc, uint64_t FaultAddress) {
++  const uint64_t PageBase = FaultAddress & FEXCore::Utils::FEX_PAGE_MASK;
+   const auto [NeedsInvalidate, UntrapProt] = [&](uint64_t Address) -> std::pair<bool, ULONG> {
+-    std::shared_lock Lock(IntervalsLock);
++    std::unique_lock Lock(IntervalsLock);
+     if (!RWXIntervals.Query(Address).Enclosed) {
+       return {false, 0};
+     }
++    if (!SMCDetectionDisabled && !InlineSMCIntervals.Query(PageBase).Enclosed) {
++      const uint32_t Count = ++RWXPageFaultCounts[PageBase];
++      if (Count >= kInlineSMCPromotionThreshold) {
++        InlineSMCIntervals.Insert({PageBase, PageBase + FEXCore::Utils::FEX_PAGE_SIZE});
++        RWXPageFaultCounts.erase(PageBase);
++        LogMan::Msg::IFmt("Promoting thrashing RWX page {:X} to inline SMC checks", PageBase);
++      }
++    }
+     return {true, GetUntrapProt(Address)};
+   }(FaultAddress);
+ 
+@@ -387,7 +411,7 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
+     {
+       std::scoped_lock Lock(CTX.GetCodeInvalidationMutex());
+ 
+-      InvalidateIntervalInternalLocked(FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE);
++      InvalidateIntervalInternalLocked(PageBase, FEXCore::Utils::FEX_PAGE_SIZE);
+ 
+       // Invalidate, then unprotect the faulting page with the compilation lock held to ensure that any racing invalidations are not dropped.
+       ULONG TmpProt;
+@@ -524,12 +548,12 @@ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::ClipToInlineSMCIntervals(
+   if (InlineResult.Enclosed && Range.Writable) {
+     const auto ClippedBase = std::max(Range.Base, InlineResult.Interval.Offset);
+     const auto ClippedEnd = std::min(End, InlineResult.Interval.End);
+-    return {ClippedBase, ClippedEnd - ClippedBase, true, true};
++    return {ClippedBase, ClippedEnd - ClippedBase, true, Range.Validate, true};
+   }
+ 
+   // A non-writable range may begin below writable pages that precede Address, so start at Address.
+   const auto ClippedEnd = (!InlineResult.Enclosed && InlineResult.Size) ? std::min(End, Address + InlineResult.Size) : End;
+-  return {Address, ClippedEnd - Address, Range.Writable};
++  return {Address, ClippedEnd - Address, Range.Writable, Range.Validate, false};
+ }
+ 
+ void InvalidationTracker::HandleDataSectionMap(HANDLE Section, uint64_t Address, uint64_t Size, uint64_t Offset) {
+diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
+index caf7ccca529..0d1bf730171 100644
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -90,10 +90,16 @@ class InvalidationTracker {
+   // NOTE: Must be called with IntervalsLock held.
+   FEXCore::HLE::ExecutableRangeInfo ClipToInlineSMCIntervals(uint64_t Address, FEXCore::HLE::ExecutableRangeInfo Range) const;
+ 
++  // Removes per-page RWX fault counters overlapping [Begin, End). Must be called with IntervalsLock held exclusively.
++  void ClearRWXPageFaultCountsLocked(uint64_t Begin, uint64_t End);
++
++  static constexpr uint32_t kInlineSMCPromotionThreshold = 8;
++
+   FEXCore::IntervalList<uint64_t> XIntervals;
+   FEXCore::IntervalList<uint64_t> RWXIntervals;
+   // Writable code ranges that are never trapped, code from them is validated inline instead.
+   FEXCore::IntervalList<uint64_t> InlineSMCIntervals;
++  std::unordered_map<uint64_t, uint32_t> RWXPageFaultCounts; // Protected by IntervalsLock
+   std::shared_mutex IntervalsLock;
+   FEXCore::Context::Context& CTX;
+   const std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*>& Threads;
