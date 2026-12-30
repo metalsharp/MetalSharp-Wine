@@ -1,0 +1,166 @@
+From eb14579ff71f274c026c5e4b9f5630ccb910d646 Mon Sep 17 00:00:00 2001
+From: Avery Felts <260091788+aaf2tbz@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 09:59:16 -0700
+Subject: [PATCH 178/178] WOW64: Support x86 instruction breakpoints in debug
+ registers, and keep the x87 instruction address
+
+The ARM64EC frontend has had this since 4e3ab051036; 32-bit programs had no debug registers, so breakpoints that a
+protector (SecuROM in Split/Second, metalsharp/MetalSharp#927) sets on its own code never fired. wow64.dll keeps
+them in the thread's WOW64 context: take them over when its state is loaded, and give them back when it is stored.
+Loading costs a few compares while they don't change.
+
+The x87 instruction address goes through the context too, so it survives exceptions and system calls.
+
+private_gdt stays in the state: the ARM64EC frontend's Module.S has fixed offsets of what follows it.
+The disk cache's format version goes up for the new code generation.
+---
+ FEXCore/Source/Interface/Core/DiskCache.h |  2 +-
+ FEXCore/include/FEXCore/Core/CoreState.h  |  1 +
+ Source/Windows/WOW64/Module.cpp           | 73 ++++++++++++++++++++++-
+ 3 files changed, 74 insertions(+), 2 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index 962921b7607..9376b69573d 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -274,7 +274,7 @@ namespace DiskCache {
+   // The current version of the diskcache.
+   // This must be changed any time codegen changes occur!
+   // Be aware of the impact of changing this frequently!
+-  static constexpr uint16_t FormatVersion = 45;
++  static constexpr uint16_t FormatVersion = 46;
+ 
+   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
+ 
+diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+index 219f22804fd..b6343792038 100644
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -271,6 +271,7 @@ struct alignas(64) CPUState {
+   // Follows encoding of the TI bit in segment selector encoding.
+   constexpr static uint32_t SEGMENT_ARRAY_INDEX_GDT = 0;
+   constexpr static uint32_t SEGMENT_ARRAY_INDEX_LDT = 1;
++  Core::CPUState::gdt_segment private_gdt[32] {};
+ };
+ static_assert(std::is_trivially_copyable_v<CPUState>, "Needs to be trivial");
+ static_assert(std::is_standard_layout_v<CPUState>, "This needs to be standard layout");
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index e0947c25e98..43d4365b209 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -56,6 +56,8 @@ desc: Implements the WOW64 BT module API using FEXCore
+ #include <type_traits>
+ #include <atomic>
+ #include <mutex>
++#include <set>
++#include <shared_mutex>
+ #include <utility>
+ #include <unordered_map>
+ #include <ntstatus.h>
+@@ -197,8 +199,61 @@ void HandleImageUnmap(uint64_t Address, uint64_t Size) {
+ }
+ } // namespace
+ 
+-namespace Context {
++// MetalSharp: every address any thread has set an instruction breakpoint on (see the ARM64EC frontend). Code there is
++// compiled with a check of the running thread's debug registers. Addresses stay listed once added.
++namespace Breakpoints {
++alignas(16) std::shared_mutex Lock;
++alignas(16) std::set<uint64_t> Addresses;
++alignas(16) std::atomic<uint64_t> Any {0};
++
++// A thread's debug registers live in its WOW64 context, which wow64.dll reads and writes; take over the ones it holds.
++static void Load(FEXCore::Core::CPUState& State, const WOW64_CONTEXT* Context) {
++  using FEXCore::Core::CPUState;
++  const uint32_t Dr[CPUState::NUM_DEBUG_ADDRESSES] {Context->Dr0, Context->Dr1, Context->Dr2, Context->Dr3};
++  State.Dr6 = Context->Dr6;
++  if (State.Dr7 != Context->Dr7 || State.Dr[0] != Dr[0] || State.Dr[1] != Dr[1] || State.Dr[2] != Dr[2] || State.Dr[3] != Dr[3]) [[unlikely]] {
++    uint64_t New[CPUState::NUM_DEBUG_ADDRESSES] {};
++    State.Dr7 = Context->Dr7;
++    for (size_t i = 0; i < CPUState::NUM_DEBUG_ADDRESSES; ++i) {
++      State.Dr[i] = Dr[i];
++      const uint64_t Address = CPUState::IsInstructionBreakpointEnabled(i, Context->Dr7) ? Dr[i] : 0;
++      State.BreakpointAddress[i] = Address;
++      if (Address) {
++        std::unique_lock BPLock(Lock);
++        if (Addresses.insert(Address).second) {
++          New[i] = Address;
++        }
++      }
++    }
++    if (New[0] || New[1] || New[2] || New[3]) {
++      Any.store(1, std::memory_order_relaxed);
++      // Code translated before the breakpoint was set has no check.
++      std::scoped_lock ThreadsLock(ThreadCreationMutex);
++      for (auto Address : New) {
++        if (Address) {
++          InvalidationTracker->InvalidateAlignedInterval(Address, 1, false);
++        }
++      }
++    }
++  }
++
++  if (Any.load(std::memory_order_relaxed)) [[unlikely]] {
++    // RF (EFLAGS bit 16): resume at a breakpoint without hitting it again.
++    State.BreakpointResumeRIP = (Context->EFlags & 0x10000) ? Context->Eip : 0;
++  }
++}
+ 
++static void Store(WOW64_CONTEXT* Context, const FEXCore::Core::CPUState& State) {
++  Context->Dr0 = State.Dr[0];
++  Context->Dr1 = State.Dr[1];
++  Context->Dr2 = State.Dr[2];
++  Context->Dr3 = State.Dr[3];
++  Context->Dr6 = State.Dr6;
++  Context->Dr7 = State.Dr7;
++}
++} // namespace Breakpoints
++
++namespace Context {
+ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread);
+ enum class NeedStateSave {
+   True,
+@@ -284,6 +339,9 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
+   State.flags[FEXCore::X86State::X87FLAG_C3_LOC] = (XSave->StatusWord >> 14) & 1;
+   State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = (XSave->StatusWord >> 11) & 0b111;
+   State.AbridgedFTW = XSave->TagWord;
++  State.FIP = XSave->ErrorOffset;
++
++  Breakpoints::Load(State, Context);
+ }
+ 
+ void StoreWowContextFromState(WOW64_CONTEXT* Context) {
+@@ -334,6 +392,8 @@ void StoreWowContextFromState(WOW64_CONTEXT* Context) {
+   }
+   XSave->TagWord = State.AbridgedFTW;
+ 
++  XSave->ErrorOffset = State.FIP;
++
+   Context->FloatSave.ControlWord = XSave->ControlWord;
+   Context->FloatSave.StatusWord = XSave->StatusWord;
+   Context->FloatSave.TagWord = FEXCore::FPState::ConvertFromAbridgedFTW(XSave->StatusWord, State.mm, XSave->TagWord);
+@@ -342,6 +402,8 @@ void StoreWowContextFromState(WOW64_CONTEXT* Context) {
+   Context->FloatSave.DataOffset = XSave->DataOffset;
+   Context->FloatSave.DataSelector = XSave->DataSelector;
+   Context->FloatSave.Cr0NpxState = XSave->StatusWord | 0xffff0000;
++
++  Breakpoints::Store(Context, State);
+ }
+ 
+ void FlushThreadStateContext() {
+@@ -568,6 +630,15 @@ class WowSyscallHandler : public FEXCore::HLE::SyscallHandler, public FEXCore::A
+   void PreCompile() override {
+     Wow64ProcessPendingCrossProcessItems();
+   }
++
++  bool IsGuestBreakpointAddress(uint64_t Address) override {
++    std::shared_lock Lock(Breakpoints::Lock);
++    return Breakpoints::Addresses.contains(Address);
++  }
++
++  bool HasGuestBreakpoints() override {
++    return Breakpoints::Any.load(std::memory_order_relaxed) != 0;
++  }
+ };
+ 
+ FEX_DEFINE_WINE_APFLG_CPSR_PROBE(ProbeWineAPFLGCPSR, "NtContinue")

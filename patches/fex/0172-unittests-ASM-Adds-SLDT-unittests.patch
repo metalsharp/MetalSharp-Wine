@@ -1,0 +1,173 @@
+From 31d4557d6c581b4c6e3f10cfad618f33fc80f556 Mon Sep 17 00:00:00 2001
+From: Ryan Houdek <Sonicadvance1@gmail.com>
+Date: Thu, 22 Oct 2026 15:31:57 -0700
+Subject: [PATCH 172/172] unittests/ASM: Adds SLDT unittests
+
+---
+ unittests/32Bit_ASM/Disabled_Tests         |  3 ++
+ unittests/32Bit_ASM/Secondary/06_XX_00.asm | 27 ++++++++++
+ unittests/ASM/Disabled_Tests               |  4 ++
+ unittests/ASM/Secondary/06_XX_00.asm       | 32 ++++++++++++
+ unittests/ASM/Secondary/06_XX_00_2.asm     | 57 ++++++++++++++++++++++
+ 5 files changed, 123 insertions(+)
+ create mode 100644 unittests/32Bit_ASM/Secondary/06_XX_00.asm
+ create mode 100644 unittests/ASM/Secondary/06_XX_00.asm
+ create mode 100644 unittests/ASM/Secondary/06_XX_00_2.asm
+
+diff --git a/unittests/32Bit_ASM/Disabled_Tests b/unittests/32Bit_ASM/Disabled_Tests
+index fa558354d1b..0006a16b468 100644
+--- a/unittests/32Bit_ASM/Disabled_Tests
++++ b/unittests/32Bit_ASM/Disabled_Tests
+@@ -5,3 +5,6 @@ Test_32Bit_X87/D9_F2.asm
+ 
+ # Relies on rounding correctness
+ Test_32Bit_X87/D9_F8.asm
++
++# Relies on HostHarness behaviour which isn't quite right.
++Test_32Bit_Secondary/06_XX_00.asm
+diff --git a/unittests/32Bit_ASM/Secondary/06_XX_00.asm b/unittests/32Bit_ASM/Secondary/06_XX_00.asm
+new file mode 100644
+index 00000000000..95aaf87599d
+--- /dev/null
++++ b/unittests/32Bit_ASM/Secondary/06_XX_00.asm
+@@ -0,0 +1,27 @@
++%ifdef CONFIG
++{
++  "RegData": {
++    "RBX": "0x0000000000000050",
++    "RCX": "0x0000000041420050",
++    "RDX": "0x0000000051520050"
++  },
++  "Mode": "32BIT"
++}
++%endif
++
++; SLDT is an instruction caught by UMIP on recent CPUs.
++; On 32-bit an LDT is already loaded in the test harness runner.
++mov ebx, 0x41424344
++mov ecx, 0x41424344
++mov edx, 0x41424344
++
++sldt ebx
++sldt cx
++sldt [rel .data]
++mov edx, [rel .data]
++
++hlt
++
++align 4096
++.data:
++dq 0x51525354
+diff --git a/unittests/ASM/Disabled_Tests b/unittests/ASM/Disabled_Tests
+index 559d2571203..a13b9022b91 100644
+--- a/unittests/ASM/Disabled_Tests
++++ b/unittests/ASM/Disabled_Tests
+@@ -11,3 +11,7 @@ Test_X87/D9_F8.asm
+ 
+ # This is basically a benchmark.
+ FEX_bugs/XeSS_quadratic.asm
++
++# Relies on UMIP behaviour returning a hardcoded value.
++# FEX doesn't currently emulate this.
++Test_Secondary/06_XX_00_2.asm
+diff --git a/unittests/ASM/Secondary/06_XX_00.asm b/unittests/ASM/Secondary/06_XX_00.asm
+new file mode 100644
+index 00000000000..eb80ddc630d
+--- /dev/null
++++ b/unittests/ASM/Secondary/06_XX_00.asm
+@@ -0,0 +1,32 @@
++%ifdef CONFIG
++{
++  "RegData": {
++    "RAX": "0x0000000000000000",
++    "RBX": "0x4142434400000000",
++    "RCX": "0x4142434445460000",
++    "RDX": "0x5152535455560000"
++  }
++}
++%endif
++
++; SLDT is an instruction caught by UMIP on recent CPUs.
++; The Linux kernel emulates this by returning zero typically.
++; Alternatively if an LDT has been loaded, it returns an emulated number.
++mov rax, 0x4142434445464748
++mov rbx, 0x4142434445464748
++mov rcx, 0x4142434445464748
++mov rdx, 0x4142434445464748
++
++; Nasm for some reason doesn't give 64-bit SDLT
++db 0x48, 0x0f, 0x00, 0xc0 ; sldt rax
++
++sldt ebx
++sldt cx
++sldt [rel .data]
++mov rdx, [rel .data]
++
++hlt
++
++align 4096
++.data:
++dq 0x5152535455565758
+diff --git a/unittests/ASM/Secondary/06_XX_00_2.asm b/unittests/ASM/Secondary/06_XX_00_2.asm
+new file mode 100644
+index 00000000000..1c39cbe5b7b
+--- /dev/null
++++ b/unittests/ASM/Secondary/06_XX_00_2.asm
+@@ -0,0 +1,57 @@
++%ifdef CONFIG
++{
++  "RegData": {
++    "RAX": "0x0000000000000050",
++    "RBX": "0x4142434400000050",
++    "RCX": "0x4142434445460050",
++    "RDX": "0x5152535455560050"
++  },
++  "HostFeatures": ["Linux"]
++}
++%endif
++
++mov rsp, 0xe000_0080
++
++; SLDT is an instruction caught by UMIP on recent CPUs.
++; The Linux kernel emulates this by returning zero typically.
++; Alternatively if an LDT has been loaded, it returns an emulated number.
++
++mov rdi, 0x11 ; func LDT_WRITE
++lea rsi, [rel .local_ldt]
++mov rdx, 16 ; sizeof(struct user_desc)
++
++lea rax, [rel .modify_ldt]
++call rax
++
++; Install an LDT entry and see what Linux returns.
++mov rax, 0x4142434445464748
++mov rbx, 0x4142434445464748
++mov rcx, 0x4142434445464748
++mov rdx, 0x4142434445464748
++
++; Nasm for some reason doesn't give 64-bit SDLT
++db 0x48, 0x0f, 0x00, 0xc0 ; sldt rax
++
++sldt ebx
++sldt cx
++sldt [rel .data]
++mov rdx, [rel .data]
++
++hlt
++
++; Pass arguments in SysV
++.modify_ldt: ; (rdi:int:func, rsi:void*:ptr, rdx:ulong:bytecount)
++  mov rax, 154 ; modify_ldt.
++  syscall
++  ret
++
++align 4096
++.data:
++dq 0x5152535455565758
++
++; Generate a user_desc manually.
++.local_ldt:
++dd 1  ; entry_number
++dd 0  ; base_addr
++dd -1 ; limit
++dd (1 << 0) | (2 << 1) | (0 << 3) | (1 << 4) | (0 << 5) | (1 << 6) | (0 << 7)

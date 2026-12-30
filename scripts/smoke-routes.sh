@@ -7,6 +7,7 @@
 #   - be shown the NVIDIA GPU (an RTX 4080, vendor 10de), so games offer DLSS,
 #   - load NVAPI (NvAPI_Initialize returns 0),
 #   - and, on Mullion, run Mullion (its log, with NVIDIA's extension on),
+# Direct3D 9 programs on the Mullion lane, 64-bit and 32-bit, must get Mullion's d3d9.dll, and Wine's with MULLION_D3D9=0;
 # 64-bit and 32-bit programs must get MetalCL as their OpenCL, in a new prefix and as a game Steam starts, and
 # OPENCL_BACKEND=wine must give a 64-bit one Wine's own. The lanes are checked
 # both when Wine starts it and when another Windows program starts it (cmd.exe here, Steam for games). The x86_64
@@ -81,7 +82,21 @@ MULLION_LOG_PATH=$dir/logs/" > $dir/.metalsharp/launch.env
   fi
 done
 
-if [[ " $SKIP " != *" metalcl "* ]]; then
+dir=$WORK/d3d9
+mkdir -p $dir
+for arch in x86_64 i686; do
+  for on in 1 0; do
+    mkdir -p $dir/$arch-$on
+    (cd $dir && GRAPHICS_BACKEND=dxmt MULLION_D3D9=$on MULLION_LOG_PATH=$dir/$arch-$on/ timeout 180 \
+      $WINE $BIN/d3d9info-$arch.exe > $dir/$arch-$on.txt 2>&1) || true
+    check "Direct3D 9, $arch, MULLION_D3D9=$on" $dir/$arch-$on.txt 'frames presented: ok .*pixel 339933'
+    log=($dir/$arch-$on/*.log(N))
+    (( ($#log > 0) == on )) || failures+=("Direct3D 9, $arch, MULLION_D3D9=$on: $#log Mullion logs")
+  done
+done
+lanes+=(d3d9)
+
+if [[ $NO_METALCL != 1 ]]; then
   dir=$WORK/opencl
   mkdir -p $dir
   for arch in x86_64 i686; do

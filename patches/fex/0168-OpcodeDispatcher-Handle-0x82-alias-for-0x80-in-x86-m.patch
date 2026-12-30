@@ -1,0 +1,300 @@
+From 0ac3cb6d168587a083fd680ec1217b7c6292fbbe Mon Sep 17 00:00:00 2001
+From: Justin Becker <jubecker@nvidia.com>
+Date: Wed, 21 Oct 2026 11:29:11 -0700
+Subject: [PATCH 168/168] OpcodeDispatcher: Handle 0x82 alias for 0x80 in x86 mode
+
+---
+ .../Interface/Core/OpcodeDispatcher.cpp       |  5 ++++
+ unittests/32Bit_ASM/PrimaryGroup/1_82_00.asm  | 26 +++++++++++++++++++
+ unittests/32Bit_ASM/PrimaryGroup/1_82_01.asm  | 26 +++++++++++++++++++
+ unittests/32Bit_ASM/PrimaryGroup/1_82_02.asm  | 18 +++++++++++++
+ unittests/32Bit_ASM/PrimaryGroup/1_82_03.asm  | 18 +++++++++++++
+ unittests/32Bit_ASM/PrimaryGroup/1_82_04.asm  | 26 +++++++++++++++++++
+ unittests/32Bit_ASM/PrimaryGroup/1_82_05.asm  | 26 +++++++++++++++++++
+ unittests/32Bit_ASM/PrimaryGroup/1_82_06.asm  | 26 +++++++++++++++++++
+ unittests/32Bit_ASM/PrimaryGroup/1_82_07.asm  | 21 +++++++++++++++
+ 9 files changed, 192 insertions(+)
+ create mode 100644 unittests/32Bit_ASM/PrimaryGroup/1_82_00.asm
+ create mode 100644 unittests/32Bit_ASM/PrimaryGroup/1_82_01.asm
+ create mode 100644 unittests/32Bit_ASM/PrimaryGroup/1_82_02.asm
+ create mode 100644 unittests/32Bit_ASM/PrimaryGroup/1_82_03.asm
+ create mode 100644 unittests/32Bit_ASM/PrimaryGroup/1_82_04.asm
+ create mode 100644 unittests/32Bit_ASM/PrimaryGroup/1_82_05.asm
+ create mode 100644 unittests/32Bit_ASM/PrimaryGroup/1_82_06.asm
+ create mode 100644 unittests/32Bit_ASM/PrimaryGroup/1_82_07.asm
+
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index cee409b6277..e7823a23990 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -192,30 +192,35 @@ void OpDispatchBuilder::SecondaryALUOp(OpcodeArgs) {
+   switch (Op->OP) {
+   case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x80), 0):
+   case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x81), 0):
++  case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x82), 0):
+   case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x83), 0):
+     IROp = FEXCore::IR::IROps::OP_ADD;
+     AtomicIROp = FEXCore::IR::IROps::OP_ATOMICFETCHADD;
+     break;
+   case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x80), 1):
+   case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x81), 1):
++  case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x82), 1):
+   case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x83), 1):
+     IROp = FEXCore::IR::IROps::OP_OR;
+     AtomicIROp = FEXCore::IR::IROps::OP_ATOMICFETCHOR;
+     break;
+   case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x80), 4):
+   case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x81), 4):
++  case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x82), 4):
+   case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x83), 4):
+     IROp = FEXCore::IR::IROps::OP_ANDWITHFLAGS;
+     AtomicIROp = FEXCore::IR::IROps::OP_ATOMICFETCHAND;
+     break;
+   case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x80), 5):
+   case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x81), 5):
++  case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x82), 5):
+   case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x83), 5):
+     IROp = FEXCore::IR::IROps::OP_SUB;
+     AtomicIROp = FEXCore::IR::IROps::OP_ATOMICFETCHSUB;
+     break;
+   case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x80), 6):
+   case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x81), 6):
++  case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x82), 6):
+   case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x83), 6):
+     IROp = FEXCore::IR::IROps::OP_XOR;
+     AtomicIROp = FEXCore::IR::IROps::OP_ATOMICFETCHXOR;
+diff --git a/unittests/32Bit_ASM/PrimaryGroup/1_82_00.asm b/unittests/32Bit_ASM/PrimaryGroup/1_82_00.asm
+new file mode 100644
+index 00000000000..7b153a9fa03
+--- /dev/null
++++ b/unittests/32Bit_ASM/PrimaryGroup/1_82_00.asm
+@@ -0,0 +1,26 @@
++%ifdef CONFIG
++{
++  "RegData": {
++    "RAX": "0xdeadbe01",
++    "RBX": "0xdeadbe01"
++  },
++  "Mode": "32BIT"
++}
++%endif
++
++; 0x82 is the 32-bit only alias of the 0x80 group 1 encoding.
++; NASM won't emit it, so we have to encode it by hand.
++mov eax, 0xdeadbeef
++
++; add al, 0x12
++db 0x82, 0xc0, 0x12
++
++mov edi, 0xe0000000
++mov dword [edi], 0xdeadbeef
++
++; lock add byte [edi], 0x12
++db 0xf0, 0x82, 0x07, 0x12
++
++mov ebx, [edi]
++
++hlt
+diff --git a/unittests/32Bit_ASM/PrimaryGroup/1_82_01.asm b/unittests/32Bit_ASM/PrimaryGroup/1_82_01.asm
+new file mode 100644
+index 00000000000..a4633fda6dd
+--- /dev/null
++++ b/unittests/32Bit_ASM/PrimaryGroup/1_82_01.asm
+@@ -0,0 +1,26 @@
++%ifdef CONFIG
++{
++  "RegData": {
++    "RAX": "0xdeadbeff",
++    "RBX": "0xdeadbeff"
++  },
++  "Mode": "32BIT"
++}
++%endif
++
++; 0x82 is the 32-bit only alias of the 0x80 group 1 encoding.
++; NASM won't emit it, so we have to encode it by hand.
++mov eax, 0xdeadbeef
++
++; or al, 0x12
++db 0x82, 0xc8, 0x12
++
++mov edi, 0xe0000000
++mov dword [edi], 0xdeadbeef
++
++; lock or byte [edi], 0x12
++db 0xf0, 0x82, 0x0f, 0x12
++
++mov ebx, [edi]
++
++hlt
+diff --git a/unittests/32Bit_ASM/PrimaryGroup/1_82_02.asm b/unittests/32Bit_ASM/PrimaryGroup/1_82_02.asm
+new file mode 100644
+index 00000000000..4a966e8f417
+--- /dev/null
++++ b/unittests/32Bit_ASM/PrimaryGroup/1_82_02.asm
+@@ -0,0 +1,18 @@
++%ifdef CONFIG
++{
++  "RegData": {
++    "RAX": "0xdeadbe02"
++  },
++  "Mode": "32BIT"
++}
++%endif
++
++; 0x82 is the 32-bit only alias of the 0x80 group 1 encoding.
++; NASM won't emit it, so we have to encode it by hand.
++mov eax, 0xdeadbeef
++stc
++
++; adc al, 0x12
++db 0x82, 0xd0, 0x12
++
++hlt
+diff --git a/unittests/32Bit_ASM/PrimaryGroup/1_82_03.asm b/unittests/32Bit_ASM/PrimaryGroup/1_82_03.asm
+new file mode 100644
+index 00000000000..823704e809c
+--- /dev/null
++++ b/unittests/32Bit_ASM/PrimaryGroup/1_82_03.asm
+@@ -0,0 +1,18 @@
++%ifdef CONFIG
++{
++  "RegData": {
++    "RAX": "0xdeadbedc"
++  },
++  "Mode": "32BIT"
++}
++%endif
++
++; 0x82 is the 32-bit only alias of the 0x80 group 1 encoding.
++; NASM won't emit it, so we have to encode it by hand.
++mov eax, 0xdeadbeef
++stc
++
++; sbb al, 0x12
++db 0x82, 0xd8, 0x12
++
++hlt
+diff --git a/unittests/32Bit_ASM/PrimaryGroup/1_82_04.asm b/unittests/32Bit_ASM/PrimaryGroup/1_82_04.asm
+new file mode 100644
+index 00000000000..d2954d24f64
+--- /dev/null
++++ b/unittests/32Bit_ASM/PrimaryGroup/1_82_04.asm
+@@ -0,0 +1,26 @@
++%ifdef CONFIG
++{
++  "RegData": {
++    "RAX": "0xdeadbe02",
++    "RBX": "0xdeadbe02"
++  },
++  "Mode": "32BIT"
++}
++%endif
++
++; 0x82 is the 32-bit only alias of the 0x80 group 1 encoding.
++; NASM won't emit it, so we have to encode it by hand.
++mov eax, 0xdeadbeef
++
++; and al, 0x12
++db 0x82, 0xe0, 0x12
++
++mov edi, 0xe0000000
++mov dword [edi], 0xdeadbeef
++
++; lock and byte [edi], 0x12
++db 0xf0, 0x82, 0x27, 0x12
++
++mov ebx, [edi]
++
++hlt
+diff --git a/unittests/32Bit_ASM/PrimaryGroup/1_82_05.asm b/unittests/32Bit_ASM/PrimaryGroup/1_82_05.asm
+new file mode 100644
+index 00000000000..92d05ba47ed
+--- /dev/null
++++ b/unittests/32Bit_ASM/PrimaryGroup/1_82_05.asm
+@@ -0,0 +1,26 @@
++%ifdef CONFIG
++{
++  "RegData": {
++    "RAX": "0xdeadbedd",
++    "RBX": "0xdeadbedd"
++  },
++  "Mode": "32BIT"
++}
++%endif
++
++; 0x82 is the 32-bit only alias of the 0x80 group 1 encoding.
++; NASM won't emit it, so we have to encode it by hand.
++mov eax, 0xdeadbeef
++
++; sub al, 0x12
++db 0x82, 0xe8, 0x12
++
++mov edi, 0xe0000000
++mov dword [edi], 0xdeadbeef
++
++; lock sub byte [edi], 0x12
++db 0xf0, 0x82, 0x2f, 0x12
++
++mov ebx, [edi]
++
++hlt
+diff --git a/unittests/32Bit_ASM/PrimaryGroup/1_82_06.asm b/unittests/32Bit_ASM/PrimaryGroup/1_82_06.asm
+new file mode 100644
+index 00000000000..23814504baa
+--- /dev/null
++++ b/unittests/32Bit_ASM/PrimaryGroup/1_82_06.asm
+@@ -0,0 +1,26 @@
++%ifdef CONFIG
++{
++  "RegData": {
++    "RAX": "0xdeadbefd",
++    "RBX": "0xdeadbefd"
++  },
++  "Mode": "32BIT"
++}
++%endif
++
++; 0x82 is the 32-bit only alias of the 0x80 group 1 encoding.
++; NASM won't emit it, so we have to encode it by hand.
++mov eax, 0xdeadbeef
++
++; xor al, 0x12
++db 0x82, 0xf0, 0x12
++
++mov edi, 0xe0000000
++mov dword [edi], 0xdeadbeef
++
++; lock xor byte [edi], 0x12
++db 0xf0, 0x82, 0x37, 0x12
++
++mov ebx, [edi]
++
++hlt
+diff --git a/unittests/32Bit_ASM/PrimaryGroup/1_82_07.asm b/unittests/32Bit_ASM/PrimaryGroup/1_82_07.asm
+new file mode 100644
+index 00000000000..bb235c71600
+--- /dev/null
++++ b/unittests/32Bit_ASM/PrimaryGroup/1_82_07.asm
+@@ -0,0 +1,21 @@
++%ifdef CONFIG
++{
++  "RegData": {
++    "RAX": "0xdeadbeef",
++    "RBX": "0x1"
++  },
++  "Mode": "32BIT"
++}
++%endif
++
++; 0x82 is the 32-bit only alias of the 0x80 group 1 encoding.
++; NASM won't emit it, so we have to encode it by hand.
++mov eax, 0xdeadbeef
++xor ebx, ebx
++
++; cmp al, 0x12
++db 0x82, 0xf8, 0x12
++
++seta bl
++
++hlt

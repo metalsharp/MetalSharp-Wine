@@ -1,0 +1,66 @@
+From bd89917ff55306e99bf0dfb7cb11f7a6bf34a2b1 Mon Sep 17 00:00:00 2001
+From: Avery Felts <260091788+aaf2tbz@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 09:43:59 -0700
+Subject: [PATCH 234/234] winemac.drv: Scroll as macOS does unless WINDOWS_SCROLL=1.
+
+A clicky wheel turned as on Windows, one step per notch and against natural scrolling, and momentum was
+dropped. Both are now behind WINDOWS_SCROLL=1 (or windows_scroll=1), and macOS's direction, acceleration
+and momentum are the default. The registry's MacStyleScrollWheel and ScrollMomentum still set each half.
+---
+ dlls/winemac.drv/cocoa_app.m   |  4 ++--
+ dlls/winemac.drv/macdrv_main.c | 13 +++++++++++--
+ 2 files changed, 13 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index 5624099aca5..b7dc97cbb4a 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -2406,8 +2406,8 @@ WHEEL_DELTA per notch (each event is one), in the direction the
+                        with Shift held, macOS makes the wheel horizontal, where Windows
+                        apps see Shift+wheel and scroll sideways themselves; and natural
+                        scrolling (the default) reverses it, so zooming and weapon
+-                       cycling went the wrong way.  "MacStyleScrollWheel" keeps macOS's
+-                       handling. */
++                       cycling went the wrong way.  Only with WINDOWS_SCROLL=1, or
++                       "MacStyleScrollWheel" off: macOS's handling is the default. */
+                     double dx = [theEvent deltaX], dy = [theEvent deltaY];
+ 
+                     if (([theEvent modifierFlags] & NSEventModifierFlagShift) && !dy && dx)
+diff --git a/dlls/winemac.drv/macdrv_main.c b/dlls/winemac.drv/macdrv_main.c
+index c93ca3da60a..b394d555604 100644
+--- a/dlls/winemac.drv/macdrv_main.c
++++ b/dlls/winemac.drv/macdrv_main.c
+@@ -50,8 +50,8 @@ bool allow_immovable_windows = true;
+ bool use_confinement_cursor_clipping = true;
+ bool cursor_clipping_locks_windows = true;
+ bool use_precise_scrolling = true;
+-bool mac_style_scroll_wheel = false;
+-bool scroll_momentum = false;
++bool mac_style_scroll_wheel = true;
++bool scroll_momentum = true;
+ bool native_fullscreen = true;
+ bool native_fullscreen_captioned = false;
+ bool use_gcmouse = true;
+@@ -293,6 +293,8 @@ static void start_headset_screens(void)
+  */
+ static void setup_options(void)
+ {
++    const char *env;
++    bool windows_scroll = false;
+     static const WCHAR macdriverW[] = {'\\','M','a','c',' ','D','r','i','v','e','r',0};
+     WCHAR buffer[MAX_PATH + 16], *p, *appname;
+     HKEY hkey, appkey = 0;
+@@ -372,6 +374,13 @@ static void setup_options(void)
+     if (!get_config_key(hkey, appkey, "UsePreciseScrolling", buffer, sizeof(buffer)))
+         use_precise_scrolling = IS_OPTION_TRUE(buffer[0]);
+ 
++    /* MetalSharp: scrolling is macOS's: its direction, acceleration and momentum. WINDOWS_SCROLL=1 (or
++     * windows_scroll=1) turns a wheel as Windows does, one step per notch in the direction it turned, and stops
++     * a trackpad's scrolling with the fingers. The two registry values set each half on their own. */
++    if ((env = getenv("WINDOWS_SCROLL")) || (env = getenv("windows_scroll")))
++        windows_scroll = IS_OPTION_TRUE(env[0]);
++    mac_style_scroll_wheel = scroll_momentum = !windows_scroll;
++
+     if (!get_config_key(hkey, appkey, "MacStyleScrollWheel", buffer, sizeof(buffer)))
+         mac_style_scroll_wheel = IS_OPTION_TRUE(buffer[0]);
+ 

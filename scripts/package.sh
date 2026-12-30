@@ -3,7 +3,7 @@
 # All dependency references become @rpath, absolute rpaths are removed, binaries are re-signed.
 set -e
 source ${0:A:h}/env.sh
-NAME=${1:-metalsharp-wine-18.0-arm64}
+NAME=${1:-metalsharp-wine-18.0.1-arm64}
 D=$ROOT/dist/$NAME
 # build-wine.sh install puts Wine's own opengl32.dll back in lib/wine: WineMetalGL's forwarder has to be there, and
 # Wine's in lib/wine-opengl, or OpenGL programs get Apple's OpenGL 2.1 and 4.1
@@ -50,8 +50,9 @@ if [[ -f $DXBC/libdxbcconverter.dylib ]]; then
   mkdir -p $D/share/licenses/dxc; cp $DXBC/LICENSE.dxc.txt $D/share/licenses/dxc/LICENSE.dxilconv.txt
 fi
 # MetalCL (OpenCL 3.1 on Metal; scripts/stage-metalcl.sh) is the default OpenCL, so a package without it is an error
-# (SKIP=metalcl leaves Wine's own OpenCL)
-[[ " $SKIP " == *" metalcl "* ]] || bash ${0:A:h}/install-metalcl.sh $D/lib $ROOT/deps/metalcl/arm64 $D/share/licenses
+# (NO_METALCL=1 leaves Wine's own OpenCL; build-all.sh's SKIP=metalcl skips only its download: 18.0's arm64 app was
+# packaged with that, and went out without MetalCL)
+[[ $NO_METALCL == 1 ]] || bash ${0:A:h}/install-metalcl.sh $D/lib $ROOT/deps/metalcl/arm64 $D/share/licenses
 # innoextract (scripts/build-innoextract.sh), for unpacking Inno Setup installers
 if [[ -x $ROOT/deps/innoextract/innoextract ]]; then
   cp $ROOT/deps/innoextract/innoextract $D/bin/

@@ -79,6 +79,8 @@ BUNDLE_NAMES=(metalsharp-runtime metalsharp-graphics-dll metalsharp-assets metal
               fnalibs goldberg)
 for f in "${BUNDLE_NAMES[@]}"; do need "$BUNDLES/$f.tar.zst"; done
 need "$MULLION/x86_64-unix/winemetal.so"
+need "$MULLION/x86_64-windows/d3d9.dll"
+need "$MULLION/i386-windows/d3d9.dll"
 need "$DXVK/x86_64-windows/dxgi.dll"
 need "$DXVK_I386/i386-windows/d3d9.dll"
 need "$VKD3D/x86_64-windows/d3d12core.dll"

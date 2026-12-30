@@ -1,0 +1,147 @@
+From 074c182d1fa26f67cce61c4846bc8d185a759f53 Mon Sep 17 00:00:00 2001
+From: Ryan Houdek <Sonicadvance1@gmail.com>
+Date: Fri, 23 Oct 2026 16:30:36 -0700
+Subject: [PATCH 174/174] unittests/ASM: Adds FIP tests
+
+Only tests saving and restoring the FIP for now.
+---
+ .../32Bit_ASM/FEX_bugs/fsave_finit_ip.asm     | 36 ++++++++++++++++
+ .../32Bit_ASM/FEX_bugs/fsave_rstore_ip.asm    | 35 +++++++++++++++
+ .../32Bit_ASM/FEX_bugs/fxsave_rstore_ip.asm   | 43 +++++++++++++++++++
+ 3 files changed, 114 insertions(+)
+ create mode 100644 unittests/32Bit_ASM/FEX_bugs/fsave_finit_ip.asm
+ create mode 100644 unittests/32Bit_ASM/FEX_bugs/fsave_rstore_ip.asm
+ create mode 100644 unittests/32Bit_ASM/FEX_bugs/fxsave_rstore_ip.asm
+
+diff --git a/unittests/32Bit_ASM/FEX_bugs/fsave_finit_ip.asm b/unittests/32Bit_ASM/FEX_bugs/fsave_finit_ip.asm
+new file mode 100644
+index 00000000000..6597819c019
+--- /dev/null
++++ b/unittests/32Bit_ASM/FEX_bugs/fsave_finit_ip.asm
+@@ -0,0 +1,36 @@
++%ifdef CONFIG
++{
++  "RegData": {
++    "RAX": "0"
++  },
++  "Mode": "32BIT"
++}
++%endif
++
++mov eax, 0x61626364
++
++; FEX-Emu had a bug where fsave+finit wouldn't zero the FIP correctly. Ensure it correctly zeroes.
++; First save the x87 state.
++fsave [rel .data]
++
++; Now set the FIP inside of the state.
++; It's 32-bits by default.
++mov [rel .data + 0xc], eax
++
++; Now load the state back.
++frstor [rel .data]
++
++; Do an finit, which should clear out the FIP.
++finit
++
++; Save the state again and load the FIP to ensure it stuck.
++fsave [rel .data2]
++mov eax, [rel .data2 + 0xc]
++hlt
++
++align 4096
++.data:
++times 256 db 0x42
++
++.data2:
++times 256 db 0x52
+diff --git a/unittests/32Bit_ASM/FEX_bugs/fsave_rstore_ip.asm b/unittests/32Bit_ASM/FEX_bugs/fsave_rstore_ip.asm
+new file mode 100644
+index 00000000000..c40652ec1ed
+--- /dev/null
++++ b/unittests/32Bit_ASM/FEX_bugs/fsave_rstore_ip.asm
+@@ -0,0 +1,35 @@
++%ifdef CONFIG
++{
++  "RegData": {
++    "RAX": "0x61626364"
++  },
++  "Mode": "32BIT"
++}
++%endif
++
++mov eax, 0x61626364
++
++; FEX-Emu had a bug where fsave+frstor wouldn't restore the x87 FIP. Ensure it gets saved and restored correctly.
++; First save the x87 state.
++fsave [rel .data]
++
++; Now set the FIP inside of the state.
++; It's 32-bits by default.
++mov [rel .data + 0xc], eax
++
++; Now load the state back.
++frstor [rel .data]
++
++mov eax, 0x71727374
++
++; Save the state again and load the FIP to ensure it stuck.
++fsave [rel .data2]
++mov eax, [rel .data2 + 0xc]
++hlt
++
++align 4096
++.data:
++times 256 db 0x42
++
++.data2:
++times 256 db 0x52
+diff --git a/unittests/32Bit_ASM/FEX_bugs/fxsave_rstore_ip.asm b/unittests/32Bit_ASM/FEX_bugs/fxsave_rstore_ip.asm
+new file mode 100644
+index 00000000000..5c7a118cadd
+--- /dev/null
++++ b/unittests/32Bit_ASM/FEX_bugs/fxsave_rstore_ip.asm
+@@ -0,0 +1,43 @@
++%ifdef CONFIG
++{
++  "RegData": {
++    "RAX": "0x61626364"
++  },
++  "Mode": "32BIT"
++}
++%endif
++
++mov eax, 0x61626364
++
++; Similar to the fsave_rstore_ip test. By specification fxsave doesn't save x87 pointer registers unless the exception-summary (ES)
++; bit is set. This only occurs when unmasked x87 exceptions occur.
++; We can test this by using fxsave to save, but then load the data back with frstor.
++; AMD documentation claims:
++; > FXRSTOR does not restore the x87 error pointers (last instruction pointer, last data pointer, and last
++; > Opcode), except when FXRSTOR sets FSW.ES=1 after recomputing it from the error mask bits in
++; > FCW and error status bits in FSW.
++; This is untrue as fxrstor restores the FIP regardless. This can be seen with an fxsave+fxrstor+fsave dance we do below.
++
++; First save all the state.
++fxsave [rel .data]
++
++; Now set the FIP inside of the state.
++; It's 32-bits by default and it lives at 0x8 with fxsave instead of 0xc like fsave!
++mov [rel .data + 0x8], eax
++
++; Now load the state back.
++fxrstor [rel .data]
++
++mov eax, 0x71727374
++
++; Save the state again (this time with fsave!) and load the FIP to ensure it stuck.
++fsave [rel .data2]
++mov eax, [rel .data2 + 0xc]
++hlt
++
++align 4096
++.data:
++times 512 db 0x42
++
++.data2:
++times 512 db 0x52

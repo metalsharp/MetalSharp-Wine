@@ -10,8 +10,7 @@
 <path d="M980 273H1080" stroke="url(#g)" stroke-width="2.5" fill="none"/><g font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif"><rect x="40" y="64" width="260" height="46" rx="11" fill="#141520" stroke="#8b94a5" stroke-opacity=".55" stroke-width="1.5"/>
 <text x="170" y="93" font-size="18" font-weight="500" fill="#e9ecf2" text-anchor="middle">Direct3D 9 to 12</text>
 <rect x="390" y="64" width="310" height="46" rx="11" fill="#1a1730" stroke="#9b7bff" stroke-opacity=".55" stroke-width="1.5"/>
-<text x="545" y="86" font-size="18" font-weight="650" fill="#fff" text-anchor="middle">Mullion</text>
-<text x="545" y="102" font-size="12" font-weight="400" fill="#aeb6c4" text-anchor="middle">Direct3D 9 in the arm64 app</text>
+<text x="545" y="93" font-size="18" font-weight="650" fill="#fff" text-anchor="middle">Mullion</text>
 <rect x="40" y="126" width="260" height="46" rx="11" fill="#141520" stroke="#8b94a5" stroke-opacity=".55" stroke-width="1.5"/>
 <text x="170" y="155" font-size="18" font-weight="500" fill="#e9ecf2" text-anchor="middle">Direct3D 10 to 12</text>
 <rect x="390" y="126" width="310" height="46" rx="11" fill="#1a1730" stroke="#9b7bff" stroke-opacity=".55" stroke-width="1.5"/>
