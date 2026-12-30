@@ -177,9 +177,14 @@ public:
     // once the command buffer has a blit or dispatch of its own (it may have
     // read or written the storage): the caller uploads in order then.
     id<MTLBlitCommandEncoder> preludeUpload();
-    // A command buffer for initialising new storage (texture_storage.mm
-    // initStorage), committed first at the next commit: one for all the
-    // textures made until then rather than one each.
+    // A command buffer for one render pass that initialises new storage
+    // (texture_storage.mm initStorage; asked for again for each pass),
+    // committed first at the next commit: one for many textures rather than
+    // one each. It is committed sooner once it holds kInitPasses passes: a
+    // program can make any number of textures before anything else commits
+    // (Minecraft uploads every sprite of an atlas first), and Metal bounds
+    // what one command buffer holds. An M4 Pro fails one of 48000 passes
+    // (out of memory) and aborts the process while encoding about 97000.
     id<MTLCommandBuffer> preludeInit();
     // Work the API defers until a command may read what it produces
     // (GL_GENERATE_MIPMAP regeneration after uploads, api/texture.mm): runs
@@ -356,6 +361,8 @@ private:
     // buffer being recorded has a blit, dispatch or pass other than an
     // upload's or DrawState's draws.
     id<MTLCommandBuffer> preludeUploadBuffer_ = nil, preludeInitBuffer_ = nil;
+    static constexpr uint32_t kInitPasses = 256;
+    uint32_t initPasses_ = 0;  // passes handed out for preludeInitBuffer_
     id<MTLBlitCommandEncoder> preludeUpload_ = nil;
     bool hoistBlocked_ = false;
     id<MTLCommandBuffer> stepBuffers_[static_cast<int>(PreludeStep::Count)] = {};
