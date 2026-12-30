@@ -16,10 +16,15 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include <float.h>
 #include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
 #include "stdint.h"
 #include "windef.h"
 #include "winbase.h"
+#include "winnls.h"
+#include "icu.h"
 #include "wine/debug.h"
 #include "wine/list.h"
 
@@ -47,10 +52,10 @@ void __stdcall __std_close_threadpool_work(PTP_WORK work)
 }
 
 PTP_WORK __stdcall __std_create_threadpool_work(PTP_WORK_CALLBACK callback, void *context,
-                                                PTP_CALLBACK_ENVIRON environ)
+                                                PTP_CALLBACK_ENVIRON environment)
 {
-    TRACE("(%p %p %p)\n", callback, context, environ);
-    return CreateThreadpoolWork(callback, context, environ);
+    TRACE("(%p %p %p)\n", callback, context, environment);
+    return CreateThreadpoolWork(callback, context, environment);
 }
 
 void __stdcall __std_submit_threadpool_work(PTP_WORK work)
@@ -221,34 +226,53 @@ struct tzdb_leap_second
     uint16_t reserved;
 };
 
-struct tzdb_time_zones * __stdcall __std_tzdb_get_time_zones(void)
+/* times and durations are in milliseconds */
+struct tzdb_sys_info
 {
-    DYNAMIC_TIME_ZONE_INFORMATION tzd;
-    static char ver[] = "2022g";
-    struct tzdb_time_zones *z;
-    unsigned int i, j;
+    enum tzdb_error error;
+    double begin;
+    double end;
+    int32_t offset;
+    int32_t save;
+    char *abbrev;
+};
 
-    FIXME("returning Windows time zone names.\n");
+static BOOL WINAPI load_icu(INIT_ONCE *once, void *param, void **context)
+{
+    return !!LoadLibraryExW(L"icu.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+}
 
-    z = calloc(1, sizeof(*z));
-    while (!EnumDynamicTimeZoneInformation(z->count, &tzd))
-        ++z->count;
+/* icu.dll is large, so it is only loaded once a program asks for time zones */
+static BOOL init_icu(void)
+{
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
 
-    z->ver = ver;
-    z->names = calloc(z->count, sizeof(*z->names));
-    z->links = calloc(z->count, sizeof(*z->links));
+    if (InitOnceExecuteOnce(&once, load_icu, NULL, NULL)) return TRUE;
+    WARN("Failed to load icu.dll, error %lu.\n", GetLastError());
+    return FALSE;
+}
 
-    for (i = 0; i < z->count; ++i)
-    {
-        if (EnumDynamicTimeZoneInformation(i, &tzd))
-            break;
-        z->names[i] = malloc(wcslen(tzd.StandardName) + 1);
-        j = 0;
-        while ((z->names[i][j] = tzd.StandardName[j]))
-            ++j;
-    }
-    z->count = i;
-    return z;
+static char *strdup_utf8(const WCHAR *str, int len)
+{
+    int size = WideCharToMultiByte(CP_UTF8, 0, str, len, NULL, 0, NULL, NULL);
+    char *ret;
+
+    if (!(ret = malloc(size + 1))) return NULL;
+    WideCharToMultiByte(CP_UTF8, 0, str, len, ret, size, NULL, NULL);
+    ret[size] = 0;
+    return ret;
+}
+
+/* time zone IDs are at most 32 characters long in ICU */
+#define MAX_ZONE_ID 128
+
+static BOOL get_canonical_id(const WCHAR *id, int len, WCHAR *canonical, int *canonical_len)
+{
+    UErrorCode status = U_ZERO_ERROR;
+    UBool system_id = FALSE;
+
+    *canonical_len = ucal_getCanonicalTimeZoneID(id, len, canonical, MAX_ZONE_ID, &system_id, &status);
+    return status <= U_ZERO_ERROR && system_id && *canonical_len < MAX_ZONE_ID;
 }
 
 void __stdcall __std_tzdb_delete_time_zones(struct tzdb_time_zones *z)
@@ -257,36 +281,104 @@ void __stdcall __std_tzdb_delete_time_zones(struct tzdb_time_zones *z)
 
     TRACE("(%p)\n", z);
 
+    if (!z) return;
     for (i = 0; i < z->count; ++i)
     {
-        free(z->names[i]);
-        free(z->links[i]);
+        if (z->names) free(z->names[i]);
+        if (z->links) free(z->links[i]);
     }
     free(z->names);
     free(z->links);
     free(z);
 }
 
+struct tzdb_time_zones * __stdcall __std_tzdb_get_time_zones(void)
+{
+    UErrorCode status = U_ZERO_ERROR;
+    WCHAR canonical[MAX_ZONE_ID];
+    struct tzdb_time_zones *z;
+    int count, len, canonical_len;
+    UEnumeration *zones;
+    const WCHAR *id;
+
+    TRACE("()\n");
+
+    if (!(z = calloc(1, sizeof(*z)))) return NULL;
+    if (!init_icu())
+    {
+        z->error = TZDB_ERROR_WIN;
+        return z;
+    }
+
+    z->ver = (char *)ucal_getTZDataVersion(&status);
+    zones = ucal_openTimeZoneIDEnumeration(UCAL_ZONE_TYPE_ANY, NULL, NULL, &status);
+    if (status > U_ZERO_ERROR)
+    {
+        WARN("Failed to enumerate time zones, status %d.\n", status);
+        z->error = TZDB_ERROR_ICU;
+        return z;
+    }
+
+    count = uenum_count(zones, &status);
+    if (status > U_ZERO_ERROR) goto icu_error;
+    z->names = calloc(count, sizeof(*z->names));
+    z->links = calloc(count, sizeof(*z->links));
+    if (!z->names || !z->links) goto no_memory;
+
+    while (z->count < count && (id = uenum_unext(zones, &len, &status)))
+    {
+        if (!get_canonical_id(id, len, canonical, &canonical_len)) continue;
+        if (!(z->names[z->count++] = strdup_utf8(id, len))) goto no_memory;
+        if ((len != canonical_len || memcmp(id, canonical, len * sizeof(*id)))
+                && !(z->links[z->count - 1] = strdup_utf8(canonical, canonical_len)))
+            goto no_memory;
+    }
+    if (status > U_ZERO_ERROR) goto icu_error;
+
+    uenum_close(zones);
+    return z;
+
+icu_error:
+    WARN("Failed to enumerate time zones, status %d.\n", status);
+    uenum_close(zones);
+    z->error = TZDB_ERROR_ICU;
+    return z;
+
+no_memory:
+    uenum_close(zones);
+    __std_tzdb_delete_time_zones(z);
+    return NULL;
+}
+
 struct tzdb_current_zone * __stdcall __std_tzdb_get_current_zone(void)
 {
-    DYNAMIC_TIME_ZONE_INFORMATION tzd;
+    UErrorCode status = U_ZERO_ERROR;
     struct tzdb_current_zone *c;
-    unsigned int i;
+    WCHAR id[MAX_ZONE_ID];
+    int len;
 
-    FIXME("returning Windows time zone name.\n");
+    TRACE("()\n");
 
-    c = calloc(1, sizeof(*c));
-
-    if (GetDynamicTimeZoneInformation(&tzd) == TIME_ZONE_ID_INVALID)
+    if (!(c = calloc(1, sizeof(*c)))) return NULL;
+    if (!init_icu())
     {
         c->error = TZDB_ERROR_WIN;
         return c;
     }
 
-    c->name = malloc(wcslen(tzd.StandardName) + 1);
-    i = 0;
-    while ((c->name[i] = tzd.StandardName[i]))
-        ++i;
+    len = ucal_getDefaultTimeZone(id, ARRAY_SIZE(id), &status);
+    if (status > U_ZERO_ERROR || len >= ARRAY_SIZE(id))
+    {
+        WARN("Failed to get the time zone, status %d.\n", status);
+        c->error = TZDB_ERROR_ICU;
+        return c;
+    }
+
+    if (!(c->name = strdup_utf8(id, len)))
+    {
+        free(c);
+        return NULL;
+    }
     return c;
 }
 
@@ -294,8 +386,78 @@ void __stdcall __std_tzdb_delete_current_zone(struct tzdb_current_zone *c)
 {
     TRACE("(%p)\n", c);
 
+    if (!c) return;
     free(c->name);
     free(c);
+}
+
+/* Newer programs put a hint about the fields they need in name[len]. All fields are always set here. */
+struct tzdb_sys_info * __stdcall __std_tzdb_get_sys_info(const char *name, size_t len, double time)
+{
+    WCHAR id[MAX_ZONE_ID], canonical[MAX_ZONE_ID], abbrev[64];
+    UErrorCode status = U_ZERO_ERROR;
+    struct tzdb_sys_info *info;
+    int id_len = 0, ret;
+    UCalendar *cal;
+
+    TRACE("(%s %f)\n", debugstr_an(name, len), time);
+
+    if (!(info = calloc(1, sizeof(*info)))) return NULL;
+    if (!init_icu())
+    {
+        info->error = TZDB_ERROR_WIN;
+        return info;
+    }
+
+    if (len < ARRAY_SIZE(id)) id_len = MultiByteToWideChar(CP_UTF8, 0, name, len, id, ARRAY_SIZE(id));
+    /* ucal_open() takes unknown time zones as GMT */
+    if (!id_len || !get_canonical_id(id, id_len, canonical, &ret))
+    {
+        WARN("Unknown time zone %s.\n", debugstr_an(name, len));
+        info->error = TZDB_ERROR_ICU;
+        return info;
+    }
+
+    cal = ucal_open(id, id_len, NULL, UCAL_DEFAULT, &status);
+    if (status > U_ZERO_ERROR)
+    {
+        WARN("Failed to open a calendar, status %d.\n", status);
+        info->error = TZDB_ERROR_ICU;
+        return info;
+    }
+
+    ucal_setMillis(cal, time, &status);
+    info->save = ucal_get(cal, UCAL_DST_OFFSET, &status);
+    info->offset = ucal_get(cal, UCAL_ZONE_OFFSET, &status) + info->save;
+    if (!ucal_getTimeZoneTransitionDate(cal, UCAL_TZ_TRANSITION_PREVIOUS_INCLUSIVE, &info->begin, &status))
+        info->begin = -DBL_MAX;
+    if (!ucal_getTimeZoneTransitionDate(cal, UCAL_TZ_TRANSITION_NEXT, &info->end, &status))
+        info->end = DBL_MAX;
+    ret = ucal_getTimeZoneDisplayName(cal, info->save ? UCAL_SHORT_DST : UCAL_SHORT_STANDARD, "en_US",
+                                      abbrev, ARRAY_SIZE(abbrev), &status);
+    ucal_close(cal);
+
+    if (status > U_ZERO_ERROR || ret >= ARRAY_SIZE(abbrev))
+    {
+        WARN("Failed to get time zone information, status %d.\n", status);
+        info->error = TZDB_ERROR_ICU;
+        return info;
+    }
+    if (!(info->abbrev = strdup_utf8(abbrev, ret)))
+    {
+        free(info);
+        return NULL;
+    }
+    return info;
+}
+
+void __stdcall __std_tzdb_delete_sys_info(struct tzdb_sys_info *info)
+{
+    TRACE("(%p)\n", info);
+
+    if (!info) return;
+    free(info->abbrev);
+    free(info);
 }
 
 struct tzdb_leap_second * __stdcall __std_tzdb_get_leap_seconds(size_t prev_size, size_t *new_size)

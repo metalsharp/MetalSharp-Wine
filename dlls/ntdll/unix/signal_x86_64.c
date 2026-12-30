@@ -30,6 +30,7 @@
 #include <assert.h>
 #include <pthread.h>
 #include <signal.h>
+#include <dlfcn.h>
 #include <stdlib.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -499,6 +500,7 @@ struct amd64_thread_data
      * where the program had the trap flag set itself; and where the resume flag lets a breakpoint pass once */
     DWORD_PTR             bp_step;       /* 0348 */
     DWORD_PTR             bp_resume;     /* 0350 */
+    DWORD                 sigtramp_faults; /* 0358 faults in a row at the signal trampoline (Rosetta) */
 };
 
 C_ASSERT( sizeof(struct amd64_thread_data) <= sizeof(((struct teb_data *)0)->cpu_data) );
@@ -1191,9 +1193,74 @@ static BOOL bp_stepped( struct thread_data *data, ucontext_t *sigcontext )
     EFL_sig(sigcontext) &= ~0x100;
     return TRUE;
 }
+
+struct virtual_debug_regs
+{
+    DWORD_PTR dr[4];
+    DWORD_PTR dr6;
+    DWORD_PTR dr7;
+};
+
+static void swap_virtual_debug_regs( struct thread_data *data, void *arg )
+{
+    struct virtual_debug_regs old, *regs = arg;
+    struct amd64_thread_data *amd64_data = amd64_thread_data( data );
+
+    memcpy( old.dr, &amd64_data->dr0, sizeof(old.dr) );
+    old.dr6 = amd64_data->dr6;
+    old.dr7 = amd64_data->dr7;
+    memcpy( &amd64_data->dr0, regs->dr, sizeof(regs->dr) );
+    amd64_data->dr6 = regs->dr6;
+    amd64_data->dr7 = regs->dr7;
+    *regs = old;
+}
+
+static void read_virtual_debug_regs( struct thread_data *data, void *arg )
+{
+    struct virtual_debug_regs *regs = arg;
+    struct amd64_thread_data *amd64_data = amd64_thread_data( data );
+
+    memcpy( regs->dr, &amd64_data->dr0, sizeof(regs->dr) );
+    regs->dr6 = amd64_data->dr6;
+    regs->dr7 = amd64_data->dr7;
+}
+
+/* calls func on the data of the thread with that handle, where it is one of this process */
+static BOOL call_on_thread_data( HANDLE handle, void (*func)( struct thread_data *, void * ), void *arg )
+{
+    THREAD_BASIC_INFORMATION info;
+
+    if (NtQueryInformationThread( handle, ThreadBasicInformation, &info, sizeof(info), NULL )) return FALSE;
+    if (HandleToULong( info.ClientId.UniqueProcess ) != GetCurrentProcessId()) return FALSE;
+    return virtual_call_on_thread_data( HandleToULong( info.ClientId.UniqueThread ), func, arg );
+}
+
+/* The debug registers of another thread of the process, whose copy is the only one there is. The breakpoint pages
+ * change after the registers, without the lock that keeps the thread's data: bp_update() needs it for itself. */
+static void set_thread_virtual_debug_regs( HANDLE handle, const struct virtual_debug_regs *new )
+{
+    struct virtual_debug_regs regs = *new;
+
+    if (!debug_registers_virtual()) return;
+    if (call_on_thread_data( handle, swap_virtual_debug_regs, &regs ))
+        bp_update( regs.dr, regs.dr7, new->dr, new->dr7 );
+}
+
+static BOOL get_thread_virtual_debug_regs( HANDLE handle, struct virtual_debug_regs *regs )
+{
+    return debug_registers_virtual() && call_on_thread_data( handle, read_virtual_debug_regs, regs );
+}
 #else
+struct virtual_debug_regs
+{
+    DWORD_PTR dr[4];
+    DWORD_PTR dr6;
+    DWORD_PTR dr7;
+};
 static BOOL debug_registers_virtual(void) { return FALSE; }
 static void bp_update( const DWORD_PTR *old_dr, DWORD_PTR old_dr7, const DWORD_PTR *new_dr, DWORD_PTR new_dr7 ) {}
+static void set_thread_virtual_debug_regs( HANDLE handle, const struct virtual_debug_regs *new ) {}
+static BOOL get_thread_virtual_debug_regs( HANDLE handle, struct virtual_debug_regs *regs ) { return FALSE; }
 #endif
 
 /***********************************************************************
@@ -1245,6 +1312,12 @@ NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
             ret = STATUS_SUCCESS;
         }
 #endif
+        if (!ret && !self && (flags & CONTEXT_DEBUG_REGISTERS))
+        {
+            const struct virtual_debug_regs regs = {{ context->Dr0, context->Dr1, context->Dr2, context->Dr3 },
+                                                    context->Dr6, context->Dr7 };
+            set_thread_virtual_debug_regs( handle, &regs );
+        }
         if (ret || !self) return ret;
         if (flags & CONTEXT_DEBUG_REGISTERS)
         {
@@ -1330,7 +1403,17 @@ NTSTATUS WINAPI NtGetContextThread( HANDLE handle, CONTEXT *context )
 
     if (!self)
     {
+        struct virtual_debug_regs regs;
         NTSTATUS ret = get_thread_context( handle, context, &self, IMAGE_FILE_MACHINE_AMD64 );
+        if (!ret && !self && (needed_flags & CONTEXT_DEBUG_REGISTERS) && get_thread_virtual_debug_regs( handle, &regs ))
+        {
+            context->Dr0 = regs.dr[0];
+            context->Dr1 = regs.dr[1];
+            context->Dr2 = regs.dr[2];
+            context->Dr3 = regs.dr[3];
+            context->Dr6 = regs.dr6;
+            context->Dr7 = regs.dr7;
+        }
         if (ret || !self) return ret;
     }
 
@@ -2572,7 +2655,7 @@ static BOOL handle_syscall_fault( struct thread_data *data, ucontext_t *sigconte
         TRACE_(seh)( "returning to handler\n" );
         RDI_sig(sigcontext) = (ULONG_PTR)data->jmp_buf;
         RSI_sig(sigcontext) = 1;
-        RIP_sig(sigcontext) = (ULONG_PTR)longjmp;
+        RIP_sig(sigcontext) = (ULONG_PTR)_longjmp;
         data->jmp_buf = NULL;
         return TRUE;
     }
@@ -2735,6 +2818,29 @@ static inline BOOL check_invalid_gsbase( struct thread_data *data, ucontext_t *u
 }
 
 
+#ifdef __APPLE__
+static void *sigtramp;  /* libsystem's signal trampoline */
+
+/* Under Rosetta, a thread that gets a second signal while a fault's is being delivered can fault at the first
+ * instruction of the signal trampoline. The kernel has the trampoline's registers and stack in place already, so
+ * returning runs it again. A thread that never gets past it is left to the exception code, which ends it. */
+static BOOL retry_signal_delivery( struct thread_data *data, ucontext_t *sigcontext )
+{
+    struct amd64_thread_data *amd64_data;
+
+    if (is_foreign_thread( data ) || !(amd64_data = amd64_thread_data( data ))) return FALSE;
+    if (!sigtramp || (void *)RIP_sig(sigcontext) != sigtramp ||
+        !is_inside_signal_stack( data, (void *)RSP_sig(sigcontext) ))
+    {
+        amd64_data->sigtramp_faults = 0;
+        return FALSE;
+    }
+    if (amd64_data->sigtramp_faults >= 1000) return FALSE;
+    amd64_data->sigtramp_faults++;
+    return TRUE;
+}
+#endif
+
 /**********************************************************************
  *		segv_handler
  *
@@ -2748,6 +2854,11 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)RIP_sig(sigcontext) };
 
 #ifdef __APPLE__
+    if (retry_signal_delivery( data, sigcontext ))
+    {
+        leave_handler( data, sigcontext );
+        return;
+    }
     switch (bp_fault( data, siginfo, sigcontext ))
     {
     case -1:
@@ -3426,6 +3537,7 @@ void signal_init_process( TEB *teb )
 
 #ifdef __APPLE__
     if (__builtin_available( macOS 15.0, * )) sequoia_or_later = TRUE;
+    sigtramp = dlsym( RTLD_DEFAULT, "_sigtramp" );
 #endif
 
     sig_act.sa_mask = server_block_set;

@@ -4351,6 +4351,31 @@ NTSTATUS WINAPI NtSetLdtEntries( ULONG sel1, ULONG entry1_low, ULONG entry1_high
 
 
 /***********************************************************************
+ *           virtual_call_on_thread_data
+ *
+ * Calls func on the data of a thread of this process, which can't go away meanwhile. func holds virtual_mutex, and must
+ * not take another lock.
+ */
+BOOL virtual_call_on_thread_data( DWORD tid, void (*func)( struct thread_data *, void * ), void *arg )
+{
+    struct thread_data *data;
+    sigset_t sigset;
+    BOOL ret = FALSE;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    LIST_FOR_EACH_ENTRY( data, &teb_list, struct thread_data, entry )
+    {
+        if (data->tid != tid || !data->teb) continue;
+        func( data, arg );
+        ret = TRUE;
+        break;
+    }
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return ret;
+}
+
+
+/***********************************************************************
  *           virtual_clear_tls_index
  */
 NTSTATUS virtual_clear_tls_index( ULONG index )

@@ -51,6 +51,16 @@ struct tzdb_current_zone
     char *name;
 };
 
+struct tzdb_sys_info
+{
+    enum tzdb_error error;
+    double begin;
+    double end;
+    int32_t offset;
+    int32_t save;
+    char *abbrev;
+};
+
 struct tzdb_leap_second
 {
     uint16_t year;
@@ -78,6 +88,8 @@ static struct tzdb_time_zones * (__stdcall *p___std_tzdb_get_time_zones)(void);
 static void (__stdcall *p___std_tzdb_delete_time_zones)(struct tzdb_time_zones *);
 static struct tzdb_current_zone * (__stdcall *p___std_tzdb_get_current_zone)(void);
 static void (__stdcall *p___std_tzdb_delete_current_zone)(struct tzdb_current_zone *);
+static struct tzdb_sys_info * (__stdcall *p___std_tzdb_get_sys_info)(const char *, size_t, double);
+static void (__stdcall *p___std_tzdb_delete_sys_info)(struct tzdb_sys_info *);
 static struct tzdb_leap_second * (__stdcall *p___std_tzdb_get_leap_seconds)(size_t, size_t *);
 static void (__stdcall *p___std_tzdb_delete_leap_seconds)(struct tzdb_leap_second *);
 
@@ -107,6 +119,8 @@ static HMODULE init(void)
     SET(p___std_tzdb_delete_time_zones, "__std_tzdb_delete_time_zones");
     SET(p___std_tzdb_get_current_zone, "__std_tzdb_get_current_zone");
     SET(p___std_tzdb_delete_current_zone, "__std_tzdb_delete_current_zone");
+    SET(p___std_tzdb_get_sys_info, "__std_tzdb_get_sys_info");
+    SET(p___std_tzdb_delete_sys_info, "__std_tzdb_delete_sys_info");
     SET(p___std_tzdb_get_leap_seconds, "__std_tzdb_get_leap_seconds");
     SET(p___std_tzdb_delete_leap_seconds, "__std_tzdb_delete_leap_seconds");
     return msvcp;
@@ -370,8 +384,69 @@ static void test___std_acquire_shared_mutex_for_instance(void)
     p___std_release_shared_mutex_for_instance(NULL);
 }
 
+static void test___std_tzdb_get_sys_info(void)
+{
+    static const struct
+    {
+        const char *name;
+        double time, begin, end; /* in seconds, 0 begin or end for no transition */
+        int offset, save;
+        const char *abbrev;
+    }
+    tests[] =
+    {
+        /* 2024-01-15 and 2024-07-01, 12:00 UTC */
+        { "America/Denver",   1705320000, 1699171200, 1710061200, -7 * 3600, 0, "MST" },
+        { "America/Denver",   1719835200, 1710061200, 1730620800, -6 * 3600, 3600, "MDT" },
+        /* a transition belongs to the period it starts */
+        { "America/Denver",   1710061199, 1699171200, 1710061200, -7 * 3600, 0, "MST" },
+        { "America/Denver",   1710061200, 1710061200, 1730620800, -6 * 3600, 3600, "MDT" },
+        /* a link */
+        { "US/Mountain",      1719835200, 1710061200, 1730620800, -6 * 3600, 3600, "MDT" },
+        /* the southern hemisphere, with half an hour of daylight saving time */
+        { "Australia/Lord_Howe", 1705320000, 1696087800, 1712415600, 11 * 3600, 1800 },
+        { "Asia/Tokyo",       1705320000, -577962000, 0, 9 * 3600, 0 },
+        { "Etc/UTC",          1705320000, 0, 0, 0, 0, "UTC" },
+    };
+    struct tzdb_sys_info *info;
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(tests); ++i)
+    {
+        winetest_push_context("%u: %s", i, tests[i].name);
+        info = p___std_tzdb_get_sys_info(tests[i].name, strlen(tests[i].name), tests[i].time * 1000);
+        ok(!!info, "got NULL.\n");
+        ok(!info->error, "got error %u.\n", info->error);
+        if (tests[i].begin)
+            ok(info->begin == tests[i].begin * 1000, "got begin %f.\n", info->begin);
+        else
+            ok(info->begin < -1e15, "got begin %f.\n", info->begin);
+        if (tests[i].end)
+            ok(info->end == tests[i].end * 1000, "got end %f.\n", info->end);
+        else
+            ok(info->end > 1e15, "got end %f.\n", info->end);
+        ok(info->offset == tests[i].offset * 1000, "got offset %d.\n", info->offset);
+        ok(info->save == tests[i].save * 1000, "got save %d.\n", info->save);
+        ok(!!info->abbrev, "got NULL.\n");
+        if (tests[i].abbrev && info->abbrev)
+            ok(!strcmp(info->abbrev, tests[i].abbrev), "got abbrev %s.\n", info->abbrev);
+        p___std_tzdb_delete_sys_info(info);
+        winetest_pop_context();
+    }
+
+    /* the length counts, not the terminator */
+    info = p___std_tzdb_get_sys_info("Asia/Tokyo\1", 10, 0);
+    ok(!!info, "got NULL.\n");
+    ok(!info->error, "got error %u.\n", info->error);
+    ok(info->offset == 9 * 3600 * 1000, "got offset %d.\n", info->offset);
+    p___std_tzdb_delete_sys_info(info);
+
+    p___std_tzdb_delete_sys_info(NULL);
+}
+
 static void test___std_tzdb(void)
 {
+    struct tzdb_sys_info *info;
     struct tzdb_current_zone *c;
     struct tzdb_time_zones *z;
     void *leap_seconds;
@@ -407,6 +482,21 @@ static void test___std_tzdb(void)
             break;
     }
     ok(i < z->count, "current zone %s not found.\n", c->name);
+
+    info = p___std_tzdb_get_sys_info(c->name, strlen(c->name), 0);
+    ok(!!info, "got NULL.\n");
+    ok(!info->error, "got error %u.\n", info->error);
+    p___std_tzdb_delete_sys_info(info);
+
+    for (i = 0; i < z->count; ++i)
+        if (!strcmp(z->names[i], "America/Denver")) break;
+    ok(i < z->count, "America/Denver not found.\n");
+    ok(i == z->count || !z->links[i], "got link to %s.\n", z->links[i]);
+    for (i = 0; i < z->count; ++i)
+        if (!strcmp(z->names[i], "US/Mountain")) break;
+    ok(i < z->count, "US/Mountain not found.\n");
+    ok(i == z->count || (z->links[i] && !strcmp(z->links[i], "America/Denver")), "got wrong link.\n");
+    test___std_tzdb_get_sys_info();
 
     p___std_tzdb_delete_current_zone(c);
     p___std_tzdb_delete_time_zones(z);
