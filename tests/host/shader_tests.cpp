@@ -1389,6 +1389,69 @@ void main() { o = vec4(lumaOffset(uv, ivec2(1, 0))); }
     CHECK(repaired.find("textureLod(tex, ( p) + vec2( offset) / vec2(textureSize(tex, int( 0.0))),  0.0)") != std::string::npos);
 }
 
+TEST(shader_tolerates_extraneous_semicolons) {
+    using namespace wmgl::shader;
+    // Issue #188: stray global-scope semicolons before GLSL 4.60 (standalone,
+    // after a function body, or "};;" after a block/struct).
+    const std::string source = R"(#version 430
+;
+struct S { float x; };;
+layout(std140) uniform U { vec4 v; };;
+float helper() { for (int i = 0; i < 1; ++i) ; return v.x; };
+void main() { gl_Position = vec4(helper()); };
+)";
+    CHECK(!compile(Stage::Vertex, source).ok);
+    std::string repaired;
+    const CompileResult result = compileTolerant(Stage::Vertex, source, repaired);
+    if (!result.ok) std::fprintf(stderr, "%s\n", result.log.c_str());
+    CHECK(result.ok);
+    CHECK(result.log.find("extraneous semicolon") != std::string::npos);
+    CHECK(repaired.find("struct S { float x; }; ") != std::string::npos);
+    CHECK(repaired.find("uniform U { vec4 v; }; ") != std::string::npos);
+    CHECK_EQ(std::count(repaired.begin(), repaired.end(), '\n'), std::count(source.begin(), source.end(), '\n'));
+
+    // Macro whose body ends in ';' invoked with another ';' inside #if (issue #188).
+    const std::string macroSource = R"(#version 430
+#define BLOCK(name, type, value) layout(std140) uniform name { type value[1]; };
+#if 1
+BLOCK(A, vec4, a);
+#endif
+void main() { gl_Position = a[0]; }
+)";
+    CHECK(!compile(Stage::Vertex, macroSource).ok);
+    std::string macroRepaired;
+    const CompileResult macroResult = compileTolerant(Stage::Vertex, macroSource, macroRepaired);
+    if (!macroResult.ok) std::fprintf(stderr, "%s\n", macroResult.log.c_str());
+    CHECK(macroResult.ok);
+    CHECK(macroResult.log.find("extraneous semicolon") != std::string::npos);
+    LinkInput in;
+    in.shaders.push_back({Stage::Vertex, macroRepaired});
+    in.shaders.push_back({Stage::Fragment, "#version 430\nout vec4 o;\nvoid main() { o = vec4(1.0); }\n"});
+    const LinkResult linked = link(in);
+    if (!linked.ok) std::fprintf(stderr, "%s\n", linked.log.c_str());
+    CHECK(linked.ok);
+
+    // Earlier versions, profiles, fragment stage, and macro-defined function bodies.
+    CHECK(compileTolerant(Stage::Vertex, "#version 150\n;\nvoid main() { gl_Position = vec4(0.0); }\n", repaired).ok);
+    CHECK(compileTolerant(Stage::Vertex, "#version 330 core\n;\nvoid main() { gl_Position = vec4(0.0); }\n", repaired).ok);
+    CHECK(compileTolerant(Stage::Vertex, "#version 430 compatibility\n;\nvoid main() { gl_Position = vec4(0.0); }\n", repaired).ok);
+    CHECK(compileTolerant(Stage::Fragment, "#version 450\n;\nout vec4 o;\nvoid main() { o = vec4(1.0); };\n", repaired).ok);
+    const std::string macroFn = "#version 430\n#define MAKE_MAIN() void main() { gl_Position = vec4(0.0); }\nMAKE_MAIN();\n";
+    CHECK(compileTolerant(Stage::Vertex, macroFn, repaired).ok);
+
+    // GLSL 4.60 allows empty global declarations without needing tolerance.
+    const CompileResult glsl460 = compileTolerant(Stage::Vertex, "#version 460\n;\nvoid main() { gl_Position = vec4(0.0); }\n", repaired);
+    CHECK(glsl460.ok);
+    CHECK(repaired.empty());
+
+    // Another real error alongside an extraneous semicolon is still rejected.
+    CHECK(!compileTolerant(Stage::Vertex, "#version 430\n;\nvoid main() { gl_Position = missingVar; }\n", repaired).ok);
+    CHECK(repaired.empty());
+
+    // OpenGL ES remains strict.
+    CHECK(!compileEs(Stage::Vertex, "#version 300 es\n;\nvoid main() { gl_Position = vec4(0.0); }\n").ok);
+}
+
 TEST(shader_arb_derivative_control_before_400) {
     using namespace wmgl::shader;
     // Distant Horizons SSAO: #version 330 core with GL_ARB_derivative_control.

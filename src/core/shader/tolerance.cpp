@@ -362,6 +362,39 @@ std::string withOutputsSetInMain(const std::string& source, int errorLine) {
     return placed ? out : source;
 }
 
+std::string withoutExtraneousSemicolons(const std::string& source) {
+    const std::string code = codeOnly(source);
+    const std::vector<Function> all = functions(code);
+    std::string out = source;
+    bool changed = false, hasToken = false;
+    int depth = 0;
+    auto function = all.begin();
+    for (size_t i = 0; i < code.size(); ++i) {
+        if (function != all.end() && i == function->begin) {
+            i = function->end - 1;
+            hasToken = false;
+            ++function;
+            continue;
+        }
+        const char c = code[i];
+        if (c == '{' || c == '(' || c == '[') {
+            if (depth == 0) hasToken = true;
+            ++depth;
+        } else if (c == '}' || c == ')' || c == ']') {
+            if (depth > 0) --depth;
+        } else if (c == ';' && depth == 0) {
+            if (!hasToken) {
+                out[i] = ' ';
+                changed = true;
+            }
+            hasToken = false;
+        } else if (depth == 0 && !std::isspace(static_cast<unsigned char>(c))) {
+            hasToken = true;
+        }
+    }
+    return changed ? out : source;
+}
+
 CompileResult compileTolerant(Stage stage, const std::string& source, std::string& repaired) {
     repaired.clear();
     const CompileResult first = compile(stage, source);
@@ -384,8 +417,10 @@ CompileResult compileTolerant(Stage stage, const std::string& source, std::strin
         repaired = raised;
         return result;
     }
-    static const std::regex error("ERROR: 0:(\\d+): '([\\w ]+)' : +(undeclared identifier|redefinition|no matching overloaded function "
-                                  "found|argument must be compile-time constant|cannot initialize this type of qualifier)");
+    static const std::regex error(
+        "ERROR: 0:(\\d+): '([\\w ]+)' : +(undeclared identifier|redefinition|no matching overloaded function "
+        "found|argument must be compile-time constant|cannot initialize this type of qualifier|"
+        "not supported for this version or the enabled extensions)");
     std::string current = source, notes;
     CompileResult result = first;
     // One fault at a time: each try reports its first error.
@@ -395,6 +430,22 @@ CompileResult compileTolerant(Stage stage, const std::string& source, std::strin
         const int line = std::stoi(m[1]);
         const std::string name = m[2], kind = m[3];
         std::string next = current;
+        if (kind == "not supported for this version or the enabled extensions") {
+            if (name != "extraneous semicolon") return first;
+            next = withoutExtraneousSemicolons(current);
+            if (next == current) {
+                const std::string expanded = preprocess(stage, current);
+                if (!expanded.empty()) {
+                    const std::string stripped = withoutExtraneousSemicolons(expanded);
+                    if (stripped != expanded) next = stripped;
+                }
+            }
+            if (next != current)
+                notes += "WARNING: 0:" + std::to_string(line) +
+                         ": 'extraneous semicolon' : empty declaration at global scope; ignored\n";
+            else
+                return first;
+        }
         if (kind == "redefinition") {
             next = withoutBlockMemberRedeclaration(current, line, name);
             if (next != current)

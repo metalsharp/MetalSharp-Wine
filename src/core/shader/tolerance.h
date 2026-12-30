@@ -29,6 +29,10 @@ namespace wmgl::shader {
 // - "out vec4 v = vec4(0.0);": an initializer on a shader output. The output
 //   is given the value at the start of main(), as on the drivers that take
 //   it. The Witcher 2's macOS port declares every output so.
+// - An extraneous semicolon at global scope before GLSL 4.60 (standalone ";",
+//   after a function body, or "};;" from a macro expansion): empty global
+//   declarations were added in GLSL 4.60, and desktop drivers accept them in
+//   earlier versions too.
 CompileResult compileTolerant(Stage stage, const std::string& source, std::string& repaired);
 
 // WINEMETALGL_STRICT_GLSL=1 turns all of it off. OpenGL ES contexts never
@@ -40,5 +44,6 @@ std::string withVariableTexelOffsets(const std::string& source, int errorLine);
 std::string withoutBlockMemberRedeclaration(const std::string& source, int errorLine, const std::string& name);
 // The outputs outside #if groups together, and the one at errorLine in one.
 std::string withOutputsSetInMain(const std::string& source, int errorLine);
+std::string withoutExtraneousSemicolons(const std::string& source);
 
 }  // namespace wmgl::shader

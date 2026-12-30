@@ -3283,6 +3283,24 @@ EsCompileResult compileEsUncached(Stage stage, const std::string& source);
 
 }  // namespace
 
+std::string preprocess(Stage stage, const std::string& given) {
+    initGlslang();
+    std::string source = given, ignored;
+    if (!withoutGpuExtensions(source, ignored)) return {};
+    const EShLanguage lang = language(stage);
+    const char* text = source.c_str();
+    glslang::TShader pre(lang);
+    pre.setStrings(&text, 1);
+    pre.setPreamble(preamble());
+    configureNoClient(pre, lang);
+    std::string out;
+    glslang::TShader::ForbidIncluder includer;
+    if (!pre.preprocess(resources(), 110, ENoProfile, false, false,
+                        static_cast<EShMessages>(EShMsgOnlyPreprocessor | EShMsgRelaxedErrors), &out, includer))
+        return {};
+    return out;
+}
+
 EsCompileResult compileEs(Stage stage, const std::string& source) {
     // Recent results by stage and source, as compile() keeps.
     static std::mutex mutex;
