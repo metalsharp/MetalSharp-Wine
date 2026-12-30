@@ -42,7 +42,12 @@ The parts:
   - Shader caches are built again once, and Macs with 16 GB or less report all their graphics memory unless `dxgi.maxDeviceMemory` is set.
   - `MULLION_D3D12_PARALLEL_RENDER`, `MULLION_D3D12_UPLOAD_CHECK`, `MULLION_D3D12_SPRITE_SHADERS` and `MULLION_PIPELINE_REPLAY_THREADS` are gone.
   - Not yet tried in a game.
-- **MetalVulkan 14.1** (`5187f51b`, from `06d72111`): works where Wine has opened its own MoltenVK first, DXVK reports a missing Vulkan device rather than crash, and VP9 video is decoded.
+- **MetalVulkan `3e3804c4`** (from `06d72111`): 14.1, which works where Wine has opened its own MoltenVK first, reports a missing Vulkan device in DXVK rather than crash and decodes VP9 video, and what came after it (metalsharp/MetalVulkan#87). Measured on an M6, not yet tried in a game:
+  - Making 400 graphics pipelines returns to the game in 0.7 to 1.1 s rather than 2.0, and 200 heavy compute pipelines in 1.6 rather than 3.4 to 3.8. Compiling them all takes as long as before.
+  - Pipelines survive a reinstall of the same shader converter: 1500 take 0.5 s rather than 5.7.
+  - Memory: 2 GB that a game frees without drawing is given back (it was all kept), converted shaders take 162 MB rather than 203 on a relaunch, and texel buffer views leave nothing behind.
+  - DXVK: `Map` waits for a copy made in a deferred context, which read old data, and a present after a refused one no longer hangs.
+  - DLSS Frame Generation: generated frames behind a menu that darkens the scene are right, and without vertical sync they are spaced evenly, for up to one frame of latency (`METALSHARP_FRAME_METERING=0` turns that off).
 - **WineMetalGL 4.10.0** (#400, from 4.9.1): a pipeline cache that stays small, where it could take gigabytes, faster passes and shaders, and a frame rate limit that holds while the window is hidden.
 - **The CEF wrappers and hooks** are no longer in the apps (#368). Microsoft Defender quarantined two of them, which broke the app's signature.
 - **MetalVR `2867a478`** (from `49aebedc`, metalsharp/MetalVR#23 to metalsharp/MetalVR#27, by maerten): swapchain images are protected while Metal still reads them, the head pose is taken after the drawable, and several lighthouse tracking fixes.
