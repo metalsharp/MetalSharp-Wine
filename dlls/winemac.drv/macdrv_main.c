@@ -50,8 +50,9 @@ bool allow_immovable_windows = true;
 bool use_confinement_cursor_clipping = true;
 bool cursor_clipping_locks_windows = true;
 bool use_precise_scrolling = true;
-bool mac_style_scroll_wheel = false;
-bool scroll_momentum = false;
+bool mac_style_scroll_wheel = true;
+bool scroll_momentum = true;
+bool windows_scroll = false;
 bool native_fullscreen = true;
 bool native_fullscreen_captioned = false;
 bool use_gcmouse = true;
@@ -293,6 +294,7 @@ static void start_headset_screens(void)
  */
 static void setup_options(void)
 {
+    const char *env;
     static const WCHAR macdriverW[] = {'\\','M','a','c',' ','D','r','i','v','e','r',0};
     WCHAR buffer[MAX_PATH + 16], *p, *appname;
     HKEY hkey, appkey = 0;
@@ -371,6 +373,13 @@ static void setup_options(void)
 
     if (!get_config_key(hkey, appkey, "UsePreciseScrolling", buffer, sizeof(buffer)))
         use_precise_scrolling = IS_OPTION_TRUE(buffer[0]);
+
+    /* MetalSharp: scrolling is macOS's: its direction, acceleration and momentum. WINDOWS_SCROLL=1 (or
+     * windows_scroll=1) turns a wheel as Windows does, one step per notch in the direction it turned, and stops
+     * a trackpad's scrolling with the fingers. The two registry values set each half on their own. */
+    if ((env = getenv("WINDOWS_SCROLL")) || (env = getenv("windows_scroll")))
+        windows_scroll = IS_OPTION_TRUE(env[0]);
+    mac_style_scroll_wheel = scroll_momentum = !windows_scroll;
 
     if (!get_config_key(hkey, appkey, "MacStyleScrollWheel", buffer, sizeof(buffer)))
         mac_style_scroll_wheel = IS_OPTION_TRUE(buffer[0]);

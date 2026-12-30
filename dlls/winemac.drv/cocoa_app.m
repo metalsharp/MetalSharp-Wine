@@ -2407,8 +2407,8 @@ static void fkeys_apply(void)
                        with Shift held, macOS makes the wheel horizontal, where Windows
                        apps see Shift+wheel and scroll sideways themselves; and natural
                        scrolling (the default) reverses it, so zooming and weapon
-                       cycling went the wrong way.  "MacStyleScrollWheel" keeps macOS's
-                       handling. */
+                       cycling went the wrong way.  Only with WINDOWS_SCROLL=1, or
+                       "MacStyleScrollWheel" off: macOS's handling is the default. */
                     double dx = [theEvent deltaX], dy = [theEvent deltaY];
 
                     if (([theEvent modifierFlags] & NSEventModifierFlagShift) && !dy && dx)
@@ -2460,10 +2460,10 @@ static void fkeys_apply(void)
                        So, negate the X scroll value to translate. */
                     x = -x;
 
-                    /* Win32 WHEEL_DELTA == 120 scrolls ~3 lines (~60-100px in modern browsers/Qt).
-                     * Continuous trackpads deliver smooth high-frequency point deltas, so 4x keeps
-                     * scroll speed proportional instead of overshooting. */
-                    double scale = continuous ? 4.0 : 6.0;
+                    /* The x,y values so far are in pixels.  Win32 expects to receive some
+                       fraction of WHEEL_DELTA == 120.  By Wine's estimation, that's roughly
+                       6 times the pixel value.  WINDOWS_SCROLL=1 scrolls a trackpad slower. */
+                    double scale = continuous && windows_scroll ? 4.0 : 6.0;
                     x *= scale;
                     y *= scale;
 
