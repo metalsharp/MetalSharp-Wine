@@ -2406,8 +2406,8 @@ static void fkeys_apply(void)
                        with Shift held, macOS makes the wheel horizontal, where Windows
                        apps see Shift+wheel and scroll sideways themselves; and natural
                        scrolling (the default) reverses it, so zooming and weapon
-                       cycling went the wrong way.  "MacStyleScrollWheel" keeps macOS's
-                       handling. */
+                       cycling went the wrong way.  Only with WINDOWS_SCROLL=1, or
+                       "MacStyleScrollWheel" off: macOS's handling is the default. */
                     double dx = [theEvent deltaX], dy = [theEvent deltaY];
 
                     if (([theEvent modifierFlags] & NSEventModifierFlagShift) && !dy && dx)
