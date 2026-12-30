@@ -24,6 +24,7 @@
 #define COBJMACROS
 #define OEMRESOURCE
 #include <windows.h>
+#include <winsvc.h>
 #include <winternl.h>
 #include <rpc.h>
 #include <shlobj.h>
@@ -1195,6 +1196,21 @@ static void set_shell_window( HWND hwnd )
 }
 
 /* main desktop management function */
+/* COM needs the RpcSs service, and nobody has started it yet when the desktop is the first to use COM */
+static DWORD WINAPI start_rpcss_thread( void *arg )
+{
+    SC_HANDLE scm, service;
+
+    if (!(scm = OpenSCManagerW( NULL, NULL, 0 ))) return 0;
+    if ((service = OpenServiceW( scm, L"RpcSs", SERVICE_START )))
+    {
+        StartServiceW( service, 0, NULL );
+        CloseServiceHandle( service );
+    }
+    CloseServiceHandle( scm );
+    return 0;
+}
+
 void manage_desktop( WCHAR *arg )
 {
     HDESK desktop = 0;
@@ -1244,6 +1260,9 @@ void manage_desktop( WCHAR *arg )
     enable_launchers = get_default_enable_launchers();
     show_systray = get_default_show_systray( name );
     no_tray_items = get_no_tray_items_display();
+
+    /* every program waits for the desktop: let the service start while the graphics driver does */
+    if ((thread = CreateThread( NULL, 0, start_rpcss_thread, NULL, 0, NULL ))) CloseHandle( thread );
 
     UuidCreate( &guid );
     TRACE( "display guid %s\n", debugstr_guid(&guid) );
