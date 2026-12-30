@@ -959,3 +959,67 @@ GPU_TEST_VERSION(gpu_pack_unused_storage_block_before_others, 43) {
     glDeleteTextures(20, textures.data());
     glDeleteProgram(p);
 }
+
+// 12 filtered samplers + 10 fetch-only samplers (22 textures total, including
+// 1D, 2D, 3D, unsigned integer, and textureSize): all 22 stay on discrete
+// Metal texture slots without spilling into an argument buffer.
+GPU_TEST_VERSION(gpu_pack_fragment_mixed_fetch_and_sampled, 43) {
+    std::string fs = "#version 430 core\n";
+    for (int i = 0; i < 12; ++i) fs += "uniform sampler2D s" + std::to_string(i) + ";\n";
+    for (int i = 0; i < 7; ++i) fs += "uniform sampler2D f" + std::to_string(i) + ";\n";
+    fs += "uniform usampler2D fu;\nuniform sampler3D f3d;\nuniform sampler1D f1d;\nout vec4 o;\n"
+          "void main() {\n    float sum = 0.0;\n";
+    for (int i = 0; i < 12; ++i) fs += "    sum += texture(s" + std::to_string(i) + ", vec2(0.5)).r;\n";
+    for (int i = 0; i < 7; ++i) fs += "    sum += texelFetch(f" + std::to_string(i) + ", ivec2(0), 0).r;\n";
+    fs += "    float u = float(texelFetch(fu, ivec2(0), 0).r) / 255.0;\n"
+          "    float v3 = texelFetch(f3d, ivec3(0), 0).r;\n"
+          "    float v1 = texelFetch(f1d, 0, 0).r;\n"
+          "    float sz = float(textureSize(f0, 0).x + textureSize(f3d, 0).z + textureSize(f1d, 0));\n"
+          "    o = vec4(sum * 255.0 / 255.0, u, (v3 + v1) * 0.5, sz / 10.0);\n}\n";
+    GLuint p = gpu::program(kQuadVs, fs.c_str());
+    const std::vector<GLuint> t2d = unitTextures(19);
+    GLuint extra[3] = {};
+    glGenTextures(3, extra);
+    // Unit 19: usampler2D (R8UI = 100)
+    glActiveTexture(GL_TEXTURE0 + 19);
+    glBindTexture(GL_TEXTURE_2D, extra[0]);
+    const uint8_t uval = 100;
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_R8UI, 1, 1, 0, GL_RED_INTEGER, GL_UNSIGNED_BYTE, &uval);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    // Unit 20: sampler3D (1x1x2 RGBA8, r = 200)
+    glActiveTexture(GL_TEXTURE0 + 20);
+    glBindTexture(GL_TEXTURE_3D, extra[1]);
+    const uint8_t v3data[8] = {200, 0, 0, 255, 200, 0, 0, 255};
+    glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA8, 1, 1, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, v3data);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    // Unit 21: sampler1D (2x1 RGBA8, r = 100)
+    glActiveTexture(GL_TEXTURE0 + 21);
+    glBindTexture(GL_TEXTURE_1D, extra[2]);
+    const uint8_t v1data[8] = {100, 0, 0, 255, 100, 0, 0, 255};
+    glTexImage1D(GL_TEXTURE_1D, 0, GL_RGBA8, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, v1data);
+    glTexParameteri(GL_TEXTURE_1D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_1D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glActiveTexture(GL_TEXTURE0);
+
+    glUseProgram(p);
+    for (int i = 0; i < 12; ++i) glUniform1i(glGetUniformLocation(p, ("s" + std::to_string(i)).c_str()), i);
+    for (int i = 0; i < 7; ++i) glUniform1i(glGetUniformLocation(p, ("f" + std::to_string(i)).c_str()), 12 + i);
+    glUniform1i(glGetUniformLocation(p, "fu"), 19);
+    glUniform1i(glGetUniformLocation(p, "f3d"), 20);
+    glUniform1i(glGetUniformLocation(p, "f1d"), 21);
+
+    GLuint vao = gpu::quad();
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    CHECK_GL();
+    const std::vector<uint8_t> px = gpu::readRGBA8(32, 32, 1, 1);
+    // sum of 1..19 = 190; u = 100; (200 + 100)/2 = 150; sz = 1 + 2 + 2 = 5 -> 5/10 * 255 = 128
+    const uint8_t want[4] = {190, 100, 150, 128};
+    CHECK(gpu::near(px.data(), want, 2));
+    glDeleteVertexArrays(1, &vao);
+    glDeleteTextures(3, extra);
+    glDeleteTextures(19, t2d.data());
+    glDeleteProgram(p);
+}

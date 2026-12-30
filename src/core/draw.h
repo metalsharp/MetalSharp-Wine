@@ -388,7 +388,8 @@ private:
     void uniformBlockBuffer(LinkedProgram& program, size_t block, __strong id<MTLBuffer>& buffer, NSUInteger& offset);
     // The buffer bound to atomic counter buffer `index`'s binding point (a
     // scratch buffer when none is), marked as written by the draw.
-    void atomicCounterBuffer(LinkedProgram& program, size_t index, __strong id<MTLBuffer>& buffer, NSUInteger& offset);
+    void atomicCounterBuffer(LinkedProgram& program, size_t index, __strong id<MTLBuffer>& buffer, NSUInteger& offset,
+                             MTLRenderStages stages = MTLRenderStageVertex | MTLRenderStageFragment);
     // Shader storage blocks (GL 4.3): fills stage `s`'s argument buffer
     // (shader::kSlotStorageBlocks) and makes its buffers resident. Returns
     // false if the stage has none.
@@ -403,7 +404,8 @@ private:
     // samplers of `program`'s stage `s` that are argument buffer entries
     // (shader::kArgumentSamplerBase) are written too.
     bool storageArguments(const shader::StageOutput& stage, const Program* owner, StorageArguments& out,
-                          LinkedProgram* program = nullptr, int s = -1);
+                          LinkedProgram* program = nullptr, int s = -1,
+                          MTLRenderStages stages = MTLRenderStageVertex | MTLRenderStageFragment);
     static id<MTLBuffer> atomic64Locks();
     void bindStorageBlocks(id<MTLRenderCommandEncoder> encoder, LinkedProgram& program, int s);
     void bindStorageBlocks(id<MTLComputeCommandEncoder> encoder, const shader::StageOutput& stage, const Program* owner,
@@ -423,7 +425,9 @@ private:
     uint16_t borderVariant(LinkedProgram& program, int stage);
     std::pair<Program*, size_t> imageSource(LinkedProgram& program, size_t index);
     // The view image slot `index` reads (GL 4.2), or a dummy image.
-    id<MTLTexture> imageBinding(LinkedProgram& program, size_t index);
+    id<MTLTexture> imageBinding(LinkedProgram& program, size_t index,
+                                MTLRenderStages stages = MTLRenderStageVertex | MTLRenderStageFragment,
+                                bool recordWrites = true);
     // The residency texture of the view bound to an image uniform (SparseTexture::residency).
     id<MTLTexture> imageResidency(LinkedProgram& program, size_t index, id<MTLTexture> view);
     // `used`: the texture sampled (null: a dummy), whose lastUseSerial the binding sets.

@@ -362,6 +362,39 @@ std::string withOutputsSetInMain(const std::string& source, int errorLine) {
     return placed ? out : source;
 }
 
+std::string withoutExtraneousSemicolons(const std::string& source) {
+    const std::string code = codeOnly(source);
+    const std::vector<Function> all = functions(code);
+    std::string out = source;
+    bool changed = false, hasToken = false;
+    int depth = 0;
+    auto function = all.begin();
+    for (size_t i = 0; i < code.size(); ++i) {
+        if (function != all.end() && i == function->begin) {
+            i = function->end - 1;
+            hasToken = false;
+            ++function;
+            continue;
+        }
+        const char c = code[i];
+        if (c == '{' || c == '(' || c == '[') {
+            if (depth == 0) hasToken = true;
+            ++depth;
+        } else if (c == '}' || c == ')' || c == ']') {
+            if (depth > 0) --depth;
+        } else if (c == ';' && depth == 0) {
+            if (!hasToken) {
+                out[i] = ' ';
+                changed = true;
+            }
+            hasToken = false;
+        } else if (depth == 0 && !std::isspace(static_cast<unsigned char>(c))) {
+            hasToken = true;
+        }
+    }
+    return changed ? out : source;
+}
+
 CompileResult compileTolerant(Stage stage, const std::string& source, std::string& repaired) {
     repaired.clear();
     const CompileResult first = compile(stage, source);
@@ -384,39 +417,59 @@ CompileResult compileTolerant(Stage stage, const std::string& source, std::strin
         repaired = raised;
         return result;
     }
-    static const std::regex error("ERROR: 0:(\\d+): '([\\w ]+)' : +(undeclared identifier|redefinition|no matching overloaded function "
-                                  "found|argument must be compile-time constant|cannot initialize this type of qualifier)");
+    static const std::regex error(
+        "ERROR: (\\d+:(\\d+)): '([\\w ]+)' : +(undeclared identifier|redefinition|no matching overloaded function "
+        "found|argument must be compile-time constant|cannot initialize this type of qualifier|"
+        "not supported for this version or the enabled extensions)");
     std::string current = source, notes;
     CompileResult result = first;
     // One fault at a time: each try reports its first error.
     for (int tries = 0; tries < 16 && !result.ok; ++tries) {
         std::smatch m;
         if (!std::regex_search(result.log, m, error)) return first;
-        const int line = std::stoi(m[1]);
-        const std::string name = m[2], kind = m[3];
+        // The line, and with the number of its string ("#line 1 2"), as logs name it.
+        const int line = std::stoi(m[2]);
+        const std::string position = m[1], name = m[3], kind = m[4];
         std::string next = current;
+        if (kind == "not supported for this version or the enabled extensions") {
+            if (name != "extraneous semicolon") return first;
+            next = withoutExtraneousSemicolons(current);
+            // The semicolon may come from a macro, and a block whose keyword
+            // or name does ("uniform NAME(Foo) { ... };") looks like a
+            // function, whose semicolon would go: then macros are expanded.
+            if (next == current || !compile(stage, next).ok) {
+                const std::string expanded = preprocess(stage, current);
+                const std::string stripped = withoutExtraneousSemicolons(expanded);
+                if (stripped != expanded) next = stripped;
+            }
+            if (next != current)
+                notes += "WARNING: " + position +
+                         ": 'extraneous semicolon' : empty declaration at global scope; ignored\n";
+            else
+                return first;
+        }
         if (kind == "redefinition") {
             next = withoutBlockMemberRedeclaration(current, line, name);
             if (next != current)
-                notes += "WARNING: 0:" + std::to_string(line) + ": '" + name +
+                notes += "WARNING: " + position + ": '" + name +
                          "' : declared again as a uniform; the declaration in the uniform block is used\n";
         }
         if (kind == "cannot initialize this type of qualifier" && name == "out") {
             next = withOutputsSetInMain(current, line);
             if (next != current)
-                notes += "WARNING: 0:" + std::to_string(line) +
+                notes += "WARNING: " + position +
                          ": 'out' : initializer on a shader output; the output is set at the start of main()\n";
         }
         if (kind == "argument must be compile-time constant" && name == "texel offset") {
             next = withVariableTexelOffsets(current, line);
             if (next != current)
-                notes += "WARNING: 0:" + std::to_string(line) +
+                notes += "WARNING: " + position +
                          ": 'texel offset' : not a constant expression; the offset is applied to the coordinates\n";
         }
         if (next == current) {
             next = withoutUnreachableFunctions(current, line);
             if (next != current)
-                notes += "WARNING: 0:" + std::to_string(line) + ": '" + name + "' : " + kind +
+                notes += "WARNING: " + position + ": '" + name + "' : " + kind +
                          " in a function that is never called; the functions main() does not reach are left out\n";
         }
         if (next == current) return first;

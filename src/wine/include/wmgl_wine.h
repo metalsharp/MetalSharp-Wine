@@ -50,6 +50,9 @@ struct wmgl_pixel_format
 
 /* Child windows a window's layer leaves room for (wmgl_window_placement). */
 #define WMGL_MAX_HOLES 8
+/* Rectangles of a window's visible region (wmgl_window_placement); a region
+ * with more falls back to the holes. */
+#define WMGL_MAX_VISIBLE 128
 
 struct wmgl_rect
 {
@@ -80,6 +83,14 @@ struct wmgl_window_placement
     struct wmgl_rect holes[WMGL_MAX_HOLES];
     /* The top-level window's wsd window on the Linux engine (its __wine_obelisk_window property; 0 elsewhere). */
     UINT obelisk_window;
+    /* The window's visible region as user32 computes it for its DC (siblings
+     * above it, its ancestors' siblings above them, its children, window
+     * regions; WS_EX_TRANSPARENT windows excepted, as on Windows), likewise
+     * in the top-level window's client area. When visible_region is set the
+     * layer shows exactly these rectangles and the holes are not used. */
+    UINT visible_region;
+    UINT visible_count;
+    struct wmgl_rect visible_rects[WMGL_MAX_VISIBLE];
 };
 
 /* forget_window: a destroyed window's drawable goes. */

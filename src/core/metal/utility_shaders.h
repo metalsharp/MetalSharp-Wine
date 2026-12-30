@@ -454,6 +454,33 @@ kernel void wmgl_rotate_tris_u16(device const ushort* src [[buffer(0)]], device 
     dst[base + 1u] = i0;
     dst[base + 2u] = i1;
 }
+
+// glClearTexImage / glClearTexSubImage on single-sample uncompressed colour
+// textures: writes the pre-packed texel bits into a region of an unsigned
+// integer view of one mip level. origin.xyz = (x, y, z), size.xyz = (w, h, d).
+struct ClearTexParams {
+    uint4 value;
+    uint4 origin;
+    uint4 size;
+};
+
+kernel void wmgl_clear_tex_2d(texture2d<uint, access::write> dst [[texture(0)]],
+                              constant ClearTexParams& p [[buffer(0)]], uint2 id [[thread_position_in_grid]]) {
+    if (id.x >= p.size.x || id.y >= p.size.y) return;
+    dst.write(p.value, p.origin.xy + id);
+}
+
+kernel void wmgl_clear_tex_2d_array(texture2d_array<uint, access::write> dst [[texture(0)]],
+                                    constant ClearTexParams& p [[buffer(0)]], uint3 id [[thread_position_in_grid]]) {
+    if (id.x >= p.size.x || id.y >= p.size.y || id.z >= p.size.z) return;
+    dst.write(p.value, p.origin.xy + id.xy, p.origin.z + id.z);
+}
+
+kernel void wmgl_clear_tex_3d(texture3d<uint, access::write> dst [[texture(0)]],
+                              constant ClearTexParams& p [[buffer(0)]], uint3 id [[thread_position_in_grid]]) {
+    if (id.x >= p.size.x || id.y >= p.size.y || id.z >= p.size.z) return;
+    dst.write(p.value, p.origin.xyz + id);
+}
 )MSL";
 
 }  // namespace wmgl

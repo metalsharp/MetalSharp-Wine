@@ -2285,6 +2285,125 @@ void clearMultisample(Context& ctx, Texture& tex, const FormatInfo& info, const 
     }
 }
 
+// Clears a single-sample uncompressed colour texture region on the GPU through
+// an unsigned integer view when its storage supports compute writes (or promotes
+// large 3D textures so per-frame volume clears avoid CPU staging and slice blits).
+bool clearWithCompute(Context& ctx, Texture& tex, GLint level, const FormatInfo& info, const uint8_t* texel, int x, int y,
+                      int z, int w, int h, int d, bool whole) {
+    if (!tex.mtl || info.isDepthOrStencil() || info.storage == Storage::RGB9E5Float || tex.sparsePages) return false;
+    const size_t bytes = storageBytes(info.storage);
+    const MTLPixelFormat uintFormat = bytes == 1    ? MTLPixelFormatR8Uint
+                                      : bytes == 2  ? MTLPixelFormatR16Uint
+                                      : bytes == 4  ? MTLPixelFormatR32Uint
+                                      : bytes == 8  ? MTLPixelFormatRG32Uint
+                                      : bytes == 16 ? MTLPixelFormatRGBA32Uint
+                                                    : MTLPixelFormatInvalid;
+    if (uintFormat == MTLPixelFormatInvalid) return false;
+    int rx = x, ry = y, rz = z, rw = w, rh = h, rd = d;
+    metalRegion(tex, rx, ry, rz, rw, rh, rd);
+    if (tex.target == GL_TEXTURE_1D) {
+        ry = 0;
+        rh = 1;
+        rz = 0;
+        rd = 1;
+    }
+    MTLTextureType viewType = MTLTextureType2D;
+    NSUInteger slices = 1;
+    int kernelIndex = 0;
+    switch (tex.mtl.textureType) {
+    case MTLTextureType2D: viewType = MTLTextureType2D; slices = 1; kernelIndex = 0; break;
+    case MTLTextureType2DArray: viewType = MTLTextureType2DArray; slices = tex.mtl.arrayLength; kernelIndex = 1; break;
+    case MTLTextureTypeCube: viewType = MTLTextureType2DArray; slices = 6; kernelIndex = 1; break;
+    case MTLTextureTypeCubeArray: viewType = MTLTextureType2DArray; slices = tex.mtl.arrayLength * 6; kernelIndex = 1; break;
+    case MTLTextureType3D: viewType = MTLTextureType3D; slices = 1; kernelIndex = 2; break;
+    default: return false;
+    }
+    const bool needFormatView = tex.mtl.pixelFormat != uintFormat || tex.mtl.textureType != viewType;
+    const bool hasWrite = (tex.mtl.usage & MTLTextureUsageShaderWrite) != 0;
+    const bool hasView = !needFormatView || (tex.mtl.usage & MTLTextureUsagePixelFormatView) != 0;
+    if (!(hasWrite && hasView)) {
+        // Keep lossless compression on 2D/array render targets that do not
+        // already allow image writes; promote large 3D volumes, where CPU clears
+        // otherwise stage and upload one 2D slice at a time.
+        const size_t texels = static_cast<size_t>(rw) * static_cast<size_t>(rh) * static_cast<size_t>(rd);
+        const bool promote3D =
+            tex.target == GL_TEXTURE_3D && !tex.viewOf && !tex.iosurfaceId && !tex.clShared && !info.srgb && texels >= 16384;
+        if (!promote3D) return false;
+        if (!hasWrite) tex.shaderWrite = true;
+        if (!hasView) tex.formatViews = true;
+        tex.storageDirty = true;
+        if (!ensureTextureStorage(ctx, tex) || !imageHasStorage(ctx, tex, 0, level)) return false;
+        if (!(tex.mtl.usage & MTLTextureUsageShaderWrite) ||
+            (needFormatView && !(tex.mtl.usage & MTLTextureUsagePixelFormatView)))
+            return false;
+    }
+    static id<MTLComputePipelineState> pipelines[3] = {nil, nil, nil};
+    static std::once_flag once;
+    std::call_once(once, [] {
+        static NSString* const kNames[3] = {@"wmgl_clear_tex_2d", @"wmgl_clear_tex_2d_array", @"wmgl_clear_tex_3d"};
+        id<MTLLibrary> library = Device::get().utilityLibrary();
+        id<MTLDevice> device = Device::get().mtl();
+        for (int i = 0; i < 3; ++i) {
+            NSError* error = nil;
+            id<MTLFunction> fn = [library newFunctionWithName:kNames[i]];
+            pipelines[i] = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+            if (!pipelines[i])
+                WMGL_ERR(Pipeline, "texture clear pipeline %s failed: %s", kNames[i].UTF8String,
+                         error.localizedDescription.UTF8String);
+        }
+    });
+    id<MTLComputePipelineState> pipeline = pipelines[kernelIndex];
+    if (!pipeline) return false;
+    id<MTLTexture> view = (level == 0 && tex.mtl.mipmapLevelCount == 1 && !needFormatView)
+                              ? tex.mtl
+                              : [tex.mtl newTextureViewWithPixelFormat:uintFormat textureType:viewType
+                                                                levels:NSMakeRange(static_cast<NSUInteger>(level), 1)
+                                                                slices:NSMakeRange(0, slices)];
+    if (!view) return false;
+    struct ClearTexParams {
+        uint32_t value[4];
+        uint32_t origin[4];
+        uint32_t size[4];
+    } params{};
+    if (bytes == 1) params.value[0] = texel[0];
+    else if (bytes == 2) params.value[0] = static_cast<uint32_t>(texel[0]) | (static_cast<uint32_t>(texel[1]) << 8);
+    else std::memcpy(params.value, texel, bytes);
+    params.origin[0] = static_cast<uint32_t>(rx);
+    params.origin[1] = static_cast<uint32_t>(ry);
+    params.origin[2] = static_cast<uint32_t>(rz);
+    params.size[0] = static_cast<uint32_t>(rw);
+    params.size[1] = static_cast<uint32_t>(rh);
+    params.size[2] = static_cast<uint32_t>(rd);
+    CommandStream& stream = ctx.stream();
+    if (stream.pendingClearUses(tex.mtl)) {
+        if (whole && viewType != MTLTextureType3D) {
+            for (int layer = rz; layer < rz + rd; ++layer)
+                stream.cancelPendingClearSlice({tex.mtl, static_cast<uint32_t>(level), static_cast<uint32_t>(layer)});
+        }
+        if (stream.pendingClearUses(tex.mtl)) stream.resolvePendingClearFor(tex.mtl);
+    }
+    id<MTLComputeCommandEncoder> encoder = stream.compute(true);
+    if (CommandStream::passProfile()) stream.profileNote("clear_tex");
+    [encoder setComputePipelineState:pipeline];
+    [encoder setTexture:view atIndex:0];
+    [encoder setBytes:&params length:sizeof(params) atIndex:0];
+    const MTLSize grid = viewType == MTLTextureType2D
+                             ? MTLSizeMake(static_cast<NSUInteger>(rw), static_cast<NSUInteger>(rh), 1)
+                             : MTLSizeMake(static_cast<NSUInteger>(rw), static_cast<NSUInteger>(rh), static_cast<NSUInteger>(rd));
+    MTLSize group = viewType == MTLTextureType3D ? MTLSizeMake(8, 8, 4)
+                    : rh == 1                    ? MTLSizeMake(64, 1, 1)
+                                                 : MTLSizeMake(16, 16, 1);
+    const NSUInteger maxThreads = pipeline.maxTotalThreadsPerThreadgroup;
+    while (group.width * group.height * group.depth > maxThreads && group.depth > 1) group.depth /= 2;
+    while (group.width * group.height * group.depth > maxThreads && group.height > 1) group.height /= 2;
+    while (group.width * group.height * group.depth > maxThreads && group.width > 1) group.width /= 2;
+    [encoder dispatchThreads:grid threadsPerThreadgroup:group];
+    const uint64_t serial = stream.serial();
+    tex.lastUseSerial = serial;
+    tex.root().touchSerial = serial;
+    return true;
+}
+
 void clearTexture(Context& ctx, const char* command, GLuint texture, GLint level, GLint x, GLint y, GLint z, GLsizei w,
                   GLsizei h, GLsizei d, bool whole, GLenum format, GLenum type, const void* data) {
     if (ctx.version() < 44 && !ctx.hasExtension("GL_ARB_clear_texture")) return ctx.unimplemented(command);
@@ -2329,6 +2448,10 @@ void clearTexture(Context& ctx, const char* command, GLuint texture, GLint level
     unpackPixels(data ? data : zeros, format, type, 1, 1, 1, tight, info, texel.data());
     if (image.samples > 1) {
         clearMultisample(ctx, *tex, info, texel.data(), x, y, z, w, h, d);
+        imageChanged(ctx, *tex);
+        return;
+    }
+    if (clearWithCompute(ctx, *tex, level, info, texel.data(), x, y, z, w, h, d, whole)) {
         imageChanged(ctx, *tex);
         return;
     }

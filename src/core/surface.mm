@@ -680,6 +680,8 @@ void Surface::encodePresent(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> s
     [encoder endEncoding];
 }
 
+static double maxFrameRate();
+
 bool Surface::swap(CommandStream& stream) {
     stats::Timer presentTimer(&stats::Frame::presentNanos);
     static const bool dumping = std::getenv("WINEMETALGL_DUMP_FRAMES") != nullptr;
@@ -728,6 +730,23 @@ bool Surface::swap(CommandStream& stream) {
     bool timed = true;
     const int refreshes = presentRefreshes(timed);
     const double period = refreshPeriod_.load(std::memory_order_relaxed);
+#if !TARGET_OS_SIMULATOR  // (no presented handlers there)
+    if (!timed && maxFrameRate() > 0.0) {
+        // Only frames that reach a display are paced by it. A layer that is
+        // not on screen (a minimized, hidden or covered window, a locked
+        // screen) hands its drawables back at once, whatever
+        // afterMinimumDuration says, and the limit is then the timer's: a
+        // game whose speed follows its frame rate would run at several times
+        // the limit there. One frame can go unshown for other reasons, so it
+        // takes a few in a row.
+        const std::shared_ptr<std::atomic<int>> unshown = unshownFrames_;
+        [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
+            if (shown.presentedTime > 0.0) unshown->store(0, std::memory_order_relaxed);
+            else unshown->fetch_add(1, std::memory_order_relaxed);
+        }];
+        timed = unshown->load(std::memory_order_relaxed) >= 3;
+    }
+#endif
     stream.present(drawable, refreshes > 1 ? (refreshes - 0.5) * period : 0.0);
     stream.flush();
     if (timed) limitFrameRate();
@@ -822,8 +841,8 @@ int Surface::presentRefreshes(bool& timed) const {
 }
 
 // The CPU side of WINEMETALGL_MAX_FRAME_RATE, for presents the display
-// does not pace (interval 0, presentToBytes) and limits that do not divide
-// the refresh rate. The frame's work is on the GPU before the wait, and a
+// does not pace (interval 0, presentToBytes, a window that is not on screen)
+// and limits that do not divide the refresh rate. The frame's work is on the GPU before the wait, and a
 // frame later than one interval starts the schedule again rather than
 // letting the next ones hurry to catch up.
 void Surface::limitFrameRate() {

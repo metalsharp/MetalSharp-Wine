@@ -8,6 +8,7 @@
 
 /* WMGL_MAX_HOLES and struct wmgl_rect of wmgl_wine.h. */
 #define WMGL_WINDOW_MAX_HOLES 8
+#define WMGL_WINDOW_MAX_VISIBLE 128
 
 struct wmgl_hole
 {
@@ -27,6 +28,9 @@ struct wmgl_placement
     uint32_t hole_count;
     struct wmgl_hole holes[WMGL_WINDOW_MAX_HOLES];
     uint32_t obelisk_window;  /* the Linux engine's wsd window (0 elsewhere) */
+    uint32_t visible_region;
+    uint32_t visible_count;
+    struct wmgl_hole visible_rects[WMGL_WINDOW_MAX_VISIBLE];
 };
 
 /* A CAMetalLayer over the window's client area (*layer), and the host that

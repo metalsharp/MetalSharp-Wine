@@ -1389,6 +1389,92 @@ void main() { o = vec4(lumaOffset(uv, ivec2(1, 0))); }
     CHECK(repaired.find("textureLod(tex, ( p) + vec2( offset) / vec2(textureSize(tex, int( 0.0))),  0.0)") != std::string::npos);
 }
 
+TEST(shader_tolerates_extraneous_semicolons) {
+    using namespace wmgl::shader;
+    // Issue #188: stray global-scope semicolons before GLSL 4.60 (standalone,
+    // after a function body, or "};;" after a block/struct).
+    const std::string source = R"(#version 430
+;
+struct S { float x; };;
+layout(std140) uniform U { vec4 v; };;
+float helper() { for (int i = 0; i < 1; ++i) ; return v.x; };
+void main() { gl_Position = vec4(helper()); };
+)";
+    CHECK(!compile(Stage::Vertex, source).ok);
+    std::string repaired;
+    const CompileResult result = compileTolerant(Stage::Vertex, source, repaired);
+    if (!result.ok) std::fprintf(stderr, "%s\n", result.log.c_str());
+    CHECK(result.ok);
+    CHECK(result.log.find("extraneous semicolon") != std::string::npos);
+    CHECK(repaired.find("struct S { float x; }; ") != std::string::npos);
+    CHECK(repaired.find("uniform U { vec4 v; }; ") != std::string::npos);
+    CHECK_EQ(std::count(repaired.begin(), repaired.end(), '\n'), std::count(source.begin(), source.end(), '\n'));
+
+    // Macro whose body ends in ';' invoked with another ';' inside #if (issue #188).
+    const std::string macroSource = R"(#version 430
+#define BLOCK(name, type, value) layout(std140) uniform name { type value[1]; };
+#if 1
+BLOCK(A, vec4, a);
+#endif
+void main() { gl_Position = a[0]; }
+)";
+    CHECK(!compile(Stage::Vertex, macroSource).ok);
+    std::string macroRepaired;
+    const CompileResult macroResult = compileTolerant(Stage::Vertex, macroSource, macroRepaired);
+    if (!macroResult.ok) std::fprintf(stderr, "%s\n", macroResult.log.c_str());
+    CHECK(macroResult.ok);
+    CHECK(macroResult.log.find("extraneous semicolon") != std::string::npos);
+    LinkInput in;
+    in.shaders.push_back({Stage::Vertex, macroRepaired});
+    in.shaders.push_back({Stage::Fragment, "#version 430\nout vec4 o;\nvoid main() { o = vec4(1.0); }\n"});
+    const LinkResult linked = link(in);
+    if (!linked.ok) std::fprintf(stderr, "%s\n", linked.log.c_str());
+    CHECK(linked.ok);
+
+    // Earlier versions, profiles, fragment stage, and macro-defined function bodies.
+    CHECK(compileTolerant(Stage::Vertex, "#version 150\n;\nvoid main() { gl_Position = vec4(0.0); }\n", repaired).ok);
+    CHECK(compileTolerant(Stage::Vertex, "#version 330 core\n;\nvoid main() { gl_Position = vec4(0.0); }\n", repaired).ok);
+    CHECK(compileTolerant(Stage::Vertex, "#version 430 compatibility\n;\nvoid main() { gl_Position = vec4(0.0); }\n", repaired).ok);
+    CHECK(compileTolerant(Stage::Fragment, "#version 450\n;\nout vec4 o;\nvoid main() { o = vec4(1.0); };\n", repaired).ok);
+    const std::string macroFn = "#version 430\n#define MAKE_MAIN() void main() { gl_Position = vec4(0.0); }\nMAKE_MAIN();\n";
+    CHECK(compileTolerant(Stage::Vertex, macroFn, repaired).ok);
+
+    // A block whose keyword or name is a macro's keeps the semicolon it needs,
+    // as does a declaration that ends in one of several #if groups.
+    CHECK(compileTolerant(Stage::Vertex, R"(#version 430
+;
+#define UBO(name) uniform name
+#define NAME(name) name
+layout(std140) UBO(A) { vec4 a; };
+layout(std140) uniform NAME(B) { vec4 b; };
+uniform vec4 c
+#if 0
+;
+#else
+;
+#endif
+void main() { gl_Position = a + b + c; };
+)", repaired).ok);
+
+    // #line with a string number, as engines number their files.
+    const CompileResult numbered =
+        compileTolerant(Stage::Vertex, "#version 430\n#line 100 3\n;\nvoid main() { gl_Position = vec4(0.0); }\n", repaired);
+    CHECK(numbered.ok);
+    CHECK(numbered.log.find("WARNING: 3:100: 'extraneous semicolon'") != std::string::npos);
+
+    // GLSL 4.60 allows empty global declarations without needing tolerance.
+    const CompileResult glsl460 = compileTolerant(Stage::Vertex, "#version 460\n;\nvoid main() { gl_Position = vec4(0.0); }\n", repaired);
+    CHECK(glsl460.ok);
+    CHECK(repaired.empty());
+
+    // Another real error alongside an extraneous semicolon is still rejected.
+    CHECK(!compileTolerant(Stage::Vertex, "#version 430\n;\nvoid main() { gl_Position = missingVar; }\n", repaired).ok);
+    CHECK(repaired.empty());
+
+    // OpenGL ES remains strict.
+    CHECK(!compileEs(Stage::Vertex, "#version 300 es\n;\nvoid main() { gl_Position = vec4(0.0); }\n").ok);
+}
+
 TEST(shader_arb_derivative_control_before_400) {
     using namespace wmgl::shader;
     // Distant Horizons SSAO: #version 330 core with GL_ARB_derivative_control.
@@ -1956,4 +2042,36 @@ TEST(flat_varying_overwrite) {
         CHECK(!r.flatPerVertex);
         CHECK_EQ(r.flatAttribs, c.expectedAttribs);
     }
+}
+
+// Fetch-only (texelFetch / textureSize) samplers get discrete texture slots
+// (kSlotFirstFetchTexture..) without consuming Metal's 16 sampler slots or
+// spilling filtered samplers into an argument buffer.
+TEST(shader_fetch_only_samplers_discrete) {
+    const bool prevArg = wmgl::limits::argumentSamplers().exchange(true);
+    std::string fs = "#version 430 core\n";
+    for (int i = 0; i < 12; ++i) fs += "uniform sampler2D s" + std::to_string(i) + ";\n";
+    for (int i = 0; i < 8; ++i) fs += "uniform sampler2D f" + std::to_string(i) + ";\n";
+    fs += "out vec4 o;\nvoid main() {\n    vec4 sum = vec4(0.0);\n";
+    for (int i = 0; i < 12; ++i) fs += "    sum += texture(s" + std::to_string(i) + ", vec2(0.5));\n";
+    for (int i = 0; i < 8; ++i) fs += "    sum += texelFetch(f" + std::to_string(i) + ", ivec2(0), 0);\n";
+    fs += "    o = sum;\n}\n";
+    LinkInput in;
+    in.shaders = {{Stage::Vertex, "#version 430 core\nin vec2 p;\nvoid main() { gl_Position = vec4(p, 0.0, 1.0); }\n"},
+                  {Stage::Fragment, fs}};
+    const LinkResult r = link(in);
+    wmgl::limits::argumentSamplers().store(prevArg);
+    if (!r.ok) std::fprintf(stderr, "%s\n", r.log.c_str());
+    CHECK(r.ok);
+    const std::string& msl = r.stages[static_cast<int>(Stage::Fragment)].msl;
+    CHECK(msl.find("spvDescriptorSetBuffer1") == std::string::npos);
+    int discreteSampled = 0, discreteFetch = 0;
+    for (const SamplerSlotInfo& slot : r.samplers) {
+        const int idx = slot.stageTexture[static_cast<int>(Stage::Fragment)];
+        CHECK(idx >= 0 && idx < kArgumentSamplerBase);
+        if (idx < static_cast<int>(kMaxStageSamplers)) ++discreteSampled;
+        else if (idx >= static_cast<int>(kSlotFirstFetchTexture)) ++discreteFetch;
+    }
+    CHECK_EQ(discreteSampled, 12);
+    CHECK_EQ(discreteFetch, 8);
 }

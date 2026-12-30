@@ -128,12 +128,18 @@ void CommandStream::endEncoder(PassEnd cause) {
     if (render_ && stats::g_enabled) ++stats::frame().passEnds[static_cast<int>(cause)];
     if (shaderWrites_ && (render_ || compute_)) {
         if (!writesFence_) writesFence_ = [Device::get().mtl() newFence];
-        if (render_) [render_ updateFence:writesFence_ afterStages:MTLRenderStageVertex | MTLRenderStageFragment];
-        else [compute_ updateFence:writesFence_];
+        if (render_) {
+            const MTLRenderStages stages = shaderWriteStages_ ? shaderWriteStages_
+                                                              : (MTLRenderStageVertex | MTLRenderStageFragment);
+            [render_ updateFence:writesFence_ afterStages:stages];
+        } else {
+            [compute_ updateFence:writesFence_];
+        }
         fenced_ = true;
         fenceSerial_ = serial();
     }
     shaderWrites_ = false;
+    shaderWriteStages_ = 0;
     if (render_) {
         // Every attachment is stored but those invalidated since the pass's last draw.
         for (size_t i = 0; i < target_.color.size(); ++i) {
@@ -852,10 +858,18 @@ id<MTLBlitCommandEncoder> CommandStream::blit(bool keepPendingClear) {
 }
 
 id<MTLCommandBuffer> CommandStream::preludeInit() {
+    if (preludeInitBuffer_ && initPasses_ == kInitPasses) {
+        // Ahead of everything recorded so far, as at the next commit: all
+        // that uses the new storage is in command buffers committed later.
+        [preludeInitBuffer_ commit];
+        preludeInitBuffer_ = nil;
+    }
     if (!preludeInitBuffer_) {
         preludeInitBuffer_ = [queue_.mtl() commandBuffer];
         preludeInitBuffer_.label = @"WineMetalGL prelude (new storage)";
+        initPasses_ = 0;
     }
+    ++initPasses_;
     return preludeInitBuffer_;
 }
 

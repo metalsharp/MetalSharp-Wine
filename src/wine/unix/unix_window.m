@@ -140,9 +140,51 @@ static int has_hole( const struct wmgl_hole *holes, uint32_t count, const struct
     return 0;
 }
 
+/* Shows only the window's visible region (main thread): what user32 says
+ * the window may draw on, as Windows clips a GL window's pixels. A region
+ * that is the whole client area takes the mask off. */
+static void mask_to_region( WineMetalGLHost *host, NSView *content, const struct wmgl_placement *placement )
+{
+    CGRect bounds = CGRectMake( 0, 0, host->view.bounds.size.width, host->view.bounds.size.height );
+    CAShapeLayer *mask;
+    CGMutablePathRef path;
+    uint32_t i;
+    int whole = placement->visible_count == 1 && placement->visible_rects[0].x == placement->x &&
+                placement->visible_rects[0].y == placement->y && placement->visible_rects[0].width == placement->width &&
+                placement->visible_rects[0].height == placement->height;
+
+    host->hole_count = 0;
+    host->hole_wait = 0;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (whole)
+        host->layer.mask = nil;
+    else
+    {
+        path = CGPathCreateMutable();
+        for (i = 0; i < placement->visible_count && i < WMGL_WINDOW_MAX_VISIBLE; i++)
+        {
+            const struct wmgl_hole *part = &placement->visible_rects[i];
+            NSRect rect = content_rect( content, placement, part->x, part->y, part->width, part->height );
+            CGPathAddRect( path, NULL, NSRectToCGRect( [host->view convertRect:rect fromView:content] ) );
+        }
+        mask = [CAShapeLayer layer];
+        mask.frame = bounds;
+        mask.path = path;   /* empty: nothing of the window is visible */
+        mask.fillRule = kCAFillRuleNonZero;
+        host->layer.mask = mask;
+        CGPathRelease( path );
+    }
+    [CATransaction commit];
+    if (wmgl_log_max >= 3)
+        wmgl_log( 3, "window %#llx: visible region %u rects%s", (unsigned long long)placement->hwnd,
+                  (unsigned)placement->visible_count, whole ? " (whole, no mask)" : "" );
+}
+
 /* Masks the window's child windows out of its layer (main thread): Wine
  * draws them into the top-level window, under our view. Holes go at once;
- * new ones wait HOLE_DELAY_MS. */
+ * new ones wait HOLE_DELAY_MS. With a visible region (visible_region),
+ * the layer is masked to it instead. */
 static void make_holes( WineMetalGLHost *host, NSView *content, const struct wmgl_placement *placement )
 {
     CGRect bounds = CGRectMake( 0, 0, host->view.bounds.size.width, host->view.bounds.size.height );
@@ -151,6 +193,12 @@ static void make_holes( WineMetalGLHost *host, NSView *content, const struct wmg
     int waiting = 0;
     CAShapeLayer *mask;
     CGMutablePathRef path;
+
+    if (placement->visible_region)
+    {
+        mask_to_region( host, content, placement );
+        return;
+    }
 
     for (i = 0; i < placement->hole_count && i < WMGL_WINDOW_MAX_HOLES; i++)
     {

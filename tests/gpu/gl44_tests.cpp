@@ -870,3 +870,85 @@ GPU_TEST_VERSION(gpu_gl45_derivative_control, 45) {
     glDeleteVertexArrays(1, &vao);
     glDeleteProgram(p);
 }
+
+// GPU compute clear path for glClearTexImage / glClearTexSubImage: a large 3D
+// R8UI volume (promoted to ShaderWrite), a mipmapped 3D RGBA16F volume, and
+// an image-bound 2D array texture with sub-region and null-data clears.
+GPU_TEST_VERSION(gpu_gl44_clear_texture_compute, 44) {
+    GLuint tex[3] = {};
+    glGenTextures(3, tex);
+
+    // 1) 32x32x32 R8UI 3D texture (>= 16384 texels -> compute clear path).
+    glBindTexture(GL_TEXTURE_3D, tex[0]);
+    glTexStorage3D(GL_TEXTURE_3D, 2, GL_R8UI, 32, 32, 32);
+    const uint8_t fill = 0x5Au, sub = 0xC3u;
+    glClearTexImage(tex[0], 0, GL_RED_INTEGER, GL_UNSIGNED_BYTE, &fill);
+    glClearTexSubImage(tex[0], 0, 5, 6, 7, 4, 3, 2, GL_RED_INTEGER, GL_UNSIGNED_BYTE, &sub);
+    glClearTexImage(tex[0], 1, GL_RED_INTEGER, GL_UNSIGNED_BYTE, nullptr);
+    CHECK_GL();
+    std::vector<uint8_t> vol(32 * 32 * 32, 0), mip1(16 * 16 * 16, 0xFFu);
+    glGetTexImage(GL_TEXTURE_3D, 0, GL_RED_INTEGER, GL_UNSIGNED_BYTE, vol.data());
+    glGetTexImage(GL_TEXTURE_3D, 1, GL_RED_INTEGER, GL_UNSIGNED_BYTE, mip1.data());
+    for (int z = 0; z < 32; ++z)
+        for (int y = 0; y < 32; ++y)
+            for (int x = 0; x < 32; ++x) {
+                const bool inSub = x >= 5 && x < 9 && y >= 6 && y < 9 && z >= 7 && z < 9;
+                CHECK_EQ(vol[(z * 32 + y) * 32 + x], inSub ? sub : fill);
+            }
+    for (uint8_t v : mip1) CHECK_EQ(v, static_cast<uint8_t>(0));
+
+    // 2) 32x32x16 RGBA16F 3D texture (8-byte format via RG32Uint view).
+    glBindTexture(GL_TEXTURE_3D, tex[1]);
+    glTexStorage3D(GL_TEXTURE_3D, 1, GL_RGBA16F, 32, 32, 16);
+    const float rgba[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+    const float subRgba[4] = {2.0f, -1.0f, 0.0f, 0.5f};
+    glClearTexImage(tex[1], 0, GL_RGBA, GL_FLOAT, rgba);
+    glClearTexSubImage(tex[1], 0, 2, 3, 4, 5, 4, 3, GL_RGBA, GL_FLOAT, subRgba);
+    CHECK_GL();
+    std::vector<float> fvol(32 * 32 * 16 * 4, 0.0f);
+    glGetTexImage(GL_TEXTURE_3D, 0, GL_RGBA, GL_FLOAT, fvol.data());
+    for (int z = 0; z < 16; ++z)
+        for (int y = 0; y < 32; ++y)
+            for (int x = 0; x < 32; ++x) {
+                const bool inSub = x >= 2 && x < 7 && y >= 3 && y < 7 && z >= 4 && z < 7;
+                const float* want = inSub ? subRgba : rgba;
+                const float* got = &fvol[((z * 32 + y) * 32 + x) * 4];
+                for (int c = 0; c < 4; ++c) CHECK(std::fabs(got[c] - want[c]) < 1e-3f);
+            }
+
+    // 3) Image-bound 2D array RGBA8 (4-byte format via R32Uint view) written
+    // by a compute shader first so storage has ShaderWrite + PixelFormatView.
+    glBindTexture(GL_TEXTURE_2D_ARRAY, tex[2]);
+    glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_RGBA8, 8, 8, 4);
+    const char* csSrc = "#version 440 core\nlayout(local_size_x = 1) in;\n"
+                        "layout(rgba8, binding = 0) writeonly uniform image2DArray dst;\n"
+                        "void main() { imageStore(dst, ivec3(0, 0, 0), vec4(1.0)); }\n";
+    GLuint csShader = glCreateShader(GL_COMPUTE_SHADER);
+    glShaderSource(csShader, 1, &csSrc, nullptr);
+    glCompileShader(csShader);
+    GLuint cs = glCreateProgram();
+    glAttachShader(cs, csShader);
+    glLinkProgram(cs);
+    glDeleteShader(csShader);
+    glBindImageTexture(0, tex[2], 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA8);
+    glUseProgram(cs);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_ALL_BARRIER_BITS);
+    const uint8_t a[4] = {10, 20, 30, 40}, b[4] = {200, 150, 100, 50};
+    glClearTexImage(tex[2], 0, GL_RGBA, GL_UNSIGNED_BYTE, a);
+    glClearTexSubImage(tex[2], 0, 1, 2, 1, 3, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, b);
+    CHECK_GL();
+    std::vector<uint8_t> arr(8 * 8 * 4 * 4, 0);
+    glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA, GL_UNSIGNED_BYTE, arr.data());
+    for (int z = 0; z < 4; ++z)
+        for (int y = 0; y < 8; ++y)
+            for (int x = 0; x < 8; ++x) {
+                const bool inSub = x >= 1 && x < 4 && y >= 2 && y < 4 && z >= 1 && z < 3;
+                const uint8_t* want = inSub ? b : a;
+                const uint8_t* got = &arr[((z * 8 + y) * 8 + x) * 4];
+                for (int c = 0; c < 4; ++c) CHECK_EQ(got[c], want[c]);
+            }
+
+    glDeleteProgram(cs);
+    glDeleteTextures(3, tex);
+}

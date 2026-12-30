@@ -1321,18 +1321,18 @@ id<MTLTexture> DrawState::imageResidency(LinkedProgram& program, size_t index, i
     return residencyTexture(ctx_.state.imageUnits[unit].texture.get(), view);
 }
 
-id<MTLTexture> DrawState::imageBinding(LinkedProgram& program, size_t index) {
+id<MTLTexture> DrawState::imageBinding(LinkedProgram& program, size_t index, MTLRenderStages stages, bool recordWrites) {
     const shader::ImageSlotInfo& slot = program.link.images[index];
     const GLint unit = imageUnit(program, index);
     id<MTLTexture> view = nil;
     if (unit >= 0 && unit < ContextState::kMaxImageUnits) {
         const ImageUnit& u = ctx_.state.imageUnits[unit];
         view = imageView(ctx_, u, slot.type, slot.format);
-        if (view && u.texture) {
+        if (view && u.texture && recordWrites) {
             const uint64_t serial = ctx_.stream().serial();
             u.texture->lastUseSerial = serial;
             u.texture->root().touchSerial = serial;
-            if (u.access != GL_READ_ONLY) ctx_.stream().noteShaderWrites();
+            if (u.access != GL_READ_ONLY) ctx_.stream().noteShaderWrites(stages);
             // Stores to a buffer image change the buffer: CPU reads and later uploads wait for this draw.
             if (Buffer* buffer = u.texture->buffer.get(); buffer && u.access != GL_READ_ONLY) {
                 buffer->lastUseSerial = buffer->lastWriteSerial = serial;
@@ -1505,7 +1505,7 @@ void DrawState::bindUniforms(id<MTLRenderCommandEncoder> encoder, LinkedProgram&
             if (slot < 0) continue;
             id<MTLBuffer> buffer = nil;
             NSUInteger offset = 0;
-            atomicCounterBuffer(program, b, buffer, offset);
+            atomicCounterBuffer(program, b, buffer, offset, vertex ? MTLRenderStageVertex : MTLRenderStageFragment);
             if (vertex) [encoder setVertexBuffer:buffer offset:offset atIndex:static_cast<NSUInteger>(slot)];
             else [encoder setFragmentBuffer:buffer offset:offset atIndex:static_cast<NSUInteger>(slot)];
         }
@@ -1586,7 +1586,8 @@ void DrawState::uniformBlockBuffer(LinkedProgram& program, size_t index, __stron
     source.lastUseSerial = serial;
 }
 
-void DrawState::atomicCounterBuffer(LinkedProgram& program, size_t index, __strong id<MTLBuffer>& buffer, NSUInteger& offset) {
+void DrawState::atomicCounterBuffer(LinkedProgram& program, size_t index, __strong id<MTLBuffer>& buffer, NSUInteger& offset,
+                                    MTLRenderStages stages) {
     static id<MTLBuffer> scratch = [Device::get().mtl() newBufferWithLength:65536 options:MTLResourceStorageModePrivate];
     buffer = scratch;
     offset = 0;
@@ -1599,12 +1600,12 @@ void DrawState::atomicCounterBuffer(LinkedProgram& program, size_t index, __stro
     // Counters change the buffer: CPU reads and later uploads wait for this draw.
     ib.buffer->lastUseSerial = ib.buffer->lastWriteSerial = ctx_.stream().serial();
     ib.buffer->shadowValid = false;
-    ctx_.stream().noteShaderWrites();
+    ctx_.stream().noteShaderWrites(stages);
     ++ib.buffer->version;
 }
 
 bool DrawState::storageArguments(const shader::StageOutput& stage, const Program* owner, StorageArguments& out,
-                                 LinkedProgram* program, int s) {
+                                 LinkedProgram* program, int s, MTLRenderStages stages) {
     // The stage's samplers past Metal's 16 sampler states: their textures,
     // then as many sampler states (shader/compiler.h).
     size_t argumentSamplers = 0;
@@ -1688,7 +1689,7 @@ bool DrawState::storageArguments(const shader::StageOutput& stage, const Program
                     ib.buffer->lastWriteSerial = serial;
                     ib.buffer->shadowValid = false;
                     ++ib.buffer->version;
-                    ctx_.stream().noteShaderWrites();
+                    ctx_.stream().noteShaderWrites(stages);
                 }
             }
         }
@@ -1715,10 +1716,10 @@ id<MTLBuffer> DrawState::atomic64Locks() {
 }
 
 void DrawState::bindStorageBlocks(id<MTLRenderCommandEncoder> encoder, LinkedProgram& program, int s) {
-    StorageArguments args;
-    if (!storageArguments(program.link.stages[s], stageProgram(program, s), args, &program, s)) return;
     const bool vertex = s == static_cast<int>(Stage::Vertex);
     const MTLRenderStages stages = vertex ? MTLRenderStageVertex : MTLRenderStageFragment;
+    StorageArguments args;
+    if (!storageArguments(program.link.stages[s], stageProgram(program, s), args, &program, s, stages)) return;
     for (const auto& [buffer, writes] : args.resources)
         [encoder useResource:buffer usage:writes ? MTLResourceUsageRead | MTLResourceUsageWrite : MTLResourceUsageRead stages:stages];
     for (id<MTLTexture> texture : args.textures) [encoder useResource:texture usage:MTLResourceUsageRead stages:stages];
@@ -1747,11 +1748,11 @@ void DrawState::bindStorageBlocks(id<MTLComputeCommandEncoder> encoder, const sh
 
 void DrawState::bindStorageBlocks(id<MTLRenderCommandEncoder> encoder, const shader::StageOutput& stage, const Program* owner,
                                   LinkedProgram* program, int s) {
-    StorageArguments args;
-    if (!storageArguments(stage, owner, args, program, s)) return;
     const MTLRenderStages stages = bindingObjectStage_ ? MTLRenderStageObject
                                    : bindingMeshStage_ ? MTLRenderStageMesh
                                                        : MTLRenderStageVertex;
+    StorageArguments args;
+    if (!storageArguments(stage, owner, args, program, s, stages)) return;
     for (const auto& [buffer, writes] : args.resources)
         [encoder useResource:buffer usage:writes ? MTLResourceUsageRead | MTLResourceUsageWrite : MTLResourceUsageRead stages:stages];
     for (id<MTLTexture> texture : args.textures) [encoder useResource:texture usage:MTLResourceUsageRead stages:stages];
@@ -1815,7 +1816,13 @@ void DrawState::prepareFeedbackTextures(LinkedProgram& program) {
             depthFeedback_ = true;
             attached = false;
         }
-        for (const Attachment& a : fb->color) attached = attached || feeds(a);
+        for (int i = 0; i < Framebuffer::kMaxColor; ++i) {
+            const int index = fb->drawBuffers[i] == GL_NONE ? -1 : static_cast<int>(fb->drawBuffers[i] - GL_COLOR_ATTACHMENT0);
+            if (index >= 0 && index < Framebuffer::kMaxColor && feeds(fb->color[index])) {
+                attached = true;
+                break;
+            }
+        }
         if (!attached || done) continue;
         sampled->uncompressed = sampled->storageDirty = true;
         if (sampled->mtl) ensureTextureStorage(ctx_, *sampled);
@@ -1873,8 +1880,8 @@ uint16_t DrawState::borderVariant(LinkedProgram& program, int stage) {
     for (size_t i = 0; i < program.link.samplers.size(); ++i) {
         const shader::SamplerSlotInfo& slot = program.link.samplers[i];
         const int index = slot.stageTexture[stage];
-        // (An argument buffer's samplers get no emulation: border.h's slots are 0..15.)
-        if (index < 0 || index >= shader::kArgumentSamplerBase || slot.textureTarget < 0) continue;
+        // (An argument buffer's or fetch-only samplers get no border emulation: border.h's slots are 0..15.)
+        if (index < 0 || index >= static_cast<int>(shader::kMaxStageSamplers) || slot.textureTarget < 0) continue;
         const auto [owner, ownIndex] = samplerSource(program, i);
         const GLint unit = owner && ownIndex < owner->samplerUnits.size() ? owner->samplerUnits[ownIndex] : 0;
         if (unit < 0 || unit >= ContextState::kMaxTextureUnits) continue;
@@ -1928,7 +1935,7 @@ void DrawState::prepareSamplerStorage(LinkedProgram& program) {
     }
     preparedProgram_ = &program;
     for (size_t i = 0; i < program.link.images.size(); ++i) {
-        id<MTLTexture> view = imageBinding(program, i);
+        id<MTLTexture> view = imageBinding(program, i, 0, false);
         if (stream.hasPendingClears() && view) stream.resolvePendingClearFor(view);
     }
     prepareImageShadows(program);
@@ -2115,7 +2122,7 @@ void DrawState::bindTextures(id<MTLRenderCommandEncoder> encoder, LinkedProgram&
             const int index = slot.stageTexture[s ? static_cast<int>(Stage::Fragment) : static_cast<int>(Stage::Vertex)];
             if (index < 0 || index >= shader::kArgumentSamplerBase) continue;  // (storageArguments binds those)
             setTexture(s, index, view);
-            setSampler(s, index, sampler);
+            if (index < static_cast<int>(shader::kMaxStageSamplers)) setSampler(s, index, sampler);
             if (slot.residency) setTexture(s, static_cast<int>(shader::kSlotFirstResidency) + index, residency);
         }
     }
@@ -2124,7 +2131,9 @@ void DrawState::bindTextures(id<MTLRenderCommandEncoder> encoder, LinkedProgram&
         const int vertex = slot.stageTexture[static_cast<int>(Stage::Vertex)];
         const int fragment = slot.stageTexture[static_cast<int>(Stage::Fragment)];
         if (vertex < 0 && fragment < 0) continue;
-        id<MTLTexture> view = imageBinding(program, i);
+        const MTLRenderStages stages = (vertex >= 0 ? MTLRenderStageVertex : 0) |
+                                       (fragment >= 0 ? MTLRenderStageFragment : 0);
+        id<MTLTexture> view = imageBinding(program, i, stages);
         if (vertex >= 0) setTexture(0, vertex, view);
         if (fragment >= 0) setTexture(1, fragment, view);
         if (!slot.residency) continue;
@@ -3887,14 +3896,18 @@ void DrawState::bindKernelResourcesTo(Binder& binder, LinkedProgram& program, bo
         binder.texture(view, static_cast<NSUInteger>(index));
         if (program.link.samplers[i].residency)
             binder.texture(residencyTexture(used, view), shader::kSlotFirstResidency + static_cast<NSUInteger>(index));
-        binder.sampler(sampler, static_cast<NSUInteger>(index));
+        if (index < static_cast<int>(shader::kMaxStageSamplers))
+            binder.sampler(sampler, static_cast<NSUInteger>(index));
     }
+    const MTLRenderStages writeStages = bindingObjectStage_ ? MTLRenderStageObject
+                                        : bindingMeshStage_ ? MTLRenderStageMesh
+                                                            : MTLRenderStageVertex;
     for (size_t b = 0; b < program.link.atomicBuffers.size(); ++b) {
         const int slot = program.link.atomicBuffers[b].stageSlot[cs];
         if (slot < 0) continue;
         id<MTLBuffer> buffer = nil;
         NSUInteger offset = 0;
-        atomicCounterBuffer(program, b, buffer, offset);
+        atomicCounterBuffer(program, b, buffer, offset, writeStages);
         binder.buffer(buffer, offset, static_cast<NSUInteger>(slot));
     }
     // The kernel's storage blocks: a compute program's own, or the geometry
@@ -3904,7 +3917,7 @@ void DrawState::bindKernelResourcesTo(Binder& binder, LinkedProgram& program, bo
     for (size_t i = 0; i < program.link.images.size(); ++i) {
         const int index = program.link.images[i].stageTexture[cs];
         if (index < 0) continue;
-        id<MTLTexture> view = imageBinding(program, i);
+        id<MTLTexture> view = imageBinding(program, i, writeStages);
         binder.texture(view, static_cast<NSUInteger>(index));
         if (program.link.images[i].residency)
             binder.texture(imageResidency(program, i, view), shader::kSlotFirstResidency + static_cast<NSUInteger>(index));

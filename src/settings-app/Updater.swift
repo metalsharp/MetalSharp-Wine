@@ -4,7 +4,7 @@
 // against the release's SHA256SUMS.txt and its signature (the app's own
 // Developer ID team, notarized), installs the app in it in place of this one
 // and opens it. The new app then installs its release into every bottle and
-// prefix that has WineMetalGL (Installations.updateEverywhere), with its own
+// prefix where WineMetalGL is on (Installations.updateEverywhere), with its own
 // install scripts and module.
 //
 // To try it without a release: WINEMETALGL_UPDATE_FEED is a URL (file:// is
@@ -62,7 +62,7 @@ final class Updater: ObservableObject {
         guard let release = try? await latest(), Self.isNewer(release.version, than: currentVersion) else { return false }
         let alert = NSAlert()
         alert.messageText = "WineMetalGL \(release.version) is available"
-        alert.informativeText = "You have \(currentVersion). Update WineMetalGL Settings, and WineMetalGL wherever it is installed, now?"
+        alert.informativeText = "You have \(currentVersion). Update WineMetalGL Settings, and WineMetalGL wherever it is switched on, now?"
         alert.addButton(withTitle: "Yes")
         alert.addButton(withTitle: "No")
         guard alert.runModal() == .alertFirstButtonReturn else { return false }
