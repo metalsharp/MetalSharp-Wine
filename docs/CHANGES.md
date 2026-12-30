@@ -13,6 +13,7 @@ Both builds:
 - **Less work in the background** (#402, #403): the controller service looks for a new controller ten times a second rather than every millisecond (0423, 0223). Idle, it uses 0.5 ms of CPU per second rather than 13 on arm64, and 1 ms or less rather than 27 on x86_64.
 - **Opening a file** takes a third less time (0425, 0224).
 - **Faster startup** (#407, #408): the first program with nothing running yet takes 180 ms rather than 240 on arm64, and 343 rather than 398 on x86_64. Wine loads what it needs while its services start (0430 to 0432, 0229 to 0231), and macOS's list of fonts is kept for the session, so a program loads user32 in 19 ms rather than 29 on arm64 (0429, 0228).
+- **Programs that open a window** no longer wait for a signature check of the whole app (metalsharp/MetalVulkan#88). MoltenVK opened a video encoder to see whether there was one, and VideoToolbox checks the app before the first. With the app on an external SSD, a small Direct3D 11 program took 10 s from start to end on arm64, and 21 to 24 with nothing running yet, and now takes less than half a second and 1.2 s.
 - **Watching a folder** costs less (0428, 0227): the server uses 1.7 % of a core rather than 5 for a quiet one of 1000 files. A write to a file in a folder that has been quiet for a second may be reported up to half a second later than before; files that are added, removed or renamed are reported at once.
 - **DualShock 4 and DualSense pads** keep their own identity for programs that read them directly and work as an XInput pad as well (0422 and 0433, #397, #410; 0232 for x86_64, #416, where XInput games didn't see them at all). By José Luis Huertas, tried with a DualShock 4 over Bluetooth on the arm64 build.
 - **Controllers in a prefix whose first setup was cut short** (0427, 0226): none ever worked there. The next update of the prefix now repairs it.
@@ -48,7 +49,7 @@ The parts:
   - Shader caches are built again once, and Macs with 16 GB or less report all their graphics memory unless `dxgi.maxDeviceMemory` is set.
   - `MULLION_D3D12_PARALLEL_RENDER`, `MULLION_D3D12_UPLOAD_CHECK`, `MULLION_D3D12_SPRITE_SHADERS` and `MULLION_PIPELINE_REPLAY_THREADS` are gone.
   - Not yet tried in a game.
-- **MetalVulkan `3e3804c4`** (from `06d72111`): 14.1, which works where Wine has opened its own MoltenVK first, reports a missing Vulkan device in DXVK rather than crash and decodes VP9 video, and what came after it (metalsharp/MetalVulkan#87). Measured on an M6, not yet tried in a game:
+- **MetalVulkan `33a4d018`** (from `06d72111`): 14.1, which works where Wine has opened its own MoltenVK first, reports a missing Vulkan device in DXVK rather than crash and decodes VP9 video, and what came after it (metalsharp/MetalVulkan#87). Measured on an M6, not yet tried in a game:
   - Making 400 graphics pipelines returns to the game in 0.7 to 1.1 s rather than 2.0, and 200 heavy compute pipelines in 1.6 rather than 3.4 to 3.8. Compiling them all takes as long as before.
   - Pipelines survive a reinstall of the same shader converter: 1500 take 0.5 s rather than 5.7.
   - Memory: 2 GB that a game frees without drawing is given back (it was all kept), converted shaders take 162 MB rather than 203 on a relaunch, and texel buffer views leave nothing behind.
