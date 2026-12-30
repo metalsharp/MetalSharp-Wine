@@ -212,6 +212,8 @@ DEF_OP(AtomicSwap) {
         orr(EmitSize, TMP3, TMP3, TMP4);
         stlxr(SubEmitSize, TMP4, TMP3, TMP1);
         (void)cbnz(ARMEmitter::Size::i32Bit, TMP4, &LowerLoop);
+        // xchg is a full barrier: later loads must not pass the stores above, which stlxr alone allows.
+        dmb(ARMEmitter::BarrierScope::ISH);
 
         lsl(ARMEmitter::Size::i64Bit, TMP4, MemSrc, 3);
         lsrv(EmitSize, TMP2, TMP2, TMP4);
