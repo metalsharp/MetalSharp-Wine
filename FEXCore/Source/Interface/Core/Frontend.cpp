@@ -1710,6 +1710,9 @@ bool Decoder::InstCanContinue() const {
 }
 
 void Decoder::AddBranchTarget(uint64_t Target) {
+  // A loop inside a volatile block never passes its entry again, where the bytes are compared.
+  VolatileBlockNeedsChecks |= !StopAtVolatileCode && Target <= DecodeInst->PC;
+
   if (VisitedBlocks.contains(Target)) {
     return;
   }
@@ -1962,6 +1965,19 @@ void Decoder::PruneInlinedBranchDataMasks() {
   }
 }
 
+// Only a change of its own code ends a jump to itself (hooks and unpackers park threads with one), and dropping the
+// translation doesn't stop a thread that is already in it.
+static bool IsJumpToSelf(const Decoder::DecodedBlocks& Block) {
+  if (Block.BlockStatus != Decoder::DecodedBlockStatus::SUCCESS || Block.NumInstructions != 1) {
+    return false;
+  }
+  const auto& Inst = Block.DecodedInstructions[0];
+  const auto OP = Inst.OP;
+  const bool Jump = OP == 0xEB || OP == 0xE9 || (OP >= 0x70 && OP <= 0x7F) || (OP >= 0x80 && OP <= 0x8F);
+  return Jump && Inst.TableInfo && (Inst.TableInfo->Flags & FEXCore::X86Tables::InstFlags::FLAGS_SETS_RIP) && Inst.Src[0].IsLiteral() &&
+         Inst.InstSize + Inst.Src[0].Literal() == 0;
+}
+
 void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
   // counter-intuitively, the masks are also needed for lookup on anon prefix decodes, not just stores
   const bool DiskCacheActive = CTX->DiskCache.IsReadingDiskCache() || CTX->DiskCache.IsWritingDiskCache();
@@ -2103,7 +2119,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
         // MOV to an absolute address has no destination operand.
         const bool OffsetStore = (DecodeInst->TableInfo->Flags & FEXCore::X86Tables::InstFlags::FLAGS_MEM_OFFSET) &&
                                  (DecodeInst->OP == 0xA2 || DecodeInst->OP == 0xA3);
-        VolatileBlockStores |= StringStore || OffsetStore || (!Dest.IsNone() && !Dest.IsGPR() && !Dest.IsLiteral() && !OnStack());
+        VolatileBlockNeedsChecks |= StringStore || OffsetStore || (!Dest.IsNone() && !Dest.IsGPR() && !Dest.IsLiteral() && !OnStack());
       }
 
       // if we weren't provided relocations (guest JIT), try to detect what we can
@@ -2230,9 +2246,9 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
 
   for (auto& Block : BlockInfo.Blocks) {
     Block.IsEntryPoint = BlockInfo.EntryPoints.contains(Block.Entry);
-    // Volatile code has no write trap and is compared with the guest bytes on entry only. If it can write to itself,
-    // check each instruction as it runs too.
-    Block.ForceFullSMCDetection |= VolatileBlockStores;
+    // Volatile code has no write trap and is compared with the guest bytes on entry only. If it can write to itself or
+    // loops, check each instruction as it runs too.
+    Block.ForceFullSMCDetection |= VolatileBlockNeedsChecks || IsJumpToSelf(Block);
   }
 
   // now that multiblock has settled down, remove any branch masks we put down that didn't end the block
@@ -2337,7 +2353,7 @@ void Decoder::ResetDecodeState(FEXCore::Core::InternalThreadState* Thread, uint6
 
   EntryBlock = true;
   FinalInstruction = false;
-  VolatileBlockStores = false;
+  VolatileBlockNeedsChecks = false;
   StopAtVolatileCode = !CTX->IsVolatileCode(PC);
 }
 

@@ -402,6 +402,7 @@ void InvalidationTracker::ClearRWXPageFaultCountsLocked(uint64_t Begin, uint64_t
 
 bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPc, uint64_t FaultAddress) {
   const uint64_t PageBase = FaultAddress & FEXCore::Utils::FEX_PAGE_MASK;
+  bool Repeated = false;
   const auto [NeedsInvalidate, UntrapProt] = [&](uint64_t Address) -> std::pair<bool, ULONG> {
     std::unique_lock Lock(IntervalsLock);
     if (!RWXIntervals.Query(Address).Enclosed) {
@@ -412,7 +413,7 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
       auto Place = Faults.Written[(Address - PageBase) / 16];
       if (!Place) {
         Place = true;
-      } else if (++Faults.Repeats >= kInlineSMCPromotionThreshold) {
+      } else if (Repeated = true; ++Faults.Repeats >= kInlineSMCPromotionThreshold) {
         InlineSMCIntervals.Insert({PageBase, PageBase + FEXCore::Utils::FEX_PAGE_SIZE});
         RWXPageFaultCounts.erase(PageBase);
         LogMan::Msg::IFmt("Promoting thrashing RWX page {:X} to inline SMC checks", PageBase);
@@ -435,8 +436,10 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
       if (!NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, UntrapProt, &TmpProt)) {
         ForgetTrapped(reinterpret_cast<uint64_t>(TmpAddress), TmpSize);
       }
+      // A JIT that fills a page with new functions faults as often as code that is rewritten, but its code stays: count only
+      // writes to a place that was written before.
       // Code that rewrites its own block (an unpacker, a loop patching itself) needs the write trap to see its new bytes.
-      if (!CTX.IsAddressInCodeBuffer(Thread, HostPc) || !CTX.IsAddressInCurrentBlock(Thread, HostPc, FaultAddress, 16)) {
+      if (Repeated && (!CTX.IsAddressInCodeBuffer(Thread, HostPc) || !CTX.IsAddressInCurrentBlock(Thread, HostPc, FaultAddress, 16))) {
         DetectVolatileRegion(FaultAddress);
       }
     }
