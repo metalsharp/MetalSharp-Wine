@@ -32,6 +32,7 @@
 #include "unixlib.h"
 
 #include "wine/list.h"
+#include "wine/svcctl.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(mountmgr);
@@ -136,7 +137,7 @@ static const GUID *get_default_uuid( int letter )
 }
 
 /* send notification about a change to a given drive */
-static void send_notify( int drive, int code )
+static void broadcast_notify( int drive, int code )
 {
     DEV_BROADCAST_VOLUME info;
 
@@ -147,6 +148,46 @@ static void send_notify( int drive, int code )
     info.dbcv_flags      = DBTF_MEDIA;
     BroadcastSystemMessageW( BSF_FORCEIFHUNG|BSF_QUERY, NULL,
                              WM_DEVICECHANGE, code, (LPARAM)&info );
+}
+
+static const WCHAR svcctl_started_event[] = SVCCTL_STARTED_EVENT;
+
+static DWORD WINAPI startup_notify_thread( void *arg )
+{
+    HANDLE event = OpenEventW( SYNCHRONIZE, FALSE, svcctl_started_event );
+
+    if (event)
+    {
+        WaitForSingleObject( event, 30000 );
+        CloseHandle( event );
+    }
+    broadcast_notify( LOWORD(arg), HIWORD(arg) );
+    return 0;
+}
+
+static void send_notify( int drive, int code )
+{
+    static BOOL started;
+
+    if (!started)
+    {
+        HANDLE event = OpenEventW( SYNCHRONIZE, FALSE, svcctl_started_event );
+
+        started = !event || !WaitForSingleObject( event, 0 );
+        if (event) CloseHandle( event );
+    }
+    if (!started)
+    {
+        /* The services are still starting, this one among them. Nobody is there yet to hear of the drive, and loading
+         * user32 with its fonts would hold the loader lock, and with it everything that starts. */
+        HANDLE thread = CreateThread( NULL, 0, startup_notify_thread, ULongToPtr( MAKELONG( drive, code )), 0, NULL );
+        if (thread)
+        {
+            CloseHandle( thread );
+            return;
+        }
+    }
+    broadcast_notify( drive, code );
 }
 
 #define BLOCK_SIZE 2048
