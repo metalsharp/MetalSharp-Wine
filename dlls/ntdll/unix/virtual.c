@@ -236,6 +236,11 @@ static const size_t pages_vprot_shift = 20;
 static const size_t pages_vprot_mask = (1 << 20) - 1;
 static size_t pages_vprot_size;
 static BYTE **pages_vprot;
+/* The parts of each second level table that were written to, a bit for each; the others are zero. Reading or
+ * clearing them would make the system allocate them, for each large range that is only reserved. */
+static const size_t pages_vprot_part_shift = 14;
+static const size_t pages_vprot_part_mask = (1 << 14) - 1;
+static UINT64 *pages_vprot_written;
 #else  /* on 32-bit we use a simple array with one byte per page */
 static BYTE *pages_vprot;
 #endif
@@ -1014,6 +1019,28 @@ static inline BOOL is_host_page_write_mixed( const void *addr ) { return FALSE; 
 #endif
 
 
+#ifdef _WIN64
+/* whether the part of the table with this index was written to */
+static inline BOOL is_vprot_part_written( size_t idx )
+{
+    return (pages_vprot_written[idx >> pages_vprot_shift] >>
+            ((idx & pages_vprot_mask) >> pages_vprot_part_shift)) & 1;
+}
+
+static inline void set_vprot_part_written( size_t idx )
+{
+    pages_vprot_written[idx >> pages_vprot_shift] |=
+        (UINT64)1 << ((idx & pages_vprot_mask) >> pages_vprot_part_shift);
+}
+
+/* end of the part of the table with this index, or of the range */
+static inline size_t get_vprot_part_end( size_t idx, size_t end )
+{
+    return min( (idx | pages_vprot_part_mask) + 1, end );
+}
+#endif
+
+
 /***********************************************************************
  *           get_vprot_range_size
  *
@@ -1043,6 +1070,12 @@ static SIZE_T get_vprot_range_size( char *base, SIZE_T size, BYTE mask, BYTE *vp
         *vprot = 0;
         curr_idx = (curr_idx & ~pages_vprot_mask) + pages_vprot_mask + 1;
     }
+    else if (!is_vprot_part_written( curr_idx ))
+    {
+        *vprot = 0;
+        curr_idx = (curr_idx | pages_vprot_part_mask) + 1;
+        vprot_ptr += ((curr_idx - 1) & pages_vprot_mask) + 1;
+    }
     else
     {
         vprot_ptr += curr_idx & pages_vprot_mask;
@@ -1070,6 +1103,13 @@ static SIZE_T get_vprot_range_size( char *base, SIZE_T size, BYTE mask, BYTE *vp
             curr_idx += pages_vprot_mask + 1;
             continue;
         }
+        if (!(curr_idx & pages_vprot_part_mask) && !is_vprot_part_written( curr_idx ))
+        {
+            if (*vprot & mask) return (curr_idx - start_idx) << page_shift;
+            curr_idx += pages_vprot_part_mask + 1;
+            vprot_ptr += pages_vprot_part_mask + 1;
+            continue;
+        }
 #endif
         if ((vprot_word ^ *(UINT_PTR *)vprot_ptr) & mask_word)
         {
@@ -1094,13 +1134,12 @@ static void set_page_vprot( const void *addr, size_t size, BYTE vprot )
     size_t end = ((size_t)addr + size + page_mask) >> page_shift;
 
 #ifdef _WIN64
-    while (idx >> pages_vprot_shift != end >> pages_vprot_shift)
+    for (size_t next; idx < end; idx = next)
     {
-        size_t dir_size = pages_vprot_mask + 1 - (idx & pages_vprot_mask);
-        memset( pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask), vprot, dir_size );
-        idx += dir_size;
+        next = get_vprot_part_end( idx, end );
+        set_vprot_part_written( idx );
+        memset( pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask), vprot, next - idx );
     }
-    memset( pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask), vprot, end - idx );
 #else
     memset( pages_vprot + idx, vprot, end - idx );
 #endif
@@ -1118,15 +1157,12 @@ static void reset_page_vprot( const void *addr, size_t size )
     size_t end = ((size_t)addr + size + page_mask) >> page_shift;
 
 #ifdef _WIN64
-    while (idx >> pages_vprot_shift != end >> pages_vprot_shift)
+    for (size_t next; idx < end; idx = next)
     {
-        size_t dir_size = pages_vprot_mask + 1 - (idx & pages_vprot_mask);
-        if (pages_vprot[idx >> pages_vprot_shift])
-            memset( pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask), 0, dir_size );
-        idx += dir_size;
+        next = get_vprot_part_end( idx, end );
+        if (!pages_vprot[idx >> pages_vprot_shift] || !is_vprot_part_written( idx )) continue;
+        memset( pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask), 0, next - idx );
     }
-    if (pages_vprot[idx >> pages_vprot_shift])
-        memset( pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask), 0, end - idx );
 #else
     memset( pages_vprot + idx, 0, end - idx );
 #endif
@@ -1144,11 +1180,14 @@ static void set_page_vprot_bits( const void *addr, size_t size, BYTE set, BYTE c
     size_t end = ((size_t)addr + size + page_mask) >> page_shift;
 
 #ifdef _WIN64
-    for ( ; idx < end; idx++)
+    for (size_t next; idx < end; idx = next)
     {
         BYTE *ptr = pages_vprot[idx >> pages_vprot_shift];
-        if (!ptr || !ptr[idx & pages_vprot_mask]) continue;
-        ptr[idx & pages_vprot_mask] = (ptr[idx & pages_vprot_mask] & ~clear) | set;
+
+        next = get_vprot_part_end( idx, end );
+        if (!ptr || !is_vprot_part_written( idx )) continue;
+        ptr += idx & pages_vprot_mask;
+        for (size_t i = 0; i < next - idx; i++) if (ptr[i]) ptr[i] = (ptr[i] & ~clear) | set;
     }
 #else
     for ( ; idx < end; idx++) if (pages_vprot[idx]) pages_vprot[idx] = (pages_vprot[idx] & ~clear) | set;
@@ -1167,10 +1206,13 @@ static void set_page_vprot_default( const void *addr, size_t size, BYTE vprot )
     size_t end = ((size_t)addr + size + page_mask) >> page_shift;
 
 #ifdef _WIN64
-    for ( ; idx < end; idx++)
+    for (size_t next; idx < end; idx = next)
     {
         BYTE *ptr = pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask);
-        if (!*ptr) *ptr = vprot;
+
+        next = get_vprot_part_end( idx, end );
+        set_vprot_part_written( idx );
+        for (size_t i = 0; i < next - idx; i++) if (!ptr[i]) ptr[i] = vprot;
     }
 #else
     for ( ; idx < end; idx++) if (!pages_vprot[idx]) pages_vprot[idx] = vprot;
@@ -1190,12 +1232,19 @@ static BOOL set_page_vprot_exec_write_protect( const void *addr, size_t size )
     size_t idx = (size_t)addr >> page_shift;
     size_t end = ((size_t)addr + size + page_mask) >> page_shift;
 
-    for ( ; idx < end; idx++)
+    for (size_t next; idx < end; idx = next)
     {
         BYTE *ptr = pages_vprot[idx >> pages_vprot_shift];
-        if (!ptr || !is_vprot_exec_write( ptr[idx & pages_vprot_mask] )) continue;
-        ptr[idx & pages_vprot_mask] |= VPROT_WRITEWATCH;
-        ret = TRUE;
+
+        next = get_vprot_part_end( idx, end );
+        if (!ptr || !is_vprot_part_written( idx )) continue;
+        ptr += idx & pages_vprot_mask;
+        for (size_t i = 0; i < next - idx; i++)
+        {
+            if (!is_vprot_exec_write( ptr[i] )) continue;
+            ptr[i] |= VPROT_WRITEWATCH;
+            ret = TRUE;
+        }
     }
 #endif
     return ret;
@@ -3996,6 +4045,8 @@ void virtual_init(void)
     pages_vprot_size = ((size_t)host_addr_space_limit >> page_shift >> pages_vprot_shift) + 1;
     pages_vprot = calloc( pages_vprot_size, sizeof(*pages_vprot) );
     assert( pages_vprot != NULL );
+    pages_vprot_written = calloc( pages_vprot_size, sizeof(*pages_vprot_written) );
+    assert( pages_vprot_written != NULL );
 #else
     pages_vprot = anon_mmap_alloc( 1U << (32 - page_shift), PROT_READ | PROT_WRITE );
     assert( pages_vprot != MAP_FAILED );

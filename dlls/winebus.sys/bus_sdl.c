@@ -1275,7 +1275,7 @@ failed:
 NTSTATUS sdl_bus_wait(void *args)
 {
     struct bus_event *result = args;
-    SDL_Event event;
+    SDL_Event event = {0};
 
     /* cleanup previously returned event */
     bus_event_cleanup(result);
@@ -1283,7 +1283,14 @@ NTSTATUS sdl_bus_wait(void *args)
     do
     {
         if (bus_event_queue_pop(&event_queue, result)) return STATUS_PENDING;
-        if (pSDL_WaitEventTimeout(&event, 10) != 0) process_device_event(&event);
+        /* SDL_WaitEventTimeout() asks for events every millisecond, which only a connected
+         * device needs. Without one, look for a new device ten times a second. */
+        if (list_empty(&device_list))
+        {
+            if (pSDL_WaitEventTimeout(&event, 0) != 0) process_device_event(&event);
+            else usleep(100000);
+        }
+        else if (pSDL_WaitEventTimeout(&event, 10) != 0) process_device_event(&event);
         else check_all_devices_effects_state();
     } while (event.type != quit_event);
 

@@ -146,9 +146,9 @@ static long msync_page_size;
 static __thread unsigned int msync_lock_depth;
 static __thread sigset_t msync_lock_sigset;
 
-/* Native probes supply controlled handlers. Real ARM Wine retains masking
- * until its complete suspension and context protocol is separately verified. */
-#if defined(__APPLE__) && (defined(__x86_64__) || defined(MSYNC_GATE_NATIVE_TEST))
+/* On macOS the handlers of SIGQUIT, SIGUSR1 and SIGINT put a signal off while the thread is in a scope.
+ * Blocking them costs two calls to the kernel in each operation, most of its time. */
+#if defined(__APPLE__) && (defined(__x86_64__) || defined(__aarch64__))
 #define MSYNC_USE_DEFERRED_SIGNALS
 #endif
 
