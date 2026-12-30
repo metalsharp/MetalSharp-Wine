@@ -454,6 +454,33 @@ bool SDL_GL_ExtensionSupported(const char *extension)
     return false;
 }
 
+static bool get_context_attrib(SDL_GLAttr attr, int *value)
+{
+    void (*getIntegerv)(unsigned int, int *);
+    int major = 0, minor = 0, v = 0;
+
+    if (!current_context || !(getIntegerv = core.get_proc_address("glGetIntegerv"))) return false;
+    switch (attr)
+    {
+    case SDL_GL_CONTEXT_MAJOR_VERSION: getIntegerv(0x821B /* GL_MAJOR_VERSION */, value); return true;
+    case SDL_GL_CONTEXT_MINOR_VERSION: getIntegerv(0x821C /* GL_MINOR_VERSION */, value); return true;
+    case SDL_GL_CONTEXT_PROFILE_MASK:
+        getIntegerv(0x821B /* GL_MAJOR_VERSION */, &major);
+        getIntegerv(0x821C /* GL_MINOR_VERSION */, &minor);
+        if (major > 3 || (major == 3 && minor >= 2)) getIntegerv(0x9126 /* GL_CONTEXT_PROFILE_MASK */, &v);
+        *value = (v & 1 ? SDL_GL_CONTEXT_PROFILE_CORE : 0) |
+                 (v & 2 ? SDL_GL_CONTEXT_PROFILE_COMPATIBILITY : 0);
+        return true;
+    case SDL_GL_CONTEXT_FLAGS:
+        getIntegerv(0x821E /* GL_CONTEXT_FLAGS */, &v);
+        *value = (v & 1 ? SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG : 0) |
+                 (v & 2 ? SDL_GL_CONTEXT_DEBUG_FLAG : 0) |
+                 (v & 4 ? SDL_GL_CONTEXT_ROBUST_ACCESS_FLAG : 0);
+        return true;
+    default: return false;
+    }
+}
+
 bool SDL_GL_GetAttribute(SDL_GLAttr attr, int *value)
 {
     if (!value) return SDL_SetError("Parameter 'value' is invalid");
@@ -471,6 +498,12 @@ bool SDL_GL_GetAttribute(SDL_GLAttr attr, int *value)
     case SDL_GL_MULTISAMPLESAMPLES: *value = gl_pf.samples; break;
     case SDL_GL_ACCELERATED_VISUAL: *value = 1; break;
     case SDL_GL_FRAMEBUFFER_SRGB_CAPABLE: *value = gl_pf.srgb_capable; break;
+    case SDL_GL_CONTEXT_MAJOR_VERSION:
+    case SDL_GL_CONTEXT_MINOR_VERSION:
+    case SDL_GL_CONTEXT_PROFILE_MASK:
+    case SDL_GL_CONTEXT_FLAGS:
+        if (!get_context_attrib(attr, value)) *value = attrs[attr];
+        break;
     default: *value = (int)attr >= 0 && attr < ATTR_COUNT ? attrs[attr] : 0; break;
     }
     TRACE("SDL_GL_GetAttribute(%d) = %d", attr, *value);
