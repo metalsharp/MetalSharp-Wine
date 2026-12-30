@@ -4,6 +4,7 @@
 # (runtime/wine/lib/dxmt):
 #   install-x86_64/lib/dxmt/{x86_64-windows,i386-windows,x86_64-unix}
 #   x86_64-windows also has nvngx.dll (NGX core for DLSS on MetalFX) and nvapi64.dll, and d3d12.dll/d3d12core.dll.
+# d3d9.dll is Mullion's Direct3D 9, which ntdll loads on the Mullion route (MULLION_D3D9=0 keeps Wine's).
 # Mullion's DXGI trusts Mullion's NGX certificate (src/nvngx/signing/mullion-ngx.pem), as on the arm64 build. NGX checks
 # the signature of System32's nvngx.dll, which the x86_64 MetalSharp Wine takes from MetalVulkan's release
 # (signed by its CI), and then Wine loads this lane's core by name; MULLION_NGX_SIGNING_KEY_FILE signs this one too.
@@ -30,12 +31,12 @@ build() {  # build <dir> <cross-file> [meson options]
   fi
   ninja -C $M/$dir -j$JOBS
 }
-build build-x86mac-win64 build-win64.txt -Denable_nvngx=true -Denable_nvapi=true -Denable_d3d12=true
-build build-x86mac-win32 build-win32.txt -Denable_d3d12=false
+build build-x86mac-win64 build-win64.txt -Denable_nvngx=true -Denable_nvapi=true -Denable_d3d12=true -Denable_d3d9=true
+build build-x86mac-win32 build-win32.txt -Denable_d3d12=false -Denable_d3d9=true
 
 rm -rf $OUT; mkdir -p $OUT/x86_64-windows $OUT/i386-windows $OUT/x86_64-unix
 B=$M/build-x86mac-win64/src
-cp $B/d3d10/d3d10core.dll $B/d3d11/d3d11.dll $B/d3d12/d3d12.dll $B/d3d12/d3d12core.dll $B/dxgi/dxgi.dll \
+cp $B/d3d9/d3d9.dll $B/d3d10/d3d10core.dll $B/d3d11/d3d11.dll $B/d3d12/d3d12.dll $B/d3d12/d3d12core.dll $B/dxgi/dxgi.dll \
    $B/winemetal/winemetal.dll $B/nvapi/nvapi64.dll $OUT/x86_64-windows/
 cp $B/winemetal/unix/winemetal.so $OUT/x86_64-unix/
 if [[ -n $MULLION_NGX_SIGNING_KEY_FILE ]]; then
@@ -46,7 +47,7 @@ else
   cp $B/nvngx/nvngx.dll $OUT/x86_64-windows/
 fi
 B=$M/build-x86mac-win32/src
-cp $B/d3d10/d3d10core.dll $B/d3d11/d3d11.dll $B/dxgi/dxgi.dll $B/winemetal/winemetal.dll $OUT/i386-windows/
+cp $B/d3d9/d3d9.dll $B/d3d10/d3d10core.dll $B/d3d11/d3d11.dll $B/dxgi/dxgi.dll $B/winemetal/winemetal.dll $OUT/i386-windows/
 cp $M/LICENSE $OUT/LICENSE
 echo "Mullion $(git -C $M rev-parse --short HEAD) (x86_64)" > $OUT/VERSION
 file $OUT/*/*

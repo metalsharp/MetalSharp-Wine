@@ -2,7 +2,7 @@
 
 # Licenses
 
-What MetalSharp Wine is made of, who made it, and the license each part is under. It covers MetalSharp Wine 18.0.
+What MetalSharp Wine is made of, who made it, and the license each part is under. It covers MetalSharp Wine 18.0.1.
 
 - **MetalSharp Wine's own material** (its scripts, docs, tests, build glue, launcher and Steam bridge) is [AGPL-3.0](../LICENSE), like [MetalSharp](https://github.com/metalsharp/MetalSharp).
 - **Every other part keeps its own license.** The notices in a part's own files come before this summary.
@@ -64,7 +64,7 @@ What MetalSharp Wine is made of, who made it, and the license each part is under
 | **[WineMetalGL](https://github.com/metalsharp/WineMetalGL)** 4.10.0, by MetalSharp | both | LGPL-3.0 | `winemetalgl` |
 | In WineMetalGL: SPIRV-Cross (Apache-2.0), glslang (BSD, MIT and others), Microsoft's tessellator (MIT) | both | As named | `winemetalgl/LICENSES` |
 | [x87sidecar](https://github.com/athei/x87sidecar), a program of its own | x86_64 | MIT | `winemetalgl/LICENSES` |
-| **[MetalCL](https://github.com/metalsharp/MetalCL)** 1.4.0, by MetalSharp. The arm64 app of 18.0 was built without it | both | LGPL-3.0-or-later | `metalcl` |
+| **[MetalCL](https://github.com/metalsharp/MetalCL)** 1.4.0, by MetalSharp | both | LGPL-3.0-or-later | `metalcl` |
 | In MetalCL: libclc, llvm-downgrade, the SPIR-V translator (LLVM's and NCSA licenses), PoCL (MIT), the OpenCL and SPIR-V headers (Apache-2.0, MIT) | both | As named | `metalcl` |
 | **D3DMetal pipeline cache**, adapted from [MacGameFix](https://github.com/MathiasKowoll/MacGameFix): a library of its own, `libmetalsharp-cache.dylib` | both | GPL-3.0 | `d3dmetal-cache`, with its source |
 | **[DirectX Shader Compiler](https://github.com/microsoft/DirectXShaderCompiler)** 1.9.2609, and its DXBC converter | both | Microsoft's terms; University of Illinois/NCSA | `dxc` |

@@ -123,7 +123,7 @@ def svg(name, icon):
 
 def lanes():
     # how each graphics API reaches Metal (docs/FEATURES.md)
-    rows = [("Direct3D 9 to 12", "Mullion", "Direct3D 9 in the arm64 app", ""), ("Direct3D 10 to 12", "D3DMetal", "Apple's, 64-bit programs", ""),
+    rows = [("Direct3D 9 to 12", "Mullion", "", ""), ("Direct3D 10 to 12", "D3DMetal", "Apple's, 64-bit programs", ""),
             ("Direct3D 12", "VKD3D-Proton", "", "vk"), ("Direct3D 3 to 11", "DXVK", "with d7vk", "vk"), ("Vulkan", "", "", "vk"),
             ("OpenGL 1.0 to 4.6", "WineMetalGL", "", ""), ("OpenCL 3.1", "MetalCL", "", "")]
     top, step, h = 64, 62, 46

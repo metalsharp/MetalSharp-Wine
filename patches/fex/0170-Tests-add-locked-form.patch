@@ -1,0 +1,66 @@
+From 376875825b2cff5cfc1b8b18bee73a12e9bae4a8 Mon Sep 17 00:00:00 2001
+From: Justin Becker <jubecker@nvidia.com>
+Date: Wed, 21 Oct 2026 15:53:09 -0700
+Subject: [PATCH 170/170] Tests: add locked form
+
+---
+ unittests/32Bit_ASM/PrimaryGroup/1_82_02.asm | 12 +++++++++++-
+ unittests/32Bit_ASM/PrimaryGroup/1_82_03.asm | 12 +++++++++++-
+ 2 files changed, 22 insertions(+), 2 deletions(-)
+
+diff --git a/unittests/32Bit_ASM/PrimaryGroup/1_82_02.asm b/unittests/32Bit_ASM/PrimaryGroup/1_82_02.asm
+index 4a966e8f417..10cec0aeaa4 100644
+--- a/unittests/32Bit_ASM/PrimaryGroup/1_82_02.asm
++++ b/unittests/32Bit_ASM/PrimaryGroup/1_82_02.asm
+@@ -1,7 +1,8 @@
+ %ifdef CONFIG
+ {
+   "RegData": {
+-    "RAX": "0xdeadbe02"
++    "RAX": "0xdeadbe02",
++    "RBX": "0xdeadbe02"
+   },
+   "Mode": "32BIT"
+ }
+@@ -15,4 +16,13 @@ stc
+ ; adc al, 0x12
+ db 0x82, 0xd0, 0x12
+ 
++mov edi, 0xe0000000
++mov dword [edi], 0xdeadbeef
++stc
++
++; lock adc byte [edi], 0x12
++db 0xf0, 0x82, 0x17, 0x12
++
++mov ebx, [edi]
++
+ hlt
+diff --git a/unittests/32Bit_ASM/PrimaryGroup/1_82_03.asm b/unittests/32Bit_ASM/PrimaryGroup/1_82_03.asm
+index 823704e809c..fcbfecf2f02 100644
+--- a/unittests/32Bit_ASM/PrimaryGroup/1_82_03.asm
++++ b/unittests/32Bit_ASM/PrimaryGroup/1_82_03.asm
+@@ -1,7 +1,8 @@
+ %ifdef CONFIG
+ {
+   "RegData": {
+-    "RAX": "0xdeadbedc"
++    "RAX": "0xdeadbedc",
++    "RBX": "0xdeadbedc"
+   },
+   "Mode": "32BIT"
+ }
+@@ -15,4 +16,13 @@ stc
+ ; sbb al, 0x12
+ db 0x82, 0xd8, 0x12
+ 
++mov edi, 0xe0000000
++mov dword [edi], 0xdeadbeef
++stc
++
++; lock sbb byte [edi], 0x12
++db 0xf0, 0x82, 0x1f, 0x12
++
++mov ebx, [edi]
++
+ hlt

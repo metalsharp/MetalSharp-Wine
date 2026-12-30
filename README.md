@@ -25,7 +25,7 @@ MetalSharp Wine runs Windows games and programs on a Mac, with their graphics on
 
 | Graphics | What it runs on Metal |
 |---|---|
-| **[Mullion](https://github.com/dttdrv/mullion)** | Direct3D 10, 11 and 12, and Direct3D 9 in the arm64 app |
+| **[Mullion](https://github.com/dttdrv/mullion)** | Direct3D 9, 10, 11 and 12 |
 | **[MetalVulkan](https://github.com/metalsharp/MetalVulkan)** | Vulkan, and Direct3D 3 to 12 through VKD3D-Proton, DXVK and d7vk |
 | **D3DMetal** | Direct3D 10, 11 and 12 in 64-bit programs. It is Apple's |
 | **[WineMetalGL](https://github.com/metalsharp/WineMetalGL)** | OpenGL 1.0 to 4.6 |

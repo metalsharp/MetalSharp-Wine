@@ -1,0 +1,144 @@
+From bc9978e8af3ea5b53d52674d00d2e57421b63113 Mon Sep 17 00:00:00 2001
+From: Ryan Houdek <Sonicadvance1@gmail.com>
+Date: Fri, 23 Oct 2026 16:29:32 -0700
+Subject: [PATCH 173/173] OpcodeDispatcher: Implement x87 FIP for save/restore
+ operations
+
+Not fully implemented, but gets the basic saving and restoring in place.
+---
+ .../Source/Interface/Core/OpcodeDispatcher.h   |  2 +-
+ .../Interface/Core/OpcodeDispatcher/Vector.cpp | 18 +++++++++++++++---
+ .../Interface/Core/OpcodeDispatcher/X87.cpp    | 15 +++++++++++++--
+ FEXCore/include/FEXCore/Core/CoreState.h       |  2 ++
+ 4 files changed, 31 insertions(+), 6 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index 055f4d27a89..fe6e55fcf73 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -1542,7 +1542,7 @@ class OpDispatchBuilder final : public IREmitter {
+   void SaveAVXState(Ref MemBase);
+ 
+   void XRstorOpImpl(OpcodeArgs);
+-  void RestoreX87State(Ref MemBase);
++  void RestoreX87State(OpcodeArgs, Ref MemBase);
+   void RestoreSSEState(Ref MemBase);
+   void RestoreMXCSRState(Ref MXCSR);
+   void RestoreAVXState(Ref MemBase);
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
+index f38a698bb37..3aa6b653275 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
+@@ -3072,6 +3072,12 @@ void OpDispatchBuilder::SaveX87State(OpcodeArgs, Ref MemBase) {
+ 
+   { _StoreMemGPR(OpSize::i16Bit, ReconstructFSW_Helper(), MemBase, Constant(2), OpSize::i16Bit, MemOffsetType::SXTX, 1); }
+ 
++  {
++    auto FIPSize = Op->Flags & X86Tables::DecodeFlags::FLAG_REX_WIDENING ? OpSize::i64Bit : OpSize::i32Bit;
++    auto FIP = _LoadContextGPR(OpSize::i64Bit, offsetof(FEXCore::Core::CPUState, FIP));
++    _StoreMemGPR(FIPSize, FIP, MemBase, Constant(8), FIPSize, MemOffsetType::SXTX, 1);
++  }
++
+   {
+     // Abridged FTW
+     auto FTW = _LoadContextGPR(OpSize::i8Bit, offsetof(FEXCore::Core::CPUState, AbridgedFTW));
+@@ -3173,7 +3179,7 @@ Ref OpDispatchBuilder::GetMXCSR() {
+ void OpDispatchBuilder::FXRStoreOp(OpcodeArgs) {
+   Ref Mem = MakeSegmentAddress(Op, Op->Src[0]);
+ 
+-  RestoreX87State(Mem);
++  RestoreX87State(Op, Mem);
+   RestoreSSEState(Mem);
+ 
+   Ref MXCSR = _LoadMemGPR(OpSize::i32Bit, Mem, Constant(24), OpSize::i32Bit, MemOffsetType::SXTX, 1);
+@@ -3219,7 +3225,7 @@ void OpDispatchBuilder::XRstorOpImpl(OpcodeArgs) {
+ 
+   // x87
+   {
+-    RestoreIfFlagSetOrDefault(0, [this, Op] { RestoreX87State(XSaveBase(Op)); }, [this, Op] { DefaultX87State(Op); });
++    RestoreIfFlagSetOrDefault(0, [this, Op] { RestoreX87State(Op, XSaveBase(Op)); }, [this, Op] { DefaultX87State(Op); });
+   }
+   // SSE
+   {
+@@ -3244,7 +3250,7 @@ void OpDispatchBuilder::XRstorOpImpl(OpcodeArgs) {
+   }
+ }
+ 
+-void OpDispatchBuilder::RestoreX87State(Ref MemBase) {
++void OpDispatchBuilder::RestoreX87State(OpcodeArgs, Ref MemBase) {
+   _StackForceSlow();
+ 
+   auto NewFCW = _LoadMemGPR(OpSize::i16Bit, MemBase, OpSize::i16Bit);
+@@ -3256,6 +3262,12 @@ void OpDispatchBuilder::RestoreX87State(Ref MemBase) {
+     Top = ReconstructX87StateFromFSW_Helper(NewFSW);
+   }
+ 
++  {
++    auto FIPSize = Op->Flags & X86Tables::DecodeFlags::FLAG_REX_WIDENING ? OpSize::i64Bit : OpSize::i32Bit;
++    auto FIP = _LoadMemGPR(FIPSize, MemBase, Constant(8), FIPSize, MemOffsetType::SXTX, 1);
++    _StoreContextGPR(OpSize::i64Bit, FIP, offsetof(FEXCore::Core::CPUState, FIP));
++  }
++
+   {
+     // Abridged FTW
+     auto NewFTW = _LoadMemGPR(OpSize::i8Bit, MemBase, Constant(4), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
+index 5446f7deddb..b5e47856f45 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
+@@ -398,7 +398,8 @@ void OpDispatchBuilder::X87FNSTENV(OpcodeArgs) {
+ 
+   {
+     // Instruction Offset
+-    _StoreMemGPR(Size, ZeroConst, Mem, Constant(IR::OpSizeToSize(Size) * 3), Size, MemOffsetType::SXTX, 1);
++    auto FIP = _LoadContextGPR(OpSize::i64Bit, offsetof(FEXCore::Core::CPUState, FIP));
++    _StoreMemGPR(Size, FIP, Mem, Constant(IR::OpSizeToSize(Size) * 3), Size, MemOffsetType::SXTX, 1);
+   }
+ 
+   {
+@@ -504,7 +505,8 @@ void OpDispatchBuilder::X87FNSAVE(OpcodeArgs) {
+ 
+   {
+     // Instruction Offset
+-    _StoreMemGPR(Size, ZeroConst, Mem, Constant(IR::OpSizeToSize(Size) * 3), Size, MemOffsetType::SXTX, 1);
++    auto FIP = _LoadContextGPR(OpSize::i64Bit, offsetof(FEXCore::Core::CPUState, FIP));
++    _StoreMemGPR(Size, FIP, Mem, Constant(IR::OpSizeToSize(Size) * 3), Size, MemOffsetType::SXTX, 1);
+   }
+ 
+   {
+@@ -574,6 +576,12 @@ void OpDispatchBuilder::X87FRSTOR(OpcodeArgs) {
+     SetX87FTW(_LoadMemGPR(Size, Mem, Constant(IR::OpSizeToSize(Size) * 2), Size, MemOffsetType::SXTX, 1));
+   }
+ 
++  {
++    // FIP
++    auto FIP = _LoadMemGPR(Size, Mem, Constant(IR::OpSizeToSize(Size) * 3), Size, MemOffsetType::SXTX, 1);
++    _StoreContextGPR(OpSize::i64Bit, FIP, offsetof(FEXCore::Core::CPUState, FIP));
++  }
++
+   auto SevenConst = Constant(7);
+   auto low = Constant(~0ULL);
+   auto high = Constant(0xFFFF);
+@@ -847,6 +855,9 @@ void OpDispatchBuilder::FNINIT(OpcodeArgs) {
+   SetRFLAG<FEXCore::X86State::X87FLAG_PE_LOC>(Zero);
+   SetRFLAG<FEXCore::X86State::X87FLAG_SF_LOC>(Zero);
+   SetRFLAG<FEXCore::X86State::X87FLAG_ES_LOC>(Zero);
++
++  // fninit resets the FIP.
++  _StoreContextGPR(OpSize::i64Bit, _Constant(0), offsetof(FEXCore::Core::CPUState, FIP));
+ }
+ 
+ void OpDispatchBuilder::X87FFREE(OpcodeArgs) {
+diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+index 46c1e9291a2..219f22804fd 100644
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -214,6 +214,8 @@ struct alignas(64) CPUState {
+   // Reserved exclusively for REPE/REPNE CMPS to carry Src1/Src2 across the
+   // loop/post-loop boundary when PF/AF registers are unavailable under APFLG.
+   uint64_t CmpsLoopOperands[2] {};
++  uint64_t FIP {};
++
+   // PF/AF are statically mapped as-if they were r16/r17 (which do not exist in
+   // x86 otherwise). This allows a straightforward mapping for SRA.
+   static constexpr uint8_t PF_AS_GREG = 16;

@@ -29,13 +29,13 @@ It runs ARM64, x86_64 and 32-bit x86 Windows programs, with their graphics on Me
 
 ## Graphics
 
-<img src="images/lanes.svg" alt="Direct3D 9 to 12 runs on Mullion, with Direct3D 9 in the arm64 app only. Direct3D 10 to 12 runs on Apple's D3DMetal in 64-bit programs. Direct3D 12 runs on VKD3D-Proton and Direct3D 3 to 11 on DXVK with d7vk, both on MoltenVK, as do Vulkan programs. OpenGL 1.0 to 4.6 runs on WineMetalGL, and OpenCL 3.1 on MetalCL. All of them draw with Metal." width="100%">
+<img src="images/lanes.svg" alt="Direct3D 9 to 12 runs on Mullion. Direct3D 10 to 12 runs on Apple's D3DMetal in 64-bit programs. Direct3D 12 runs on VKD3D-Proton and Direct3D 3 to 11 on DXVK with d7vk, both on MoltenVK, as do Vulkan programs. OpenGL 1.0 to 4.6 runs on WineMetalGL, and OpenCL 3.1 on MetalCL. All of them draw with Metal." width="100%">
 
 A program's Direct3D runs on one lane, which [`GRAPHICS_BACKEND`](USAGE.md#graphics-lanes) picks.
 
 | Lane | Version | What it runs |
 |---|---|---|
-| **Mullion** (`dxmt`) | [aaf2tbz/mullion](https://github.com/aaf2tbz/mullion), a DXMT fork | Direct3D 12 in 64-bit programs, and 11 and 10 in 64-bit and 32-bit ones. The arm64 app also runs Direct3D 9 on it, 64-bit and 32-bit |
+| **Mullion** (`dxmt`) | [aaf2tbz/mullion](https://github.com/aaf2tbz/mullion), a DXMT fork | Direct3D 12 in 64-bit programs, and 11, 10 and 9 in 64-bit and 32-bit ones |
 | **VKD3D-Proton and DXVK** (`vkd3d`) | [MetalVulkan](https://github.com/metalsharp/MetalVulkan) 14.1 | Direct3D 12, with DXVK for Direct3D 3 to 11 |
 | **DXVK** (`dxvk`) | DXVK 3.2.1 with d7vk, from MetalVulkan 14.1 | Direct3D 3 to 11 |
 | **D3DMetal** (`d3dmetal`) | Game Porting Toolkit 4.0 beta 4; 3.0 in the x86_64 app below macOS 27 | Direct3D 10, 11 and 12 in 64-bit programs |
@@ -48,8 +48,6 @@ These work on every lane:
 | **OpenGL** 1.0 to 4.6 | WineMetalGL 4.10.0, with mesh shaders and bindless textures | Mesa's Zink (`SharpGL_Switch=1`), or Wine's own (`OPENGL_BACKEND=wine`) |
 | **Vulkan** 1.4 | MetalSharp's MoltenVK 1.4.3, which keeps compiled shaders between runs | Mesa's KosmicKrisp (`SharpVK_Switch=1`), on macOS 26 and later |
 | **OpenCL** 3.1 | MetalCL 1.4.0, for 64-bit and 32-bit programs | Wine's own, Apple's OpenCL 1.2 (`OPENCL_BACKEND=wine`) |
-
-> **MetalCL is missing from the arm64 app of 18.0,** which was built without it. OpenCL programs get Apple's OpenCL 1.2 there. The x86_64 app has it.
 
 On the VKD3D-Proton lane, Apple's Metal Shader Converter turns most shaders into Metal libraries directly, which skips a compile while the game runs. [Its options](OPTIONS.md#vkd3d--dxvk) can turn it off.
 
@@ -77,6 +75,7 @@ On the VKD3D-Proton lane, Apple's Metal Shader Converter turns most shaders into
 - **All display modes** that Apple silicon reports are listed.
 - **A virtual desktop** is a frame you can move.
 - **Cmd-click** keeps the cursor in a window, or lets it go.
+- **Scrolling is the Mac's,** with its direction and momentum. [`WINDOWS_SCROLL=1`](OPTIONS.md#general) scrolls as Windows does.
 - **Raw mouse input** through macOS's GCMouse, by Elvin Hayatov.
 - **Controllers** work with XInput and DirectInput. DualShock 4 and DualSense pads keep their own features too.
 - **`WINEMAC_FKEYS=windows`** makes the top row F1 to F12 while a Windows program is active.

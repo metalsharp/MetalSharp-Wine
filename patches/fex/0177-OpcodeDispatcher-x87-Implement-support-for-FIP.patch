@@ -1,0 +1,502 @@
+From 57c1caacdf0258e61569e8bcff712d9b607d0f72 Mon Sep 17 00:00:00 2001
+From: Ryan Houdek <Sonicadvance1@gmail.com>
+Date: Sat, 24 Oct 2026 19:18:22 -0700
+Subject: [PATCH 177/177] OpcodeDispatcher/x87: Implement support for FIP
+
+Only enabled with `FEX_JITFEATURES=enablex87fip`. This way most games
+don't pay the cost.
+
+For #6054
+---
+ .../Source/Interface/Config/Config.json.in    | 13 ++++++++
+ FEXCore/Source/Interface/Context/Context.h    |  1 +
+ FEXCore/Source/Interface/Core/CPUID.cpp       |  5 ++-
+ FEXCore/Source/Interface/Core/CPUID.h         |  1 +
+ .../Source/Interface/Core/OpcodeDispatcher.h  |  7 ++++
+ .../Interface/Core/OpcodeDispatcher/X87.cpp   | 32 +++++++++++++++++++
+ .../Core/OpcodeDispatcher/X87F64.cpp          | 18 +++++++++++
+ .../Interface/Core/X86Tables/X87Tables.cpp    |  4 +--
+ 8 files changed, 78 insertions(+), 3 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+index 0a270a57fd3..e3bb040b575 100644
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -52,6 +52,19 @@
+           "Enable expensive validation when loading code caches"
+         ]
+       },
++      "JITFeatures": {
++        "Type": "strenum",
++        "Default": "FEXCore::Config::JITFeatures::OFF",
++        "AffectsCodeGen": "true",
++        "Enums": {
++          "ENABLEX87FIP": "enablex87fip"
++        },
++        "Desc": [
++          "Allows controlling JIT features in the unified location",
++          "\toff: Default JIT features.",
++          "\tenablex86fip: Turns on the x87 FIP emulation feature"
++        ]
++      },
+       "HostFeatures": {
+         "Type": "strenum",
+         "Default": "FEXCore::Config::HostFeatures::OFF",
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 6db9db9659b..31319400b7b 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -397,6 +397,7 @@ class ContextImpl final : public FEXCore::Context::Context, public CPU::SharedCo
+     FEX_CONFIG_OPT(SoftwareRNG, SOFTWARERNG);
+     FEX_CONFIG_OPT(StrictInProcessSplitLocks, STRICTINPROCESSSPLITLOCKS);
+     FEX_CONFIG_OPT(MonoHacks, MONOHACKS);
++    FEX_CONFIG_OPT(JITFeatures, JITFEATURES);
+   } Config;
+ 
+   bool SoftwareRNGEnabled() const {
+diff --git a/FEXCore/Source/Interface/Core/CPUID.cpp b/FEXCore/Source/Interface/Core/CPUID.cpp
+index 9a98f766f5c..235d72c0d35 100644
+--- a/FEXCore/Source/Interface/Core/CPUID.cpp
++++ b/FEXCore/Source/Interface/Core/CPUID.cpp
+@@ -682,6 +682,9 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_07h(uint32_t Leaf) const {
+     const uint32_t SupportsWFXT = CTX->HostFeatures.SupportsWFXT;
+ 
+     const uint32_t SupportsRAND = CTX->HostFeatures.SupportsRAND || CTX->SoftwareRNGEnabled();
++    // When the X87 FIP feature is enabled, we update the state pointers on every instruction.
++    // We don't even update them on exception so this isn't quite true the other way anyway.
++    const uint32_t X87DataPtrExcept = (CTX->Config.JITFeatures & FEXCore::Config::JITFeatures::ENABLEX87FIP) == 0;
+ 
+     // Number of subfunctions
+     // TODO: For now, subfunction 1 only exposes AVX-VNNI so we make it conditional
+@@ -693,7 +696,7 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_07h(uint32_t Leaf) const {
+               (SupportsAVX() << 3) |           // BMI1
+               (0 << 4) |                       // Intel Hardware Lock Elison
+               (SupportsAVX() << 5) |           // AVX2 support
+-              (1 << 6) |                       // FPU data pointer updated only on exception
++              (X87DataPtrExcept << 6) |        // FPU data pointer updated only on exception
+               (1 << 7) |                       // SMEP support
+               (SupportsAVX() << 8) |           // BMI2
+               (SupportsEnhancedREPMOVS << 9) | // Enhanced REP MOVSB/STOSB
+diff --git a/FEXCore/Source/Interface/Core/CPUID.h b/FEXCore/Source/Interface/Core/CPUID.h
+index 1f438debf6c..ca5a08d7ff9 100644
+--- a/FEXCore/Source/Interface/Core/CPUID.h
++++ b/FEXCore/Source/Interface/Core/CPUID.h
+@@ -119,6 +119,7 @@ class CPUIDEmu final {
+   bool Hybrid {};
+   uint32_t Cores {};
+   FEX_CONFIG_OPT(HideHypervisorBit, HIDEHYPERVISORBIT);
++  FEX_CONFIG_OPT(JITFeatures, JITFEATURES);
+ 
+   // XFEATURE_ENABLED_MASK
+   // Mask that configures what features are enabled on the CPU.
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index fe6e55fcf73..91be2bb8576 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -787,6 +787,7 @@ class OpDispatchBuilder final : public IREmitter {
+   void X87LDENV(OpcodeArgs);
+   void X87ModifySTP(OpcodeArgs, bool Inc);
+   void X87OpHelper(OpcodeArgs, FEXCore::IR::IROps IROp, bool ZeroC2);
++  void X87NOP(OpcodeArgs);
+ 
+   enum class FCOMIFlags {
+     FLAGS_X87,
+@@ -2618,6 +2619,12 @@ class OpDispatchBuilder final : public IREmitter {
+   void SetX87FTW(Ref FTW);
+   Ref GetX87FTW_Helper();
+   void SetX87Top(Ref Value);
++  void StoreX87FIP(FEXCore::X86Tables::DecodedOp Op) {
++    if (CTX->Config.JITFeatures & FEXCore::Config::JITFeatures::ENABLEX87FIP) {
++      // Only store FIP if the feature is enabled.
++      _StoreContextGPR(OpSize::i64Bit, GetRelocatedPC(Op, -Op->InstSize), offsetof(FEXCore::Core::CPUState, FIP));
++    }
++  }
+ 
+   void ChgStateX87_MMX() override {
+     LOGMAN_THROW_A_FMT(MMXState == MMXState_X87, "Expected state to be x87");
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
+index b5e47856f45..81902e4fb77 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
+@@ -67,11 +67,13 @@ void OpDispatchBuilder::FLD(OpcodeArgs, IR::OpSize Width) {
+     ConvertedData = _F80CVTTo(Data, Width);
+   }
+   _PushStack(ConvertedData, Data, Width);
++  StoreX87FIP(Op);
+ }
+ 
+ // Float LoaD operation with memory operand
+ void OpDispatchBuilder::FLDFromStack(OpcodeArgs) {
+   _CopyPushStack(Op->OP & 7);
++  StoreX87FIP(Op);
+ }
+ 
+ void OpDispatchBuilder::FBLD(OpcodeArgs) {
+@@ -79,18 +81,21 @@ void OpDispatchBuilder::FBLD(OpcodeArgs) {
+   Ref Data = LoadSourceFPR_WithOpSize(Op, Op->Src[0], OpSize::f80Bit, Op->Flags);
+   Ref ConvertedData = _F80BCDLoad(Data);
+   _PushStack(ConvertedData, Invalid(), OpSize::iInvalid);
++  StoreX87FIP(Op);
+ }
+ 
+ void OpDispatchBuilder::FBSTP(OpcodeArgs) {
+   Ref converted = _F80BCDStore(_ReadStackValue(0));
+   StoreResultFPR_WithOpSize(Op, Op->Dest, converted, OpSize::f80Bit, OpSize::i8Bit);
+   _PopStackDestroy();
++  StoreX87FIP(Op);
+ }
+ 
+ void OpDispatchBuilder::FLD_Const(OpcodeArgs, NamedVectorConstant K) {
+   // Update TOP
+   Ref Data = LoadAndCacheNamedVectorConstant(OpSize::i128Bit, K);
+   _PushStack(Data, Data, OpSize::f80Bit);
++  StoreX87FIP(Op);
+ }
+ 
+ void OpDispatchBuilder::FILD(OpcodeArgs) {
+@@ -122,6 +127,7 @@ void OpDispatchBuilder::FILD(OpcodeArgs) {
+ 
+   Ref ConvertedData = _VLoadTwoGPRs(shifted, upper);
+   _PushStack(ConvertedData, Invalid(), OpSize::iInvalid);
++  StoreX87FIP(Op);
+ }
+ 
+ void OpDispatchBuilder::FST(OpcodeArgs, IR::OpSize Width) {
+@@ -135,6 +141,7 @@ void OpDispatchBuilder::FST(OpcodeArgs, IR::OpSize Width) {
+   if (Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) {
+     _PopStackDestroy();
+   }
++  StoreX87FIP(Op);
+ }
+ 
+ void OpDispatchBuilder::FSTToStack(OpcodeArgs) {
+@@ -144,6 +151,7 @@ void OpDispatchBuilder::FSTToStack(OpcodeArgs) {
+   if (Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) {
+     _PopStackDestroy();
+   }
++  StoreX87FIP(Op);
+ }
+ 
+ // Store integer to memory (possibly with truncation)
+@@ -183,6 +191,7 @@ void OpDispatchBuilder::FIST(OpcodeArgs, bool Truncate) {
+   if ((Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) != 0) {
+     _PopStackDestroy();
+   }
++  StoreX87FIP(Op);
+ }
+ 
+ void OpDispatchBuilder::FADD(OpcodeArgs, IR::OpSize Width, bool Integer, OpDispatchBuilder::OpResult ResInST0) {
+@@ -197,6 +206,7 @@ void OpDispatchBuilder::FADD(OpcodeArgs, IR::OpSize Width, bool Integer, OpDispa
+     if (Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) {
+       _PopStackDestroy();
+     }
++    StoreX87FIP(Op);
+     return;
+   }
+ 
+@@ -213,6 +223,7 @@ void OpDispatchBuilder::FADD(OpcodeArgs, IR::OpSize Width, bool Integer, OpDispa
+ 
+   // top of stack is at offset zero
+   _F80AddValue(0, Arg);
++  StoreX87FIP(Op);
+ }
+ 
+ void OpDispatchBuilder::FMUL(OpcodeArgs, IR::OpSize Width, bool Integer, OpDispatchBuilder::OpResult ResInST0) {
+@@ -227,6 +238,7 @@ void OpDispatchBuilder::FMUL(OpcodeArgs, IR::OpSize Width, bool Integer, OpDispa
+     if (Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) {
+       _PopStackDestroy();
+     }
++    StoreX87FIP(Op);
+     return;
+   }
+ 
+@@ -247,6 +259,7 @@ void OpDispatchBuilder::FMUL(OpcodeArgs, IR::OpSize Width, bool Integer, OpDispa
+   if (Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) {
+     _PopStackDestroy();
+   }
++  StoreX87FIP(Op);
+ }
+ 
+ void OpDispatchBuilder::FDIV(OpcodeArgs, IR::OpSize Width, bool Integer, bool Reverse, OpDispatchBuilder::OpResult ResInST0) {
+@@ -264,6 +277,7 @@ void OpDispatchBuilder::FDIV(OpcodeArgs, IR::OpSize Width, bool Integer, bool Re
+     if (Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) {
+       _PopStackDestroy();
+     }
++    StoreX87FIP(Op);
+     return;
+   }
+ 
+@@ -288,6 +302,7 @@ void OpDispatchBuilder::FDIV(OpcodeArgs, IR::OpSize Width, bool Integer, bool Re
+   if (Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) {
+     _PopStackDestroy();
+   }
++  StoreX87FIP(Op);
+ }
+ 
+ void OpDispatchBuilder::FSUB(OpcodeArgs, IR::OpSize Width, bool Integer, bool Reverse, OpDispatchBuilder::OpResult ResInST0) {
+@@ -305,6 +320,7 @@ void OpDispatchBuilder::FSUB(OpcodeArgs, IR::OpSize Width, bool Integer, bool Re
+     if (Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) {
+       _PopStackDestroy();
+     }
++    StoreX87FIP(Op);
+     return;
+   }
+ 
+@@ -329,6 +345,7 @@ void OpDispatchBuilder::FSUB(OpcodeArgs, IR::OpSize Width, bool Integer, bool Re
+   if (Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) {
+     _PopStackDestroy();
+   }
++  StoreX87FIP(Op);
+ }
+ 
+ Ref OpDispatchBuilder::GetX87FTW_Helper() {
+@@ -635,6 +652,7 @@ void OpDispatchBuilder::FXCH(OpcodeArgs) {
+     _F80StackXchange(Offset);
+   }
+   SetRFLAG<FEXCore::X86State::X87FLAG_C1_LOC>(Constant(0));
++  StoreX87FIP(Op);
+ }
+ 
+ void OpDispatchBuilder::X87FYL2X(OpcodeArgs, bool IsFYL2XP1) {
+@@ -643,6 +661,7 @@ void OpDispatchBuilder::X87FYL2X(OpcodeArgs, bool IsFYL2XP1) {
+   } else {
+     _F80FYL2XStack();
+   }
++  StoreX87FIP(Op);
+ }
+ 
+ void OpDispatchBuilder::FCOMI(OpcodeArgs, IR::OpSize Width, bool Integer, OpDispatchBuilder::FCOMIFlags WhichFlags, bool PopTwice) {
+@@ -714,6 +733,7 @@ void OpDispatchBuilder::FCOMI(OpcodeArgs, IR::OpSize Width, bool Integer, OpDisp
+   } else if ((Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) != 0) {
+     _PopStackDestroy();
+   }
++  StoreX87FIP(Op);
+ }
+ 
+ void OpDispatchBuilder::FTST(OpcodeArgs) {
+@@ -733,6 +753,7 @@ void OpDispatchBuilder::FTST(OpcodeArgs) {
+   // Set Invalid Operation flag when unordered (NaN comparison)
+   // The x87 exception flags are sticky. Preserve earlier result
+   SetRFLAG<FEXCore::X86State::X87FLAG_IE_LOC>(_Or(OpSize::i32Bit, GetRFLAG(FEXCore::X86State::X87FLAG_IE_LOC), HostFlag_Unordered));
++  StoreX87FIP(Op);
+ }
+ 
+ void OpDispatchBuilder::X87OpHelper(OpcodeArgs, FEXCore::IR::IROps IROp, bool ZeroC2) {
+@@ -740,6 +761,7 @@ void OpDispatchBuilder::X87OpHelper(OpcodeArgs, FEXCore::IR::IROps IROp, bool Ze
+   if (ZeroC2) {
+     SetRFLAG<FEXCore::X86State::X87FLAG_C2_LOC>(Constant(0));
+   }
++  StoreX87FIP(Op);
+ }
+ 
+ void OpDispatchBuilder::X87ModifySTP(OpcodeArgs, bool Inc) {
+@@ -751,6 +773,7 @@ void OpDispatchBuilder::X87ModifySTP(OpcodeArgs, bool Inc) {
+ 
+   // C1 set to 0
+   SetRFLAG<FEXCore::X86State::X87FLAG_C1_LOC>(Constant(0));
++  StoreX87FIP(Op);
+ }
+ 
+ // Operations dealing with loading and storing environment pieces
+@@ -862,11 +885,13 @@ void OpDispatchBuilder::FNINIT(OpcodeArgs) {
+ 
+ void OpDispatchBuilder::X87FFREE(OpcodeArgs) {
+   _InvalidateStack(Op->OP & 7);
++  StoreX87FIP(Op);
+ }
+ 
+ void OpDispatchBuilder::X87EMMS(OpcodeArgs) {
+   // Tags all get set to 0b11
+   _InvalidateStack(0xff);
++  StoreX87FIP(Op);
+ }
+ 
+ void OpDispatchBuilder::X87FCMOV(OpcodeArgs) {
+@@ -905,6 +930,7 @@ void OpDispatchBuilder::X87FCMOV(OpcodeArgs) {
+ 
+   Ref VecCond = _VDupFromGPR(OpSize::i128Bit, OpSize::i64Bit, SelectCC0All1(CC));
+   _F80VBSLStack(OpSize::i128Bit, VecCond, Op->OP & 7, 0);
++  StoreX87FIP(Op);
+ }
+ 
+ void OpDispatchBuilder::X87FXAM(OpcodeArgs) {
+@@ -1009,6 +1035,7 @@ void OpDispatchBuilder::X87FXAM(OpcodeArgs) {
+   SetRFLAG<FEXCore::X86State::X87FLAG_C0_LOC>(C0);
+   SetRFLAG<FEXCore::X86State::X87FLAG_C2_LOC>(C2);
+   SetRFLAG<FEXCore::X86State::X87FLAG_C3_LOC>(C3);
++  StoreX87FIP(Op);
+ }
+ 
+ void OpDispatchBuilder::X87FXTRACT(OpcodeArgs) {
+@@ -1019,6 +1046,11 @@ void OpDispatchBuilder::X87FXTRACT(OpcodeArgs) {
+   auto Sig = _F80XTRACT_SIG(Top);
+   _PushStack(Exp, Invalid(), OpSize::iInvalid);
+   _PushStack(Sig, Invalid(), OpSize::iInvalid);
++  StoreX87FIP(Op);
++}
++
++void OpDispatchBuilder::X87NOP(OpcodeArgs) {
++  StoreX87FIP(Op);
+ }
+ 
+ } // namespace FEXCore::IR
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp
+index 1e37862b4ee..97c44eafe4b 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp
+@@ -68,6 +68,7 @@ void OpDispatchBuilder::FLDF64(OpcodeArgs, IR::OpSize Width) {
+     ConvertedData = _F80CVT(OpSize::i64Bit, Data);
+   }
+   _PushStack(ConvertedData, Data, Width);
++  StoreX87FIP(Op);
+ }
+ 
+ void OpDispatchBuilder::FBLDF64(OpcodeArgs) {
+@@ -76,6 +77,7 @@ void OpDispatchBuilder::FBLDF64(OpcodeArgs) {
+   Ref ConvertedData = _F80BCDLoad(Data);
+   ConvertedData = _F80CVT(OpSize::i64Bit, ConvertedData);
+   _PushStack(ConvertedData, Invalid(), OpSize::iInvalid);
++  StoreX87FIP(Op);
+ }
+ 
+ void OpDispatchBuilder::FBSTPF64(OpcodeArgs) {
+@@ -83,11 +85,13 @@ void OpDispatchBuilder::FBSTPF64(OpcodeArgs) {
+   converted = _F80BCDStore(converted);
+   StoreResultFPR_WithOpSize(Op, Op->Dest, converted, OpSize::f80Bit, OpSize::i8Bit);
+   _PopStackDestroy();
++  StoreX87FIP(Op);
+ }
+ 
+ void OpDispatchBuilder::FLDF64_Const(OpcodeArgs, uint64_t Num) {
+   auto Data = _VCastFromGPR(OpSize::i64Bit, OpSize::i64Bit, Constant(Num));
+   _PushStack(Data, Data, OpSize::i64Bit);
++  StoreX87FIP(Op);
+ }
+ 
+ void OpDispatchBuilder::FILDF64(OpcodeArgs) {
+@@ -102,6 +106,7 @@ void OpDispatchBuilder::FILDF64(OpcodeArgs) {
+   // A double can't hold every 64-bit integer, and 32-bit programs copy them with FILD and FISTP: keep the integer, for FISTF64.
+   Ref Integer = ReadWidth == OpSize::i64Bit ? _VCastFromGPR(OpSize::i64Bit, OpSize::i64Bit, Data) : Invalid();
+   _PushStack(ConvertedData, Integer, OpSize::iInvalid);
++  StoreX87FIP(Op);
+ }
+ 
+ void OpDispatchBuilder::FISTF64(OpcodeArgs, bool Truncate) {
+@@ -187,6 +192,7 @@ void OpDispatchBuilder::FISTF64(OpcodeArgs, bool Truncate) {
+   if ((Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) != 0) {
+     _PopStackDestroy();
+   }
++  StoreX87FIP(Op);
+ }
+ 
+ void OpDispatchBuilder::FADDF64(OpcodeArgs, IR::OpSize Width, bool Integer, OpDispatchBuilder::OpResult ResInST0) {
+@@ -201,6 +207,7 @@ void OpDispatchBuilder::FADDF64(OpcodeArgs, IR::OpSize Width, bool Integer, OpDi
+     if (Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) {
+       _PopStackDestroy();
+     }
++    StoreX87FIP(Op);
+     return;
+   }
+ 
+@@ -224,6 +231,7 @@ void OpDispatchBuilder::FADDF64(OpcodeArgs, IR::OpSize Width, bool Integer, OpDi
+ 
+   // top of stack is at offset zero
+   _F80AddValue(0, arg);
++  StoreX87FIP(Op);
+ }
+ 
+ // FIXME: following is very similar to FADDF64
+@@ -239,6 +247,7 @@ void OpDispatchBuilder::FMULF64(OpcodeArgs, IR::OpSize Width, bool Integer, OpDi
+     if (Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) {
+       _PopStackDestroy();
+     }
++    StoreX87FIP(Op);
+     return;
+   }
+ 
+@@ -266,6 +275,7 @@ void OpDispatchBuilder::FMULF64(OpcodeArgs, IR::OpSize Width, bool Integer, OpDi
+   if (Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) {
+     _PopStackDestroy();
+   }
++  StoreX87FIP(Op);
+ }
+ 
+ void OpDispatchBuilder::FDIVF64(OpcodeArgs, IR::OpSize Width, bool Integer, bool Reverse, OpDispatchBuilder::OpResult ResInST0) {
+@@ -290,6 +300,7 @@ void OpDispatchBuilder::FDIVF64(OpcodeArgs, IR::OpSize Width, bool Integer, bool
+     if (Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) {
+       _PopStackDestroy();
+     }
++    StoreX87FIP(Op);
+     return;
+   }
+ 
+@@ -323,6 +334,7 @@ void OpDispatchBuilder::FDIVF64(OpcodeArgs, IR::OpSize Width, bool Integer, bool
+   if (Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) {
+     _PopStackDestroy();
+   }
++  StoreX87FIP(Op);
+ }
+ 
+ void OpDispatchBuilder::FSUBF64(OpcodeArgs, IR::OpSize Width, bool Integer, bool Reverse, OpDispatchBuilder::OpResult ResInST0) {
+@@ -347,6 +359,8 @@ void OpDispatchBuilder::FSUBF64(OpcodeArgs, IR::OpSize Width, bool Integer, bool
+     if (Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) {
+       _PopStackDestroy();
+     }
++    StoreX87FIP(Op);
++
+     return;
+   }
+ 
+@@ -380,6 +394,7 @@ void OpDispatchBuilder::FSUBF64(OpcodeArgs, IR::OpSize Width, bool Integer, bool
+   if (Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) {
+     _PopStackDestroy();
+   }
++  StoreX87FIP(Op);
+ }
+ 
+ void OpDispatchBuilder::FTSTF64(OpcodeArgs) {
+@@ -389,6 +404,7 @@ void OpDispatchBuilder::FTSTF64(OpcodeArgs) {
+   // Now we do our comparison.
+   _F80StackTest(0);
+   ConvertNZCVToX87();
++  StoreX87FIP(Op);
+ }
+ 
+ void OpDispatchBuilder::FCOMIF64(OpcodeArgs, IR::OpSize Width, bool Integer, OpDispatchBuilder::FCOMIFlags WhichFlags, bool PopTwice) {
+@@ -438,6 +454,7 @@ void OpDispatchBuilder::FCOMIF64(OpcodeArgs, IR::OpSize Width, bool Integer, OpD
+   } else if ((Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) != 0) {
+     _PopStackDestroy();
+   }
++  StoreX87FIP(Op);
+ }
+ 
+ void OpDispatchBuilder::X87FXTRACTF64(OpcodeArgs) {
+@@ -491,5 +508,6 @@ void OpDispatchBuilder::X87FXTRACTF64(OpcodeArgs) {
+   _PopStackDestroy();
+   _PushStack(Exp, Invalid(), OpSize::iInvalid);
+   _PushStack(Sig, Invalid(), OpSize::iInvalid);
++  StoreX87FIP(Op);
+ }
+ } // namespace FEXCore::IR
+diff --git a/FEXCore/Source/Interface/Core/X86Tables/X87Tables.cpp b/FEXCore/Source/Interface/Core/X86Tables/X87Tables.cpp
+index 5d2dff353ea..1f52c6ffae0 100644
+--- a/FEXCore/Source/Interface/Core/X86Tables/X87Tables.cpp
++++ b/FEXCore/Source/Interface/Core/X86Tables/X87Tables.cpp
+@@ -69,7 +69,7 @@ constexpr std::array<DispatchTableEntry, 140> X87F64OpTable = {{
+ 
+   {OPD(0xD9, 0xC0), 8, &OpDispatchBuilder::Bind<&OpDispatchBuilder::FLDFromStack>},
+   {OPD(0xD9, 0xC8), 8, &OpDispatchBuilder::FXCH},
+-  {OPD(0xD9, 0xD0), 1, &OpDispatchBuilder::NOPOp}, // FNOP
++  {OPD(0xD9, 0xD0), 1, &OpDispatchBuilder::X87NOP}, // FNOP
+   // D1 = Invalid
+   // D8 = Invalid
+   {OPD(0xD9, 0xE0), 1, &OpDispatchBuilder::Bind<&OpDispatchBuilder::X87OpHelper, OP_F80STACKCHANGESIGN, false>},
+@@ -341,7 +341,7 @@ constexpr std::array<DispatchTableEntry, 140> X87F80OpTable = {{
+ 
+   {OPD(0xD9, 0xC0), 8, &OpDispatchBuilder::Bind<&OpDispatchBuilder::FLDFromStack>},
+   {OPD(0xD9, 0xC8), 8, &OpDispatchBuilder::FXCH},
+-  {OPD(0xD9, 0xD0), 1, &OpDispatchBuilder::NOPOp}, // FNOP
++  {OPD(0xD9, 0xD0), 1, &OpDispatchBuilder::X87NOP}, // FNOP
+   // D1 = Invalid
+   // D8 = Invalid
+   {OPD(0xD9, 0xE0), 1, &OpDispatchBuilder::Bind<&OpDispatchBuilder::X87OpHelper, OP_F80STACKCHANGESIGN, false>},

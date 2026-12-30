@@ -4,7 +4,7 @@
 
 Every option here is optional. Most games need only a [graphics lane](USAGE.md#graphics-lanes), and many need nothing.
 
-This page covers MetalSharp Wine 18.0. Options can change between releases.
+This page covers MetalSharp Wine 18.0.1. Options can change between releases.
 
 **Using the MetalSharp app?** Use its **Game Settings** instead. The variables on this page also go in **Game Settings > Advanced > Environment variables**. MetalSharp's own [list](https://github.com/metalsharp/MetalSharp/blob/main/docs/environment-variables.md) says which ones have a setting.
 
@@ -135,8 +135,8 @@ The values are `y` and `n`.
 |---|---|---|
 | `UseGCMouse` | `y` | Reads the mouse through Apple's Game Controller framework. Try `n` if the mouse misbehaves in a game. |
 | `UsePreciseScrolling` | `y` | Smooth scrolling from a trackpad or Magic Mouse. |
-| `MacStyleScrollWheel` | `n` | Scrolls in the direction macOS does. |
-| `ScrollMomentum` | `n` | Keeps scrolling after you lift your fingers. |
+| `MacStyleScrollWheel` | `y` | A mouse wheel scrolls in macOS's direction, with its acceleration. `n` turns it as Windows does, one step per notch. |
+| `ScrollMomentum` | `y` | A trackpad or Magic Mouse keeps scrolling after you lift your fingers. |
 | `DisableControllerGestures` | `y` | Keeps macOS from using a controller's buttons itself. |
 
 ## Replace a DLL
@@ -190,6 +190,7 @@ Try one at a time, and remove it if it does not help.
 | `METALSHARP_CONFINE_CURSOR` | `0` off, `1` on | Keeps the mouse inside a fullscreen game. On by default for a game Steam or MetalSharp starts. Cmd+left click in a window also switches it. |
 | `SharpVK_Switch` | `1` on, default off | Uses Mesa's KosmicKrisp instead of MoltenVK for Vulkan. macOS 26 or later. |
 | `SharpGL_Switch` | `1` on, default off | Uses Mesa's Zink instead of WineMetalGL for OpenGL. |
+| `WINDOWS_SCROLL` | `1` on, default off | Scrolls as Windows does: a mouse wheel moves one step per notch, in the direction it turns, and a trackpad stops with your fingers. By default scrolling is macOS's. `windows_scroll` works too. |
 | `WINEMAC_FKEYS` | `windows` | Makes the top row F1 to F12 while the program is in front. |
 | `WINEMAC_DESKTOP_FRAME` | `0`, `fullscreen` | How Wine's virtual desktop shows: without its movable frame, or centered on a black screen. |
 | `GST_PLUGIN_FEATURE_RANK` | `vtdec_hw:NONE,vtdec:NONE` | Decodes video in software, for a game whose videos show wrongly. |
@@ -202,7 +203,7 @@ Older `DXMT_` names still work: `DXMT_LOG_LEVEL` is read as `MULLION_LOG_LEVEL`.
 
 | Variable | Values | What it does |
 |---|---|---|
-| `MULLION_D3D9` | `0` off, default on | On the arm64 build, uses Wine's own Direct3D 9 instead of Mullion's for a program on the Mullion route. |
+| `MULLION_D3D9` | `0` off, default on | Uses Wine's own Direct3D 9 instead of Mullion's for a program on the Mullion route. |
 | `MULLION_ASYNC_PSO` | `1` on, default off | Skips drawing an object while its shaders compile, so the game does not wait. |
 | `MULLION_COMPILER_THREADS` | A number; default twice the Mac's cores | Limits the threads that compile shaders. |
 | `MULLION_LOSSY_TEXTURES` | `1` on, default off | Halves the memory of large HDR textures, with a small loss of precision. M2 and later. |
@@ -386,7 +387,7 @@ The full list is in [WineMetalGL's environment table](https://github.com/metalsh
 
 ## OpenCL
 
-[MetalCL](https://github.com/metalsharp/MetalCL) (OpenCL 3.1 on Metal) is the default, for 64-bit and 32-bit programs. The arm64 app of 18.0 was built without it, so programs get Wine's own there. On macOS 15, where MetalCL has not been run, 64-bit programs get Wine's own OpenCL unless `OPENCL_BACKEND=metalcl` is set.
+[MetalCL](https://github.com/metalsharp/MetalCL) (OpenCL 3.1 on Metal) is the default, for 64-bit and 32-bit programs. On macOS 15, where MetalCL has not been run, 64-bit programs get Wine's own OpenCL unless `OPENCL_BACKEND=metalcl` is set.
 
 | Variable | Values | What it does |
 |---|---|---|
@@ -430,13 +431,14 @@ MetalSharp Wine already sets the best-tested values. Change them only for a game
 | `FEX_MAXINST` | A number | `5000` | The most instructions compiled as one block. |
 | `FEX_SMCCHECKS` | `none`, `mtrack`, `full` | `mtrack` | How FEX notices code that changes itself. `full` is the safest and very slow. |
 | `FEX_HOSTFEATURES` | `disableavx`, and other `enable…` or `disable…` names | Detected | Hides or shows a CPU feature. `disableavx` hides AVX from the game. |
+| `FEX_JITFEATURES` | `enablex87fip` | None | Keeps the address of the last x87 instruction, which some copy protection reads (SecuROM). Slower in old games. Set for Split/Second. |
 | `FEX_HIDEHYPERVISORBIT` | `1` on, `0` off | `1` | Hides that the game runs under an emulator. |
 | `FEX_SILENTLOG` | `1` silent, `0` logs | `1` | `0` prints FEX's messages. |
 
 - The three `TSO` variables after `FEX_TSOENABLED` do nothing when it is `0`.
 - `FEX_DISABLEL2CACHE` and `FEX_DYNAMICL1CACHE` are both set to `0` by MetalSharp Wine for speed. `1` saves memory and can add stutter.
 - `METALSHARP_CROSSARCHITECTURE=1` runs a 64-bit game in Apple's CrossArchitecture instead of FEX, on macOS 27 or later. The `FEX_` variables then do nothing for it.
-- Every FEX option has a variable: `FEX_` and the option's name in capitals. They are listed in [FEX's options file](https://github.com/metalsharp/MetalSharp-Wine/blob/a30542b0cdf82bc47c055d8c62b29baa56d6a4d5/FEXCore/Source/Interface/Config/Config.json.in).
+- Every FEX option has a variable: `FEX_` and the option's name in capitals. They are listed in [FEX's options file](https://github.com/metalsharp/MetalSharp-Wine/blob/source/fex/FEXCore/Source/Interface/Config/Config.json.in).
 
 ## Metal HUD
 

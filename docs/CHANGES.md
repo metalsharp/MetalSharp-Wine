@@ -4,7 +4,17 @@
 
 The [release notes](https://github.com/metalsharp/MetalSharp-Wine/releases) have the full list for each release.
 
-[18.0](#180) · [17.0](#170) · [16.0](#160) · [15.5](#155) · [15.0](#150) · [14.0](#140) · [13.0](#130) · [12.0](#120) · [11.12](#1112) · [11.0](#110) · [10.5](#105) · [10.0](#100) · [9.0](#90) · [8.0](#80) · [7.0](#70) · [6.5](#65) · [6.0](#60)
+[18.0.1](#1801) · [18.0](#180) · [17.0](#170) · [16.0](#160) · [15.5](#155) · [15.0](#150) · [14.0](#140) · [13.0](#130) · [12.0](#120) · [11.12](#1112) · [11.0](#110) · [10.5](#105) · [10.0](#100) · [9.0](#90) · [8.0](#80) · [7.0](#70) · [6.5](#65) · [6.0](#60)
+
+## 18.0.1
+
+18.0 with these changes, and nothing else:
+
+- **MetalCL is back in the arm64 app.** 18.0's was packaged without it, so 64-bit programs had Apple's OpenCL 1.2 and 32-bit ones none.
+- **Direct3D 9 on Mullion in the x86_64 app** (patch 0235), 64-bit and 32-bit, as in the arm64 app. `MULLION_D3D9=0` keeps Wine's, and a game's own `d3d9.dll` still loads first.
+- **Scrolling is macOS's again** (0435, 0234): its direction, acceleration and momentum, and on arm64 a trackpad's speed from before 18.0. `WINDOWS_SCROLL=1` scrolls as Windows does.
+- **Split/Second's SecuROM check, in the arm64 app** ([MetalSharp#927](https://github.com/metalsharp/MetalSharp/issues/927)). FEX now has what it asks of the processor in 32-bit programs: opcode `0x82`, `SLDT`, breakpoints in the debug registers and, with `FEX_JITFEATURES=enablex87fip` (set for this game), the address of the last x87 instruction. All but the 32-bit debug registers are FEX's own changes, by Ryan Houdek and Justin Becker. Not tried in the game itself. Rosetta does not keep that address, so the x86_64 app still can't run it.
+- **The license texts** that were missing from the apps are in `share/licenses` ([Licenses](LICENSES.md)).
 
 ## 18.0
 

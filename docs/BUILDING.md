@@ -93,7 +93,7 @@ Some steps take what this repository does not build:
 
 WineMetalGL's `opengl32.dll` is installed as the builtin `opengl32` (`lib/wine`), as Mullion's DLLs are, so a prefix's System32 copy is WineMetalGL's. Wine's own is in `lib/wine-opengl`, for `OPENGL_BACKEND=wine`. Run `build-winemetalgl.sh` again after `build-wine.sh install`, which puts Wine's back.
 
-MetalCL's `opencl.dll` is the builtin `opencl` in the same way, with Wine's own in `lib/wine-opencl` for `OPENCL_BACKEND=wine`. `stage-metalcl.sh` downloads MetalCL's release for both Wines, and `package.sh` and `package-x86_64.sh` put it in the app (`install-metalcl.sh`). They stop when it is missing; `SKIP=metalcl` builds the arm64 app without it.
+MetalCL's `opencl.dll` is the builtin `opencl` in the same way, with Wine's own in `lib/wine-opencl` for `OPENCL_BACKEND=wine`. `stage-metalcl.sh` downloads MetalCL's release for both Wines, and `package.sh` and `package-x86_64.sh` put it in the app (`install-metalcl.sh`). They stop when it is missing; `NO_METALCL=1` builds the arm64 app without it.
 
 Each step is also its own script:
 - `build-deps.sh`, `build-wine.sh` and `build-fex.sh`

@@ -1,0 +1,42 @@
+From b6dabb3135f84a4e5c82a91c21d597122964e537 Mon Sep 17 00:00:00 2001
+From: Ryan Houdek <Sonicadvance1@gmail.com>
+Date: Sat, 24 Oct 2026 19:17:00 -0700
+Subject: [PATCH 175/175] unittests/ASM: Include local directory of asm file
+
+---
+ unittests/32Bit_ASM/CMakeLists.txt | 5 ++++-
+ unittests/ASM/CMakeLists.txt       | 5 ++++-
+ 2 files changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/unittests/32Bit_ASM/CMakeLists.txt b/unittests/32Bit_ASM/CMakeLists.txt
+index 41096820cc5..fdfb79efa30 100644
+--- a/unittests/32Bit_ASM/CMakeLists.txt
++++ b/unittests/32Bit_ASM/CMakeLists.txt
+@@ -37,7 +37,10 @@ foreach(ASM_SRC ${ASM_SOURCES})
+ 
+   add_custom_command(OUTPUT ${OUTPUT_NAME}
+     DEPENDS "${TMP_FILE}"
+-    COMMAND "nasm" ARGS "${TMP_FILE}" "-o" "${OUTPUT_NAME}")
++    COMMAND "nasm" ARGS
++    "-i" "${CMAKE_SOURCE_DIR}/${ASM_DIR}/"
++    "${TMP_FILE}"
++    "-o" "${OUTPUT_NAME}")
+ 
+   add_custom_command(OUTPUT ${OUTPUT_CONFIG_NAME}
+     DEPENDS "${ASM_SRC}"
+diff --git a/unittests/ASM/CMakeLists.txt b/unittests/ASM/CMakeLists.txt
+index 58dba80854e..c28917269e7 100644
+--- a/unittests/ASM/CMakeLists.txt
++++ b/unittests/ASM/CMakeLists.txt
+@@ -37,7 +37,10 @@ foreach(ASM_SRC ${ASM_SOURCES})
+ 
+   add_custom_command(OUTPUT ${OUTPUT_NAME}
+     DEPENDS "${TMP_FILE}"
+-    COMMAND "nasm" ARGS "-i" "${CMAKE_SOURCE_DIR}/unittests/ASM/Includes/" "${TMP_FILE}" "-o" "${OUTPUT_NAME}")
++    COMMAND "nasm" ARGS
++    "-i" "${CMAKE_SOURCE_DIR}/unittests/ASM/Includes/"
++    "-i" "${CMAKE_SOURCE_DIR}/${ASM_DIR}/"
++    "${TMP_FILE}" "-o" "${OUTPUT_NAME}")
+ 
+   add_custom_command(OUTPUT ${OUTPUT_CONFIG_NAME}
+     DEPENDS "${ASM_SRC}"
