@@ -282,6 +282,59 @@ the `.exe` that draws the game (not its launcher). A value the environment
 sets wins over the game's file, and the log says so (`winemetalgl.conf:
 NAME=value not applied, the environment sets ...`).
 
+## NotProton plugin
+
+A plugin for [NotProton](https://github.com/NotProtonNot/NotProton) 1.3.2 or
+later that turns WineMetalGL on per game, on the game's Compatibility page in
+Steam. Install in WineMetalGL Settings stays as it is; use one or the other for
+a NotProton runner (see below).
+
+`scripts/stage-notproton-plugin.sh` packs it (`src/notproton`) from the two Wine
+releases, staged by `scripts/stage-release.sh` and
+`scripts/stage-release-arm64.sh` or unpacked from a release's archives:
+
+```sh
+scripts/stage-notproton-plugin.sh winemetalgl-<version>-x86_64 winemetalgl-<version>-arm64 \
+    winemetalgl-<version>-notproton.tar.gz
+NP="$HOME/Library/Application Support/notproton"
+mkdir -p "$NP"
+tar -xzf winemetalgl-<version>-notproton.tar.gz -C "$NP"
+```
+
+Then open the game's Properties in Steam, Compatibility. The section
+**WineMetalGL** has:
+
+- **Enable WineMetalGL (ARM64)** or **(Rosetta)**, whichever the game's
+  compatibility tool is. Each is a switch of its own, so turn WineMetalGL on
+  again after changing a game from one kind of tool to the other.
+- **UpscaleGL**, **Frame rate limit** and **Logging**: `WINEMETALGL_UPSCALE`,
+  `WINEMETALGL_MAX_FRAME_RATE` and `WINEMETALGL_LOG` for this game.
+  **Default** sets nothing, so what WineMetalGL Settings has applies.
+
+With the switch on, NotProton runs the game with a copy of its runner that has
+the Wine module, puts the forwarding `opengl32.dll` into the prefix and sets
+`opengl32=n` for that launch. With it off, the next launch uses the plain runner
+and puts the prefix's own `opengl32.dll` back; an unused `winemetalgl.dll` stays
+in the prefix. NotProton keeps the switches in the game's launch options, so they
+outlast a new runner, prefix or plugin. To update the plugin, unpack the new one
+over it. To remove it, delete `winemetalgl`, `plugins/winemetalgl.conf` and
+`variants/winemetalgl.conf` from NotProton's folder.
+
+With the switch on, NotProton still leaves the plugin out for a runner that
+WineMetalGL Settings has installed WineMetalGL into, since a plugin may not
+replace files a runner has. To change over, turn WineMetalGL off for those games
+in WineMetalGL Settings, quit them, and take the module out of the runners (not
+out of the copies NotProton builds for plugins, which have a `+` in their name):
+
+```sh
+find "$HOME/Library/Application Support/notproton/runners" -type f ! -path '*/runners/*+*' \
+    \( -name winemetalgl.dll -o -name winemetalgl.so -o -name libwinemetalgl.dylib \
+    -o -name x87sidecar \) -delete
+```
+
+`steamapps/compatdata/<appid>/notproton-run.log` says what NotProton did with
+the plugin.
+
 ## Checking that a program uses the core
 
 Look at a program's `GL_RENDERER` string: it ends in `(WineMetalGL)`, for
