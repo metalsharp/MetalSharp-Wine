@@ -1,0 +1,78 @@
+From 25e06f8295623faa5d3c6f26fd02959d968e91c3 Mon Sep 17 00:00:00 2001
+From: Avery Felts <260091788+aaf2tbz@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 20:14:55 -0700
+Subject: [PATCH 432/432] mountmgr.sys: Announce drives after the services have started
+
+Loading user32 for it held the loader lock while the driver was starting, 20 ms or more with a removable drive connected. Nobody is there yet to hear of it.
+---
+ dlls/mountmgr.sys/device.c | 43 +++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 42 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/mountmgr.sys/device.c b/dlls/mountmgr.sys/device.c
+index c972498c3f3..fc8f02c03ae 100644
+--- a/dlls/mountmgr.sys/device.c
++++ b/dlls/mountmgr.sys/device.c
+@@ -32,6 +32,7 @@
+ #include "unixlib.h"
+ 
+ #include "wine/list.h"
++#include "wine/svcctl.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(mountmgr);
+@@ -136,7 +137,7 @@ static const GUID *get_default_uuid( int letter )
+ }
+ 
+ /* send notification about a change to a given drive */
+-static void send_notify( int drive, int code )
++static void broadcast_notify( int drive, int code )
+ {
+     DEV_BROADCAST_VOLUME info;
+ 
+@@ -149,6 +150,46 @@ static void send_notify( int drive, int code )
+                              WM_DEVICECHANGE, code, (LPARAM)&info );
+ }
+ 
++static const WCHAR svcctl_started_event[] = SVCCTL_STARTED_EVENT;
++
++static DWORD WINAPI startup_notify_thread( void *arg )
++{
++    HANDLE event = OpenEventW( SYNCHRONIZE, FALSE, svcctl_started_event );
++
++    if (event)
++    {
++        WaitForSingleObject( event, 30000 );
++        CloseHandle( event );
++    }
++    broadcast_notify( LOWORD(arg), HIWORD(arg) );
++    return 0;
++}
++
++static void send_notify( int drive, int code )
++{
++    static BOOL started;
++
++    if (!started)
++    {
++        HANDLE event = OpenEventW( SYNCHRONIZE, FALSE, svcctl_started_event );
++
++        started = !event || !WaitForSingleObject( event, 0 );
++        if (event) CloseHandle( event );
++    }
++    if (!started)
++    {
++        /* The services are still starting, this one among them. Nobody is there yet to hear of the drive, and loading
++         * user32 with its fonts would hold the loader lock, and with it everything that starts. */
++        HANDLE thread = CreateThread( NULL, 0, startup_notify_thread, ULongToPtr( MAKELONG( drive, code )), 0, NULL );
++        if (thread)
++        {
++            CloseHandle( thread );
++            return;
++        }
++    }
++    broadcast_notify( drive, code );
++}
++
+ #define BLOCK_SIZE 2048
+ #define SUPERBLOCK_SIZE BLOCK_SIZE
+ 

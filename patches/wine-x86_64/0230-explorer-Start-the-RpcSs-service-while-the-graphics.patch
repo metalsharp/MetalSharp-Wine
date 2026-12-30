@@ -1,0 +1,55 @@
+From 5f81506cdc406f21c3206af5cfd39bd30f743af3 Mon Sep 17 00:00:00 2001
+From: Avery Felts <260091788+aaf2tbz@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 20:14:55 -0700
+Subject: [PATCH 230/230] explorer: Start the RpcSs service while the graphics driver
+ loads
+
+Every program that makes a window waits for the desktop, which started the service last.
+---
+ programs/explorer/desktop.c | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/programs/explorer/desktop.c b/programs/explorer/desktop.c
+index ce70c5dd79d..40a84e2b9e3 100644
+--- a/programs/explorer/desktop.c
++++ b/programs/explorer/desktop.c
+@@ -24,6 +24,7 @@
+ #define COBJMACROS
+ #define OEMRESOURCE
+ #include <windows.h>
++#include <winsvc.h>
+ #include <winternl.h>
+ #include <rpc.h>
+ #include <shlobj.h>
+@@ -1194,6 +1195,21 @@ static void set_shell_window( HWND hwnd )
+ }
+ 
+ /* main desktop management function */
++/* COM needs the RpcSs service, and nobody has started it yet when the desktop is the first to use COM */
++static DWORD WINAPI start_rpcss_thread( void *arg )
++{
++    SC_HANDLE scm, service;
++
++    if (!(scm = OpenSCManagerW( NULL, NULL, 0 ))) return 0;
++    if ((service = OpenServiceW( scm, L"RpcSs", SERVICE_START )))
++    {
++        StartServiceW( service, 0, NULL );
++        CloseServiceHandle( service );
++    }
++    CloseServiceHandle( scm );
++    return 0;
++}
++
+ void manage_desktop( WCHAR *arg )
+ {
+     HDESK desktop = 0;
+@@ -1244,6 +1260,9 @@ void manage_desktop( WCHAR *arg )
+     show_systray = get_default_show_systray( name );
+     no_tray_items = get_no_tray_items_display();
+ 
++    /* every program waits for the desktop: let the service start while the graphics driver does */
++    if ((thread = CreateThread( NULL, 0, start_rpcss_thread, NULL, 0, NULL ))) CloseHandle( thread );
++
+     UuidCreate( &guid );
+     TRACE( "display guid %s\n", debugstr_guid(&guid) );
+     load_graphics_driver( driver, &guid );

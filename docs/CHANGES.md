@@ -12,6 +12,8 @@ Both builds:
 - **Sound capture** reads in bounds after its buffer overflowed (0409, 0222, #380), and a server timeout far in the future no longer overflows (0414, 0221, by Piotr Caban, #390).
 - **Less work in the background** (#402, #403): the controller service looks for a new controller ten times a second rather than every millisecond (0423, 0223). Idle, it uses 0.5 ms of CPU per second rather than 13 on arm64, and 1 ms or less rather than 27 on x86_64.
 - **Opening a file** takes a third less time (0425, 0224).
+- **Faster startup** (#407, #408): the first program with nothing running yet takes 180 ms rather than 240 on arm64, and 343 rather than 398 on x86_64. Wine loads what it needs while its services start (0430 to 0432, 0229 to 0231), and macOS's list of fonts is kept for the session, so a program loads user32 in 19 ms rather than 29 on arm64 (0429, 0228).
+- **Watching a folder** costs less (0428, 0227): the server uses 1.7 % of a core rather than 5 for a quiet one of 1000 files. A write to a file in a folder that has been quiet for a second may be reported up to half a second later than before; files that are added, removed or renamed are reported at once.
 - **Controllers in a prefix whose first setup was cut short** (0427, 0226): none ever worked there. The next update of the prefix now repairs it.
 
 The arm64 build:

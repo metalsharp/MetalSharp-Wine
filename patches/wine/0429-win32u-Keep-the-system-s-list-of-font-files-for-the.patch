@@ -1,0 +1,151 @@
+From ae6cf3971afbf1601af840319993c79a27ddbcf4 Mon Sep 17 00:00:00 2001
+From: Avery Felts <260091788+aaf2tbz@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 20:14:55 -0700
+Subject: [PATCH 429/429] win32u: Keep the system's list of font files for the session
+ on macOS
+
+Asking for it took a third of the time a program needs to load user32. It is asked for again when a file is added to or removed from the folders fonts are installed in.
+---
+ dlls/win32u/freetype.c | 96 ++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 96 insertions(+)
+
+diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
+index e353fa2051c..d08258ec318 100644
+--- a/dlls/win32u/freetype.c
++++ b/dlls/win32u/freetype.c
+@@ -67,6 +67,7 @@
+ #include "winreg.h"
+ #include "wingdi.h"
+ #include "ntgdi_private.h"
++#include "win32u_private.h"
+ #include "wine/debug.h"
+ #include "wine/list.h"
+ 
+@@ -1378,13 +1379,84 @@ static void load_mac_font(const char *path)
+     AddFontToList(NULL, path, NULL, 0, ADDFONT_EXTERNAL_FONT);
+ }
+ 
++/* The font files as the system listed them for the first program, for the others: asking takes much longer. The list is
++ * kept while the wineserver runs, or until a file is added to or removed from one of the folders fonts are installed in. */
++static const WCHAR mac_filesW[] = {'M','a','c',' ','F','i','l','e','s'};
++
++static void get_mac_fonts_state( char *buffer, size_t size )
++{
++    static const char * const dirs[] = { "/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "/Library/Fonts" };
++    const char *home = getenv( "HOME" );
++    char path[PATH_MAX];
++    unsigned int i;
++    struct stat st;
++    size_t len = 0;
++
++    for (i = 0; i <= ARRAY_SIZE(dirs) && len < size; i++)
++    {
++        if (i < ARRAY_SIZE(dirs)) snprintf( path, sizeof(path), "%s", dirs[i] );
++        else snprintf( path, sizeof(path), "%s/Library/Fonts", home ? home : "" );
++        if (stat( path, &st )) memset( &st, 0, sizeof(st) );
++        len += snprintf( buffer + len, size - len, "%llx.%lx ", (unsigned long long)st.st_mtimespec.tv_sec,
++                         st.st_mtimespec.tv_nsec );
++    }
++}
++
++/* the value is the state of the folders and then the paths, each with a null after it */
++static BOOL load_mac_fonts_from_list( const char *state )
++{
++    static const WCHAR listW[] = {'L','i','s','t',0};
++    const ULONG size = 0x80000;
++    KEY_VALUE_PARTIAL_INFORMATION *info;
++    const char *ptr, *end;
++    BOOL ret = FALSE;
++    HKEY key;
++    ULONG len;
++
++    if (!(key = reg_open_hkcu_key( "Software\\Wine\\Fonts\\Mac Files" ))) return FALSE;
++
++    if ((info = malloc( size )))
++    {
++        len = query_reg_value( key, listW, info, size );
++        ptr = (const char *)info->Data;
++        end = ptr + len;
++        if (len && info->Type == REG_BINARY && !end[-1] && !strcmp( ptr, state ))
++        {
++            for (ptr += strlen( ptr ) + 1; ptr < end; ptr += strlen( ptr ) + 1) load_mac_font( ptr );
++            ret = TRUE;
++        }
++        free( info );
++    }
++    NtClose( key );
++    return ret;
++}
++
++static void save_mac_fonts_list( const char *list, size_t size )
++{
++    static const WCHAR listW[] = {'L','i','s','t',0};
++    HKEY fonts, key;
++
++    if (!(fonts = reg_open_hkcu_key( "Software\\Wine\\Fonts" ))) return;
++    if ((key = reg_create_key( fonts, mac_filesW, sizeof(mac_filesW), REG_OPTION_VOLATILE, NULL )))
++    {
++        set_reg_value( key, listW, REG_BINARY, list, size );
++        NtClose( key );
++    }
++    NtClose( fonts );
++}
++
+ static void load_mac_fonts(void)
+ {
++    char state[256], *list = NULL, *new_list;
++    size_t len, size = 0, max_size = 0;
+     CFMutableSetRef seen;
+     CFArrayRef urls;
+     CFIndex i;
+     char buffer[PATH_MAX];
+ 
++    get_mac_fonts_state( state, sizeof(state) );
++    if (load_mac_fonts_from_list( state )) return;
++
+     if (!(urls = CTFontManagerCopyAvailableFontURLs()))
+     {
+         WARN("CTFontManagerCopyAvailableFontURLs failed\n");
+@@ -1398,6 +1470,13 @@ static void load_mac_fonts(void)
+         return;
+     }
+ 
++    if ((list = malloc( 0x10000 )))
++    {
++        max_size = 0x10000;
++        size = strlen( state ) + 1;
++        memcpy( list, state, size );
++    }
++
+     /* Different faces can have URLs for the same file, i.e.
+      * file:///System/Library/Fonts/Menlo.ttc#postscript-name=Menlo-Italic */
+     for (i = 0; i < CFArrayGetCount(urls); i++)
+@@ -1408,11 +1487,28 @@ static void load_mac_fonts(void)
+         {
+             CFSetAddValue(seen, path);
+             if (CFStringGetFileSystemRepresentation(path, buffer, sizeof(buffer)))
++            {
+                 load_mac_font(buffer);
++                len = strlen( buffer ) + 1;
++                if (list && size + len > max_size)
++                {
++                    if ((new_list = realloc( list, max_size * 2 ))) max_size *= 2;
++                    else free( list );
++                    list = new_list;
++                }
++                if (list)
++                {
++                    memcpy( list + size, buffer, len );
++                    size += len;
++                }
++            }
+         }
+         CFRelease(path);
+     }
+ 
++    if (list) save_mac_fonts_list( list, size );
++    free( list );
++
+     CFRelease(seen);
+     CFRelease(urls);
+ }
