@@ -1649,13 +1649,6 @@ static NTSTATUS unix_get_device_period(void *args)
     return STATUS_SUCCESS;
 }
 
-static UINT buf_ptr_diff(UINT left, UINT right, UINT bufsize)
-{
-    if(left <= right)
-        return right - left;
-    return bufsize - (left - right);
-}
-
 /* place data from cap_buffer into provided AudioBufferList */
 static OSStatus feed_cb(AudioConverterRef converter, UInt32 *nframes, AudioBufferList *data,
                         AudioStreamPacketDescription **packets, void *user)
@@ -1741,8 +1734,7 @@ static void capture_resample(struct coreaudio_stream *stream)
         stream->wri_offs_frames += wanted_frames;
         stream->wri_offs_frames %= stream->bufsize_frames;
         if(stream->held_frames + wanted_frames > stream->bufsize_frames){
-            stream->lcl_offs_frames += buf_ptr_diff(stream->lcl_offs_frames, stream->wri_offs_frames,
-                                                    stream->bufsize_frames);
+            stream->lcl_offs_frames = stream->wri_offs_frames;
             stream->held_frames = stream->bufsize_frames;
         }else
             stream->held_frames += wanted_frames;
@@ -2097,8 +2089,11 @@ static NTSTATUS unix_get_capture_buffer(void *args)
         chunk_bytes = chunk_frames * stream->fmt->nBlockAlign;
         if(!stream->tmp_buffer){
             size = stream->period_frames * stream->fmt->nBlockAlign;
-            NtAllocateVirtualMemory(GetCurrentProcess(), (void **)&stream->tmp_buffer, zero_bits,
-                                    &size, MEM_COMMIT, PAGE_READWRITE);
+            if(NtAllocateVirtualMemory(GetCurrentProcess(), (void **)&stream->tmp_buffer, zero_bits,
+                                       &size, MEM_COMMIT, PAGE_READWRITE)){
+                params->result = E_OUTOFMEMORY;
+                goto end;
+            }
         }
         *params->data = stream->tmp_buffer;
         memcpy(*params->data, stream->local_buffer + stream->lcl_offs_frames * stream->fmt->nBlockAlign,
