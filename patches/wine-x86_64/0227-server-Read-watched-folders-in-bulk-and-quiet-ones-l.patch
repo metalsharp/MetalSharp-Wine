@@ -1,0 +1,362 @@
+From 381a53ffee7d43a7d9434db40940d0d6bfdc4a1e Mon Sep 17 00:00:00 2001
+From: Avery Felts <260091788+aaf2tbz@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 20:29:03 -0700
+Subject: [PATCH 227/227] server: Read watched folders in bulk, and quiet ones less
+ often on macOS
+
+A stat() for each file took twice as long as getattrlistbulk(), and more on exFAT; on FAT it is faster, so that keeps it. The names are compared in the order of the last scan first. A folder in which nothing changes for a second is looked at every 250 ms rather than every 50, and a large one every 500 ms at most for that reason; the kernel reports additions, removals and renames as they happen either way.
+---
+ server/change.c | 233 ++++++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 205 insertions(+), 28 deletions(-)
+
+diff --git a/server/change.c b/server/change.c
+index cf557835b3e..d9c7deba77b 100644
+--- a/server/change.c
++++ b/server/change.c
+@@ -21,6 +21,12 @@
+ 
+ #include "config.h"
+ 
++#ifdef __APPLE__
++#include <sys/attr.h>
++#include <sys/mount.h>
++#include <sys/vnode.h>
++#endif
++
+ #include <assert.h>
+ #include <fcntl.h>
+ #include <stdio.h>
+@@ -344,15 +350,20 @@ void sigio_callback(void)
+  * MetalSharp-Feature: launcher-compat/epic-install-dir-change-poll-v1.
+  */
+ #define CHANGE_POLL_INTERVAL 500000  /* 50 ms */
++#define CHANGE_POLL_QUIET_INTERVAL 2500000 /* 250 ms, once nothing has changed for a while */
++#define CHANGE_POLL_QUIET_COUNT 20   /* polls of everything without a change until then */
+ 
+ /* The scans run in the server's only thread, so every process of the prefix waits for them. They are done one
+  * directory at a time, and stop when their time is up: a pass over a large tree takes many polls. */
+ #define CHANGE_POLL_TIME       25000  /* 2.5 ms for all the watches in a poll */
+ #define CHANGE_POLL_LOAD          20  /* the next poll is at least that many times the last one's duration away */
++#define CHANGE_POLL_QUIET_LOAD    50  /* and that many while nothing changes, */
++#define CHANGE_POLL_QUIET_MAX 5000000 /* but not for that alone more than 500 ms */
+ #define CHANGE_POLL_EVENT_TIME 50000  /* 5 ms to look into directories that just appeared */
+ #define CHANGE_POLL_FIRST_TIME 500000 /* 50 ms for the first snapshot; the next polls finish it */
+ 
+ static struct timeout_user *change_poll_timer;
++static unsigned int change_poll_quiet;  /* polls of everything since the last change */
+ 
+ static char *change_poll_get_path( struct dir *dir )
+ {
+@@ -400,6 +411,7 @@ static void change_poll_notify( struct dir *dir, unsigned int action, unsigned i
+     size_t len;
+ 
+     if (!(filter & dir->filter)) return;
++    change_poll_quiet = 0;
+ 
+     if (dir->want_data)
+     {
+@@ -538,49 +550,191 @@ static void change_poll_follow( struct change_poll_entry *entry, int silent )
+     }
+ }
+ 
++/* Reads a directory's entries with what stat() says of each. The system gives many of them in one call, which takes half
++ * the time of a stat() for each, and less on exFAT. readdir() is for FAT, where it takes longer, and for file systems that
++ * can't. */
++struct change_poll_reader
++{
++    int         fd;
++    DIR        *unix_dir;
++    const char *ptr;      /* next entry in the buffer */
++    int         left;     /* entries left in the buffer */
++    int         failed;   /* the end wasn't reached */
++};
++
++struct change_poll_attrs
++{
++    uint32_t        length;
++    attribute_set_t returned;
++    uint32_t        error;    /* only there if returned says so; what follows is moved up otherwise */
++};
++
++static uint64_t change_poll_buffer[0x10000 / sizeof(uint64_t)];
++
++static int change_poll_open( struct change_poll_reader *reader, const char *path )
++{
++    struct statfs fs;
++
++    reader->unix_dir = NULL;
++    reader->left = 0;
++    reader->failed = 0;
++    if ((reader->fd = open( path, O_RDONLY | O_DIRECTORY | O_CLOEXEC )) == -1) return 0;
++    if (!fstatfs( reader->fd, &fs ) && !strcmp( fs.f_fstypename, "msdos" )) reader->unix_dir = fdopendir( reader->fd );
++    return 1;
++}
++
++static void change_poll_close( struct change_poll_reader *reader )
++{
++    if (reader->unix_dir) closedir( reader->unix_dir );
++    else close( reader->fd );
++}
++
++static const char *change_poll_get_attr( const char *ptr, void *attr, size_t size )
++{
++    memcpy( attr, ptr, size );
++    return ptr + size;
++}
++
++static int change_poll_stat( struct change_poll_reader *reader, const char *name, struct stat *st )
++{
++    return fstatat( reader->fd, name, st, AT_SYMLINK_NOFOLLOW ) != -1;
++}
++
++/* the next entry whose attributes can be read, NULL at the end; the name is valid until the next call */
++static const char *change_poll_read( struct change_poll_reader *reader, struct stat *st )
++{
++    static const attrgroup_t stat_attrs = ATTR_CMN_OBJTYPE | ATTR_CMN_MODTIME | ATTR_CMN_CHGTIME | ATTR_CMN_ACCTIME |
++                                          ATTR_CMN_ACCESSMASK;
++    struct attrlist attrs = { .bitmapcount = ATTR_BIT_MAP_COUNT };
++    struct dirent *de;
++
++    attrs.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_ERROR | ATTR_CMN_NAME | stat_attrs;
++    attrs.dirattr = ATTR_DIR_ENTRYCOUNT;
++    attrs.fileattr = ATTR_FILE_DATALENGTH;
++
++    while (!reader->unix_dir)
++    {
++        const struct change_poll_attrs *entry;
++        const char *ptr, *name;
++        attrreference_t name_ref;
++        fsobj_type_t type;
++        uint32_t mode, count;
++
++        if (!reader->left)
++        {
++            reader->left = getattrlistbulk( reader->fd, &attrs, change_poll_buffer, sizeof(change_poll_buffer), 0 );
++            if (!reader->left) return NULL;
++            if (reader->left < 0)
++            {
++                /* what was read before is read again, which does no harm */
++                reader->left = 0;
++                lseek( reader->fd, 0, SEEK_SET );
++                if ((reader->unix_dir = fdopendir( reader->fd ))) break;
++                reader->failed = 1;
++                return NULL;
++            }
++            reader->ptr = (const char *)change_poll_buffer;
++        }
++        entry = (const struct change_poll_attrs *)reader->ptr;
++        reader->ptr += entry->length;
++        reader->left--;
++
++        ptr = (const char *)&entry->error;
++        if (entry->returned.commonattr & ATTR_CMN_ERROR) ptr += sizeof(entry->error);
++        if (!(entry->returned.commonattr & ATTR_CMN_NAME)) continue;
++        name = ptr;
++        ptr = change_poll_get_attr( ptr, &name_ref, sizeof(name_ref) );
++        name += name_ref.attr_dataoffset;
++
++        /* not every file system has all of them */
++        if ((entry->returned.commonattr & stat_attrs) != stat_attrs ||
++            ((entry->returned.commonattr & ATTR_CMN_ERROR) && entry->error))
++        {
++            if (change_poll_stat( reader, name, st )) return name;
++            continue;
++        }
++
++        memset( st, 0, sizeof(*st) );
++        ptr = change_poll_get_attr( ptr, &type, sizeof(type) );
++        ptr = change_poll_get_attr( ptr, &st->st_mtimespec, sizeof(st->st_mtimespec) );
++        ptr = change_poll_get_attr( ptr, &st->st_ctimespec, sizeof(st->st_ctimespec) );
++        ptr = change_poll_get_attr( ptr, &st->st_atimespec, sizeof(st->st_atimespec) );
++        ptr = change_poll_get_attr( ptr, &mode, sizeof(mode) );
++        st->st_mode = (mode & ~S_IFMT) | (type == VDIR ? S_IFDIR : type == VLNK ? S_IFLNK : S_IFREG);
++        if (entry->returned.fileattr & ATTR_FILE_DATALENGTH)
++            change_poll_get_attr( ptr, &st->st_size, sizeof(st->st_size) );
++        else if (entry->returned.dirattr & ATTR_DIR_ENTRYCOUNT)
++        {
++            /* what stat() has for a directory changes with this too, even when the date is too coarse to */
++            change_poll_get_attr( ptr, &count, sizeof(count) );
++            st->st_size = count;
++        }
++        else if ((type == VDIR || type == VREG) && !change_poll_stat( reader, name, st )) continue;
++        return name;
++    }
++
++    while ((de = readdir( reader->unix_dir )))
++    {
++        if (!strcmp( de->d_name, "." ) || !strcmp( de->d_name, ".." )) continue;
++        if (change_poll_stat( reader, de->d_name, st )) return de->d_name;
++    }
++    return NULL;
++}
++
++/* find an entry by name: mostly it is the one after the last, as a directory is read in the same order each time */
++static struct change_poll_entry *change_poll_find( struct change_poll_entry *parent, struct change_poll_entry *last,
++                                                   const char *name )
++{
++    struct list *ptr = last ? list_next( &parent->children, &last->entry ) : list_head( &parent->children );
++    struct change_poll_entry *entry;
++    struct rb_entry *rb;
++
++    if (ptr)
++    {
++        entry = LIST_ENTRY( ptr, struct change_poll_entry, entry );
++        if (!strcmp( entry->base, name )) return entry;
++    }
++    if (!(rb = rb_get( &parent->tree, name ))) return NULL;
++    return RB_ENTRY_VALUE( rb, struct change_poll_entry, rb );
++}
++
+ /* compare a directory, without those below it, with its snapshot */
+ static void change_poll_scan( struct change_poll_entry *parent )
+ {
+-    struct change_poll_entry *entry, *next;
++    struct change_poll_entry *entry, *next, *last = NULL;
+     struct dir *dir = parent->dir;
+     int initial = parent->silent && !parent->scanned;
+-    struct dirent *de;
+-    DIR *unix_dir;
++    struct change_poll_reader reader;
++    const char *name;
++    struct stat st;
+     char *path;
++    int opened;
+ 
+     list_remove( &parent->scan_entry );
+     list_add_tail( &dir->poll_done, &parent->scan_entry );
+ 
+     if (!(path = change_poll_get_entry_path( parent ))) return;
+-    unix_dir = opendir( path );
++    opened = change_poll_open( &reader, path );
+     free( path );
+-    if (!unix_dir) return;
++    if (!opened) return;
+ 
+     parent->scan++;
+-    while ((de = readdir( unix_dir )))
++    while ((name = change_poll_read( &reader, &st )))
+     {
+-        struct rb_entry *rb;
+-        struct stat st;
+         unsigned int filter;
+         int added = 0;
+ 
+-        if (!strcmp( de->d_name, "." ) || !strcmp( de->d_name, ".." )) continue;
+-        if (fstatat( dirfd( unix_dir ), de->d_name, &st, AT_SYMLINK_NOFOLLOW ) == -1) continue;
+-
+-        entry = NULL;
+-        if ((rb = rb_get( &parent->tree, de->d_name )))
++        if ((entry = change_poll_find( parent, last, name )) &&
++            S_ISDIR( entry->st.st_mode ) != S_ISDIR( st.st_mode ))  /* another one of the same name */
+         {
+-            entry = RB_ENTRY_VALUE( rb, struct change_poll_entry, rb );
+-            if (S_ISDIR( entry->st.st_mode ) != S_ISDIR( st.st_mode ))  /* another one of the same name */
+-            {
+-                change_poll_free_entry( entry, 1 );
+-                entry = NULL;
+-            }
++            if (entry == last) last = NULL;
++            change_poll_free_entry( entry, 1 );
++            entry = NULL;
+         }
+ 
+         if (!entry)
+         {
+-            if (!(entry = change_poll_add_entry( dir, parent, de->d_name, &st ))) continue;
++            if (!(entry = change_poll_add_entry( dir, parent, name, &st ))) continue;
+             added = 1;
+             filter = change_poll_name_filter( &st ) | FILE_NOTIFY_CHANGE_CREATION;
+             if (!initial) change_poll_notify( dir, FILE_ACTION_ADDED, filter, entry->name );
+@@ -592,20 +746,22 @@ static void change_poll_scan( struct change_poll_entry *parent )
+             entry->st = st;
+         }
+         entry->seen = parent->scan;
++        last = entry;
+ 
+         if (dir->subtree && S_ISDIR( st.st_mode ) && !entry->followed &&
+             entry->depth <= CHANGE_POLL_MAX_TREE_DEPTH && dir->poll_count < CHANGE_POLL_MAX_TREE_ENTRIES)
+             change_poll_follow( entry, initial || !added );
+     }
+-    closedir( unix_dir );
++    change_poll_close( &reader );
++    if (reader.failed) return;
+     parent->scanned = 1;
+ 
+     LIST_FOR_EACH_ENTRY_SAFE( entry, next, &parent->children, struct change_poll_entry, entry )
+         if (entry->seen != parent->scan) change_poll_free_entry( entry, 1 );
+ }
+ 
+-/* scan directories until the pass over the tree is complete or the time is up, at least one */
+-static void change_poll_run( struct dir *dir, timeout_t end )
++/* scan directories until the pass over the tree is complete or the time is up, at least one; returns whether it is complete */
++static int change_poll_run( struct dir *dir, timeout_t end )
+ {
+     struct list *ptr;
+ 
+@@ -614,13 +770,16 @@ static void change_poll_run( struct dir *dir, timeout_t end )
+         change_poll_scan( LIST_ENTRY( ptr, struct change_poll_entry, scan_entry ));
+         if (monotonic_counter() >= end) break;
+     }
+-    if (list_empty( &dir->poll_due )) list_move_tail( &dir->poll_due, &dir->poll_done );
++    if (!list_empty( &dir->poll_due )) return 0;
++    list_move_tail( &dir->poll_due, &dir->poll_done );
++    return 1;
+ }
+ 
+ static void change_poll_callback( void *private )
+ {
+-    timeout_t start = monotonic_counter(), elapsed;
++    timeout_t start = monotonic_counter(), elapsed, interval;
+     unsigned int count = 0;
++    int complete = 1;
+     struct dir *dir;
+ 
+     (void)private;
+@@ -630,12 +789,21 @@ static void change_poll_callback( void *private )
+         if (dir->poll_root) count++;
+ 
+     LIST_FOR_EACH_ENTRY( dir, &change_list, struct dir, entry )
+-        if (dir->poll_root) change_poll_run( dir, monotonic_counter() + CHANGE_POLL_TIME / count );
++        if (dir->poll_root) complete &= change_poll_run( dir, monotonic_counter() + CHANGE_POLL_TIME / count );
+ 
+     if (list_empty( &change_list )) return;
+     elapsed = monotonic_counter() - start;
+-    change_poll_timer = add_timeout_user( -max( CHANGE_POLL_INTERVAL, elapsed * CHANGE_POLL_LOAD ),
+-                                          change_poll_callback, NULL );
++
++    /* a large tree, which takes several polls, is looked at all the time */
++    if (!complete) change_poll_quiet = 0;
++    else if (change_poll_quiet < CHANGE_POLL_QUIET_COUNT) change_poll_quiet++;
++    interval = max( CHANGE_POLL_INTERVAL, elapsed * CHANGE_POLL_LOAD );
++    if (change_poll_quiet >= CHANGE_POLL_QUIET_COUNT)
++    {
++        interval = max( interval, CHANGE_POLL_QUIET_INTERVAL );
++        interval = max( interval, min( elapsed * CHANGE_POLL_QUIET_LOAD, CHANGE_POLL_QUIET_MAX ));
++    }
++    change_poll_timer = add_timeout_user( -interval, change_poll_callback, NULL );
+ }
+ 
+ /* the kernel says the directory's entries changed: report them now, without waiting for the next poll */
+@@ -646,6 +814,14 @@ static void change_poll_vnode_event( void *private )
+     timeout_t end = monotonic_counter() + CHANGE_POLL_EVENT_TIME;
+     struct list *ptr;
+ 
++    /* what was added is most likely written to next */
++    if (change_poll_quiet >= CHANGE_POLL_QUIET_COUNT && change_poll_timer)
++    {
++        remove_timeout_user( change_poll_timer );
++        change_poll_timer = add_timeout_user( -CHANGE_POLL_INTERVAL, change_poll_callback, NULL );
++    }
++    change_poll_quiet = 0;
++
+     change_poll_scan( entry );
+ 
+     /* and what is in the directories that were added */
+@@ -666,6 +842,7 @@ static void change_poll_adjust_changes( struct dir *dir )
+         change_poll_run( dir, monotonic_counter() + CHANGE_POLL_FIRST_TIME );
+     }
+ 
++    change_poll_quiet = 0;
+     if (!change_poll_timer)
+         change_poll_timer = add_timeout_user( -CHANGE_POLL_INTERVAL, change_poll_callback, NULL );
+ }
