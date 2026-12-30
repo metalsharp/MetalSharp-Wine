@@ -1,0 +1,94 @@
+From e3647dc5ca264765a09ea38ca367165f0dd8cca6 Mon Sep 17 00:00:00 2001
+From: Avery Felts <260091788+aaf2tbz@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 16:40:32 -0700
+Subject: [PATCH 218/218] ntdll: Leave a system call fault without changing other
+ threads' signal masks.
+
+A fault in a system call returns to its handler with longjmp(). On macOS that
+restores the signal mask of the whole process, so another thread that had
+blocked signals to hold a lock could take one there and wait for itself.
+The handler jumps out through the return from the signal, which restores the
+thread's own mask, so _setjmp() and _longjmp() are enough.
+---
+ dlls/ntdll/unix/signal_arm.c    | 2 +-
+ dlls/ntdll/unix/signal_arm64.c  | 2 +-
+ dlls/ntdll/unix/signal_i386.c   | 2 +-
+ dlls/ntdll/unix/signal_x86_64.c | 2 +-
+ include/wine/unixlib.h          | 5 ++++-
+ 5 files changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/dlls/ntdll/unix/signal_arm.c b/dlls/ntdll/unix/signal_arm.c
+index 36175b0dcb9..6a3389a3592 100644
+--- a/dlls/ntdll/unix/signal_arm.c
++++ b/dlls/ntdll/unix/signal_arm.c
+@@ -789,7 +789,7 @@ static BOOL handle_syscall_fault( struct thread_data *data, ucontext_t *context,
+         TRACE( "returning to handler\n" );
+         REGn_sig(0, context) = (DWORD)data->jmp_buf;
+         REGn_sig(1, context) = 1;
+-        PC_sig(context)      = (DWORD)longjmp;
++        PC_sig(context)      = (DWORD)_longjmp;
+         data->jmp_buf = NULL;
+     }
+     else if ((frame = get_syscall_frame( data )))
+diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
+index ae8b13f4ad4..8c490114145 100644
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -1210,7 +1210,7 @@ static BOOL handle_syscall_fault( struct thread_data *data, ucontext_t *context,
+         TRACE( "returning to handler\n" );
+         REGn_sig(0, context) = (ULONG_PTR)data->jmp_buf;
+         REGn_sig(1, context) = 1;
+-        PC_sig(context)      = (ULONG_PTR)longjmp;
++        PC_sig(context)      = (ULONG_PTR)_longjmp;
+         data->jmp_buf = NULL;
+         return TRUE;
+     }
+diff --git a/dlls/ntdll/unix/signal_i386.c b/dlls/ntdll/unix/signal_i386.c
+index 646219807fe..4f90a5672bc 100644
+--- a/dlls/ntdll/unix/signal_i386.c
++++ b/dlls/ntdll/unix/signal_i386.c
+@@ -1861,7 +1861,7 @@ static BOOL handle_syscall_fault( struct thread_data *data, ucontext_t *sigconte
+         *(--stack) = (DWORD)data->jmp_buf;
+         *(--stack) = 0xdeadbabe;  /* return address */
+         ESP_sig(sigcontext) = (DWORD)stack;
+-        EIP_sig(sigcontext) = (DWORD)longjmp;
++        EIP_sig(sigcontext) = (DWORD)_longjmp;
+         data->jmp_buf = NULL;
+         return TRUE;
+     }
+diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
+index 41b1a994fb7..0a540a4e159 100644
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -2572,7 +2572,7 @@ static BOOL handle_syscall_fault( struct thread_data *data, ucontext_t *sigconte
+         TRACE_(seh)( "returning to handler\n" );
+         RDI_sig(sigcontext) = (ULONG_PTR)data->jmp_buf;
+         RSI_sig(sigcontext) = 1;
+-        RIP_sig(sigcontext) = (ULONG_PTR)longjmp;
++        RIP_sig(sigcontext) = (ULONG_PTR)_longjmp;
+         data->jmp_buf = NULL;
+         return TRUE;
+     }
+diff --git a/include/wine/unixlib.h b/include/wine/unixlib.h
+index 01d6d5487b4..72c8fe1c67d 100644
+--- a/include/wine/unixlib.h
++++ b/include/wine/unixlib.h
+@@ -52,6 +52,9 @@ NTSYSAPI NTSTATUS ntdll_unmount_device( int fd, char *mount_point );
+ 
+ #include <setjmp.h>
+ 
++/* The jump leaves a signal handler, and the return from the signal restores the mask. On macOS longjmp() would restore
++ * it for every thread of the process, so another one could take a signal while it holds a lock that keeps them out. */
++
+ NTSYSAPI void ntdll_set_exception_jmp_buf( jmp_buf jmp );
+ 
+ #define __TRY \
+@@ -66,7 +69,7 @@ NTSYSAPI void ntdll_set_exception_jmp_buf( jmp_buf jmp );
+              ntdll_set_exception_jmp_buf( NULL ); \
+              break; \
+          } else { \
+-             if (setjmp( __jmp )) { \
++             if (_setjmp( __jmp )) { \
+                  do {
+ 
+ #define __ENDTRY \

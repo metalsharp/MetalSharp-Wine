@@ -1,0 +1,65 @@
+From 5eae8c24153a50b7b1039c8e72b4e45fc5e4655b Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Jos=C3=A9=20Luis=20Huertas?= <jhuertas@ingsw.com>
+Date: Sun, 20 Dec 2026 12:51:35 -0300
+Subject: [PATCH 404/404] ntdll: Clear the entire cached large block after an in-place
+ shrink.
+
+HeapReAlloc can reduce data_size without reducing the mapping. Clearing
+only the last logical size leaves the old tail visible to a subsequent
+HeapAlloc with HEAP_ZERO_MEMORY. Clear the full payload on reuse and
+cover the shrink, free and reallocation sequence in kernel32:heap.
+---
+ dlls/kernel32/tests/heap.c | 23 +++++++++++++++++++++++
+ dlls/ntdll/heap.c          |  5 +++--
+ 2 files changed, 26 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/kernel32/tests/heap.c b/dlls/kernel32/tests/heap.c
+index 0b57bec4056..5300c2eb51d 100644
+--- a/dlls/kernel32/tests/heap.c
++++ b/dlls/kernel32/tests/heap.c
+@@ -381,6 +381,29 @@ static void test_HeapCreate(void)
+     ret = HeapFree( heap, 0, ptr );
+     ok( ret, "HeapFree failed, error %lu\n", GetLastError() );
+ 
++    /* A large block may be reused after an in-place shrink. Its old tail must be zeroed too. */
++    size = 4 * 1024 * 1024;
++    ptr = HeapAlloc( heap, 0, size );
++    ok( !!ptr, "HeapAlloc failed, error %lu\n", GetLastError() );
++    if (ptr)
++    {
++        memset( ptr, 0x5a, size );
++        ptr1 = HeapReAlloc( heap, HEAP_REALLOC_IN_PLACE_ONLY, ptr, size / 2 );
++        ok( ptr1 == ptr, "HeapReAlloc failed, error %lu\n", GetLastError() );
++        ret = HeapFree( heap, 0, ptr );
++        ok( ret, "HeapFree failed, error %lu\n", GetLastError() );
++    }
++
++    ptr = HeapAlloc( heap, HEAP_ZERO_MEMORY, size );
++    ok( !!ptr, "HeapAlloc failed, error %lu\n", GetLastError() );
++    if (ptr)
++    {
++        for (i = 0; i < size; ++i) if (ptr[i]) break;
++        ok( i == size, "Nonzero byte at offset %#Ix after shrinking a large block.\n", i );
++        ret = HeapFree( heap, 0, ptr );
++        ok( ret, "HeapFree failed, error %lu\n", GetLastError() );
++    }
++
+     ptr = HeapAlloc( heap, HEAP_ZERO_MEMORY, alloc_size );
+     ok( !!ptr, "HeapAlloc failed, error %lu\n", GetLastError() );
+     size = HeapSize( heap, 0, ptr );
+diff --git a/dlls/ntdll/heap.c b/dlls/ntdll/heap.c
+index 8b93659a867..11046cad512 100644
+--- a/dlls/ntdll/heap.c
++++ b/dlls/ntdll/heap.c
+@@ -1060,8 +1060,9 @@ static NTSTATUS heap_allocate_large( struct heap *heap, ULONG flags, SIZE_T bloc
+     {
+         total_size = arena_large_total_size( arena );
+         /* a new large block is made of new pages, on Windows too, and a program may count on reading zeros
+-         * from it without asking for them: clear what the block held before */
+-        memset( &arena->block + 1, 0, min( ROUND_SIZE( arena->data_size, BLOCK_ALIGN - 1 ), total_size - sizeof(*arena) ) );
++         * from it without asking for them. A previous in-place shrink may have left data beyond
++         * arena->data_size, so clear the entire retained payload */
++        memset( &arena->block + 1, 0, total_size - sizeof(*arena) );
+     }
+     else if (!(arena = allocate_region( heap, flags, &total_size, &total_size ))) return STATUS_NO_MEMORY;
+ 

@@ -1,0 +1,31 @@
+From 5d9af997e4ca9b3eaaf949130325d6d874bab0bf Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Jos=C3=A9=20Luis=20Huertas?= <jhuertas@ingsw.com>
+Date: Tue, 29 Dec 2026 08:31:42 -0300
+Subject: [PATCH 413/413] winebus.sys: keep synthetic /bus/xusb gamepads when hidraw is
+ preferred
+
+bus_iohid.c creates synthetic wired XUSB gamepads with is_hidraw=FALSE and parent L"/bus/xusb". When SDL is disabled or unavailable (and without udev on macOS), is_hidraw_enabled() returns TRUE for gamepads and the device-creation filter drops the synthetic XUSB gamepad.
+
+Exempt devices with parent L"/bus/xusb" from the raw-vs-translated filter while leaving normal HID device filtering unchanged.
+---
+ dlls/winebus.sys/main.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/winebus.sys/main.c b/dlls/winebus.sys/main.c
+index 65369f1e6a4..68f7ed4d158 100644
+--- a/dlls/winebus.sys/main.c
++++ b/dlls/winebus.sys/main.c
+@@ -1024,11 +1024,12 @@ static DWORD CALLBACK bus_main_thread(void *args)
+         case BUS_EVENT_TYPE_DEVICE_CREATED:
+         {
+             struct device_desc desc = event->device_created.desc;
++            BOOL is_xusb = !wcscmp(desc.parent, L"/bus/xusb");
+             USAGE_AND_PAGE usages;
+             UINT buttons;
+ 
+             usages = get_device_usages(event->device, &buttons);
+-            if (!bus.keep_devices && !desc.is_hidraw != !is_hidraw_enabled(desc.vid, desc.pid, &usages, buttons))
++            if (!bus.keep_devices && !is_xusb && !desc.is_hidraw != !is_hidraw_enabled(desc.vid, desc.pid, &usages, buttons))
+             {
+                 struct device_remove_params params = {.device = event->device};
+                 WARN("ignoring %shidraw device %04x:%04x with usages %04x:%04x\n", desc.is_hidraw ? "" : "non-",

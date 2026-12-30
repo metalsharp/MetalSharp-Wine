@@ -1,0 +1,56 @@
+From 748535191742f7db54d8d857c4c5d13391729bfd Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Jos=C3=A9=20Luis=20Huertas?= <jhuertas@ingsw.com>
+Date: Mon, 28 Dec 2026 09:13:59 -0300
+Subject: [PATCH 410/410] win32u/winemac: avoid NSCGLSurface detach churn on FBO
+ flush/swap
+
+---
+ dlls/win32u/opengl.c            | 7 ++++---
+ dlls/winemac.drv/cocoa_opengl.m | 2 +-
+ 2 files changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/win32u/opengl.c b/dlls/win32u/opengl.c
+index 4e902ac1f32..50bd2e6adbe 100644
+--- a/dlls/win32u/opengl.c
++++ b/dlls/win32u/opengl.c
+@@ -1150,7 +1150,7 @@ static void framebuffer_surface_flush( struct opengl_drawable *drawable, UINT fl
+     {
+         SIZE size = drawable->virtual_size;
+ 
+-        make_thread_context_current( surface->root_context, NULL );
++        make_thread_context_current( surface->root_context, surface->target );
+ 
+         TRACE( "Resizing drawable %p/%u to %s\n", drawable, drawable->read_fbo, debugstr_size( &size ) );
+         resize_framebuffer( drawable, drawable->read_fbo, TRUE, size );
+@@ -1195,7 +1195,7 @@ static BOOL framebuffer_surface_swap( struct opengl_drawable *drawable )
+     {
+         GLint front, back;
+ 
+-        make_thread_context_current( surface->root_context, NULL );
++        make_thread_context_current( surface->root_context, surface->target );
+ 
+         if (drawable->draw_fbo != drawable->read_fbo)
+         {
+@@ -1231,7 +1231,8 @@ static BOOL framebuffer_surface_swap( struct opengl_drawable *drawable )
+ 
+     if (surface->target)
+     {
+-        make_thread_context_current( surface->root_context, surface->target );
++        if (!drawable->doublebuffer)
++            make_thread_context_current( surface->root_context, surface->target );
+         blit_framebuffer_surface( drawable );
+         if (!surface->swapchain) opengl_drawable_swap( surface->target );
+     }
+diff --git a/dlls/winemac.drv/cocoa_opengl.m b/dlls/winemac.drv/cocoa_opengl.m
+index c15aefe85f1..f76b12c3e08 100644
+--- a/dlls/winemac.drv/cocoa_opengl.m
++++ b/dlls/winemac.drv/cocoa_opengl.m
+@@ -271,7 +271,7 @@ void macdrv_make_context_current(WineOpenGLContext *context, WineContentView *vi
+         if ([currentContext isKindOfClass:[WineOpenGLContext class]])
+         {
+             [WineOpenGLContext clearCurrentContext];
+-            if (currentContext != context)
++            if (!context)
+                 [currentContext removeFromViews:YES];
+         }
+ 

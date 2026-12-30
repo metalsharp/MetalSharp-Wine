@@ -1,0 +1,44 @@
+From 0bf87379428efeea77493c040317810ec9a4fb4d Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Jos=C3=A9=20Luis=20Huertas?= <jhuertas@ingsw.com>
+Date: Thu, 17 Dec 2026 11:31:09 -0300
+Subject: [PATCH 411/411] winemac.drv: skip fullscreen elevation for Cocoa-managed
+ fullscreen windows
+
+---
+ dlls/winemac.drv/cocoa_fullscreen.m | 2 ++
+ dlls/winemac.drv/cocoa_window.m     | 2 +-
+ 2 files changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/winemac.drv/cocoa_fullscreen.m b/dlls/winemac.drv/cocoa_fullscreen.m
+index 23b3a190ac3..4663e146054 100644
+--- a/dlls/winemac.drv/cocoa_fullscreen.m
++++ b/dlls/winemac.drv/cocoa_fullscreen.m
+@@ -328,6 +328,7 @@ void macdrv_cocoa_fullscreen_reconcile(NSWindow *window)
+     state->suspended = FALSE;
+     state->managed = TRUE;
+     state->transitioning = TRUE;
++    [[WineApplicationController sharedController] adjustWindowLevels];
+     [window setStyleMask:window.styleMask | NSWindowStyleMaskResizable];
+     [window setCollectionBehavior:(window.collectionBehavior & ~NSWindowCollectionBehaviorFullScreenAuxiliary) |
+                                  NSWindowCollectionBehaviorFullScreenPrimary];
+@@ -368,6 +369,7 @@ void macdrv_cocoa_fullscreen_transition(NSWindow *window, BOOL entering, BOOL co
+     if ((!entering && !failed) || (entering && failed))
+     {
+         state->managed = FALSE;
++        [[WineApplicationController sharedController] adjustWindowLevels];
+         /* Wine temporarily closes a native window while hiding it. That is
+          * not a user request to leave fullscreen when it is shown again. */
+         state->suppressed = state->requested && !state->suspended;
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index 46672a44005..10899fd65a2 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -1232,7 +1232,7 @@ - (NSInteger) minimumLevelForActive:(BOOL)active
+ 
+             captured = (fullscreen || [self screen]) && [[WineApplicationController sharedController] areDisplaysCaptured];
+ 
+-            if (captured || fullscreen)
++            if (captured || (fullscreen && !macdrv_cocoa_fullscreen_managed(self)))
+             {
+                 if (captured)
+                     level = CGShieldingWindowLevel() + 1; /* Need +1 or we don't get mouse moves */

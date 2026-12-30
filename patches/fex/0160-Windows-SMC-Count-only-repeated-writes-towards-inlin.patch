@@ -1,0 +1,69 @@
+From 01449c2246852936cca029deed2ae479da41231c Mon Sep 17 00:00:00 2001
+From: Avery Felts <260091788+aaf2tbz@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 16:48:49 -0700
+Subject: [PATCH 160/160] Windows/SMC: Count only repeated writes towards inline
+ checks.
+
+A page went to inline checks after 8 write faults. A JIT that fills a page
+with functions, running each as it goes, takes that many, and its finished
+code then ran 2.4 times slower. It writes each place once, while a program
+that keeps rewriting itself writes the same places again, so only faults on a
+16-byte place that was written before count, and 32 of them are needed.
+---
+ Source/Windows/Common/InvalidationTracker.cpp |  7 +++++--
+ Source/Windows/Common/InvalidationTracker.h   | 12 ++++++++++--
+ 2 files changed, 15 insertions(+), 4 deletions(-)
+
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 4a23bb3d8c2..4595f91f14f 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -396,8 +396,11 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
+       return {false, 0};
+     }
+     if (!SMCDetectionDisabled && !InlineSMCIntervals.Query(PageBase).Enclosed) {
+-      const uint32_t Count = ++RWXPageFaultCounts[PageBase];
+-      if (Count >= kInlineSMCPromotionThreshold) {
++      auto& Faults = RWXPageFaultCounts[PageBase];
++      auto Place = Faults.Written[(Address - PageBase) / 16];
++      if (!Place) {
++        Place = true;
++      } else if (++Faults.Repeats >= kInlineSMCPromotionThreshold) {
+         InlineSMCIntervals.Insert({PageBase, PageBase + FEXCore::Utils::FEX_PAGE_SIZE});
+         RWXPageFaultCounts.erase(PageBase);
+         LogMan::Msg::IFmt("Promoting thrashing RWX page {:X} to inline SMC checks", PageBase);
+diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
+index 0d1bf730171..87442c06ab7 100644
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #pragma once
+ 
++#include <bitset>
+ #include <FEXCore/Utils/IntervalList.h>
+ #include <FEXCore/HLE/SyscallHandler.h>
+ #include <mutex>
+@@ -93,13 +94,20 @@ class InvalidationTracker {
+   // Removes per-page RWX fault counters overlapping [Begin, End). Must be called with IntervalsLock held exclusively.
+   void ClearRWXPageFaultCountsLocked(uint64_t Begin, uint64_t End);
+ 
+-  static constexpr uint32_t kInlineSMCPromotionThreshold = 8;
++  // Write faults on a page with code. A JIT fills a page once, writing each place a single time, and its code is slower
++  // with inline checks, so only the faults on a place that was written before count towards them.
++  struct RWXPageFaults {
++    std::bitset<FEXCore::Utils::FEX_PAGE_SIZE / 16> Written;
++    uint32_t Repeats {};
++  };
++
++  static constexpr uint32_t kInlineSMCPromotionThreshold = 32;
+ 
+   FEXCore::IntervalList<uint64_t> XIntervals;
+   FEXCore::IntervalList<uint64_t> RWXIntervals;
+   // Writable code ranges that are never trapped, code from them is validated inline instead.
+   FEXCore::IntervalList<uint64_t> InlineSMCIntervals;
+-  std::unordered_map<uint64_t, uint32_t> RWXPageFaultCounts; // Protected by IntervalsLock
++  std::unordered_map<uint64_t, RWXPageFaults> RWXPageFaultCounts; // Protected by IntervalsLock
+   std::shared_mutex IntervalsLock;
+   FEXCore::Context::Context& CTX;
+   const std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*>& Threads;

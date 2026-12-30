@@ -1,0 +1,103 @@
+From 44d1859a7a3188d3267927fc1721dcf7346abf62 Mon Sep 17 00:00:00 2001
+From: rescosta <40706333+rescosta@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 18:48:44 -0300
+Subject: [PATCH 157/157] FEXCore: Protect the pages before a translation is reused.
+
+The bytes were compared while the page was still writable, so a write by another thread in between was missed and the old
+translation stayed in use until the next write. Protect first, then compare. Read the bytes with GuestCodeRead, so that
+a page taken away meanwhile counts as different.
+---
+ FEXCore/Source/Interface/Core/Core.cpp | 48 +++++++++++++++++---------
+ 1 file changed, 31 insertions(+), 17 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index c544f84d655..1b656f6c783 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -135,27 +135,33 @@ static inline void HashMix(uint64_t& H, uint64_t V) {
+   H ^= H >> 32;
+ }
+ 
+-static inline void HashGuestRange(uint64_t& H, uint64_t Entry, uint64_t Size) {
++// Returns false if the code can't be read (any more).
++static bool HashGuestRange(uint64_t& H, uint64_t Entry, uint64_t Size) {
+   HashMix(H, Entry);
+   HashMix(H, Size);
+   const auto* P = reinterpret_cast<const uint8_t*>(Entry);
+-  uint64_t i = 0;
+-  for (; i + 8 <= Size; i += 8) {
+-    uint64_t V;
+-    memcpy(&V, P + i, sizeof(V));
+-    HashMix(H, V);
+-  }
+-  uint64_t Tail = 0;
+-  if (i < Size) {
+-    memcpy(&Tail, P + i, Size - i);
++  while (Size) {
++    uint64_t Words[32] {};
++    const auto Length = std::min<uint64_t>(Size, sizeof(Words));
++    if (!GuestCodeRead::Read(Words, P, Length)) {
++      return false;
++    }
++    for (uint64_t i = 0; i * 8 < Length; ++i) {
++      HashMix(H, Words[i]);
++    }
++    P += Length;
++    Size -= Length;
+   }
+-  HashMix(H, Tail ^ (Size - i) << 56);
++  return true;
+ }
+ 
++// Returns 0 if the code can't be read (any more).
+ static uint64_t HashDecodedBlocks(const FEXCore::Frontend::Decoder::DecodedBlockInformation* BlockInfo) {
+   uint64_t H = 0x9E3779B97F4A7C15ULL ^ BlockInfo->Blocks.size();
+   for (const auto& Block : BlockInfo->Blocks) {
+-    HashGuestRange(H, Block.Entry, Block.Size);
++    if (!HashGuestRange(H, Block.Entry, Block.Size)) {
++      return 0;
++    }
+     // Identical bytes can require different code after a page loses executable permission.
+     HashMix(H, Block.ForceFullSMCDetection);
+     HashMix(H, static_cast<uint64_t>(Block.BlockStatus));
+@@ -164,11 +170,12 @@ static uint64_t HashDecodedBlocks(const FEXCore::Frontend::Decoder::DecodedBlock
+     // NOEXEC/PARTIAL_DECODE bytes may be inaccessible and must not be read here.
+     if (!Block.Size && Block.FailExaminedSize &&
+         (Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::INVALID_INST ||
+-         Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::UNIMPLEMENTED_INST)) {
+-      HashGuestRange(H, Block.Entry, Block.FailExaminedSize);
++         Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::UNIMPLEMENTED_INST) &&
++        !HashGuestRange(H, Block.Entry, Block.FailExaminedSize)) {
++      return 0;
+     }
+   }
+-  return H;
++  return H ? H : 1;
+ }
+ 
+ ContextImpl::JITBlockInfo ContextImpl::GetBlockInfoFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) const {
+@@ -1158,6 +1165,13 @@ uintptr_t ContextImpl::TryReuseBlock(FEXCore::Core::InternalThreadState* Thread,
+ 
+   Thread->FrontendDecoder->DecodeLoop(reinterpret_cast<const uint8_t*>(GuestRIP));
+   const auto* BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
++  // Protect the pages before the bytes are compared, like GenerateIR does before its last decode: a write from then on
++  // faults and waits for CodeInvalidationMutex, then invalidates the block that is put back here.
++  for (auto CodePage : BlockInfo->CodePages) {
++    if (!Thread->LookupCache->HasCodeInPage(CodePage) && SyscallHandler->QueryGuestExecutableRange(Thread, CodePage).Writable) {
++      SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
++    }
++  }
+   if (HashDecodedBlocks(BlockInfo) != Entry.Hash) {
+     Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst);
+     return 0;
+@@ -1394,8 +1408,8 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
+   }
+ 
+   // Remember translations of code that can be rewritten, for TryReuseBlock.
+-  if (NeedsAddGuestCodeRanges && !SyscallHandler->HasGuestBreakpoints() && !Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC] &&
+-      SyscallHandler->QueryGuestExecutableRange(Thread, GuestRIP).Writable) {
++  if (NeedsAddGuestCodeRanges && Thread->ReuseDecodeHash && !SyscallHandler->HasGuestBreakpoints() &&
++      !Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC] && SyscallHandler->QueryGuestExecutableRange(Thread, GuestRIP).Writable) {
+     std::scoped_lock lk(ReuseCacheMutex);
+     if (ReuseCache.size() >= 262144) {
+       ReuseCache.clear();
