@@ -44,7 +44,7 @@ The x86_64 build:
 
 The parts:
 
-- **Mullion `33b18241`** (from `aaa41972`): upstream's work until 29 December (aaf2tbz/mullion#42) with ours on top, and Direct3D 9 accepts any SDK version, such as EverQuest's 31 (aaf2tbz/mullion#40, #306).
+- **Mullion `bc19ddf2`** (from `aaa41972`): upstream's work until 29 December (aaf2tbz/mullion#42) with ours on top, and Direct3D 9 accepts any SDK version, such as EverQuest's 31 (aaf2tbz/mullion#40, #306).
   - Shader caches are built again once, and Macs with 16 GB or less report all their graphics memory unless `dxgi.maxDeviceMemory` is set.
   - `MULLION_D3D12_PARALLEL_RENDER`, `MULLION_D3D12_UPLOAD_CHECK`, `MULLION_D3D12_SPRITE_SHADERS` and `MULLION_PIPELINE_REPLAY_THREADS` are gone.
   - Not yet tried in a game.
