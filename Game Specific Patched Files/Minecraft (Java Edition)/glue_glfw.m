@@ -299,7 +299,9 @@ GLFWwindow *glfwCreateWindow(int width, int height, const char *title, GLFWmonit
         if (!windows[i].window) w = &windows[i];
     if (!w) return NULL;
     real.window_hint(GLFW_CLIENT_API, GLFW_NO_API);
-    GLFWwindow *window = real.create_window(width, height, title, monitor, shared ? shared->window : NULL);
+    /* The contexts share below: GLFW's own window has none, and GLFW refuses
+     * to share with one ("The specified window has no context"). */
+    GLFWwindow *window = real.create_window(width, height, title, monitor, NULL);
     real.window_hint(GLFW_CLIENT_API, GLFW_OPENGL_API);
     if (!window) return NULL;
     NSWindow *nswindow = glfwGetCocoaWindow(window);
