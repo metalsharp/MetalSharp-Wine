@@ -1849,6 +1849,11 @@ static void int_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     struct thread_data *data = init_handler( sigcontext );
     HANDLE handle;
 
+    if (msync_defer_signal( data, signal ))
+    {
+        leave_handler( data, sigcontext );
+        return;
+    }
     if (p__wine_ctrl_routine)
     {
         if (!NtCreateThreadEx( &handle, THREAD_ALL_ACCESS, NULL, NtCurrentProcess(),
@@ -1894,6 +1899,11 @@ static void quit_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     ucontext_t *sigcontext = _sigcontext;
     struct thread_data *data = init_handler( sigcontext );
 
+    if (msync_defer_signal( data, signal ))
+    {
+        leave_handler( data, sigcontext );
+        return;
+    }
     if (is_inside_syscall( data, SP_sig(sigcontext) )) abort_thread(0);
     user_mode_abort_thread( 0, get_syscall_frame( data ));
 }
@@ -1941,6 +1951,12 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     extern const ULONG_PTR __wine_unix_call_dispatcher_kernel_stack_ptr;
     extern const ULONG_PTR __wine_unix_call_dispatcher_user_stack;
     extern const ULONG_PTR call_user_mode_callback_user_stack_ptr;
+
+    if (msync_defer_signal( data, signal ))
+    {
+        leave_handler( data, sigcontext );
+        return;
+    }
 
     /* if we're in a syscall dispatcher, but not yet on the syscall stack, construct
      * the frame now from the signal context. */
