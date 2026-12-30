@@ -250,9 +250,11 @@ is newer, the app asks whether to update. On Yes, it downloads the release's
 same Developer ID team as the app, and accepted by Gatekeeper. The new app
 replaces this one (in `/Applications` when this one cannot be replaced) and
 opens. It then installs its own release, with the install scripts and module
-it carries, into every bottle and prefix that has WineMetalGL. To try updating
-without a release, set `WINEMETALGL_UPDATE_FEED` to the URL (`file://` works)
-of a release in the JSON of GitHub's releases API.
+it carries, into every bottle and prefix where WineMetalGL is on. One where it
+is off is left alone, files and all, and gets the new release when WineMetalGL
+is switched on there. To try updating without a release, set
+`WINEMETALGL_UPDATE_FEED` to the URL (`file://` works) of a release in the
+JSON of GitHub's releases API.
 `WINEMETALGL_UPDATE_TESTING=1` accepts the ad hoc signatures of local builds.
 `WINEMETALGL_SETTINGS_HOME` gives the app another home directory, with its own
 defaults, so made-up prefixes can be used.
@@ -280,6 +282,59 @@ the `.exe` that draws the game (not its launcher). A value the environment
 sets wins over the game's file, and the log says so (`winemetalgl.conf:
 NAME=value not applied, the environment sets ...`).
 
+## NotProton plugin
+
+A plugin for [NotProton](https://github.com/NotProtonNot/NotProton) 1.3.2 or
+later that turns WineMetalGL on per game, on the game's Compatibility page in
+Steam. Install in WineMetalGL Settings stays as it is; use one or the other for
+a NotProton runner (see below).
+
+`scripts/stage-notproton-plugin.sh` packs it (`src/notproton`) from the two Wine
+releases, staged by `scripts/stage-release.sh` and
+`scripts/stage-release-arm64.sh` or unpacked from a release's archives:
+
+```sh
+scripts/stage-notproton-plugin.sh winemetalgl-<version>-x86_64 winemetalgl-<version>-arm64 \
+    winemetalgl-<version>-notproton.tar.gz
+NP="$HOME/Library/Application Support/notproton"
+mkdir -p "$NP"
+tar -xzf winemetalgl-<version>-notproton.tar.gz -C "$NP"
+```
+
+Then open the game's Properties in Steam, Compatibility. The section
+**WineMetalGL** has:
+
+- **Enable WineMetalGL (ARM64)** or **(Rosetta)**, whichever the game's
+  compatibility tool is. Each is a switch of its own, so turn WineMetalGL on
+  again after changing a game from one kind of tool to the other.
+- **UpscaleGL**, **Frame rate limit** and **Logging**: `WINEMETALGL_UPSCALE`,
+  `WINEMETALGL_MAX_FRAME_RATE` and `WINEMETALGL_LOG` for this game.
+  **Default** sets nothing, so what WineMetalGL Settings has applies.
+
+With the switch on, NotProton runs the game with a copy of its runner that has
+the Wine module, puts the forwarding `opengl32.dll` into the prefix and sets
+`opengl32=n` for that launch. With it off, the next launch uses the plain runner
+and puts the prefix's own `opengl32.dll` back; an unused `winemetalgl.dll` stays
+in the prefix. NotProton keeps the switches in the game's launch options, so they
+outlast a new runner, prefix or plugin. To update the plugin, unpack the new one
+over it. To remove it, delete `winemetalgl`, `plugins/winemetalgl.conf` and
+`variants/winemetalgl.conf` from NotProton's folder.
+
+With the switch on, NotProton still leaves the plugin out for a runner that
+WineMetalGL Settings has installed WineMetalGL into, since a plugin may not
+replace files a runner has. To change over, turn WineMetalGL off for those games
+in WineMetalGL Settings, quit them, and take the module out of the runners (not
+out of the copies NotProton builds for plugins, which have a `+` in their name):
+
+```sh
+find "$HOME/Library/Application Support/notproton/runners" -type f ! -path '*/runners/*+*' \
+    \( -name winemetalgl.dll -o -name winemetalgl.so -o -name libwinemetalgl.dylib \
+    -o -name x87sidecar \) -delete
+```
+
+`steamapps/compatdata/<appid>/notproton-run.log` says what NotProton did with
+the plugin.
+
 ## Checking that a program uses the core
 
 Look at a program's `GL_RENDERER` string: it ends in `(WineMetalGL)`, for
@@ -301,6 +356,7 @@ no `opengl32=native` override, and the program got Wine's own OpenGL.
 | `WINEMETALGL_TRACE=1` | Log every GL call |
 | `WINEMETALGL_STATS=1` | Log per-frame statistics: frame and GL time, draws, passes and why they ended, command buffers, pipeline compiles, CPU conversions, readbacks, indirect draw commands read by the GPU or (after a wait) the CPU, and why the CPU reads them (each reason described once per program), and the memory the Metal device has allocated (growing while a scene stands still means GPU resources are retained); every 60 frames, the costliest commands |
 | `WINEMETALGL_PASS_PROFILE=1` | Time every Metal encoder on the GPU and log (category `perf`, info: `WINEMETALGL_LOG=perf:2`) every 3 seconds the GPU milliseconds per second each kind of encoder took, by its target and the programs it ran, named by their `KHR_debug` labels. Encoder times overlap on tile-based GPUs, so their sum can exceed the frame time |
+| `WINEMETALGL_VISIBLE_REGION=0` | Show a GL window's layer everywhere except holes for its child windows, instead of only in the window's visible region (the parts no sibling, sibling of an ancestor, child or window region above it covers, as Windows clips a GL window's pixels) |
 | `WINEMETALGL_BATCH=0` | Make every GL call its own unix call (by default the module batches calls that return nothing and take values, and runs them before the next other call) |
 | `WINEMETALGL_COMMIT_DRAWS=<n>` | Commit the recorded work to the GPU once it holds `n` draws (default 256), so the GPU runs a frame's work while the CPU records the rest: where a draw starts a render pass, or within one past `8 × n` draws (a commit ends the pass); 0 commits only when a GL call needs the GPU's results and at SwapBuffers |
 | `WINEMETALGL_TRANSIENT_MB=<n>` | What per-draw data (vertex captures, rewritten indices, geometry shader emulation's buffers) may take in megabytes before a draw waits for the GPU to finish earlier work and reuses its memory, instead of allocating more. By default an eighth of the memory Metal recommends for the GPU (2048 on a 16 GB Mac), at least 256. Without a limit, a program the GPU cannot keep up with kept every queued frame's data: 14 GB with a Minecraft shader pack that voxelizes the world in a geometry shader |
@@ -316,13 +372,13 @@ no `opengl32=native` override, and the program got Wine's own OpenGL.
 | `WINEMETALGL_GPU_FAMILY=<n>` | Take the GPU as an Apple`<n>` GPU (7 M1, 8 M2, 9 M3 and M4, 10 M5): the features of later families are off, as on those GPUs, for testing their fallbacks on a newer Mac. It never turns on a feature the GPU lacks |
 | `WINEMETALGL_VERTEX_OFFSETS16=1` | Draw with vertex starts and base vertices past 16 bits through CPU-written indices, as on macOS virtual machines' GPU (for testing that path) |
 | `WINEMETALGL_PREWARM=0` | Compile a program's Metal functions at its first draw instead of in the background after it links |
-| `WINEMETALGL_PIPELINE_CACHE=0`, `=<directory>` | Turn off, or move, the on-disk pipeline cache. Render and compute pipelines are kept compiled in a Metal binary archive per program (and per `--gameDir`/working directory under `java`), WineMetalGL build, GPU and macOS build, in `~/Library/Caches/WineMetalGL/pipelines` by default. A pipeline compiles once, not once per run. Archives from older macOS builds are removed automatically, and past 1 GB (`WINEMETALGL_PIPELINE_CACHE_MAX_MB`) the least recently used archives go |
+| `WINEMETALGL_PIPELINE_CACHE=0`, `=<directory>` | Turn off, or move, the on-disk pipeline cache. Render and compute pipelines are kept compiled in sharded Metal binary archives (up to 32 pipelines per shard, never reopened for writing) per program (and per `--gameDir`/working directory under `java`), WineMetalGL build, GPU and macOS build, in `~/Library/Caches/WineMetalGL/pipelines` by default. A pipeline compiles once, not once per run. Archives from older macOS builds are removed automatically, and past 1 GB (`WINEMETALGL_PIPELINE_CACHE_MAX_MB`) the least recently used archives go |
 | `WINEMETALGL_SHADER_CACHE=0` | Turn off the on-disk shader cache. Programs' GLSL-to-MSL translations are kept per link inputs and WineMetalGL build (told apart by the core's image UUID, so a copied or re-signed core keeps its cache), in `~/Library/Caches/WineMetalGL/shaders` by default. A program linked again in a later run skips compiling and translating its shaders. Past 512 MB the least recently used files go |
 | `WINEMETALGL_GPU_TIMERS=0` | Time `GL_TIME_ELAPSED` queries by committing command buffers at their begin and end instead of by GPU timestamps of the encoders in between |
 | `WINEMETALGL_PREDICT_PIPELINES=0` | Do not build pipelines ahead of their first draw. By default, the render state of each new pipeline is built in the background for the other programs with the same vertex inputs and fragment outputs, so an effect's first draw does not wait for the Metal compiler |
 | `WINEMETALGL_THREAD_QOS=0` | Leave thread priorities alone. By default, a thread that makes a context current, and the thread that presents frames at swap interval 0, ask macOS for the user-interactive quality-of-service class, as a native game's render thread does, so they keep performance cores while a game's worker threads load every core |
 | `WINEMETALGL_INVARIANCE=0` | Compile vertex positions for invariance only in shaders that declare `invariant`. By default every vertex shader computes positions the same way, so passes that test depth for equality against another pass's depth (pre-passes, decals) match exactly under relaxed math |
-| `WINEMETALGL_STRICT_GLSL=1` | Refuse desktop GLSL with faults that desktop drivers let through and shader packs ship with. By default a shader that fails to compile only because of an error inside a function nothing calls, a uniform declared again after an unnamed uniform block declared it with the same type, an initializer on a shader output (the output is set at the start of `main()` instead), or a `textureOffset` family lookup of a 2D sampler whose offset is not a constant expression, is compiled without the fault, and a shader without `#version` that converts an int to a float implicitly is compiled as GLSL 1.20, which allows it (`src/core/shader/tolerance.h`), with a warning in its info log and in WineMetalGL's log. OpenGL ES contexts are always strict |
+| `WINEMETALGL_STRICT_GLSL=1` | Refuse desktop GLSL with faults that desktop drivers let through and shader packs ship with. By default a shader that fails to compile only because of an error inside a function nothing calls, a uniform declared again after an unnamed uniform block declared it with the same type, an initializer on a shader output (the output is set at the start of `main()` instead), a `textureOffset` family lookup of a 2D sampler whose offset is not a constant expression, or an extraneous semicolon at global scope before GLSL 4.60, is compiled without the fault, and a shader without `#version` that converts an int to a float implicitly is compiled as GLSL 1.20, which allows it (`src/core/shader/tolerance.h`), with a warning in its info log and in WineMetalGL's log. OpenGL ES contexts are always strict |
 | `WINEMETALGL_SAFE_MATH=1` | Compile shaders with Metal's safe math. By default they compile with relaxed math without reassociation: arithmetic runs in the order the shader writes it, as GL drivers compile GLSL, with fused multiply-adds (infinities and NaN are kept). Safe math keeps the order too, at a large cost to arithmetic-heavy shaders (Minecraft's BSL shaders run about 45% slower). iOS 17 has no relaxed math: shaders compile with safe math there |
 | `WINEMETALGL_SAFE_MATH=0` | Compile shaders with relaxed math and reassociation: faster still, but it can overflow products a shader keeps finite (SpaceEngine's gas giants, issue #35). On iOS 17 this is Metal's fast math, which also assumes no infinities or NaN |
 | `WINEMETALGL_METALFX=0`, `=<factor>` | Turn off, or set the factor of, MetalFX spatial upscaling of window back buffers. Unset, WineMetalGL follows DXMT's setting: off when `DXMT_METALFX_SPATIAL_SWAPCHAIN=0`, else `d3d11.metalSpatialUpscaleFactor` from `DXMT_CONFIG`, `DXMT_CONFIG_FILE` or the Wine installation's `etc/dxmt.conf` (2 when only `DXMT_METALFX_SPATIAL_SWAPCHAIN=1` is set). Factors above 1 (at most 4) present a back buffer through the MetalFX spatial scaler into a drawable that much larger, on GPUs MetalFX supports |
@@ -332,5 +388,5 @@ no `opengl32=native` override, and the program got Wine's own OpenGL.
 | `WINEMETALGL_SETTINGS=<path>`, `=0` | Read the settings file from there, or none. By default `~/Library/Application Support/WineMetalGL/settings.conf` (written by WineMetalGL Settings) sets the variables of this table the environment does not set |
 | `WINEMETALGL_WINE_DEBUG=1` | Log what the Wine module does (contexts, surfaces, windows): `WINEMETALGL_LOG=wine:3,pe:3` |
 | `WINEMETALGL_EXTENSIONS_LENGTH=<n>` | Keep `glGetString(GL_EXTENSIONS)` to `n` bytes (whole names, oldest first; `0`: the whole string). By default, contexts a program created as OpenGL 1.x or 2.x (legacy `wglCreateContext` asks for 1.0) get 3900 bytes, as older programs copy or print the string into fixed buffers (Jedi Academy overran a 4096-byte one); `glGetStringi` always lists every extension |
-| `WINEMETALGL_MAX_FRAME_RATE=<fps>` | Limit the frame rate: `SwapBuffers` returns at most `fps` times a second, with or without vsync (`30`, `40`, `59.94`...); per game in its `winemetalgl.conf`. For older games that tie their physics to the frame rate and have no limit of their own but vsync, which runs them at 120 fps on a 120 Hz display, or to save battery. With vsync, a limit that divides the screen's refresh rate (`30`, `40` or `60` at 120 Hz) is paced by the display, every frame shown for the same number of refreshes; another keeps its average with uneven frames (`45` at 120 Hz: 3, 3, then 2 refreshes). Off by default; it can also go in the settings file |
+| `WINEMETALGL_MAX_FRAME_RATE=<fps>` | Limit the frame rate: `SwapBuffers` returns at most `fps` times a second, with or without vsync (`30`, `40`, `59.94`...); per game in its `winemetalgl.conf`. For older games that tie their physics to the frame rate and have no limit of their own but vsync, which runs them at 120 fps on a 120 Hz display, or to save battery. With vsync, a limit that divides the screen's refresh rate (`30`, `40` or `60` at 120 Hz) is paced by the display, every frame shown for the same number of refreshes; another keeps its average with uneven frames (`45` at 120 Hz: 3, 3, then 2 refreshes). While the window is not on screen (minimized, hidden, a locked screen), a timer keeps the limit. Off by default; it can also go in the settings file |
 | `WINEMETALGL_VENDOR`, `WINEMETALGL_RENDERER` | Replace the `GL_VENDOR` and `GL_RENDERER` strings, for games that refuse unknown vendors |

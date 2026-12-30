@@ -117,6 +117,9 @@ private:
     // must still keep the limit (see surface.mm).
     int presentRefreshes(bool& timed) const;
     uint64_t nextFrameTime_ = 0;  // mach_absolute_time units; 0 before the first frame
+    // Frames in a row that did not reach a display, while it should keep the
+    // limit (the presented handlers count, and may outlive the surface).
+    std::shared_ptr<std::atomic<int>> unshownFrames_ = std::make_shared<std::atomic<int>>(0);
     void ensurePresentPipeline();
     // Encodes the full-screen copy of `source` into `drawable`.
     void encodePresent(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> source, id<MTLTexture> target);

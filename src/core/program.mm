@@ -186,7 +186,11 @@ id<MTLFunction> compileFunctionUncached(const std::string& msl, const std::strin
         const char* v = std::getenv("WINEMETALGL_INVARIANCE");
         return !(v && v[0] == '0');
     }();
-    options.preserveInvariance = invarianceAlways || msl.find("invariant]]") != std::string::npos;
+    const bool positionStage = stage != static_cast<int>(shader::Stage::Fragment) &&
+                               stage != static_cast<int>(shader::Stage::Compute) &&
+                               stage != static_cast<int>(shader::Stage::TessControl) &&
+                               stage != static_cast<int>(shader::Stage::Task);
+    options.preserveInvariance = (positionStage && invarianceAlways) || msl.find("invariant]]") != std::string::npos;
     NSError* error = nil;
     id<MTLLibrary> library = [Device::get().mtl() newLibraryWithSource:[NSString stringWithUTF8String:(orderedPrefix + msl).c_str()]
                                                                options:options

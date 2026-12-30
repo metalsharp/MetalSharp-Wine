@@ -212,6 +212,7 @@ static int dc_pixel_format( UINT64 hdc, UINT64 hwnd )
 }
 
 C_ASSERT( WMGL_WINDOW_MAX_HOLES == WMGL_MAX_HOLES );
+C_ASSERT( WMGL_WINDOW_MAX_VISIBLE == WMGL_MAX_VISIBLE );
 
 static void to_placement( const struct wmgl_window_placement *from, struct wmgl_placement *to )
 {
@@ -241,6 +242,15 @@ static void to_placement( const struct wmgl_window_placement *from, struct wmgl_
         to->holes[i].y = from->holes[i].y;
         to->holes[i].width = from->holes[i].width;
         to->holes[i].height = from->holes[i].height;
+    }
+    to->visible_region = from->visible_region;
+    to->visible_count = from->visible_count < WMGL_MAX_VISIBLE ? from->visible_count : WMGL_MAX_VISIBLE;
+    for (i = 0; i < to->visible_count; i++)
+    {
+        to->visible_rects[i].x = from->visible_rects[i].x;
+        to->visible_rects[i].y = from->visible_rects[i].y;
+        to->visible_rects[i].width = from->visible_rects[i].width;
+        to->visible_rects[i].height = from->visible_rects[i].height;
     }
 }
 

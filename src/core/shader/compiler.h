@@ -82,6 +82,11 @@ constexpr uint32_t kMaxStageAtomicCounterBuffers = 8;
 // The residency textures of the samplers and images sparse lookups read
 // (SparseTexture::residency): textures 32..63, in the order of 0..31.
 constexpr uint32_t kSlotFirstResidency = 32;
+// Samplers only read with texelFetch / textureSize (no filtering or sampler
+// state): discrete textures 64..95 so they do not consume Metal's 16 sampler
+// slots or spill filtered samplers into an argument buffer.
+constexpr uint32_t kSlotFirstFetchTexture = 64;
+constexpr uint32_t kMaxStageFetchTextures = 32;
 // Shader storage blocks (GL 4.3): one argument buffer per stage function at
 // buffer 28 (geometry and tessellation emulation kernels and the evaluation
 // vertex function included), holding a device pointer per block element (ids
@@ -104,6 +109,9 @@ struct CompileResult {
 
 // Parses a single shader for glCompileShader (status and info log only).
 CompileResult compile(Stage stage, const std::string& source);
+
+// Runs glslang's preprocessor on a desktop shader (empty on failure).
+std::string preprocess(Stage stage, const std::string& source);
 
 // glCompileShader in OpenGL ES contexts: the status and log under GLSL ES's
 // rules (no #version: GLSL ES 1.00), and `desktop`, the shader as the GLSL

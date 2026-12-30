@@ -499,6 +499,77 @@ static BOOL is_tracked( HWND hwnd )
     return found;
 }
 
+/* WINEMETALGL_VISIBLE_REGION=0: holes for child windows only, as before the
+ * visible region was used. */
+static BOOL use_visible_region(void)
+{
+    static int use = -1;
+    if (use < 0)
+    {
+        const char *value = getenv( "WINEMETALGL_VISIBLE_REGION" );
+        use = !(value && !strcmp( value, "0" ));
+    }
+    return use;
+}
+
+/* The window's visible region in the top-level window's client area, as
+ * user32 computes it for a DC of the window that clips siblings and
+ * children: on Windows, a GL window's pixels show only there. Everything a
+ * window above it covers (a sibling, a sibling of an ancestor, a window
+ * region such as a splitter's handle) is out of it; a WS_EX_TRANSPARENT
+ * window is not, as on Windows. Leaves visible_region 0 when user32 gives
+ * no region or one of more than WMGL_MAX_VISIBLE rectangles. */
+static void visible_region( HWND hwnd, HWND top_level, const RECT *clip, struct wmgl_window_placement *placement )
+{
+    HDC hdc;
+    HRGN region, limit;
+    RGNDATA *data = NULL;
+    DWORD size, i;
+    POINT origin = {0, 0};
+    int got = 0;
+
+    if (!(region = CreateRectRgn( 0, 0, 0, 0 ))) return;
+    if ((hdc = GetDCEx( hwnd, NULL, DCX_CACHE | DCX_CLIPSIBLINGS | DCX_CLIPCHILDREN )))
+    {
+        got = GetRandomRgn( hdc, region, SYSRGN );   /* screen coordinates */
+        ReleaseDC( hwnd, hdc );
+    }
+    if (got == 1)
+    {
+        /* to the top-level window's client area, and within the ancestors' client areas */
+        MapWindowPoints( top_level, HWND_DESKTOP, &origin, 1 );
+        OffsetRgn( region, -origin.x, -origin.y );
+        if ((limit = CreateRectRgnIndirect( clip )))
+        {
+            CombineRgn( region, region, limit, RGN_AND );
+            DeleteObject( limit );
+        }
+        if ((size = GetRegionData( region, 0, NULL )) && (data = malloc( size )) && GetRegionData( region, size, data ) &&
+            wmgl_visible_region_fits( data->rdh.nCount, WMGL_MAX_VISIBLE ))
+        {
+            const RECT *rects = (const RECT *)data->Buffer;
+            placement->visible_count = data->rdh.nCount;
+            for (i = 0; i < data->rdh.nCount; i++)
+            {
+                placement->visible_rects[i].x = rects[i].left;
+                placement->visible_rects[i].y = rects[i].top;
+                placement->visible_rects[i].width = rects[i].right - rects[i].left;
+                placement->visible_rects[i].height = rects[i].bottom - rects[i].top;
+            }
+            placement->visible_region = 1;
+        }
+        else
+            WMGL_WARN( "window %p: visible region not used (%lu rectangles)\n", hwnd, data ? data->rdh.nCount : 0 );
+    }
+    else
+        WMGL_TRACE( "window %p: no visible region (GetRandomRgn %d)\n", hwnd, got );
+    free( data );
+    DeleteObject( region );
+    if (placement->visible_region)
+        WMGL_TRACE( "window %p: visible region %u rects in (%d,%d %dx%d)\n", hwnd, placement->visible_count, placement->x,
+                    placement->y, placement->width, placement->height );
+}
+
 /* Where a window is (wmgl_window_placement), in pixels no DPI awareness
  * has scaled; `gone`, a child window going away, makes no hole. */
 static void hwnd_placement( HWND hwnd, HWND gone, struct wmgl_window_placement *placement )
@@ -557,13 +628,71 @@ static void hwnd_placement( HWND hwnd, HWND gone, struct wmgl_window_placement *
         hole->width = rect.right - rect.left;
         hole->height = rect.bottom - rect.top;
     }
+    if (use_visible_region()) visible_region( hwnd, top_level, &clip, placement );
     SetThreadDpiAwarenessContext( awareness );
+}
+
+/* Places the windows with a drawable under `root` (NULL: all of them),
+ * with their visible regions; with `changed`, only those that window
+ * overlaps (the later call catches one that moved away). */
+static void place_tracked_windows( HWND root, HWND changed, HWND gone )
+{
+    struct wmgl_place_window_params params;
+    HWND list[sizeof(windows) / sizeof(windows[0])];
+    RECT moved = {0}, rect;
+    unsigned int i, count;
+
+    if (changed && !GetWindowRect( changed, &moved )) changed = NULL;
+    AcquireSRWLockShared( &windows_lock );
+    count = window_count;
+    memcpy( list, windows, count * sizeof(list[0]) );
+    ReleaseSRWLockShared( &windows_lock );
+    for (i = 0; i < count; i++)
+    {
+        if (list[i] == gone || !IsWindow( list[i] )) continue;
+        if (root && GetAncestor( list[i], GA_ROOT ) != root) continue;
+        if (changed && changed != list[i] && (!GetWindowRect( list[i], &rect ) ||
+            !wmgl_rects_overlap( rect.left, rect.top, rect.right, rect.bottom, moved.left, moved.top, moved.right, moved.bottom )))
+            continue;
+        hwnd_placement( list[i], gone && GetAncestor( gone, GA_PARENT ) == list[i] ? gone : NULL, &params.window );
+        wmgl_unix_call( unix_wmgl_place_window, &params );
+    }
+}
+
+static LONG placing_later;
+static HANDLE place_later_timer;
+
+static void CALLBACK place_later_callback( void *param, BOOLEAN fired )
+{
+    HANDLE timer = InterlockedExchangePointer( &place_later_timer, NULL );
+
+    InterlockedExchange( &placing_later, 0 );
+    if (timer) DeleteTimerQueueTimer( NULL, timer, NULL );  /* does not wait */
+    place_tracked_windows( NULL, NULL, NULL );
+}
+
+/* Once more, PLACE_LATER_MS after a change, from a pool thread: a program
+ * that draws only when something changes (a CAD view at rest) still gets
+ * its layer masked to the final layout. Changes in between share one call. */
+#define PLACE_LATER_MS 30
+static void place_tracked_windows_later(void)
+{
+    HANDLE timer;
+
+    if (InterlockedCompareExchange( &placing_later, 1, 0 )) return;
+    if (CreateTimerQueueTimer( &timer, NULL, place_later_callback, NULL, PLACE_LATER_MS, 0,
+                               WT_EXECUTEDEFAULT | WT_EXECUTEONLYONCE ))
+        InterlockedExchangePointer( &place_later_timer, timer );
+    else
+        InterlockedExchange( &placing_later, 0 );
 }
 
 /* A child window of a window with a drawable was created, shown, hidden,
  * moved, given to another parent or destroyed: the drawable's layer makes
  * room for it now, as a program that stops swapping while it plays a movie
- * in it would not have us see before the movie ends. */
+ * in it would not have us see before the movie ends. With the visible
+ * region, any window of the same top-level window counts, since a sibling
+ * or an ancestor's sibling can cover a GL window too. */
 static void CALLBACK child_window_event( HWINEVENTHOOK hook, DWORD event, HWND hwnd, LONG object, LONG child,
                                          DWORD thread, DWORD time )
 {
@@ -571,6 +700,17 @@ static void CALLBACK child_window_event( HWINEVENTHOOK hook, DWORD event, HWND h
     HWND parent;
 
     if (object != OBJID_WINDOW || child != CHILDID_SELF || !hwnd) return;
+    if (use_visible_region())
+    {
+        /* Place the GL windows it overlaps now, and all of them once more
+         * when the change is complete (a window being hidden is still
+         * visible here, and one that moved away overlaps no longer). */
+        if (!wmgl_event_changes_cover( event )) return;
+        place_tracked_windows( GetAncestor( hwnd, GA_ROOT ), hwnd,
+                               event == EVENT_OBJECT_HIDE || event == EVENT_OBJECT_DESTROY ? hwnd : NULL );
+        place_tracked_windows_later();
+        return;
+    }
     if (!(GetWindowLongW( hwnd, GWL_STYLE ) & WS_CHILD) || !(parent = GetAncestor( hwnd, GA_PARENT ))) return;
     if (!is_tracked( parent )) return;
     hwnd_placement( parent, event == EVENT_OBJECT_HIDE || event == EVENT_OBJECT_DESTROY ? hwnd : NULL, &params.window );

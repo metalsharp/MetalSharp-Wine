@@ -580,9 +580,12 @@ void BlitFramebuffer(Context& ctx, GLint srcX0, GLint srcY0, GLint srcX1, GLint 
                        tryCopy(ctx, srcStencil, stencilW, stencilH, dst.stencil, dst.width, dst.height, srcRect, dstRect)))
         blitStencil(ctx, srcStencil, stencilW, stencilH, dst.stencil, dstFormats.depth, dst.samples, dst.width, dst.height,
                     srcRect, dstRect);
-    // Draws after the blit start a fresh pass with their own state.
-    ctx.stream().endEncoder();
-    ctx.markDirty(kDirtyAll);
+    // Draws after a render-pass blit start a fresh pass with their own state;
+    // keep an open blit encoder so consecutive copy blits coalesce into one.
+    if (ctx.stream().currentRender()) {
+        ctx.stream().endEncoder();
+        ctx.markDirty(kDirtyAll);
+    }
 }
 
 namespace {

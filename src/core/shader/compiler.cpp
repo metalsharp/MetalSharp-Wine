@@ -204,6 +204,162 @@ std::vector<uint32_t> rectImagesAs2D(std::vector<uint32_t> spirv) {
     return spirv;
 }
 
+// Rewrites non-array UniformConstant OpTypeSampledImage variables whose every
+// use is OpLoad -> OpImage (texelFetch / textureSize / textureQueryLevels,
+// never filtered sampling or passed to a helper function) to OpTypeImage.
+// SPIRV-Cross then emits a bare Metal texture with no sampler parameter,
+// keeping Metal's 16 discrete sampler slots free for filtered textures.
+std::vector<uint32_t> demoteFetchOnlySamplers(std::vector<uint32_t> spirv,
+                                              const std::unordered_set<uint32_t>& excludedVars) {
+    if (spirv.size() < 5) return spirv;
+    constexpr uint32_t kOpName = 5, kOpMemberName = 6, kOpEntryPoint = 15;
+    constexpr uint32_t kOpTypeImage = 25, kOpTypeSampledImage = 27, kOpTypePointer = 32;
+    constexpr uint32_t kOpVariable = 59, kOpLoad = 61, kOpDecorate = 71, kOpMemberDecorate = 72;
+    constexpr uint32_t kOpGroupDecorate = 74, kOpCopyObject = 83, kOpImage = 100;
+    constexpr uint32_t kOpDecorateString = 5632, kOpMemberDecorateString = 5633;
+    constexpr uint32_t kStorageUniformConstant = 0;
+    constexpr uint32_t kDimCube = 3, kDimBuffer = 5;
+
+    auto isMetaOp = [](uint32_t op) {
+        return op == kOpName || op == kOpMemberName || op == kOpEntryPoint || op == kOpDecorate ||
+               op == kOpMemberDecorate || op == kOpGroupDecorate || op == kOpDecorateString ||
+               op == kOpMemberDecorateString;
+    };
+
+    struct ImageTypeInfo {
+        uint32_t dim = 0, depth = 0, sampled = 0;
+        size_t endOffset = 0;
+    };
+    struct Candidate {
+        uint32_t imgType = 0;
+        size_t varOffset = 0;
+        bool hasLoad = false;
+        bool disqualified = false;
+    };
+    std::unordered_map<uint32_t, ImageTypeInfo> imageTypes;
+    std::unordered_map<uint32_t, uint32_t> sampledImageTypes;  // siType -> imgType
+    std::unordered_map<uint32_t, uint32_t> ucPtrToPointee;     // ptrType -> pointee
+    std::unordered_map<uint32_t, uint32_t> imgTypeToUcPtr;     // imgType -> existing ptrType
+    std::map<uint32_t, Candidate> candidates;                  // ordered by varId for determinism
+
+    // Pass 1: collect types and candidate UniformConstant sampled-image variables.
+    for (size_t i = 5; i < spirv.size();) {
+        const uint32_t count = spirv[i] >> 16, op = spirv[i] & 0xffff;
+        if (count == 0 || i + count > spirv.size()) return spirv;
+        if (op == kOpTypeImage && count >= 8) {
+            imageTypes[spirv[i + 1]] = {spirv[i + 3], spirv[i + 4], spirv[i + 7], i + count};
+        } else if (op == kOpTypeSampledImage && count >= 3) {
+            sampledImageTypes[spirv[i + 1]] = spirv[i + 2];
+        } else if (op == kOpTypePointer && count >= 4 && spirv[i + 2] == kStorageUniformConstant) {
+            ucPtrToPointee[spirv[i + 1]] = spirv[i + 3];
+            if (imageTypes.count(spirv[i + 3])) imgTypeToUcPtr[spirv[i + 3]] = spirv[i + 1];
+        } else if (op == kOpVariable && count >= 4 && spirv[i + 3] == kStorageUniformConstant) {
+            const uint32_t ptrType = spirv[i + 1], varId = spirv[i + 2];
+            if (!excludedVars.count(varId)) {
+                auto pit = ucPtrToPointee.find(ptrType);
+                if (pit != ucPtrToPointee.end()) {
+                    auto sit = sampledImageTypes.find(pit->second);
+                    if (sit != sampledImageTypes.end()) {
+                        auto iit = imageTypes.find(sit->second);
+                        if (iit != imageTypes.end() && iit->second.sampled == 1 && iit->second.depth == 0 &&
+                            iit->second.dim != kDimCube && iit->second.dim != kDimBuffer) {
+                            candidates[varId] = {sit->second, i, false, false};
+                        }
+                    }
+                }
+            }
+        }
+        i += count;
+    }
+    if (candidates.empty()) return spirv;
+
+    // Pass 2: verify every non-metadata use of each candidate variable is OpLoad.
+    std::unordered_map<uint32_t, uint32_t> loadToVar;
+    std::vector<size_t> loadOffsets;
+    for (size_t i = 5; i < spirv.size();) {
+        const uint32_t count = spirv[i] >> 16, op = spirv[i] & 0xffff;
+        if (op == kOpLoad && count >= 4) {
+            auto cit = candidates.find(spirv[i + 3]);
+            if (cit != candidates.end()) {
+                cit->second.hasLoad = true;
+                loadToVar[spirv[i + 2]] = spirv[i + 3];
+                loadOffsets.push_back(i);
+            }
+        } else if (!isMetaOp(op)) {
+            const size_t start = op == kOpVariable ? 3 : 1;
+            for (size_t k = start; k < count; ++k) {
+                auto cit = candidates.find(spirv[i + k]);
+                if (cit != candidates.end()) cit->second.disqualified = true;
+            }
+        }
+        i += count;
+    }
+
+    // Pass 3: verify every non-metadata use of each OpLoad result is OpImage.
+    std::vector<size_t> opImageOffsets;
+    for (size_t i = 5; i < spirv.size();) {
+        const uint32_t count = spirv[i] >> 16, op = spirv[i] & 0xffff;
+        if (op == kOpImage && count == 4 && loadToVar.count(spirv[i + 3])) {
+            opImageOffsets.push_back(i);
+        } else if (!isMetaOp(op) && op != kOpLoad) {
+            for (size_t k = 1; k < count; ++k) {
+                auto lit = loadToVar.find(spirv[i + k]);
+                if (lit != loadToVar.end()) candidates[lit->second].disqualified = true;
+            }
+        }
+        i += count;
+    }
+
+    // Collect up to kMaxStageFetchTextures surviving candidates.
+    std::unordered_set<uint32_t> demote;
+    for (const auto& [varId, c] : candidates) {
+        if (!c.disqualified && c.hasLoad && demote.size() < kMaxStageFetchTextures) demote.insert(varId);
+    }
+    if (demote.empty()) return spirv;
+
+    // Rewrite OpVariable, OpLoad, and OpImage in place first (before inserting
+    // any new OpTypePointer declarations, so offsets stay valid).
+    std::map<size_t, std::vector<uint32_t>> insertions;  // offset -> new OpTypePointer words
+    for (uint32_t varId : demote) {
+        const Candidate& c = candidates[varId];
+        uint32_t ptrId = 0;
+        auto pit = imgTypeToUcPtr.find(c.imgType);
+        if (pit != imgTypeToUcPtr.end()) {
+            ptrId = pit->second;
+        } else {
+            ptrId = spirv[3]++;
+            imgTypeToUcPtr[c.imgType] = ptrId;
+            auto& ins = insertions[imageTypes[c.imgType].endOffset];
+            ins.push_back((4u << 16) | kOpTypePointer);
+            ins.push_back(ptrId);
+            ins.push_back(kStorageUniformConstant);
+            ins.push_back(c.imgType);
+        }
+        spirv[c.varOffset + 1] = ptrId;
+    }
+    for (size_t off : loadOffsets) {
+        const uint32_t varId = spirv[off + 3];
+        if (demote.count(varId)) spirv[off + 1] = candidates[varId].imgType;
+    }
+    for (size_t off : opImageOffsets) {
+        const uint32_t varId = loadToVar[spirv[off + 3]];
+        if (demote.count(varId)) spirv[off] = (4u << 16) | kOpCopyObject;
+    }
+    if (insertions.empty()) return spirv;
+
+    std::vector<uint32_t> out;
+    out.reserve(spirv.size() + insertions.size() * 4);
+    size_t prev = 0;
+    for (const auto& [off, words] : insertions) {
+        out.insert(out.end(), spirv.begin() + static_cast<std::ptrdiff_t>(prev),
+                   spirv.begin() + static_cast<std::ptrdiff_t>(off));
+        out.insert(out.end(), words.begin(), words.end());
+        prev = off;
+    }
+    out.insert(out.end(), spirv.begin() + static_cast<std::ptrdiff_t>(prev), spirv.end());
+    return out;
+}
+
 // A vertex shader without outputs becomes a void function, which Metal only
 // accepts with rasterization disabled: give it a position output (GL leaves
 // the position undefined when the shader does not write it).
@@ -3127,6 +3283,24 @@ EsCompileResult compileEsUncached(Stage stage, const std::string& source);
 
 }  // namespace
 
+std::string preprocess(Stage stage, const std::string& given) {
+    initGlslang();
+    std::string source = given, ignored;
+    if (!withoutGpuExtensions(source, ignored)) return {};
+    const EShLanguage lang = language(stage);
+    const char* text = source.c_str();
+    glslang::TShader pre(lang);
+    pre.setStrings(&text, 1);
+    pre.setPreamble(preamble());
+    configureNoClient(pre, lang);
+    std::string out;
+    glslang::TShader::ForbidIncluder includer;
+    if (!pre.preprocess(resources(), 110, ENoProfile, false, false,
+                        static_cast<EShMessages>(EShMsgOnlyPreprocessor | EShMsgRelaxedErrors), &out, includer))
+        return {};
+    return out;
+}
+
 EsCompileResult compileEs(Stage stage, const std::string& source) {
     // Recent results by stage and source, as compile() keeps.
     static std::mutex mutex;
@@ -5163,6 +5337,12 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
             if (!lowerFp64(spirv, result.log)) return result;
             ResidencyImages residency;
             spirv = addResidencyImages(std::move(spirv), residency);
+            if (s == static_cast<int>(Stage::Fragment) || s == static_cast<int>(Stage::Compute) ||
+                s == static_cast<int>(Stage::Task) || s == static_cast<int>(Stage::Mesh)) {
+                std::unordered_set<uint32_t> sparseVars;
+                for (const auto& [companion, variable] : residency.variables) sparseVars.insert(variable);
+                spirv = demoteFetchOnlySamplers(std::move(spirv), sparseVars);
+            }
             BorderMsl msl(std::move(spirv));
             msl.sparse_residency_images = residency.lookups;
             msl.renameMetalFunctionObjects();
@@ -5494,10 +5674,33 @@ static LinkResult linkImplCore(const LinkInput& input, const CaptureCode* captur
                     return result;
                 }
             }
-            uint32_t unboundResidency = 2 * kSlotFirstResidency;
+            uint32_t nextFetchTexture = kSlotFirstFetchTexture;
+            uint32_t unboundResidency = kSlotFirstFetchTexture + kMaxStageFetchTextures;
             for (const auto& image : resources.separate_images) {
                 const auto companion = residency.variables.find(image.id);
-                if (companion == residency.variables.end()) continue;
+                if (companion == residency.variables.end()) {
+                    if (!active.count(image.id)) continue;
+                    const std::string name = unescapeName(msl.get_name(image.id));
+                    const spirv_cross::SPIRType& type = msl.get_type(image.type_id);
+                    const uint32_t count = type.array.empty() ? 1 : std::max(1u, type.array.back());
+                    msl.set_decoration(image.id, spv::DecorationBinding, uniqueBinding++);
+                    spirv_cross::MSLResourceBinding b;
+                    b.stage = model;
+                    b.desc_set = msl.get_decoration(image.id, spv::DecorationDescriptorSet);
+                    b.binding = msl.get_decoration(image.id, spv::DecorationBinding);
+                    b.count = count;
+                    b.msl_texture = nextFetchTexture;
+                    msl.add_msl_resource_binding(b);
+                    if (auto it = samplerUniformByName.find(name); it != samplerUniformByName.end()) {
+                        const auto element = samplerElement.find(name);
+                        const int first = result.uniforms[it->second].samplerSlot +
+                                          (element != samplerElement.end() ? element->second : 0);
+                        for (uint32_t e = 0; e < count; ++e)
+                            result.samplers[first + e].stageTexture[s] = static_cast<int>(nextFetchTexture + e);
+                    }
+                    nextFetchTexture += count;
+                    continue;
+                }
                 const spirv_cross::SPIRType& type = msl.get_type(image.type_id);
                 uint32_t slot = sparseTextures[companion->second];
                 spirv_cross::MSLResourceBinding b;
