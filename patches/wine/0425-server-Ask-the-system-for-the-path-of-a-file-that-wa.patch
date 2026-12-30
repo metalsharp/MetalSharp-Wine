@@ -1,0 +1,46 @@
+From c59ee7d65afc3e56c9e8ae0330f85a9e0f112189 Mon Sep 17 00:00:00 2001
+From: Avery Felts <260091788+aaf2tbz@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 19:03:58 -0700
+Subject: [PATCH 425/425] server: Ask the system for the path of a file that was opened
+ on macOS.
+
+realpath() looks at each part of the path again, about a third of the time it
+takes to open a file. Opening and closing a file goes from 35 to 21 us. A file
+with several names still goes through realpath(), as any of them could come back.
+---
+ server/fd.c | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/server/fd.c b/server/fd.c
+index e9591023aeb..dea720e856b 100644
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -1953,6 +1953,19 @@ static int open_file_or_dir( const char *name, unsigned int access, int flags, m
+     return fd;
+ }
+ 
++/* The path of an open file, with links resolved as realpath() does. The system knows it, where realpath()
++ * asks for each part of the path. NULL if the file has other names too, any of which it could give. */
++static char *get_fd_path( int unix_fd, const struct stat *st )
++{
++#if defined(__APPLE__) && defined(F_GETPATH)
++    char path[PATH_MAX];
++
++    if (S_ISREG(st->st_mode) && st->st_nlink != 1) return NULL;
++    if (!fcntl( unix_fd, F_GETPATH, path ) && path[0] == '/') return strdup( path );
++#endif
++    return NULL;
++}
++
+ /* open() wrapper that returns a struct fd with no fd user set */
+ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_name,
+                     mode_t *mode, unsigned int access, unsigned int sharing,
+@@ -2062,7 +2075,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
+             goto error;
+         }
+ 
+-        if ((path = dup_fd_name( root, name )))
++        if (!(fd->unix_name = get_fd_path( fd->unix_fd, &st )) && (path = dup_fd_name( root, name )))
+         {
+             fd->unix_name = realpath( path, NULL );
+             free( path );
