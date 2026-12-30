@@ -108,18 +108,20 @@ void removeSaveFolder(const std::string& folder) {
     ::rmdir(folder.c_str());
 }
 
-// The render and compute pipelines of a program, compiled, in a Metal binary
-// archive on disk: ~/Library/Caches/WineMetalGL/pipelines
-// (WINEMETALGL_PIPELINE_CACHE names another directory; 0 turns it off), one
-// file per program instance, WineMetalGL build, GPU and macOS build (a compiled
-// pipeline is only valid for those). A pipeline the archive has is created
+// The render and compute pipelines of a program, compiled, in sharded Metal
+// binary archives on disk: ~/Library/Caches/WineMetalGL/pipelines
+// (WINEMETALGL_PIPELINE_CACHE names another directory; 0 turns it off), scoped
+// per program instance, WineMetalGL build, GPU and macOS build (a compiled
+// pipeline is only valid for those). A pipeline in a loaded shard is created
 // without compiling.
 //
-// The archive loaded from disk is only read, by any thread; pipelines
-// compiled in this run are added on a serial queue to a second copy, which
-// is written back (all of it) shortly after. Both are read from disk off
-// the drawing thread: the first when a context is made (start()), the
-// second on the queue when the first pipeline is added.
+// Each shard holds at most kMaxPipelinesPerShard pipelines and is never
+// reopened for writing: Metal's MTLMetalScriptBuilderImpl::initFromData grows
+// quadratically in the number of pipelines per archive on load, and
+// re-serializing a loaded archive duplicates its pipeline scripts on disk and
+// can crash in initFromData (issue #183). Loaded shards are read-only for any
+// thread; new pipelines compiled in this run go to a fresh empty writing_
+// archive on a serial queue and seal into a new shard file once full.
 class PipelineArchive {
 public:
     static PipelineArchive& get() {
@@ -127,14 +129,14 @@ public:
         return *archive;
     }
 
-    // Starts reading the archive (a game's archive can be hundreds of MB).
+    // Starts reading the archive shards in the background.
     static void start() { get(); }
 
     // Creates the render pipeline from the archive, or compiles it and adds it.
     id<MTLRenderPipelineState> create(MTLRenderPipelineDescriptor* desc, NSError** error) {
         id<MTLDevice> device = Device::get().mtl();
-        if (id<MTLBinaryArchive> archive = loadedArchive()) {
-            desc.binaryArchives = @[ archive ];
+        if (NSArray<id<MTLBinaryArchive>>* archives = loadedArchives()) {
+            desc.binaryArchives = archives;
             id<MTLRenderPipelineState> state = [device newRenderPipelineStateWithDescriptor:desc
                                                                                     options:MTLPipelineOptionFailOnBinaryArchiveMiss
                                                                                  reflection:nil
@@ -153,8 +155,8 @@ public:
     // Creates the compute pipeline from the archive, or compiles it and adds it.
     id<MTLComputePipelineState> create(MTLComputePipelineDescriptor* desc, NSError** error) {
         id<MTLDevice> device = Device::get().mtl();
-        if (id<MTLBinaryArchive> archive = loadedArchive()) {
-            desc.binaryArchives = @[ archive ];
+        if (NSArray<id<MTLBinaryArchive>>* archives = loadedArchives()) {
+            desc.binaryArchives = archives;
             id<MTLComputePipelineState> state = [device newComputePipelineStateWithDescriptor:desc
                                                                                       options:MTLPipelineOptionFailOnBinaryArchiveMiss
                                                                                    reflection:nil
@@ -174,13 +176,12 @@ public:
     }
 
 private:
-    id<MTLBinaryArchive> loadedArchive() {
+    NSArray<id<MTLBinaryArchive>>* loadedArchives() {
         if (!loadedReady_.load(std::memory_order_acquire)) {
-            // Still reading (a large archive takes seconds; it started when
-            // the context was made, usually long before the first draw): a
-            // short wait, then a compile, which Metal's own shader cache
-            // often makes quick, rather than holding the draw. One wait in
-            // all: a game's first frames make many pipelines.
+            // Still reading (started when the context was made, usually before
+            // the first draw): a short wait, then a compile, which Metal's own
+            // shader cache often makes quick, rather than holding the draw.
+            // One wait in all: a game's first frames make many pipelines.
             if (!waited_.exchange(true, std::memory_order_relaxed)) {
                 std::unique_lock<std::mutex> lock(loadMutex_);
                 loadDone_.wait_for(lock, std::chrono::milliseconds(50),
@@ -189,6 +190,21 @@ private:
         }
         return loadedReady_.load(std::memory_order_acquire) ? loaded_ : nil;
     }
+
+    bool parseShardIndex(const std::string& name, int& index) const {
+        if (name.size() <= shardPrefix_.size() + shardSuffix_.size() ||
+            name.compare(0, shardPrefix_.size(), shardPrefix_) != 0 ||
+            name.compare(name.size() - shardSuffix_.size(), shardSuffix_.size(), shardSuffix_) != 0)
+            return false;
+        const char* start = name.c_str() + shardPrefix_.size();
+        char* end = nullptr;
+        const long value = std::isdigit(static_cast<unsigned char>(*start)) ? std::strtol(start, &end, 10) : -1;
+        if (end != name.c_str() + name.size() - shardSuffix_.size() || value < 0 || value > 999999999L) return false;
+        index = static_cast<int>(value);
+        return true;
+    }
+
+    std::string shardName(int index) const { return shardPrefix_ + std::to_string(index) + shardSuffix_; }
 
     PipelineArchive() {
 #if TARGET_OS_SIMULATOR
@@ -219,10 +235,10 @@ private:
         const std::string programKey = archiveProgramKey(hasInstanceHash);
         const std::string buildSuffix = "-" + fileSafe(build) + ".metallib";
         const std::string deviceBuildSuffix = "-" + fileSafe(device.name.UTF8String) + buildSuffix;
-        const std::string fileName = programKey + "-" + version + mathSuffix + deviceBuildSuffix;
+        const std::string legacyFileName = programKey + "-" + version + mathSuffix + deviceBuildSuffix;
         const std::string instancePrefix = hasInstanceHash ? programKey + "-" : std::string();
-        path_ = dir + "/" + fileName;
-        url_ = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path_.c_str()]];
+        shardPrefix_ = programKey + "-" + version + mathSuffix + "-s";
+        shardSuffix_ = deviceBuildSuffix;
         dir_ = dir;
         queue_ = dispatch_queue_create_with_target("winemetalgl.pipeline-archive", DISPATCH_QUEUE_SERIAL,
                                                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
@@ -231,21 +247,53 @@ private:
         // Read on a queue of its own (the archive queue may be saving).
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             @autoreleasepool {
-                struct stat st;
-                const bool exists = ::stat(path_.c_str(), &st) == 0 && st.st_size > 0;
-                id<MTLBinaryArchive> loaded = exists ? open(true) : nil;
-                if (exists && !loaded) ::unlink(path_.c_str());
-                if (loaded) ::utimes(path_.c_str(), nullptr);  // recently used: kept by maintainDirectory
-                full_ = loaded && st.st_size > kMaxBytes;
-                WMGL_INFO(Pipeline, "pipeline cache %s (%s)", path_.c_str(), loaded ? "loaded" : "new");
+                struct ShardFile {
+                    int index;
+                    std::string path;
+                    off_t bytes;
+                };
+                std::vector<ShardFile> shards;
+                if (DIR* d = ::opendir(dir_.c_str())) {
+                    while (dirent* e = ::readdir(d)) {
+                        int index = -1;
+                        if (!parseShardIndex(e->d_name, index)) continue;
+                        const std::string full = dir_ + "/" + e->d_name;
+                        struct stat st;
+                        if (::stat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0)
+                            shards.push_back({index, full, st.st_size});
+                    }
+                    ::closedir(d);
+                }
+                std::sort(shards.begin(), shards.end(), [](const ShardFile& a, const ShardFile& b) { return a.index < b.index; });
+                NSMutableArray<id<MTLBinaryArchive>>* loaded = [NSMutableArray arrayWithCapacity:shards.size()];
+                off_t loadedBytes = 0;
+                int maxIndex = -1;
+                for (const ShardFile& shard : shards) {
+                    if (shard.index > maxIndex) maxIndex = shard.index;
+                    id<MTLBinaryArchive> archive = openFromDisk(shard.path);
+                    if (!archive) {
+                        ::unlink(shard.path.c_str());
+                        continue;
+                    }
+                    ::utimes(shard.path.c_str(), nullptr);  // recently used: kept by maintainDirectory
+                    [loaded addObject:archive];
+                    loadedBytes += shard.bytes;
+                }
+                const int loadedCount = static_cast<int>(loaded.count);
+                WMGL_INFO(Pipeline, "pipeline cache %s/%s*%s (%d shards, %.1f MB)", dir_.c_str(), shardPrefix_.c_str(),
+                          shardSuffix_.c_str(), loadedCount, loadedBytes / 1048576.0);
                 {
                     std::lock_guard<std::mutex> lock(loadMutex_);
-                    loaded_ = loaded;
+                    loaded_ = loadedCount ? [loaded copy] : nil;
+                    nextShard_ = maxIndex + 1;
+                    totalBytes_ = loadedBytes;
+                    full_ = loadedBytes > kMaxBytes || nextShard_ >= kMaxShards;
                     loadedReady_.store(true, std::memory_order_release);
                 }
                 loadDone_.notify_all();
                 dispatch_async(queue_, ^{
-                    if (!stopping_) maintainDirectory(fileName, buildSuffix, deviceBuildSuffix, instancePrefix, defaultDir);
+                    if (!stopping_)
+                        maintainDirectory(legacyFileName, buildSuffix, deviceBuildSuffix, instancePrefix, defaultDir);
                 });
             }
         });
@@ -254,24 +302,32 @@ private:
         std::atexit([] { get().finish(); });
     }
 
-    // The archive at path_, or (fromDisk false) a new one.
-    id<MTLBinaryArchive> open(bool fromDisk) {
+    // Loads one shard from disk (nil on error).
+    id<MTLBinaryArchive> openFromDisk(const std::string& path) {
         MTLBinaryArchiveDescriptor* d = [MTLBinaryArchiveDescriptor new];
-        if (fromDisk) d.url = url_;
+        d.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
         NSError* error = nil;
         id<MTLBinaryArchive> archive = [Device::get().mtl() newBinaryArchiveWithDescriptor:d error:&error];
-        if (!archive && fromDisk)
-            WMGL_WARN(Pipeline, "pipeline cache %s unreadable (%s); starting a new one", path_.c_str(),
+        if (!archive)
+            WMGL_WARN(Pipeline, "pipeline cache %s unreadable (%s); removing shard", path.c_str(),
                       error.localizedDescription.UTF8String);
         return archive;
     }
 
+    // Creates a fresh empty archive for new pipelines (never loads from disk).
+    id<MTLBinaryArchive> openEmpty() {
+        MTLBinaryArchiveDescriptor* d = [MTLBinaryArchiveDescriptor new];
+        NSError* error = nil;
+        return [Device::get().mtl() newBinaryArchiveWithDescriptor:d error:&error];
+    }
+
     // Cleans stale temporary files and save folders (>1h: newer ones can be
-    // another process's save under way), and in the default cache directory
-    // (or when WINEMETALGL_PIPELINE_CACHE_MAX_MB is set) removes archives from
-    // previous macOS builds, superseded WineMetalGL builds of this JVM instance
-    // on the same GPU, and least recently used archives past kMaxDirectoryBytes.
-    void maintainDirectory(const std::string& activeFile, const std::string& buildSuffix,
+    // another process's save under way), removes any legacy unsharded archive
+    // of this instance, and in the default cache directory (or when
+    // WINEMETALGL_PIPELINE_CACHE_MAX_MB is set) removes archives from previous
+    // macOS builds, superseded WineMetalGL builds of this JVM instance on the
+    // same GPU, and least recently used archives past kMaxDirectoryBytes.
+    void maintainDirectory(const std::string& legacyFileName, const std::string& buildSuffix,
                            const std::string& deviceBuildSuffix, const std::string& instancePrefix, bool defaultDir) {
         DIR* d = ::opendir(dir_.c_str());
         if (!d) return;
@@ -307,10 +363,15 @@ private:
                 if (pruneArchives && stale) ::unlink(full.c_str());
                 continue;
             }
+            if (name == legacyFileName) {
+                ::unlink(full.c_str());
+                continue;
+            }
             if (!pruneArchives || name.size() <= 9 || name.compare(name.size() - 9, 9, ".metallib") != 0 ||
                 std::count(name.begin(), name.end(), '-') < 3)
                 continue;
-            if (name == activeFile) {
+            int shardIndex = -1;
+            if (parseShardIndex(name, shardIndex)) {
                 total += static_cast<uint64_t>(st.st_size);
                 continue;
             }
@@ -361,16 +422,17 @@ private:
         dispatch_async(queue_, ^{
             if (stopping_) return;
             @autoreleasepool {
-                // The copy written back: the file's contents, read here the first time.
+                if (!loadedReady_.load(std::memory_order_acquire)) {
+                    std::unique_lock<std::mutex> lock(loadMutex_);
+                    loadDone_.wait(lock, [&] { return stopping_ || loadedReady_.load(std::memory_order_acquire); });
+                }
+                if (stopping_ || full_) return;
                 if (!writing_) {
-                    {
-                        std::unique_lock<std::mutex> lock(loadMutex_);
-                        loadDone_.wait(lock, [&] { return stopping_ || loadedReady_.load(std::memory_order_acquire); });
-                    }
-                    if (stopping_) return;
-                    writing_ = loaded_ ? open(true) : nil;
-                    if (!writing_) writing_ = open(false);
+                    writing_ = openEmpty();
                     if (!writing_) return;
+                    writingPath_ = dir_ + "/" + shardName(nextShard_);
+                    writingCount_ = 0;
+                    writingSavedBytes_ = 0;
                 }
                 NSError* error = nil;
                 const uint64_t start = stats::nowNanos();
@@ -378,11 +440,14 @@ private:
                 stats::g_predictNanos.fetch_add(stats::nowNanos() - start, std::memory_order_relaxed);
                 if (added) {
                     ++unsaved_;
+                    ++writingCount_;
                     stats::g_pipelinesArchived.fetch_add(1, std::memory_order_relaxed);
                 } else {
                     WMGL_INFO(Pipeline, "pipeline cache: not added (%s)", error.localizedDescription.UTF8String);
                 }
-                if (!saveScheduled_ && unsaved_) {
+                if (writingCount_ >= kMaxPipelinesPerShard && !failures_) {
+                    save();
+                } else if (!saveScheduled_ && unsaved_) {
                     saveScheduled_ = true;
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), queue_, ^{ save(); });
                 }
@@ -402,12 +467,12 @@ private:
         });
     }
 
-    // On queue_: writes the archive (to a temporary file renamed over the
-    // old one, so a reader never sees half of it). Metal's archiver fails
-    // now and then while the process compiles other pipelines ("cannot
-    // pack ... gpuarchiver", a different pipeline each time in DOOM (2016));
-    // the same archive saves on a later try, which comes a few seconds on.
-    // `last`: no try follows (a failure is a warning). False on failure.
+    // On queue_: writes the current shard (to a temporary file renamed into
+    // place, so a reader never sees half of it). Metal's archiver fails now
+    // and then while the process compiles other pipelines ("cannot pack ...
+    // gpuarchiver", a different pipeline each time in DOOM (2016)); the same
+    // shard saves on a later try, which comes a few seconds on. `last`: no try
+    // follows (a failure is a warning). False on failure.
     //
     // The temporary file is in a folder of this save's own. Metal writes
     // <UUID>.metallib beside the file it is asked for and moves it into place
@@ -418,7 +483,7 @@ private:
     bool save(bool last = false) {
         @autoreleasepool {
             saveScheduled_ = false;
-            if (!unsaved_) return true;
+            if (!writing_ || !unsaved_) return true;
             std::string folder = dir_ + "/" + kSavePrefix + std::to_string(getpid()) + "-XXXXXX";
             if (!::mkdtemp(folder.data())) {
                 WMGL_WARN(Pipeline, "pipeline cache: %d new pipelines not saved (no folder in %s: %s)", unsaved_, dir_.c_str(),
@@ -429,69 +494,81 @@ private:
             const std::string temporary = folder + "/archive.metallib";
             NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:temporary.c_str()]];
             NSError* error = nil;
-            const bool saved = [writing_ serializeToURL:url error:&error] && ::rename(temporary.c_str(), path_.c_str()) == 0;
+            const bool saved = [writing_ serializeToURL:url error:&error] && ::rename(temporary.c_str(), writingPath_.c_str()) == 0;
             removeSaveFolder(folder);
+            bool done = saved;
             if (saved) {
-                WMGL_INFO(Pipeline, "pipeline cache: saved %d new pipelines", unsaved_);
-                unsaved_ = 0;
-                failures_ = 0;
+                WMGL_INFO(Pipeline, "pipeline cache: saved %d new pipelines to shard %d", unsaved_, nextShard_);
                 struct stat st;
-                if (::stat(path_.c_str(), &st) == 0 && st.st_size > kMaxBytes) {
-                    full_ = true;
-                    WMGL_INFO(Pipeline, "pipeline cache %s is full", path_.c_str());
+                const off_t newSize = ::stat(writingPath_.c_str(), &st) == 0 ? st.st_size : 0;
+                totalBytes_ += newSize - writingSavedBytes_;
+                writingSavedBytes_ = newSize;
+            } else {
+                // Metal had none of the additions to write (they were in the
+                // archive already): nothing is lost, and trying again finds the same.
+                const char* reason = error.localizedDescription.UTF8String;
+                if (reason && std::strstr(reason, "Nothing to serialize")) {
+                    done = true;
+                } else if (last) {
+                    WMGL_WARN(Pipeline, "pipeline cache: %d new pipelines not saved (%s)", unsaved_, reason ? reason : "");
+                    return false;
+                } else if (++failures_ > 3) {
+                    // Each try runs Metal's archiver over the current shard: 3, 6,
+                    // then 12 s apart, then not again until new pipelines come.
+                    WMGL_INFO(Pipeline, "pipeline cache: not saved after %d tries (%s); saving again with the next new pipelines",
+                              failures_ - 1, reason ? reason : "");
+                } else {
+                    WMGL_INFO(Pipeline, "pipeline cache: not saved, trying again (%s)", reason ? reason : "");
+                    if (!stopping_ && !saveScheduled_) {
+                        saveScheduled_ = true;
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t{3} << (failures_ - 1)) * NSEC_PER_SEC), queue_,
+                                       ^{ save(); });
+                    }
+                    return false;
                 }
-                return true;
             }
-            // Metal had none of the additions to write (they were in the
-            // archive already): nothing is lost, and trying again finds the same.
-            const char* reason = error.localizedDescription.UTF8String;
-            if (reason && std::strstr(reason, "Nothing to serialize")) {
-                unsaved_ = 0;
-                failures_ = 0;
-                return true;
+            unsaved_ = 0;
+            failures_ = 0;
+            if (writingCount_ >= kMaxPipelinesPerShard || totalBytes_ > kMaxBytes) {
+                if (saved || writingSavedBytes_ > 0) ++nextShard_;
+                writing_ = nil;
+                writingCount_ = 0;
+                writingSavedBytes_ = 0;
+                if (totalBytes_ > kMaxBytes || nextShard_ >= kMaxShards) {
+                    full_ = true;
+                    WMGL_INFO(Pipeline, "pipeline cache %s is full", dir_.c_str());
+                }
             }
-            if (last) {
-                WMGL_WARN(Pipeline, "pipeline cache: %d new pipelines not saved (%s)", unsaved_, reason ? reason : "");
-                return false;
-            }
-            // Each try runs Metal's archiver over the whole archive (CPU time
-            // the game is using): 3, 6, then 12 s apart, then not again until
-            // new pipelines come (they are still in writing_ for that save).
-            if (++failures_ > 3) {
-                WMGL_INFO(Pipeline, "pipeline cache: not saved after %d tries (%s); saving again with the next new pipelines",
-                          failures_ - 1, reason ? reason : "");
-                unsaved_ = 0;
-                failures_ = 0;
-                return false;
-            }
-            WMGL_INFO(Pipeline, "pipeline cache: not saved, trying again (%s)", reason ? reason : "");
-            if (!stopping_ && !saveScheduled_) {
-                saveScheduled_ = true;
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t{3} << (failures_ - 1)) * NSEC_PER_SEC), queue_,
-                               ^{ save(); });
-            }
-            return false;
+            return done;
         }
     }
 
-    // Reading an archive takes about a second per 70 MB: past kMaxBytes an
-    // archive takes no more pipelines; past kMaxDirectoryBytes the directory
-    // drops the least recently used archives down to 75% (768 MB).
+    // Each shard caps at kMaxPipelinesPerShard pipelines so Metal's archive
+    // loader stays linear in memory and startup time (issue #183). Past
+    // kMaxBytes or kMaxShards a program takes no more pipelines; past
+    // kMaxDirectoryBytes the directory drops the least recently used archives
+    // down to 75% (768 MB).
+    static constexpr int kMaxPipelinesPerShard = 32;
+    static constexpr int kMaxShards = 128;
     static constexpr off_t kMaxBytes = off_t(256) << 20;
     static constexpr uint64_t kMaxDirectoryBytes = uint64_t(1024) << 20;
-    std::string path_, dir_;
-    NSURL* url_ = nil;
+    std::string dir_, shardPrefix_, shardSuffix_;
     bool enabled_ = false;
-    id<MTLBinaryArchive> loaded_ = nil;   // read only, any thread, once loadedReady_
-    std::atomic<bool> loadedReady_{true};  // false while a read is under way
-    std::atomic<bool> waited_{false};      // a draw has waited for that read
+    NSArray<id<MTLBinaryArchive>>* loaded_ = nil;  // read only, any thread, once loadedReady_
+    std::atomic<bool> loadedReady_{true};          // false while a read is under way
+    std::atomic<bool> waited_{false};              // a draw has waited for that read
     std::mutex loadMutex_;
     std::condition_variable loadDone_;
-    id<MTLBinaryArchive> writing_ = nil;  // queue_ only
+    id<MTLBinaryArchive> writing_ = nil;  // queue_ only (always a fresh archive)
+    std::string writingPath_;             // queue_ only
+    int nextShard_ = 0;                   // queue_ only (after loadedReady_)
+    int writingCount_ = 0;                // queue_ only
+    off_t totalBytes_ = 0;                // queue_ only (after loadedReady_)
+    off_t writingSavedBytes_ = 0;         // queue_ only
     dispatch_queue_t queue_ = nil;
     std::atomic<bool> full_{false}, stopping_{false};
-    int unsaved_ = 0;          // queue_ only
-    int failures_ = 0;         // queue_ only: saves that failed since the last success
+    int unsaved_ = 0;             // queue_ only
+    int failures_ = 0;            // queue_ only: saves that failed since the last success
     bool saveScheduled_ = false;  // queue_ only
 };
 
