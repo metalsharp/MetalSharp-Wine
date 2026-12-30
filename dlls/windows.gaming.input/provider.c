@@ -834,6 +834,8 @@ void provider_create( const WCHAR *device_path )
 
     if (wcsnicmp( device_path, L"\\\\?\\HID#", 8 )) return;
     if ((tmp = wcschr( device_path + 8, '#' )) && !wcsnicmp( tmp - 6, L"&IG_", 4 )) return;
+    /* The physical Sony HID controller is already enumerated by WGI. */
+    if (tmp && tmp - device_path >= 19 && !wcsnicmp( tmp - 11, L"&SONY&XI_00", 11 )) return;
     if (tmp && !wcsnicmp( tmp - 6, L"&XI_", 4 )) format = &data_format_xusb;
     else format = &data_format_hid;
 
