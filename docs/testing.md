@@ -44,6 +44,17 @@ fallbacks. A feature a real GPU of a family lacks but whose call Metal still
 exposes is only caught by the host tests of the family table
 (`tests/host/gpu_family_tests.cpp`), not by a crash on the runner.
 
+## WineMetalGL Settings
+
+```sh
+tests/settings-app/run.sh
+```
+
+Builds the app's sources with `tests/settings-app/update_tests.swift` and runs
+an update, and the switches after it, over made-up CrossOver bottles, Wine
+prefixes and NotProton games in a temporary home directory. The install
+scripts and Wines in it are stand-ins, and no window opens. CI runs it.
+
 ## Wine fixtures
 
 Small Windows programs (`tests/wine/fixtures.txt`), each run as an x86_64 and

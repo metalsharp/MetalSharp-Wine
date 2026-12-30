@@ -250,9 +250,11 @@ is newer, the app asks whether to update. On Yes, it downloads the release's
 same Developer ID team as the app, and accepted by Gatekeeper. The new app
 replaces this one (in `/Applications` when this one cannot be replaced) and
 opens. It then installs its own release, with the install scripts and module
-it carries, into every bottle and prefix that has WineMetalGL. To try updating
-without a release, set `WINEMETALGL_UPDATE_FEED` to the URL (`file://` works)
-of a release in the JSON of GitHub's releases API.
+it carries, into every bottle and prefix where WineMetalGL is on. One where it
+is off is left alone, files and all, and gets the new release when WineMetalGL
+is switched on there. To try updating without a release, set
+`WINEMETALGL_UPDATE_FEED` to the URL (`file://` works) of a release in the
+JSON of GitHub's releases API.
 `WINEMETALGL_UPDATE_TESTING=1` accepts the ad hoc signatures of local builds.
 `WINEMETALGL_SETTINGS_HOME` gives the app another home directory, with its own
 defaults, so made-up prefixes can be used.

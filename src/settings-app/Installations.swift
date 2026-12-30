@@ -3,10 +3,11 @@
 // ones), the prefixes of Steam games NotProton runs (issue #73), ~/.wine, and
 // the prefixes installed into from here. On and off is the prefix's DLL
 // override, opengl32=native (WineMetalGL) or builtin (Wine's own OpenGL),
-// set through that Wine's `reg`. Installing runs the release's own scripts,
-// which the app carries (Contents/Resources/Installer: install-crossover.sh,
-// install-wine-module.sh, and the release's module directory when the app was
-// built with it; without it, the scripts download the latest release).
+// set through that Wine's `reg`; an update goes only where it is on.
+// Installing runs the release's own scripts, which the app carries
+// (Contents/Resources/Installer: install-crossover.sh, install-wine-module.sh,
+// and the release's module directory when the app was built with it; without
+// it, the scripts download the latest release).
 
 import AppKit
 import SwiftUI
@@ -49,6 +50,7 @@ final class Installations: ObservableObject {
     private let savedKey = "installedPrefixes"  // [[prefix, wine]] installed into from here
     private let crossoverKey = "crossover"      // the CrossOver last installed with (its SharedSupport/CrossOver)
     private let bottlesKey = "installedBottles"  // bottles installed into from here, wherever they are
+    private let behindKey = "leftOutOfUpdate"    // prefixes an update left alone, for they were off: their files are older
 
     /// The CrossOver the bottles run in: the one last installed with, else the first found.
     var crossover: URL? {
@@ -429,7 +431,39 @@ final class Installations: ObservableObject {
 
     // MARK: On and off
 
+    /// Whether an update goes into a prefix. Not where WineMetalGL is off: the
+    /// scripts end by setting opengl32=native, which would switch it on again
+    /// (issue #182), and winemetalgl.dll in system32 does not say that anyone
+    /// installed it there, since Wine puts one for each DLL of its lib/wine into
+    /// every prefix it makes. A MetalSharp Wine (lib/winemetalgl) is the
+    /// exception: WineMetalGL is its OpenGL in every prefix without the
+    /// override, and the script updates that Wine and leaves the prefix as it is.
+    nonisolated static func takesUpdate(_ target: WineTarget) -> Bool {
+        guard target.installed else { return false }
+        if target.enabled { return true }
+        guard target.kind == .prefix, let wine = target.wine else { return false }
+        return FileManager.default.fileExists(atPath: wine.appendingPathComponent("lib/winemetalgl").path)
+    }
+
     func setEnabled(_ target: WineTarget, _ on: Bool) {
+        let done: @MainActor (Bool, String) -> Void = { [weak self] ok, output in
+            guard let self else { return }
+            if ok {
+                // user.reg follows when wineserver next saves it.
+                if let i = self.targets.firstIndex(where: { $0.id == target.id }) { self.targets[i].enabled = on }
+            } else {
+                self.report = Report(title: "Could not switch WineMetalGL in \(target.name)", text: output)
+            }
+        }
+        // An update left it alone while it was off, so its files are older than
+        // this app's release: install that, which switches it on too.
+        if on, behind.contains(target.id), let installer, let install = installCommand(installer, target) {
+            run("Updating WineMetalGL in \(target.name)…", URL(fileURLWithPath: "/bin/sh"), install.0, install.1) { [weak self] ok, output in
+                if ok { self?.behind.remove(target.id) }
+                done(ok, output)
+            }
+            return
+        }
         guard let wine = target.wine else {
             report = Report(title: "No Wine for \(target.name)",
                             text: "WineMetalGL Settings does not know which Wine runs \(target.prefix.path).")
@@ -453,15 +487,12 @@ final class Installations: ObservableObject {
             environment["WINESERVER"] = tools.server.path
         }
         run(on ? "Turning WineMetalGL on in \(target.name)…" : "Turning WineMetalGL off in \(target.name)…",
-            executable, arguments, environment) { [weak self] ok, output in
-            guard let self else { return }
-            if ok {
-                // user.reg follows when wineserver next saves it.
-                if let i = self.targets.firstIndex(where: { $0.id == target.id }) { self.targets[i].enabled = on }
-            } else {
-                self.report = Report(title: "Could not switch WineMetalGL in \(target.name)", text: output)
-            }
-        }
+            executable, arguments, environment, then: done)
+    }
+
+    private var behind: Set<String> {
+        get { Set(AppEnvironment.defaults.stringArray(forKey: behindKey) ?? []) }
+        set { AppEnvironment.defaults.set(newValue.sorted(), forKey: behindKey) }
     }
 
     // MARK: Installing
@@ -523,7 +554,7 @@ final class Installations: ObservableObject {
                 if !saved.contains(bottle.path) { saved.append(bottle.path) }
                 AppEnvironment.defaults.set(saved, forKey: self.bottlesKey)
             }
-            self.finishInstall(ok, output, into: name)
+            self.finishInstall(ok, output, into: name, bottle)
         }
     }
 
@@ -537,7 +568,7 @@ final class Installations: ObservableObject {
             return
         }
         run("Installing WineMetalGL into \(target.name)…", URL(fileURLWithPath: "/bin/sh"), arguments.0, arguments.1) { [weak self] ok, output in
-            self?.finishInstall(ok, output, into: target.name)
+            self?.finishInstall(ok, output, into: target.name, target.prefix)
         }
     }
 
@@ -582,42 +613,60 @@ final class Installations: ObservableObject {
             .sorted { $0.path < $1.path }
     }
 
+    /// The install script that installs into a target again, the way it was
+    /// installed there, and its environment; nil without a Wine to do it with.
+    private func installCommand(_ installer: URL, _ target: WineTarget) -> ([String], [String: String])? {
+        switch target.kind {
+        case .notproton:
+            return target.wine.flatMap { notProtonInstall(installer, target, $0) }
+        case .crossover:
+            return ([installer.appendingPathComponent("install-crossover.sh").path, target.prefix.path] + (crossover.map { [$0.path] } ?? []), [:])
+        case .prefix:
+            return target.wine.map { ([installer.appendingPathComponent("install-wine-module.sh").path, $0.path, target.prefix.path], [:]) }
+        }
+    }
+
     /// After an update (Updater.swift): this app's release, installed again
-    /// into every bottle and prefix that has WineMetalGL, the way it was
-    /// installed there.
+    /// into every bottle and prefix where WineMetalGL is on. Where it is off,
+    /// nothing is touched; switching it on there installs the release then.
     func updateEverywhere(to version: String) async {
         refresh()
         guard let installer else { return }
         var failed: [String] = []
         var updated: [String] = []
+        var off: [String] = []
         for target in targets where target.installed {
-            var arguments: [String]
-            var environment: [String: String] = [:]
-            if target.kind == .notproton, let runner = target.wine, let install = notProtonInstall(installer, target, runner) {
-                (arguments, environment) = install
-            } else if target.kind == .notproton {
-                failed.append("\(target.name): its NotProton runner has no Wine loader for it.")
+            guard Self.takesUpdate(target) else {
+                behind.insert(target.id)
+                off.append(target.name)
                 continue
-            } else if target.kind == .crossover {
-                arguments = [installer.appendingPathComponent("install-crossover.sh").path, target.prefix.path] + (crossover.map { [$0.path] } ?? [])
-            } else if let wine = target.wine {
-                arguments = [installer.appendingPathComponent("install-wine-module.sh").path, wine.path, target.prefix.path]
-            } else {
-                failed.append("\(target.name): WineMetalGL Settings does not know which Wine runs it.")
+            }
+            guard let (arguments, environment) = installCommand(installer, target) else {
+                failed.append(target.kind == .notproton ? "\(target.name): its NotProton runner has no Wine loader for it."
+                              : "\(target.name): WineMetalGL Settings does not know which Wine runs it.")
                 continue
             }
             let (ok, output) = await perform("Updating WineMetalGL in \(target.name)…", URL(fileURLWithPath: "/bin/sh"), arguments, environment)
-            if ok { updated.append(target.name) } else { failed.append("\(target.name): \(output)") }
+            if ok {
+                behind.remove(target.id)
+                updated.append(target.name)
+            } else {
+                failed.append("\(target.name): \(output)")
+            }
         }
         refresh()
+        let leftOff = off.isEmpty ? "" : "It is switched off in " + ListFormatter.localizedString(byJoining: off)
+            + ", which the update left alone."
         if !failed.isEmpty {
             report = Report(title: "WineMetalGL \(version) could not be installed everywhere",
-                            text: failed.joined(separator: "\n\n"))
+                            text: (failed + (off.isEmpty ? [] : [leftOff])).joined(separator: "\n\n"))
         } else if !updated.isEmpty {
             report = Report(title: "WineMetalGL Settings \(version) is installed",
-                            text: "WineMetalGL \(version) is now in " + ListFormatter.localizedString(byJoining: updated) + ".")
+                            text: "WineMetalGL \(version) is now in " + ListFormatter.localizedString(byJoining: updated) + "."
+                                + (off.isEmpty ? "" : " " + leftOff))
         } else {
-            report = Report(title: "WineMetalGL Settings \(version) is installed", text: "WineMetalGL is not installed in any Wine yet.")
+            report = Report(title: "WineMetalGL Settings \(version) is installed",
+                            text: off.isEmpty ? "WineMetalGL is not installed in any Wine yet." : leftOff)
         }
     }
 
@@ -670,11 +719,12 @@ final class Installations: ObservableObject {
                 saved.append([prefix.path, wine.path])
                 AppEnvironment.defaults.set(saved, forKey: self.savedKey)
             }
-            self.finishInstall(ok, output, into: name)
+            self.finishInstall(ok, output, into: name, prefix)
         }
     }
 
-    private func finishInstall(_ ok: Bool, _ output: String, into name: String) {
+    private func finishInstall(_ ok: Bool, _ output: String, into name: String, _ prefix: URL) {
+        if ok { behind.remove(prefix.path) }
         refresh()
         report = ok ? Report(title: "WineMetalGL is installed in \(name)", text: "Games started there now use it.")
                     : Report(title: "Installing into \(name) failed", text: output)
