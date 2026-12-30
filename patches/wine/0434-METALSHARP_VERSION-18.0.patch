@@ -1,0 +1,16 @@
+From f8daa6e535d3ddf55e69b97f388c011779379889 Mon Sep 17 00:00:00 2001
+From: Avery Felts <260091788+aaf2tbz@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 22:09:19 -0700
+Subject: [PATCH 434/434] METALSHARP_VERSION: 18.0
+
+---
+ METALSHARP_VERSION | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/METALSHARP_VERSION b/METALSHARP_VERSION
+index 03b6389f32a..0034b6527fe 100644
+--- a/METALSHARP_VERSION
++++ b/METALSHARP_VERSION
+@@ -1 +1 @@
+-17.0
++18.0

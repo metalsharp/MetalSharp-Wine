@@ -1,0 +1,130 @@
+From 10e1d8a07e4314b267b551fa982eb56408158fbb Mon Sep 17 00:00:00 2001
+From: Avery Felts <260091788+aaf2tbz@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 22:07:36 -0700
+Subject: [PATCH 167/167] FEXCore: Keep checking loops in rewritten code, and leave JIT
+ code alone
+
+- A loop inside a volatile block never passed its entry again, so a thread that waited in one for its code to be
+  patched never got out. Such blocks check each instruction, like those that write to memory.
+- A jump to itself is always checked: only a change of its own code ends it. This hung in any page.
+- Only writes to a place that was written before count towards volatile code. A JIT that filled a page with new
+  functions reached the limit too, and calls of its finished code took 70 ns rather than 9 to 12.
+---
+ FEXCore/Source/Interface/Core/Frontend.cpp    | 26 +++++++++++++++----
+ FEXCore/Source/Interface/Core/Frontend.h      |  4 +--
+ Source/Windows/Common/InvalidationTracker.cpp |  7 +++--
+ 3 files changed, 28 insertions(+), 9 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 270d827dc41..fd20578c4e7 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1710,6 +1710,9 @@ bool Decoder::InstCanContinue() const {
+ }
+ 
+ void Decoder::AddBranchTarget(uint64_t Target) {
++  // A loop inside a volatile block never passes its entry again, where the bytes are compared.
++  VolatileBlockNeedsChecks |= !StopAtVolatileCode && Target <= DecodeInst->PC;
++
+   if (VisitedBlocks.contains(Target)) {
+     return;
+   }
+@@ -1962,6 +1965,19 @@ void Decoder::PruneInlinedBranchDataMasks() {
+   }
+ }
+ 
++// Only a change of its own code ends a jump to itself (hooks and unpackers park threads with one), and dropping the
++// translation doesn't stop a thread that is already in it.
++static bool IsJumpToSelf(const Decoder::DecodedBlocks& Block) {
++  if (Block.BlockStatus != Decoder::DecodedBlockStatus::SUCCESS || Block.NumInstructions != 1) {
++    return false;
++  }
++  const auto& Inst = Block.DecodedInstructions[0];
++  const auto OP = Inst.OP;
++  const bool Jump = OP == 0xEB || OP == 0xE9 || (OP >= 0x70 && OP <= 0x7F) || (OP >= 0x80 && OP <= 0x8F);
++  return Jump && Inst.TableInfo && (Inst.TableInfo->Flags & FEXCore::X86Tables::InstFlags::FLAGS_SETS_RIP) && Inst.Src[0].IsLiteral() &&
++         Inst.InstSize + Inst.Src[0].Literal() == 0;
++}
++
+ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+   // counter-intuitively, the masks are also needed for lookup on anon prefix decodes, not just stores
+   const bool DiskCacheActive = CTX->DiskCache.IsReadingDiskCache() || CTX->DiskCache.IsWritingDiskCache();
+@@ -2103,7 +2119,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+         // MOV to an absolute address has no destination operand.
+         const bool OffsetStore = (DecodeInst->TableInfo->Flags & FEXCore::X86Tables::InstFlags::FLAGS_MEM_OFFSET) &&
+                                  (DecodeInst->OP == 0xA2 || DecodeInst->OP == 0xA3);
+-        VolatileBlockStores |= StringStore || OffsetStore || (!Dest.IsNone() && !Dest.IsGPR() && !Dest.IsLiteral() && !OnStack());
++        VolatileBlockNeedsChecks |= StringStore || OffsetStore || (!Dest.IsNone() && !Dest.IsGPR() && !Dest.IsLiteral() && !OnStack());
+       }
+ 
+       // if we weren't provided relocations (guest JIT), try to detect what we can
+@@ -2230,9 +2246,9 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+ 
+   for (auto& Block : BlockInfo.Blocks) {
+     Block.IsEntryPoint = BlockInfo.EntryPoints.contains(Block.Entry);
+-    // Volatile code has no write trap and is compared with the guest bytes on entry only. If it can write to itself,
+-    // check each instruction as it runs too.
+-    Block.ForceFullSMCDetection |= VolatileBlockStores;
++    // Volatile code has no write trap and is compared with the guest bytes on entry only. If it can write to itself or
++    // loops, check each instruction as it runs too.
++    Block.ForceFullSMCDetection |= VolatileBlockNeedsChecks || IsJumpToSelf(Block);
+   }
+ 
+   // now that multiblock has settled down, remove any branch masks we put down that didn't end the block
+@@ -2337,7 +2353,7 @@ void Decoder::ResetDecodeState(FEXCore::Core::InternalThreadState* Thread, uint6
+ 
+   EntryBlock = true;
+   FinalInstruction = false;
+-  VolatileBlockStores = false;
++  VolatileBlockNeedsChecks = false;
+   StopAtVolatileCode = !CTX->IsVolatileCode(PC);
+ }
+ 
+diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
+index f2b8133a9f9..73634af25be 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEXCore/Source/Interface/Core/Frontend.h
+@@ -182,8 +182,8 @@ class Decoder final {
+   bool AllowTinyLeafInlining {true};
+   fextl::set<uint64_t> ProtectedCodePages;
+   bool EntryBlock {};
+-  // The volatile block being decoded writes to memory other than its stack.
+-  bool VolatileBlockStores {};
++  // The volatile block being decoded writes to memory other than its stack, or loops.
++  bool VolatileBlockNeedsChecks {};
+   bool FinalInstruction {};
+   // A decode that does not start in volatile code stops before it (volatile code is compiled on its own).
+   bool StopAtVolatileCode {};
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 7d0c7fce450..01108bdd59d 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -402,6 +402,7 @@ void InvalidationTracker::ClearRWXPageFaultCountsLocked(uint64_t Begin, uint64_t
+ 
+ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPc, uint64_t FaultAddress) {
+   const uint64_t PageBase = FaultAddress & FEXCore::Utils::FEX_PAGE_MASK;
++  bool Repeated = false;
+   const auto [NeedsInvalidate, UntrapProt] = [&](uint64_t Address) -> std::pair<bool, ULONG> {
+     std::unique_lock Lock(IntervalsLock);
+     if (!RWXIntervals.Query(Address).Enclosed) {
+@@ -412,7 +413,7 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
+       auto Place = Faults.Written[(Address - PageBase) / 16];
+       if (!Place) {
+         Place = true;
+-      } else if (++Faults.Repeats >= kInlineSMCPromotionThreshold) {
++      } else if (Repeated = true; ++Faults.Repeats >= kInlineSMCPromotionThreshold) {
+         InlineSMCIntervals.Insert({PageBase, PageBase + FEXCore::Utils::FEX_PAGE_SIZE});
+         RWXPageFaultCounts.erase(PageBase);
+         LogMan::Msg::IFmt("Promoting thrashing RWX page {:X} to inline SMC checks", PageBase);
+@@ -435,8 +436,10 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
+       if (!NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, UntrapProt, &TmpProt)) {
+         ForgetTrapped(reinterpret_cast<uint64_t>(TmpAddress), TmpSize);
+       }
++      // A JIT that fills a page with new functions faults as often as code that is rewritten, but its code stays: count only
++      // writes to a place that was written before.
+       // Code that rewrites its own block (an unpacker, a loop patching itself) needs the write trap to see its new bytes.
+-      if (!CTX.IsAddressInCodeBuffer(Thread, HostPc) || !CTX.IsAddressInCurrentBlock(Thread, HostPc, FaultAddress, 16)) {
++      if (Repeated && (!CTX.IsAddressInCodeBuffer(Thread, HostPc) || !CTX.IsAddressInCurrentBlock(Thread, HostPc, FaultAddress, 16))) {
+         DetectVolatileRegion(FaultAddress);
+       }
+     }

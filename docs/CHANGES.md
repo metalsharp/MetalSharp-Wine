@@ -2,7 +2,7 @@
 
 The [release notes](https://github.com/metalsharp/MetalSharp-Wine/releases) have the full list for each release.
 
-## Unreleased
+## 18.0
 
 Both builds:
 
@@ -14,6 +14,7 @@ Both builds:
 - **Opening a file** takes a third less time (0425, 0224).
 - **Faster startup** (#407, #408): the first program with nothing running yet takes 180 ms rather than 240 on arm64, and 343 rather than 398 on x86_64. Wine loads what it needs while its services start (0430 to 0432, 0229 to 0231), and macOS's list of fonts is kept for the session, so a program loads user32 in 19 ms rather than 29 on arm64 (0429, 0228).
 - **Watching a folder** costs less (0428, 0227): the server uses 1.7 % of a core rather than 5 for a quiet one of 1000 files. A write to a file in a folder that has been quiet for a second may be reported up to half a second later than before; files that are added, removed or renamed are reported at once.
+- **DualShock 4 and DualSense pads** keep their own identity for programs that read them directly and work as an XInput pad as well (0422 and 0433, #397, #410; 0232 for x86_64, #416, where XInput games didn't see them at all). By José Luis Huertas, tried with a DualShock 4 over Bluetooth on the arm64 build.
 - **Controllers in a prefix whose first setup was cut short** (0427, 0226): none ever worked there. The next update of the prefix now repairs it.
 
 The arm64 build:
@@ -23,13 +24,16 @@ The arm64 build:
 - **System calls return to emulated code without a signal** (0407, 0408 and 0419, #371), which is slow on macOS.
 - **ARM64EC code uses acquire and release accesses** in `winnt.h` (0417, #377).
 - **Heap**: remote frees are batched and unused pages inside a heap are given back (0404 to 0406, #359 to #361), and 32-bit programs no longer lose bits of the 64-bit bitmaps (0412, #388).
-- **Windows and pads**: OpenGL surfaces stay attached between frames (0410, #383), native full screen windows keep a normal level (0411, #384), and xusb gamepads stay where hidraw is preferred (0413, #389). DualShock 4 and DualSense pads go through SDL, so XInput games see them (0422, #397), and trackpads scroll by the exact distance (0420, #385), about a third slower than before.
+- **Windows and pads**: OpenGL surfaces stay attached between frames (0410, #383), native full screen windows keep a normal level (0411, #384), and xusb gamepads stay where hidraw is preferred (0413, #389). Trackpads scroll by the exact distance (0420, #385), about a third slower than before.
 - **Apple's CrossArchitecture**, an option for each game, no longer leaks memory in programs that run many instructions x86_64 doesn't have (0421, #391). Only for the build in Game Porting Toolkit 4.0 beta 4.
 - **FEX**:
   - 64-bit integers that 32-bit programs copy through x87 keep all their bits (0159). With reduced precision, the default there, they kept 53.
   - A translation is reused when the same code comes back (0156, 0157, #374), and a page that a program keeps rewriting is checked inline rather than by faults (0158 and 0160, #382).
   - x64 export thunks start with a REX.W jump, as on Windows (0155, #373), and redundant barriers within a block are left out (0154, #362).
   - A swap across 16 bytes is translated rather than handled in an exception (0161, #396).
+  - Memory that a program keeps rewriting is no longer write protected: its code is checked when it is entered, and translations are kept by content (0164, 0165, #398, by rescosta). Rewriting a function and calling it takes 1.7 µs rather than 34. In Age of Empires IV, rescosta measured 37 s to the main menu rather than 82, and 23 s rather than 35 to load a mission.
+  - A thread that waits in a loop for another one to patch that loop gets out of it in rewritten code, and a jump to itself that is patched ends in any code (0167, #414).
+  - A swap across 16 bytes is a full barrier again (0166, #399, by rescosta).
   - A new thread sets its lookup tables up with fewer calls (0162, #404).
   - The disk cache of translated code never uses another build's code, notices code that changes while it is looked up, and writes what is left when a program ends (0163, #404). It stays off by default, as 32-bit Steam didn't log on with it.
 
