@@ -28,7 +28,7 @@ T=$ROOT/build/lkd/tests
 W=$L/tests/elf-x86_64
 rm -rf $T; mkdir -p $T/bin
 fail=0
-for n in w01_hello w02_int w04_tls w05_mem w06_smc w08_sys w10_threads w15_async w17_forkloop w28_smcstorm; do
+for n in w01_hello w02_int w04_tls w05_mem w06_smc w08_sys w10_threads w15_async w17_forkloop w28_smcstorm w47_sharedpage; do
   extra=(); [[ -f $W/src/$n.flags ]] && extra=(${(z)"$(<$W/src/$n.flags)"})
   zig cc -target x86_64-linux-musl -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -fno-pie -no-pie \
     -O1 -g0 -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -Wl,-z,norelro -Wl,--image-base=0x400000 \

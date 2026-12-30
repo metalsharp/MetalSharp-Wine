@@ -142,18 +142,30 @@ for a in "$@"; do
     n=$((n + 1))
 done
 # LINUXHOST_EAC=1 (MetalSharp's EAC switch): a game that ships Easy Anti-Cheat's launcher starts through it, whichever
-# of its programs was named (MetalSharp's arm64 side starts ELDEN RING's eldenring.exe, without anti-cheat)
+# of its programs was named (MetalSharp's arm64 side starts ELDEN RING's eldenring.exe, without anti-cheat). The launcher
+# is beside that program, or above it: an Unreal game has it at the top of its install folder and the program in
+# <Game>/Binaries/Win64 (Deceit 2). named_dir: the folder of the program that was named, whose settings still count.
+named_dir=
 if [ "${LINUXHOST_EAC:-0}" = 1 ] && [ "$game_index" -ge 0 ]; then
     all=("$@")
     named="${all[$game_index]}"
     if [ "$(basename "$named")" != start_protected_game.exe ]; then
-        for d in "$(dirname "$named")" "${METALSHARP_INSTALL_DIR:-}"; do
-            if [ -n "$d" ] && [ -f "$d/start_protected_game.exe" ] && [ -d "$d/EasyAntiCheat" ]; then
-                all[$game_index]="$d/start_protected_game.exe"
-                set -- "${all[@]}"
-                break
-            fi
+        named_dir="$(cd "$(dirname "$named")" && pwd)"
+        launcher= d="$named_dir"
+        while :; do
+            [ -f "$d/start_protected_game.exe" ] && [ -d "$d/EasyAntiCheat" ] && { launcher="$d"; break; }
+            # not past the install folder: what holds it belongs to other games
+            up="$(dirname "$d")"
+            [ -d "$d/.egstore" ] && break
+            case "$up" in /|"$HOME"|*/steamapps/common|*/drive_c|*/"Program Files"|*/"Program Files (x86)"|*/"Epic Games") break ;; esac
+            d="$up"
         done
+        d="${METALSHARP_INSTALL_DIR:-}"
+        [ -z "$launcher" ] && [ -n "$d" ] && [ -f "$d/start_protected_game.exe" ] && [ -d "$d/EasyAntiCheat" ] && launcher="$d"
+        if [ -n "$launcher" ]; then
+            all[$game_index]="$launcher/start_protected_game.exe"
+            set -- "${all[@]}"
+        fi
     fi
 fi
 game_dir= install= guest_file=
@@ -207,7 +219,7 @@ read_launch_env() {
     done < "$1"
 }
 if [ -n "$game_dir" ]; then
-    for d in "$game_dir" "$install"; do
+    for d in ${named_dir:+"$named_dir"} "$game_dir" "$install"; do
         if [ -f "$d/.metalsharp/launch.env" ] || [ -f "$d/.metalsharp/launch.local.env" ]; then
             read_launch_env "$d/.metalsharp/launch.env"
             read_launch_env "$d/.metalsharp/launch.local.env"

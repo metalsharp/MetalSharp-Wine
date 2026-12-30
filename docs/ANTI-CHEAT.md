@@ -79,7 +79,7 @@ OpenGL runs on WineMetalGL, and Vulkan on MoltenVK.
 
 | Variable | What it does |
 |---|---|
-| `LINUXHOST_EAC=1` | Starts the game through its anti-cheat launcher (`start_protected_game.exe`) when it has one. |
+| `LINUXHOST_EAC=1` | Starts the game through its anti-cheat launcher (`start_protected_game.exe`) when it has one, beside the game or above it in its install folder. |
 | `LINUXHOST_TWIN_PREFIX=1` | Runs the game in the twin of the prefix you name. |
 | `LINUXHOST_STEAM_APPID` | The Steam number of the game. Connects it to your Steam. |
 | `LINUXHOST_STEAM_PREFIX` | Steam's prefix, when you use a separate Linux engine prefix instead of a twin. |
