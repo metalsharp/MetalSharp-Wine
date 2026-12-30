@@ -87,6 +87,17 @@ void mm_invalidate(uint64_t s, uint64_t len)
     if (ops && ops->invalidate_code) ops->invalidate_code(s, len);
 }
 
+void mm_invalidate_then(const uint64_t *s, int n, uint64_t len, void (*then)(void *), void *arg)
+{
+    const lkd_engine_ops *ops = lkd_engine();
+    if (ops && ops->invalidate_code_then) {
+        ops->invalidate_code_then(s, n, len, then, arg);
+        return;
+    }
+    for (int i = 0; i < n; i++) mm_invalidate(s[i], len);
+    then(arg);
+}
+
 void mm_inval_flush(struct mm_inval *iv)
 {
     for (int i = 0; i < iv->n; i++) mm_invalidate(iv->s[i], iv->e[i] - iv->s[i]);

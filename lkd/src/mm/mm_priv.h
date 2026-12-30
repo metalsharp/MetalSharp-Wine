@@ -266,6 +266,8 @@ struct mm_inval { int n; int overflow; uint64_t s[MM_INVAL_MAX], e[MM_INVAL_MAX]
 void mm_inval_add(struct mm_inval *iv, uint64_t s, uint64_t e);
 void mm_inval_flush(struct mm_inval *iv);
 void mm_invalidate(uint64_t s, uint64_t len); /* ops->invalidate_code */
+/* ops->invalidate_code_then for n ranges of len bytes: then(arg) runs before any thread can translate again. */
+void mm_invalidate_then(const uint64_t *s, int n, uint64_t len, void (*then)(void *), void *arg);
 
 /* ---- window.c ---------------------------------------------------------------------------------- */
 int mm_window_reserve(uint64_t want_host_base, uint64_t size, int identity);

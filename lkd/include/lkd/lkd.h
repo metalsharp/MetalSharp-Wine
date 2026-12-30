@@ -169,6 +169,12 @@ typedef struct lkd_engine_ops {
      * would (registers set, RIP left after the syscall instruction): no signal is sent and lkd_syscall
      * returns LKD_CONTEXT_REPLACED. Return 0 to have SIGSYS sent. [owner] */
     int (*sud_shortcut)(lkd_task *t, uint64_t nr);
+
+    /* Optional: invalidate_code for n ranges of len bytes each, then then(arg) before any thread can translate code
+     * again. LKD opens a page of translated code for writing there: a thread that finds it writable can rely on the
+     * old translations being gone. then takes LKD's watch and VMA locks, never the engine's. NULL: LKD calls
+     * invalidate_code for each range, then then(arg), which is only right for a process with one thread. [any] */
+    void (*invalidate_code_then)(const uint64_t *gva, int n, uint64_t len, void (*then)(void *), void *arg);
 } lkd_engine_ops;
 
 /* ---- 4. Setup --------------------------------------------------------------------------------- */

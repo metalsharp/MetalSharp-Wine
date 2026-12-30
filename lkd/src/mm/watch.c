@@ -219,8 +219,11 @@ int mm_alias_pages(lkd_mm *mm, uint64_t p, uint64_t *out, int cap)
 /* Watch lock held. */
 static void watch_page(lkd_mm *mm, uint64_t p)
 {
-    if (set_bit(p)) return;
-    mm_host_protect(p, mm_hps, wanted_prot(mm, p));
+    if (mm_watched(p)) return;
+    /* read-only first, the bit after: lkd_mm_watch_code trusts the bit without the lock. The other way round, a second
+     * thread translating the same page found the bit set and read the code while stores still landed without a fault. */
+    mm_host_protect(p, mm_hps, wanted_prot(mm, p) & ~PROT_WRITE);
+    set_bit(p);
 }
 
 /* Watch lock held. */
@@ -323,15 +326,57 @@ static int host_prot_now(uint64_t p)
     return info.protection & (VM_PROT_READ | VM_PROT_WRITE);
 }
 
-/* Unwatch the host page of gva: invalidate its translations (watch lock NOT held), then restore the
+/* One write to watched code (mm_unwatch_for_write): the host page, every other view of the same bytes. */
+struct unwatch {
+    lkd_mm *mm;
+    uint64_t p, al[MAX_ALIASES];
+    int na, need_vma_write, ret;
+};
+
+/* Clear the watch of the page and of its views and give them their protection back. Watch lock held. */
+static void unwatch_pages(struct unwatch *u, int dropped[MAX_ALIASES])
+{
+    for (int i = 0; i < u->na; i++) {
+        dropped[i] = mm_unwatch_bit(u->al[i]);
+        if (dropped[i] && u->al[i] != u->p) mm_host_protect(u->al[i], mm_hps, wanted_prot(u->mm, u->al[i]));
+    }
+}
+
+/* Runs inside the engine's invalidation (mm_invalidate_then): the translations of every view are gone and no thread
+ * translates, so no translation of these pages exists while the write permission comes back. */
+static void unwatch_locked(void *arg)
+{
+    struct unwatch *u = arg;
+    int dropped[MAX_ALIASES] = { 0 }, was = 0;
+    mm_watch_lock();
+    unwatch_pages(u, dropped);
+    for (int i = 0; i < u->na; i++) was |= dropped[i];
+    if (!u->need_vma_write) {
+        u->ret = was;                   /* the writer opens the page itself (mm_temp_access, a guard's alias) */
+    } else {
+        int want = wanted_prot(u->mm, u->p), now = host_prot_now(u->p);
+        if (!(want & PROT_WRITE)) u->ret = 0;                                   /* the write is not allowed after all */
+        else if (!was && now > 0 && (now & PROT_WRITE)) u->ret = 1;             /* another thread restored the page */
+        else u->ret = mm_host_protect(u->p, mm_hps, want) == 0 ? 2 : 0;         /* was watched, or a stale protection */
+    }
+    mm_watch_unlock();
+}
+
+/* Unwatch the host page of gva: invalidate its translations (watch lock NOT held) and restore the
  * protection. need_vma_write: the guest VMA at gva must allow the write (a guest store); 0 for FOLL_FORCE
  * writes of LKD itself. Returns 0 when the write is not allowed, 2 when this call found the page watched
  * or changed its protection (the fault was a watch fault: retry), 1 when it found the page already
  * writable and unwatched and did nothing (another thread restored it first, or a fault the watch does
- * not explain). */
+ * not explain).
+ *
+ * The translations go, the watch goes and the page opens in one step, with the engine's translation lock held. They
+ * used to be three: a second thread that faulted on the same host page after the watch was cleared found it unwatched,
+ * opened it and went on while the first thread still waited to drop the translations. Its store was done, and the code
+ * it then ran was the old one (four threads that each write and run their own code in one 16 KiB page: 5 % of the runs,
+ * tests/elf-x86_64/src/w47_sharedpage.c). */
 int mm_unwatch_for_write(lkd_mm *mm, uint64_t gva, int need_vma_write, struct mm_inval *iv)
 {
-    uint64_t p = HP_DOWN(gva);
+    struct unwatch u = { .mm = mm, .p = HP_DOWN(gva), .need_vma_write = need_vma_write };
     if (need_vma_write) {
         mrw_rdlock(&mm->vlock);
         mm_vma *v = vt_find(&mm->vt, gva);
@@ -339,39 +384,30 @@ int mm_unwatch_for_write(lkd_mm *mm, uint64_t gva, int need_vma_write, struct mm
         mrw_rdunlock(&mm->vlock);
         if (!ok) return 0;
     }
-    uint64_t al[MAX_ALIASES];
-    int na = mm_alias_pages(mm, p, al, MAX_ALIASES), dropped[MAX_ALIASES] = { 0 };
+    u.na = mm_alias_pages(mm, u.p, u.al, MAX_ALIASES);
+    int watched = 0;
     mm_watch_lock();
-    int was = mm_unwatch_bit(p);
-    for (int i = 0; i < na; i++) {
-        if (al[i] == p) continue;
-        dropped[i] = mm_unwatch_bit(al[i]);
-        if (dropped[i]) mm_host_protect(al[i], mm_hps, wanted_prot(mm, al[i]));   /* the other views get their rights back */
+    for (int i = 0; i < u.na; i++) watched |= mm_watched(u.al[i]);
+    if (iv) {
+        /* a caller that holds the mmap lock collects the ranges and invalidates after unlocking: the engine takes
+         * its own locks in invalidate_code, which its fork_prepare holds before LKD's (CONVENTIONS 3). The page stays
+         * read-only until then; a guest store to it goes through the step above whatever its watch says. */
+        int dropped[MAX_ALIASES] = { 0 };
+        unwatch_pages(&u, dropped);
+        mm_watch_unlock();
+        for (int i = 0; i < u.na; i++) if (dropped[i]) mm_inval_add(iv, u.al[i], u.al[i] + mm_hps);
+        return watched ? 2 : 0;
+    }
+    if (!watched) {
+        int now = need_vma_write ? host_prot_now(u.p) : 0;
+        if (!need_vma_write || (now > 0 && (now & PROT_WRITE))) {
+            mm_watch_unlock();
+            return need_vma_write ? 1 : 0;
+        }
     }
     mm_watch_unlock();
-    /* a caller that holds the mmap lock collects the ranges and invalidates after unlocking: the engine takes
-     * its own locks in invalidate_code, which its fork_prepare holds before LKD's (CONVENTIONS 3) */
-    for (int i = 0; i < na; i++) {
-        uint64_t q = al[i];
-        if (!(q == p ? was : dropped[i])) continue;
-        if (iv) mm_inval_add(iv, q, q + mm_hps);
-        else mm_invalidate(q, mm_hps);
-    }
-    if (!was) for (int i = 0; i < na; i++) if (dropped[i]) was = 1;   /* the write hit a view of watched code */
-    if (!need_vma_write) return was; /* FOLL_FORCE writer: it opens the page itself (mm_temp_access) */
-    mm_watch_lock();
-    if (mm_watched(p)) { mm_watch_unlock(); return 2; } /* translated again meanwhile: the retry faults again */
-    int want = wanted_prot(mm, p);
-    int ret = 0;
-    if (!(want & PROT_WRITE)) {
-        ret = 0;                                        /* the write is not allowed after all */
-    } else if (!was && host_prot_now(p) > 0 && (host_prot_now(p) & PROT_WRITE)) {
-        ret = 1;                                        /* another thread already restored the page */
-    } else {
-        ret = mm_host_protect(p, mm_hps, want) == 0 ? 2 : 0; /* was watched, or a stale protection */
-    }
-    mm_watch_unlock();
-    return ret;
+    mm_invalidate_then(u.al, u.na, mm_hps, unwatch_locked, &u);
+    return u.ret;
 }
 
 /* Retry bound: a store that keeps faulting on a page that is no longer watched (a file mapped past its

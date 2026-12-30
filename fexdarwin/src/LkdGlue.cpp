@@ -142,7 +142,10 @@ int SetFp(lkd_task* t, int Kind, const void* Buf, size_t Len) {
 //     which runs lkd_signal_next on the ordinary thread stack (it may block in a ptrace or job-control stop) and then
 //     re-enters the dispatcher loop;
 //   - in the dispatcher, in a deferred-signal section or in host C++: the guest registers are not exact there, so the
-//     retry thread sends the kick again 1 ms later until the thread is in one of the three places above.
+//     retry thread sends the kick again 1 ms later until the thread is in one of the three places above. The way from
+//     translated code to the translator is such a place as well (LkdDeliverAtBlockEntry): a thread that keeps writing
+//     the code it runs is in host C++ and in write faults nearly all the time, and the signal hardly ever found it at
+//     a block's entry. SuspendThread on one took 5 s to more than 30 s.
 std::atomic<uint32_t> KickEpoch {0};
 
 // Guest threads that ended, waiting for their host thread to be joined and their FEX state freed. Each thread owns a
@@ -489,6 +492,13 @@ void InvalidateCode(uint64_t Gva, uint64_t Len) {
   G->Signals->InvalidateGuestCodeRange(T ? T->State : nullptr, Gva, Len);
 }
 
+// LKD opens a page of translated code for writing: Then runs with the code invalidation lock still held.
+void InvalidateCodeThen(const uint64_t* Gva, int N, uint64_t Len, void (*Then)(void*), void* Arg) {
+  GuestThread* T = CurrentGuestThread;
+  HitchLog::Scope Timed(HitchLog::Kind::Invalidate, Len);
+  G->Signals->InvalidateGuestCodeRanges(T ? T->State : nullptr, {Gva, static_cast<size_t>(N)}, Len, [Then, Arg] { Then(Arg); });
+}
+
 // ---- signal frames ----
 int FrameBuild(lkd_task* t, const lkd_delivery* D) {
   auto* T = GT(t);
@@ -739,6 +749,7 @@ const lkd_engine_ops Ops = {
   .fork_child = ForkChild,
   .set_single_step = nullptr,
   .sud_shortcut = SudShortcut,
+  .invalidate_code_then = InvalidateCodeThen,
 };
 } // namespace
 
@@ -757,6 +768,17 @@ extern "C" uint64_t fexdarwin_kick_safepoint(GuestThread* T) {
   DeliverPendingSignals(T);
   T->InLkd.store(false);
   return G->Signals->LoopTopFillSRA();
+}
+
+bool LkdDeliverAtBlockEntry(GuestThread* T) {
+  if (!T->Task || T->InLkd.load() || T->GuardStepping || !lkd_signal_pending(T->Task)) return false;
+  // As the trampoline: no deferred section is open while the signals are delivered (the dispatcher counts its own).
+  auto& Deferred = T->State->CurrentFrame->State.DeferredSignalRefCount;
+  const auto Count = Deferred.Load();
+  Deferred.Store(0);
+  (void)fexdarwin_kick_safepoint(T);
+  Deferred.Store(Count);
+  return true;
 }
 
 bool LkdEnabled() {

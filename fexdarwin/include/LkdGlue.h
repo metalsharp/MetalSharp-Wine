@@ -12,6 +12,7 @@ struct InternalThreadState;
 bool LkdEnabled();                      // FEXDARWIN_LKD=1
 int LkdSetup();                         // installs the kick handler and calls lkd_init
 void LkdHandleSyscall(GuestThread* T, FEXCore::Core::CpuStateFrame* Frame);
+bool LkdDeliverAtBlockEntry(GuestThread* T); // DarwinSyscallHandler::DeliverSignalsAtBlockEntry for a kicked thread
 // Host entry that delivers pending LKD signals and re-enters the dispatcher. A signal handler resumes a thread here with
 // x0 = GuestThread*, x28 = its state frame, the host stack at ReturningStackLocation and the guest registers spilled.
 extern "C" void fexdarwin_kick_trampoline();
