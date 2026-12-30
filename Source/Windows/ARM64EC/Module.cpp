@@ -1097,6 +1097,7 @@ NTSTATUS ProcessInit() {
 
 void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {
   if (!After && CTX) {
+    CTX->FinishDiskCacheWrites();
     std::scoped_lock Lock(CTX->GetCodeInvalidationMutex());
     CTX->FlushAndCloseCodeMap();
   }

@@ -19,6 +19,8 @@
 #include <FEXCore/Utils/TypeDefines.h>
 #include <FEXHeaderUtils/Filesystem.h>
 
+#include <git_version.h>
+
 #include <cstdint>
 #include <cstring>
 #include <atomic>
@@ -416,6 +418,12 @@ namespace DiskCache {
     Initialized = false;
   }
 
+  void DiskCache::FinishWrites() {
+    if (Writer) {
+      Writer->Finish(std::chrono::milliseconds(500));
+    }
+  }
+
   void DiskCache::Reinit(FEXCore::Context::ContextImpl* CTX) {
     Shutdown();
     Init(CTX);
@@ -433,10 +441,12 @@ namespace DiskCache {
 
     const auto HostFeatureHash = CTX->HostFeatures.HashForCaching();
 
+    // GIT_HASH: another build of FEX may generate other code, also where nobody raised FormatVersion.
     struct __attribute__((packed)) {
       uint16_t FormatVersion;
       uint64_t HostFeaturesHash;
-    } MachineBucketData = {FormatVersion, HostFeatureHash.HostFeaturesHash};
+      std::array<uint8_t, 20> Build;
+    } MachineBucketData = {FormatVersion, HostFeatureHash.HostFeaturesHash, GIT_HASH};
 
     fextl::vector<uint8_t> BucketBytes(sizeof(MachineBucketData) + (sizeof(uint8_t) * 2) + SerializedConfig.size());
     memcpy(BucketBytes.data(), &MachineBucketData, sizeof(MachineBucketData));
@@ -902,6 +912,9 @@ namespace DiskCache {
     BlobOffset += Header.ThunkRelocCount * sizeof(BlobThunkRelocation);
 
     HitData.GuestPages = {reinterpret_cast<uint64_t*>(HitData.Blob.data()), GuestPages.size()};
+    HitData.GuestRIP = GuestRIP;
+    HitData.GuestHash = Entry.GuestHash;
+    HitData.GuestExtents.assign(Entry.GuestExtents.begin(), Entry.GuestExtents.end());
 
     for (auto& EntryPointRip : HitData.EntryPointRIPs) {
       EntryPointRip += GuestRIP;
@@ -912,6 +925,18 @@ namespace DiskCache {
     }
 
     return HitData;
+  }
+
+  bool DiskCache::GuestCodeUnchanged(const CodeHitData& Hit) {
+    XXH3_state_t HashState;
+    XXH3_128bits_reset(&HashState);
+    for (size_t i = 0; i < Hit.GuestExtents.size(); i += 2) {
+      if (!HashGuestCode(Hit.GuestRIP + Hit.GuestExtents[i], Hit.GuestExtents[i + 1],
+                         [&](const uint8_t* Data, size_t Size) { XXH3_128bits_update(&HashState, Data, Size); })) {
+        return false;
+      }
+    }
+    return XXH128_isEqual(XXH3_128bits_digest(&HashState), Hit.GuestHash);
   }
 
   void DiskCache::Validate(uint64_t GuestCodeKey, const CodeHitData& Hit, const CPU::CPUBackend::CompiledCode& CompiledCode,
@@ -1280,6 +1305,14 @@ namespace DiskCache {
       auto PageRange = CTX->SyscallHandler->QueryGuestExecutableRange(Thread, CodePage);
       if ((PageRange.NeedsInlineSMCChecks || PageRange.Validate) != InlineSMC) {
         return false;
+      }
+    }
+    if (InlineSMC) {
+      // A page can become one that needs the checks after its code was compiled without them.
+      for (const auto& SubBlock : DecodedBlockInfo->Blocks) {
+        if (!SubBlock.ForceFullSMCDetection) {
+          return false;
+        }
       }
     }
     uint64_t LookupKey =

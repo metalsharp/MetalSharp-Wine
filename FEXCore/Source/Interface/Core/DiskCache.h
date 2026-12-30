@@ -120,6 +120,11 @@ namespace DiskCache {
     std::span<uint64_t> EntryPointRIPs;
     std::span<const uint32_t> EntryPointHostOffsets;
 
+    // What was looked up, to check the guest code once more after its pages are tracked
+    uint64_t GuestRIP;
+    XXH128_hash_t GuestHash;
+    fextl::vector<uint32_t> GuestExtents;
+
     // the spans above point to memory owned by the Blob vec, so it's important this can't be copied
     CodeHitData() = default;
     CodeHitData(CodeHitData&&) = default;
@@ -192,9 +197,12 @@ namespace DiskCache {
     void Init(FEXCore::Context::ContextImpl* CTX);
     void Shutdown();
     void Reinit(FEXCore::Context::ContextImpl* CTX);
+    void FinishWrites();
 
     std::optional<CodeHitData> Lookup(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP,
                                       std::optional<uint64_t>& GuestCodeKey);
+    // Whether the guest code of a hit still is what was looked up
+    bool GuestCodeUnchanged(const CodeHitData& Hit);
     void Validate(uint64_t GuestCodeKey, const CodeHitData& Hit, const CPU::CPUBackend::CompiledCode& CompiledCode,
                   std::optional<ExecutableFileSectionInfo> Region);
     bool Store(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP, uint64_t GuestCodeKey,
