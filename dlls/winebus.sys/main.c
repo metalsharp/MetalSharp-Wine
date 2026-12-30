@@ -547,8 +547,15 @@ static BOOL is_hidraw_enabled(WORD vid, WORD pid, const USAGE_AND_PAGE *usages, 
     if (usages->Usage != HID_USAGE_GENERIC_GAMEPAD && usages->Usage != HID_USAGE_GENERIC_JOYSTICK) return TRUE;
 
     if (options.disable_sdl && options.disable_input) prefer_hidraw = TRUE;
-    if (is_dualshock4_gamepad(vid, pid)) prefer_hidraw = TRUE;
-    if (is_dualsense_gamepad(vid, pid)) prefer_hidraw = TRUE;
+    if (!host_is_mac())
+    {
+        /* On a Mac there is no Steam Input above Wine to translate raw Sony HID devices
+         * to XInput, and IOHID leaves desc.is_gamepad unset so winexinput.sys never
+         * attaches to them. Let SDL expose DualShock 4 and DualSense as XInput gamepads;
+         * EnableHidraw or Devices\054c in the registry still gives a game the raw device. */
+        if (is_dualshock4_gamepad(vid, pid)) prefer_hidraw = TRUE;
+        if (is_dualsense_gamepad(vid, pid)) prefer_hidraw = TRUE;
+    }
 
     switch (vid)
     {
