@@ -1,0 +1,48 @@
+From 0ebdb833d28b07df300c55159fbed7a10de2ed03 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Jos=C3=A9=20Luis=20Huertas?= <jhuertas@ingsw.com>
+Date: Tue, 29 Dec 2026 22:11:09 -0300
+Subject: [PATCH 422/422] winebus.sys: use SDL instead of hidraw for Sony gamepads on
+ macOS
+
+is_hidraw_enabled() forces prefer_hidraw = TRUE for DualShock 4 and
+DualSense controllers (matching Linux/Proton where Steam Input translates
+raw Sony HID devices to XInput). On macOS there is no Steam Input above
+Wine, and bus_iohid.c intentionally leaves desc.is_gamepad unset so
+winexinput.sys never attaches to IOHID devices.
+
+As a result, winebus.sys discards the SDL-mapped gamepad for DualShock 4
+and DualSense on macOS and exposes only the raw IOHID device, leaving
+XInputGetState() returning ERROR_DEVICE_NOT_CONNECTED (1167) for every
+XInput-only game.
+
+Skip the automatic prefer_hidraw override for DualShock 4 and DualSense
+when host_is_mac() is true, matching the existing Nintendo Switch
+handling in is_hidraw_enabled(). When SDL is disabled or unavailable the
+disable_sdl && disable_input fallback still selects IOHID, and
+EnableHidraw or Devices\054c in the registry can still request raw HID.
+---
+ dlls/winebus.sys/main.c | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/winebus.sys/main.c b/dlls/winebus.sys/main.c
+index 68f7ed4d158..27e1a396980 100644
+--- a/dlls/winebus.sys/main.c
++++ b/dlls/winebus.sys/main.c
+@@ -547,8 +547,15 @@ static BOOL is_hidraw_enabled(WORD vid, WORD pid, const USAGE_AND_PAGE *usages,
+     if (usages->Usage != HID_USAGE_GENERIC_GAMEPAD && usages->Usage != HID_USAGE_GENERIC_JOYSTICK) return TRUE;
+ 
+     if (options.disable_sdl && options.disable_input) prefer_hidraw = TRUE;
+-    if (is_dualshock4_gamepad(vid, pid)) prefer_hidraw = TRUE;
+-    if (is_dualsense_gamepad(vid, pid)) prefer_hidraw = TRUE;
++    if (!host_is_mac())
++    {
++        /* On a Mac there is no Steam Input above Wine to translate raw Sony HID devices
++         * to XInput, and IOHID leaves desc.is_gamepad unset so winexinput.sys never
++         * attaches to them. Let SDL expose DualShock 4 and DualSense as XInput gamepads;
++         * EnableHidraw or Devices\054c in the registry still gives a game the raw device. */
++        if (is_dualshock4_gamepad(vid, pid)) prefer_hidraw = TRUE;
++        if (is_dualsense_gamepad(vid, pid)) prefer_hidraw = TRUE;
++    }
+ 
+     switch (vid)
+     {

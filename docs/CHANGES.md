@@ -16,11 +16,13 @@ The arm64 build:
 - **System calls return to emulated code without a signal** (0407, 0408 and 0419, #371), which is slow on macOS.
 - **ARM64EC code uses acquire and release accesses** in `winnt.h` (0417, #377).
 - **Heap**: remote frees are batched and unused pages inside a heap are given back (0404 to 0406, #359 to #361), and 32-bit programs no longer lose bits of the 64-bit bitmaps (0412, #388).
-- **Windows and pads**: OpenGL surfaces stay attached between frames (0410, #383), native full screen windows keep a normal level (0411, #384), and xusb gamepads stay where hidraw is preferred (0413, #389).
+- **Windows and pads**: OpenGL surfaces stay attached between frames (0410, #383), native full screen windows keep a normal level (0411, #384), and xusb gamepads stay where hidraw is preferred (0413, #389). DualShock 4 and DualSense pads go through SDL, so XInput games see them (0422, #397), and trackpads scroll by the exact distance (0420, #385), about a third slower than before.
+- **Apple's CrossArchitecture**, an option for each game, no longer leaks memory in programs that run many instructions x86_64 doesn't have (0421, #391). Only for the build in Game Porting Toolkit 4.0 beta 4.
 - **FEX**:
   - 64-bit integers that 32-bit programs copy through x87 keep all their bits (0159). With reduced precision, the default there, they kept 53.
   - A translation is reused when the same code comes back (0156, 0157, #374), and a page that a program keeps rewriting is checked inline rather than by faults (0158 and 0160, #382).
   - x64 export thunks start with a REX.W jump, as on Windows (0155, #373), and redundant barriers within a block are left out (0154, #362).
+  - A swap across 16 bytes is translated rather than handled in an exception (0161, #396).
 
 The x86_64 build:
 
@@ -29,8 +31,13 @@ The x86_64 build:
 
 The parts:
 
-- **Mullion `452d2870`** (from `aaa41972`): Direct3D 9 accepts any SDK version, such as EverQuest's 31 (aaf2tbz/mullion#40, #306). Not yet tried in the game.
-- **MetalVulkan `e3e177ae`** (from `06d72111`, metalsharp/MetalVulkan#84 and metalsharp/MetalVulkan#85): works where Wine has opened its own MoltenVK first, and DXVK reports a missing Vulkan device rather than crash.
+- **Mullion `33b18241`** (from `aaa41972`): upstream's work until 25 December (aaf2tbz/mullion#42) with ours on top, and Direct3D 9 accepts any SDK version, such as EverQuest's 31 (aaf2tbz/mullion#40, #306).
+  - Shader caches are built again once, and Macs with 16 GB or less report all their graphics memory unless `dxgi.maxDeviceMemory` is set.
+  - `MULLION_D3D12_PARALLEL_RENDER`, `MULLION_D3D12_UPLOAD_CHECK`, `MULLION_D3D12_SPRITE_SHADERS` and `MULLION_PIPELINE_REPLAY_THREADS` are gone.
+  - Not yet tried in a game.
+- **MetalVulkan 14.1** (`5187f51b`, from `06d72111`): works where Wine has opened its own MoltenVK first, DXVK reports a missing Vulkan device rather than crash, and VP9 video is decoded.
+- **WineMetalGL 4.10.0** (#400, from 4.9.1): a pipeline cache that stays small, where it could take gigabytes, faster passes and shaders, and a frame rate limit that holds while the window is hidden.
+- **The CEF wrappers and hooks** are no longer in the apps (#368). Microsoft Defender quarantined two of them, which broke the app's signature.
 - **MetalVR `2867a478`** (from `49aebedc`, metalsharp/MetalVR#23 to metalsharp/MetalVR#27, by maerten): swapchain images are protected while Metal still reads them, the head pose is taken after the drawable, and several lighthouse tracking fixes.
 
 ## 17.0
