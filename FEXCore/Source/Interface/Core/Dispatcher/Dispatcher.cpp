@@ -212,6 +212,9 @@ void Dispatcher::EmitDispatcher() {
       // Shift the offset by the size of the block cache entry
       add(TMP1, TMP1, TMP2, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
 
+      // Darwin port: kept for the second look below. VTMP1 is free between blocks.
+      fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP1);
+
       // The the full LookupCacheEntry with a single LDP.
       // Check the guest address first to ensure it maps to the address we are currently at.
       // This fixes aliasing problems
@@ -236,8 +239,24 @@ void Dispatcher::EmitDispatcher() {
 
         stp<ARMEmitter::IndexType::OFFSET>(TMP4, RipReg, TMP1);
 
+        // Darwin port: look at the L2 entry again. This L1 update takes no lock: an invalidation on another thread that ran
+        // between the load from L2 and this store cleared both levels, and the store then put the dropped translation back
+        // in L1 for good, as nothing lists its page any more. The thread ran the old code from then on, and with
+        // per-instruction checks it looped forever (check fails, invalidate, FindBlock hits the same L1 entry).
+        // InvalidateCache clears L2 before it looks at L1, with a barrier between, so one of the two sees the other.
+        ARMEmitter::ForwardLabel Dropped;
+        dmb(ARMEmitter::BarrierScope::ISH);
+        fmov(ARMEmitter::Size::i64Bit, TMP2, VTMP1.D());
+        ldr(TMP2, TMP2, offsetof(LookupCache::LookupCacheEntry, GuestCode));
+        sub(TMP2, TMP2, RipReg);
+        (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &Dropped);
+
         // Jump to the block
         br(TMP4);
+
+        (void)Bind(&Dropped);
+        str(ARMEmitter::XReg::zr, TMP1, offsetof(LookupCache::LookupCacheEntry, GuestCode));
+        (void)b(&NoBlock);
       }
     }
   }
@@ -765,7 +784,7 @@ void Dispatcher::EmitDispatcher() {
   (void)Bind(&l_Sleep);
   dc64(reinterpret_cast<uint64_t>(SleepThread));
   (void)Bind(&l_CompileBlock);
-  FEXCore::Utils::MemberFunctionToPointerCast PMFCompileBlock(&FEXCore::Context::ContextImpl::CompileBlock);
+  FEXCore::Utils::MemberFunctionToPointerCast PMFCompileBlock(&FEXCore::Context::ContextImpl::DispatchCompileBlock);
   dc64(PMFCompileBlock.GetConvertedPointer());
   (void)Bind(&l_CompileSingleStep);
 

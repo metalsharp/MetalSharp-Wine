@@ -555,6 +555,11 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
     Frame->State.rip = GuestRip;
     return Frame->Pointers.DispatcherLoopTop;
   } else {
+    // Darwin port: a direct branch to a block that is not translated is a block entry too.
+    Frame->State.rip = GuestRip;
+    if (static_cast<Context::ContextImpl*>(Thread->CTX)->SyscallHandler->DeliverSignalsAtBlockEntry(Frame)) [[unlikely]] {
+      return Frame->Pointers.DispatcherLoopTop;
+    }
     {
       // Guard the LookupCache lock with the code invalidation mutex, to avoid issues with forking
       auto lk_inval =
@@ -585,6 +590,12 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
 
   // Lock here is necessary to prevent simultaneous linking and delinking
   auto lk = Thread->LookupCache->AcquireWriteLock();
+
+  // Darwin port: the locks were free since the lookup or the compilation above. An invalidation in between has already
+  // severed the links to this block: one made now would lead to the dropped translation until the next invalidation.
+  if (const auto* Current = Thread->LookupCache->Shared->FindBlock(GuestRip, lk); !Current || Current->HostCode != HostCode) {
+    return HostCode;
+  }
 
   // For non-calls, this would extend into the block's code, however that's fine as an out-of-range adr would never
   // be generated avoiding any false positives.

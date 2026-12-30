@@ -174,6 +174,8 @@ private:
 
   // Darwin port: the host page the decoder last read (SyscallHandler::GuardedCodeViews) and, when it is a guarded one,
   // the views it reads its 4 KiB pieces through.
+  void WatchCodePage(uint64_t Page);
+  std::array<uint64_t, 2> WatchedPages {~0ULL, ~0ULL}; // the host pages watched last (WatchCodePage)
   uint64_t GuardPage {~0ULL};
   bool GuardActive {};
   const uint8_t* GuardViews[4] {};
