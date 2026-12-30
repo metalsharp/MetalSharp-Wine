@@ -9,6 +9,7 @@ $end_info$
 */
 
 #include <cstdint>
+#include <cstring>
 #ifdef ZYDIS_DISASSEMBLER
 #include <Zydis/Zydis.h>
 #endif
@@ -126,6 +127,55 @@ ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features)
     HostFeatures.LazyAFP = false;
   }
 #endif
+}
+
+static inline void HashMix(uint64_t& H, uint64_t V) {
+  H ^= V;
+  H *= 0xff51afd7ed558ccdULL;
+  H ^= H >> 32;
+}
+
+// Returns false if the code can't be read (any more).
+static bool HashGuestRange(uint64_t& H, uint64_t Entry, uint64_t Size) {
+  HashMix(H, Entry);
+  HashMix(H, Size);
+  const auto* P = reinterpret_cast<const uint8_t*>(Entry);
+  while (Size) {
+    uint64_t Words[32] {};
+    const auto Length = std::min<uint64_t>(Size, sizeof(Words));
+    if (!GuestCodeRead::Read(Words, P, Length)) {
+      return false;
+    }
+    for (uint64_t i = 0; i * 8 < Length; ++i) {
+      HashMix(H, Words[i]);
+    }
+    P += Length;
+    Size -= Length;
+  }
+  return true;
+}
+
+// Returns 0 if the code can't be read (any more).
+static uint64_t HashDecodedBlocks(const FEXCore::Frontend::Decoder::DecodedBlockInformation* BlockInfo) {
+  uint64_t H = 0x9E3779B97F4A7C15ULL ^ BlockInfo->Blocks.size();
+  for (const auto& Block : BlockInfo->Blocks) {
+    if (!HashGuestRange(H, Block.Entry, Block.Size)) {
+      return 0;
+    }
+    // Identical bytes can require different code after a page loses executable permission.
+    HashMix(H, Block.ForceFullSMCDetection);
+    HashMix(H, static_cast<uint64_t>(Block.BlockStatus));
+    HashMix(H, Block.FailExaminedSize);
+    // A rejected entry has Size == 0, but its generated SMC check depends on the examined instruction bytes.
+    // NOEXEC/PARTIAL_DECODE bytes may be inaccessible and must not be read here.
+    if (!Block.Size && Block.FailExaminedSize &&
+        (Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::INVALID_INST ||
+         Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::UNIMPLEMENTED_INST) &&
+        !HashGuestRange(H, Block.Entry, Block.FailExaminedSize)) {
+      return 0;
+    }
+  }
+  return H ? H : 1;
 }
 
 ContextImpl::JITBlockInfo ContextImpl::GetBlockInfoFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) const {
@@ -627,6 +677,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
 
 
       const auto* BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
+      Thread->ReuseDecodeHash = HashDecodedBlocks(BlockInfo);
       const auto& CodeBlocks = BlockInfo->Blocks;
 
       Thread->OpDispatcher->BeginFunction(GuestRIP, &CodeBlocks, BlockInfo->TotalInstructionCount, BlockInfo->Is64BitMode,
@@ -730,22 +781,30 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
           Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP);
         }
 
-        if (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection) {
+        // A rejected instruction has InstSize == 0. Validate the accessible bytes that made it invalid, but do not
+        // read bytes that failed an execute-permission check (NOEXEC/PARTIAL_DECODE); those faults rely on permissions.
+        // A zero-size invalid tail only exits to its address; it is not executed in this block, so it
+        // needs no check. Only an invalid entry emits a trap here and needs its examined bytes checked.
+        const auto CodeValidationSize = DecodedInfo->InstSize ? DecodedInfo->InstSize :
+          (Block.NumInstructions == 1 &&
+           (Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::INVALID_INST ||
+            Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::UNIMPLEMENTED_INST)) ? Block.FailExaminedSize : 0;
+        if ((Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection) && CodeValidationSize) {
           auto ExistingCodePtr = reinterpret_cast<uint8_t*>(Block.Entry + BlockInstructionsLength);
           auto InstAddressReg = Thread->OpDispatcher->_EntrypointOffset(GPRSize, InstAddress - GuestRIP);
 
           // If the code can't be read any more, the check is given a value it won't match and the block is translated again.
           uint8_t ExistingCode[15] {}; // The longest x86 instruction
-          LOGMAN_THROW_A_FMT(DecodedInfo->InstSize <= sizeof(ExistingCode), "Instruction too long");
-          const bool Readable = GuestCodeRead::Read(ExistingCode, ExistingCodePtr, DecodedInfo->InstSize);
-          auto Value = FEXCore::Utils::crc32(ExistingCode, DecodedInfo->InstSize);
+          LOGMAN_THROW_A_FMT(CodeValidationSize <= sizeof(ExistingCode), "Instruction too long");
+          const bool Readable = GuestCodeRead::Read(ExistingCode, ExistingCodePtr, CodeValidationSize);
+          auto Value = FEXCore::Utils::crc32(ExistingCode, CodeValidationSize);
           if (!Readable) {
             Value = ~Value;
           }
           auto CRC = WantsDiskCachePatching ?
-                       Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, Value, (int64_t)ExistingCodePtr, DecodedInfo->InstSize) :
+                       Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, Value, (int64_t)ExistingCodePtr, CodeValidationSize) :
                        Thread->OpDispatcher->Constant(Value);
-          auto CodeChanged = Thread->OpDispatcher->_ValidateCode(CRC, InstAddressReg, DecodedInfo->InstSize);
+          auto CodeChanged = Thread->OpDispatcher->_ValidateCode(CRC, InstAddressReg, CodeValidationSize);
 
           auto InvalidateCodeCond = Thread->OpDispatcher->CondJump(CodeChanged);
 
@@ -1085,6 +1144,53 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
   };
 }
 
+// Puts back the translation of GuestRIP from the current code buffer when the guest bytes it was compiled from are back
+// (same decode, same hash). Returns 0 (decoder reset for a normal compile) otherwise.
+uintptr_t ContextImpl::TryReuseBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst) {
+  if (Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC]) {
+    return 0;
+  }
+  ReuseEntry Entry;
+  {
+    std::scoped_lock lk(ReuseCacheMutex);
+    auto It = ReuseCache.find(GuestRIP);
+    if (It == ReuseCache.end()) {
+      return 0;
+    }
+    Entry = It->second;
+  }
+  if (Entry.Buffer != Thread->CPUBackend->GetCurrentCodeBufferPtr() || Entry.Generation != Thread->CPUBackend->GetCurrentCodeBufferGeneration()) {
+    return 0;
+  }
+
+  Thread->FrontendDecoder->DecodeLoop(reinterpret_cast<const uint8_t*>(GuestRIP));
+  const auto* BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
+  // Protect the pages before the bytes are compared, like GenerateIR does before its last decode: a write from then on
+  // faults and waits for CodeInvalidationMutex, then invalidates the block that is put back here.
+  for (auto CodePage : BlockInfo->CodePages) {
+    if (!Thread->LookupCache->HasCodeInPage(CodePage) && SyscallHandler->QueryGuestExecutableRange(Thread, CodePage).Writable) {
+      SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+    }
+  }
+  if (HashDecodedBlocks(BlockInfo) != Entry.Hash) {
+    Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst);
+    return 0;
+  }
+
+  fextl::vector<uint64_t> CodePages(BlockInfo->CodePages.begin(), BlockInfo->CodePages.end());
+  for (auto CodePage : CodePages) {
+    if (Thread->LookupCache->AddBlockExecutableRange(Thread, BlockInfo->EntryPoints, CodePage, FEXCore::Utils::FEX_PAGE_SIZE)) {
+      SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+    }
+  }
+  Thread->LookupCache->AddBlockMapping(Thread, GuestRIP, CodePages, reinterpret_cast<void*>(Entry.Host));
+
+  Thread->FrontendDecoder->DelayedDisownBuffer();
+  Thread->FrontendDecoder->ValidateDisownedOrFree();
+  Thread->OpDispatcher->ValidateDisownedOrFree();
+  return Entry.Host;
+}
+
 uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst) {
   const auto HostCode = CompileBlockLocked(Frame, GuestRIP, MaxInst);
 
@@ -1134,6 +1240,12 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
   }
 
   Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst);
+
+  if (!SyscallHandler->HasGuestBreakpoints()) {
+    if (auto Host = TryReuseBlock(Thread, GuestRIP, MaxInst)) {
+      return Host;
+    }
+  }
 
   std::optional<ExecutableFileSectionInfo> Region = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
   std::optional<DiskCache::CodeHitData> Hit;
@@ -1293,6 +1405,17 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
   // Insert to lookup cache
   for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
     Thread->LookupCache->AddBlockMapping(Thread, GuestAddr, CodePages, HostAddr);
+  }
+
+  // Remember translations of code that can be rewritten, for TryReuseBlock.
+  if (NeedsAddGuestCodeRanges && Thread->ReuseDecodeHash && !SyscallHandler->HasGuestBreakpoints() &&
+      !Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC] && SyscallHandler->QueryGuestExecutableRange(Thread, GuestRIP).Writable) {
+    std::scoped_lock lk(ReuseCacheMutex);
+    if (ReuseCache.size() >= 262144) {
+      ReuseCache.clear();
+    }
+    ReuseCache[GuestRIP] = {Thread->ReuseDecodeHash, reinterpret_cast<uintptr_t>(CodePtr), Thread->CPUBackend->GetCurrentCodeBufferPtr(),
+                            Thread->CPUBackend->GetCurrentCodeBufferGeneration()};
   }
 
   // Clear any relocations that might have been generated

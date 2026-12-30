@@ -114,6 +114,9 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
   // The low address of the call-ret stack allocation (not including guard pages)
   void* CallRetStackBase {};
 
+  // Hash of the guest bytes of the last decoded compile unit (see ContextImpl::TryReuseBlock).
+  uint64_t ReuseDecodeHash {};
+
   uintptr_t JITGuardPage {};
   uint64_t JITGuardOverflowArgument {};
   FEXCore::UncheckedLongJump::JumpBuf RestartJump;

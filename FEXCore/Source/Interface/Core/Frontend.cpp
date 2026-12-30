@@ -133,6 +133,7 @@ uint8_t Decoder::ReadByte() {
 }
 
 std::optional<uint8_t> Decoder::PeekByte(uint8_t Offset) {
+  ExaminedSize = std::max<uint8_t>(ExaminedSize, InstructionSize + Offset + 1);
   uint64_t ByteAddress = reinterpret_cast<uint64_t>(InstStream.InstStream + InstructionSize + Offset);
   uint8_t Byte;
   if (CheckRangeExecutable(ByteAddress, 1) && GuestCodeRead::Read(&Byte, &InstStream.AdjustedInstStream[InstructionSize + Offset], 1)) {
@@ -147,6 +148,7 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
 
   uint64_t Res = 0;
   uint64_t Address = reinterpret_cast<uint64_t>(InstStream.InstStream + InstructionSize);
+  ExaminedSize = std::max<uint8_t>(ExaminedSize, InstructionSize + Size);
   LastFieldReadOffset = (uint8_t)InstructionSize;
   LastFieldReadSize = Size;
   if (!CheckRangeExecutable(Address, Size) || !GuestCodeRead::Read(&Res, &InstStream.AdjustedInstStream[InstructionSize], Size)) {
@@ -1083,6 +1085,7 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
   HitNonExecutableRange = false;
   HitInlineSMCCheckRange = false;
   HitBadRelocation = false;
+  ExaminedSize = 0;
   auto ErrorDuringDecoding = DecodeInstructionImpl(PC);
 
   if (ErrorDuringDecoding != DecodedBlockStatus::SUCCESS || HitNonExecutableRange || HitBadRelocation) [[unlikely]] {
@@ -1135,7 +1138,9 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
   if (CTX->Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || BlockForceFullSMC || ExecutableRangeNeedsInlineSMCChecks) {
     return false;
   }
-  if (ExecutableRangeWritable && (WantsDataMasks || CTX->AreMonoHacksActive())) {
+  // The leaf's bytes are not in BlockInfo.Blocks, so the content checks of reused translations would miss a
+  // change to them: never inline code that can be rewritten.
+  if (ExecutableRangeWritable) {
     return false;
   }
   if (CTX->GetCodeCache().IsGeneratingCache || Relocations) {
@@ -1727,6 +1732,7 @@ void Decoder::AddBranchTarget(uint64_t Target) {
           .DecodedInstructions = BlockIt->DecodedInstructions + SplitIdx,
           .BlockStatus = BlockIt->BlockStatus,
           .ForceFullSMCDetection = BlockIt->ForceFullSMCDetection,
+          .FailExaminedSize = BlockIt->FailExaminedSize,
         };
 
         if (BlockIt->DataMasks.size()) {
@@ -2032,6 +2038,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
 
       LastFieldReadSize = 0;
       BlockIt->BlockStatus = DecodeInstruction(OpAddress);
+      BlockIt->FailExaminedSize = BlockIt->BlockStatus == DecodedBlockStatus::SUCCESS ? 0 : ExaminedSize;
       if (HitBadRelocation) {
         BlockInfo.TotalInstructionCount = 0;
         BlockInfo.Blocks = {*BlockIt};

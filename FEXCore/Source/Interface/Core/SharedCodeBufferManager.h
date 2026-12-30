@@ -115,6 +115,8 @@ struct CodeBuffer {
   };
 
   fextl::unique_ptr<GuestToHostMap> LookupCache;
+  // Unique per allocated buffer, so a reused address never matches an old buffer.
+  uint64_t Generation {};
 
   // Set once this generation has been superseded by a newer one and its lookup data was dropped
   // (see ContextImpl::RetireOldCodeBuffers). The memory stays valid while any thread still references it.
