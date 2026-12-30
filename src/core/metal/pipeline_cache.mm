@@ -121,7 +121,12 @@ void removeSaveFolder(const std::string& folder) {
 // re-serializing a loaded archive duplicates its pipeline scripts on disk and
 // can crash in initFromData (issue #183). Loaded shards are read-only for any
 // thread; new pipelines compiled in this run go to a fresh empty writing_
-// archive on a serial queue and seal into a new shard file once full.
+// archive on a serial queue and seal into a new shard file once full. A
+// sealed shard is loaded in its turn, so a program linked again (or another
+// share group) finds its pipelines rather than adding them once more.
+//
+// A shard is "s<N>" once sealed and "s<N>p" while it has fewer pipelines, as
+// a run's last one stays. Processes with one cache take different numbers.
 class PipelineArchive {
 public:
     static PipelineArchive& get() {
@@ -135,17 +140,9 @@ public:
     // Creates the render pipeline from the archive, or compiles it and adds it.
     id<MTLRenderPipelineState> create(MTLRenderPipelineDescriptor* desc, NSError** error) {
         id<MTLDevice> device = Device::get().mtl();
-        if (NSArray<id<MTLBinaryArchive>>* archives = loadedArchives()) {
-            desc.binaryArchives = archives;
-            id<MTLRenderPipelineState> state = [device newRenderPipelineStateWithDescriptor:desc
-                                                                                    options:MTLPipelineOptionFailOnBinaryArchiveMiss
-                                                                                 reflection:nil
-                                                                                      error:nil];
-            if (state) {
-                stats::count(&stats::Frame::pipelineArchiveHits);
-                return state;
-            }
-            desc.binaryArchives = nil;
+        if (id<MTLRenderPipelineState> state = find(desc, loadedArchives())) {
+            stats::count(&stats::Frame::pipelineArchiveHits);
+            return state;
         }
         id<MTLRenderPipelineState> state = [device newRenderPipelineStateWithDescriptor:desc error:error];
         if (state) add(desc);
@@ -155,17 +152,9 @@ public:
     // Creates the compute pipeline from the archive, or compiles it and adds it.
     id<MTLComputePipelineState> create(MTLComputePipelineDescriptor* desc, NSError** error) {
         id<MTLDevice> device = Device::get().mtl();
-        if (NSArray<id<MTLBinaryArchive>>* archives = loadedArchives()) {
-            desc.binaryArchives = archives;
-            id<MTLComputePipelineState> state = [device newComputePipelineStateWithDescriptor:desc
-                                                                                      options:MTLPipelineOptionFailOnBinaryArchiveMiss
-                                                                                   reflection:nil
-                                                                                        error:nil];
-            if (state) {
-                stats::count(&stats::Frame::pipelineArchiveHits);
-                return state;
-            }
-            desc.binaryArchives = nil;
+        if (id<MTLComputePipelineState> state = find(desc, loadedArchives())) {
+            stats::count(&stats::Frame::pipelineArchiveHits);
+            return state;
         }
         id<MTLComputePipelineState> state = [device newComputePipelineStateWithDescriptor:desc
                                                                                   options:MTLPipelineOptionNone
@@ -176,6 +165,30 @@ public:
     }
 
 private:
+    // The pipeline from one of the archives, or nil: it is not compiled.
+    static id<MTLRenderPipelineState> find(MTLRenderPipelineDescriptor* desc, NSArray<id<MTLBinaryArchive>>* archives) {
+        if (!archives) return nil;
+        desc.binaryArchives = archives;
+        id<MTLRenderPipelineState> state =
+            [Device::get().mtl() newRenderPipelineStateWithDescriptor:desc
+                                                              options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                           reflection:nil
+                                                                error:nil];
+        desc.binaryArchives = nil;
+        return state;
+    }
+    static id<MTLComputePipelineState> find(MTLComputePipelineDescriptor* desc, NSArray<id<MTLBinaryArchive>>* archives) {
+        if (!archives) return nil;
+        desc.binaryArchives = archives;
+        id<MTLComputePipelineState> state =
+            [Device::get().mtl() newComputePipelineStateWithDescriptor:desc
+                                                               options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                            reflection:nil
+                                                                 error:nil];
+        desc.binaryArchives = nil;
+        return state;
+    }
+
     NSArray<id<MTLBinaryArchive>>* loadedArchives() {
         if (!loadedReady_.load(std::memory_order_acquire)) {
             // Still reading (started when the context was made, usually before
@@ -188,10 +201,12 @@ private:
                                    [&] { return loadedReady_.load(std::memory_order_acquire); });
             }
         }
-        return loadedReady_.load(std::memory_order_acquire) ? loaded_ : nil;
+        if (!loadedReady_.load(std::memory_order_acquire)) return nil;
+        std::lock_guard<std::mutex> lock(loadMutex_);
+        return loaded_;
     }
 
-    bool parseShardIndex(const std::string& name, int& index) const {
+    bool parseShardIndex(const std::string& name, int& index, bool* partial = nullptr) const {
         if (name.size() <= shardPrefix_.size() + shardSuffix_.size() ||
             name.compare(0, shardPrefix_.size(), shardPrefix_) != 0 ||
             name.compare(name.size() - shardSuffix_.size(), shardSuffix_.size(), shardSuffix_) != 0)
@@ -199,12 +214,17 @@ private:
         const char* start = name.c_str() + shardPrefix_.size();
         char* end = nullptr;
         const long value = std::isdigit(static_cast<unsigned char>(*start)) ? std::strtol(start, &end, 10) : -1;
+        const bool part = value >= 0 && *end == 'p';
+        if (part) ++end;
         if (end != name.c_str() + name.size() - shardSuffix_.size() || value < 0 || value > 999999999L) return false;
         index = static_cast<int>(value);
+        if (partial) *partial = part;
         return true;
     }
 
-    std::string shardName(int index) const { return shardPrefix_ + std::to_string(index) + shardSuffix_; }
+    std::string shardPath(int index, bool partial) const {
+        return dir_ + "/" + shardPrefix_ + std::to_string(index) + (partial ? "p" : "") + shardSuffix_;
+    }
 
     PipelineArchive() {
 #if TARGET_OS_SIMULATOR
@@ -251,18 +271,35 @@ private:
                     int index;
                     std::string path;
                     off_t bytes;
+                    bool partial;
                 };
                 std::vector<ShardFile> shards;
+                size_t partials = 0;
                 if (DIR* d = ::opendir(dir_.c_str())) {
                     while (dirent* e = ::readdir(d)) {
                         int index = -1;
-                        if (!parseShardIndex(e->d_name, index)) continue;
+                        bool partial = false;
+                        if (!parseShardIndex(e->d_name, index, &partial)) continue;
                         const std::string full = dir_ + "/" + e->d_name;
                         struct stat st;
-                        if (::stat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0)
-                            shards.push_back({index, full, st.st_size});
+                        if (::stat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+                            shards.push_back({index, full, st.st_size, partial});
+                            partials += partial;
+                        }
                     }
                     ::closedir(d);
+                }
+                // Runs that each add a few pipelines leave a partial shard each,
+                // which would use up kMaxShards: past kMaxPartialShards the
+                // smaller half goes, and this run puts those of its pipelines
+                // it still needs together in one shard.
+                if (partials > kMaxPartialShards) {
+                    std::sort(shards.begin(), shards.end(), [](const ShardFile& a, const ShardFile& b) {
+                        return a.partial != b.partial ? a.partial : a.bytes < b.bytes;
+                    });
+                    const auto kept = shards.begin() + static_cast<std::ptrdiff_t>(partials - kMaxPartialShards / 2);
+                    for (auto shard = shards.begin(); shard != kept; ++shard) ::unlink(shard->path.c_str());
+                    shards.erase(shards.begin(), kept);
                 }
                 std::sort(shards.begin(), shards.end(), [](const ShardFile& a, const ShardFile& b) { return a.index < b.index; });
                 NSMutableArray<id<MTLBinaryArchive>>* loaded = [NSMutableArray arrayWithCapacity:shards.size()];
@@ -286,8 +323,9 @@ private:
                     std::lock_guard<std::mutex> lock(loadMutex_);
                     loaded_ = loadedCount ? [loaded copy] : nil;
                     nextShard_ = maxIndex + 1;
+                    shardCount_ = loadedCount;
                     totalBytes_ = loadedBytes;
-                    full_ = loadedBytes > kMaxBytes || nextShard_ >= kMaxShards;
+                    full_ = loadedBytes > kMaxBytes || shardCount_ >= kMaxShards;
                     loadedReady_.store(true, std::memory_order_release);
                 }
                 loadDone_.notify_all();
@@ -417,7 +455,8 @@ private:
         });
     }
 
-    void addFunctions(BOOL (^op)(id<MTLBinaryArchive>, NSError**)) {
+    // `held`: whether one of the archives has the pipeline already.
+    void addFunctions(BOOL (^op)(id<MTLBinaryArchive>, NSError**), BOOL (^held)(NSArray<id<MTLBinaryArchive>>*)) {
         if (full_ || !enabled_) return;
         dispatch_async(queue_, ^{
             if (stopping_) return;
@@ -427,12 +466,21 @@ private:
                     loadDone_.wait(lock, [&] { return stopping_ || loadedReady_.load(std::memory_order_acquire); });
                 }
                 if (stopping_ || full_) return;
+                // A full shard Metal has not managed to save yet: no more go in
+                // than load well (they are archived in a later run).
+                if (writing_ && writingCount_ >= kMaxPipelinesUnsealed) return;
                 if (!writing_) {
                     writing_ = openEmpty();
                     if (!writing_) return;
-                    writingPath_ = dir_ + "/" + shardName(nextShard_);
+                    writingPath_.clear();
                     writingCount_ = 0;
                     writingSavedBytes_ = 0;
+                }
+                // Added since it was compiled, for a program linked again or
+                // another share group: once is enough.
+                {
+                    NSArray<id<MTLBinaryArchive>>* archives = loadedArchives();
+                    if (held(archives ? [archives arrayByAddingObject:writing_] : @[ writing_ ])) return;
                 }
                 NSError* error = nil;
                 const uint64_t start = stats::nowNanos();
@@ -458,13 +506,38 @@ private:
     void add(MTLRenderPipelineDescriptor* desc) {
         addFunctions(^BOOL(id<MTLBinaryArchive> archive, NSError** error) {
             return [archive addRenderPipelineFunctionsWithDescriptor:desc error:error];
+        }, ^BOOL(NSArray<id<MTLBinaryArchive>>* archives) {
+            return find(desc, archives) != nil;
         });
     }
 
     void add(MTLComputePipelineDescriptor* desc) {
         addFunctions(^BOOL(id<MTLBinaryArchive> archive, NSError** error) {
             return [archive addComputePipelineFunctionsWithDescriptor:desc error:error];
+        }, ^BOOL(NSArray<id<MTLBinaryArchive>>* archives) {
+            return find(desc, archives) != nil;
         });
+    }
+
+    // Moves a saved archive into place as the current shard, and keeps its path
+    // in writingPath_: over this shard's earlier save, or under a number that
+    // no other process with this cache has taken since the shards were read.
+    bool place(const std::string& temporary, bool partial) {
+        if (partial && !writingPath_.empty()) return ::rename(temporary.c_str(), writingPath_.c_str()) == 0;
+        for (;; ++nextShard_) {
+            const std::string path = shardPath(nextShard_, partial);
+            if (::renamex_np(temporary.c_str(), path.c_str(), RENAME_EXCL) != 0) {
+                if (errno == EEXIST) continue;
+                // (A file system without exclusive renames.)
+                if (errno != ENOTSUP && errno != EINVAL) return false;
+                if (::access(path.c_str(), F_OK) == 0) continue;
+                if (::rename(temporary.c_str(), path.c_str()) != 0) return false;
+            }
+            if (writingPath_.empty()) ++shardCount_;
+            else ::unlink(writingPath_.c_str());  // its partial shard
+            writingPath_ = path;
+            return true;
+        }
     }
 
     // On queue_: writes the current shard (to a temporary file renamed into
@@ -489,12 +562,14 @@ private:
                 WMGL_WARN(Pipeline, "pipeline cache: %d new pipelines not saved (no folder in %s: %s)", unsaved_, dir_.c_str(),
                           std::strerror(errno));
                 unsaved_ = 0;  // (still in writing_, for the save after the next new pipelines)
+                if (writingCount_ >= kMaxPipelinesUnsealed) writing_ = nil;
                 return false;
             }
             const std::string temporary = folder + "/archive.metallib";
             NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:temporary.c_str()]];
             NSError* error = nil;
-            const bool saved = [writing_ serializeToURL:url error:&error] && ::rename(temporary.c_str(), writingPath_.c_str()) == 0;
+            const bool sealed = writingCount_ >= kMaxPipelinesPerShard;
+            const bool saved = [writing_ serializeToURL:url error:&error] && place(temporary, !sealed);
             removeSaveFolder(folder);
             bool done = saved;
             if (saved) {
@@ -517,6 +592,10 @@ private:
                     // then 12 s apart, then not again until new pipelines come.
                     WMGL_INFO(Pipeline, "pipeline cache: not saved after %d tries (%s); saving again with the next new pipelines",
                               failures_ - 1, reason ? reason : "");
+                    unsaved_ = 0;  // (still in writing_ for that save, unless that is as large as it gets)
+                    failures_ = 0;
+                    if (writingCount_ >= kMaxPipelinesUnsealed) writing_ = nil;
+                    return false;
                 } else {
                     WMGL_INFO(Pipeline, "pipeline cache: not saved, trying again (%s)", reason ? reason : "");
                     if (!stopping_ && !saveScheduled_) {
@@ -529,12 +608,15 @@ private:
             }
             unsaved_ = 0;
             failures_ = 0;
-            if (writingCount_ >= kMaxPipelinesPerShard || totalBytes_ > kMaxBytes) {
-                if (saved || writingSavedBytes_ > 0) ++nextShard_;
+            if (sealed || totalBytes_ > kMaxBytes) {
+                if (saved) {
+                    if (id<MTLBinaryArchive> archive = openFromDisk(writingPath_)) {
+                        std::lock_guard<std::mutex> lock(loadMutex_);
+                        loaded_ = loaded_ ? [loaded_ arrayByAddingObject:archive] : @[ archive ];
+                    }
+                }
                 writing_ = nil;
-                writingCount_ = 0;
-                writingSavedBytes_ = 0;
-                if (totalBytes_ > kMaxBytes || nextShard_ >= kMaxShards) {
+                if (totalBytes_ > kMaxBytes || shardCount_ >= kMaxShards) {
                     full_ = true;
                     WMGL_INFO(Pipeline, "pipeline cache %s is full", dir_.c_str());
                 }
@@ -549,19 +631,22 @@ private:
     // kMaxDirectoryBytes the directory drops the least recently used archives
     // down to 75% (768 MB).
     static constexpr int kMaxPipelinesPerShard = 32;
+    static constexpr int kMaxPipelinesUnsealed = 4 * kMaxPipelinesPerShard;  // while its saves fail
     static constexpr int kMaxShards = 128;
+    static constexpr size_t kMaxPartialShards = 16;
     static constexpr off_t kMaxBytes = off_t(256) << 20;
     static constexpr uint64_t kMaxDirectoryBytes = uint64_t(1024) << 20;
     std::string dir_, shardPrefix_, shardSuffix_;
     bool enabled_ = false;
-    NSArray<id<MTLBinaryArchive>>* loaded_ = nil;  // read only, any thread, once loadedReady_
+    NSArray<id<MTLBinaryArchive>>* loaded_ = nil;  // under loadMutex_ (the archives: read only, any thread)
     std::atomic<bool> loadedReady_{true};          // false while a read is under way
     std::atomic<bool> waited_{false};              // a draw has waited for that read
     std::mutex loadMutex_;
     std::condition_variable loadDone_;
     id<MTLBinaryArchive> writing_ = nil;  // queue_ only (always a fresh archive)
-    std::string writingPath_;             // queue_ only
+    std::string writingPath_;             // queue_ only: its file, empty before its first save
     int nextShard_ = 0;                   // queue_ only (after loadedReady_)
+    int shardCount_ = 0;                  // queue_ only (after loadedReady_)
     int writingCount_ = 0;                // queue_ only
     off_t totalBytes_ = 0;                // queue_ only (after loadedReady_)
     off_t writingSavedBytes_ = 0;         // queue_ only
