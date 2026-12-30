@@ -1138,9 +1138,10 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
   if (CTX->Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || BlockForceFullSMC || ExecutableRangeNeedsInlineSMCChecks) {
     return false;
   }
-  // The leaf's bytes are not in BlockInfo.Blocks, so the content checks of reused translations would miss a
+  // The leaf's bytes are not in BlockInfo.Blocks, so the content checks of reused and volatile translations would miss a
   // change to them: never inline code that can be rewritten.
-  if (ExecutableRangeWritable) {
+  if (ExecutableRangeWritable || !StopAtVolatileCode || CTX->IsVolatileCode(TargetRIP) ||
+      CTX->IsVolatileCode(TargetRIP + FEXCore::Utils::FEX_PAGE_SIZE - 1)) {
     return false;
   }
   if (CTX->GetCodeCache().IsGeneratingCache || Relocations) {
@@ -1533,6 +1534,12 @@ void Decoder::BranchTargetInMultiblockRange() {
       return;
     }
 
+    if (!StopAtVolatileCode) {
+      // In a volatile block the code after a call is not part of the block, so the return goes through the
+      // dispatcher and the code is checked against the guest bytes again.
+      return;
+    }
+
     // Compilers pad after a call that doesn't return, because the next function starts there. A third of the functions in optimised
     // C++ end this way (_Unwind_Resume, __assert_fail, __stack_chk_fail). Going on would translate the next function, and from there
     // the one after it, up to MaxInst. Getting this wrong for a call that does return only costs a compile when it returns.
@@ -1546,7 +1553,9 @@ void Decoder::BranchTargetInMultiblockRange() {
     }
 
     AddBranchTarget(InstEnd);
-    BlockInfo.EntryPoints.emplace(InstEnd);
+    if (!CTX->IsVolatileCode(InstEnd)) {
+      BlockInfo.EntryPoints.emplace(InstEnd);
+    }
     return;
   }
 
@@ -1702,6 +1711,10 @@ bool Decoder::InstCanContinue() const {
 
 void Decoder::AddBranchTarget(uint64_t Target) {
   if (VisitedBlocks.contains(Target)) {
+    return;
+  }
+  if (StopAtVolatileCode && CTX->IsVolatileCode(Target)) {
+    // Leave it to an exit; volatile code is compiled on its own.
     return;
   }
 
@@ -2026,6 +2039,16 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
         break;
       }
 
+      // Code in a volatile page is not write-trapped. Ordinary blocks stop before it, even when the
+      // decoder's current page already names that page. An entry instruction can straddle the boundary: keep it,
+      // but validate its bytes at run time so a write to the volatile portion cannot leave stale cached code.
+      if (StopAtVolatileCode && (CTX->IsVolatileCode(OpMinPage) || CTX->IsVolatileCode(OpMaxPage))) {
+        if (!(EntryBlock && BlockIt->NumInstructions == 0)) {
+          break;
+        }
+        BlockIt->ForceFullSMCDetection = true;
+      }
+
       if (OpMinPage != CurrentCodePage) {
         CurrentCodePage = OpMinPage;
         BlockInfo.CodePages.insert(CurrentCodePage);
@@ -2068,6 +2091,19 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
 
       if (HitInlineSMCCheckRange) {
         BlockIt->ForceFullSMCDetection = true;
+      }
+
+      if (!StopAtVolatileCode && MaxInst > 2 && BlockIt->BlockStatus == DecodedBlockStatus::SUCCESS) {
+        const auto& Dest = DecodeInst->Dest;
+        const auto OnStack = [&] {
+          return (Dest.IsGPRIndirect() && Dest.Data.GPRIndirect.GPR == X86State::REG_RSP) ||
+                 (Dest.IsSIB() && Dest.Data.SIB.Base == X86State::REG_RSP);
+        };
+        const bool StringStore = DecodeInst->OP >= 0xA4 && DecodeInst->OP <= 0xAB && DecodeInst->OP != 0xA6 && DecodeInst->OP != 0xA7;
+        // MOV to an absolute address has no destination operand.
+        const bool OffsetStore = (DecodeInst->TableInfo->Flags & FEXCore::X86Tables::InstFlags::FLAGS_MEM_OFFSET) &&
+                                 (DecodeInst->OP == 0xA2 || DecodeInst->OP == 0xA3);
+        VolatileBlockStores |= StringStore || OffsetStore || (!Dest.IsNone() && !Dest.IsGPR() && !Dest.IsLiteral() && !OnStack());
       }
 
       // if we weren't provided relocations (guest JIT), try to detect what we can
@@ -2194,6 +2230,9 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
 
   for (auto& Block : BlockInfo.Blocks) {
     Block.IsEntryPoint = BlockInfo.EntryPoints.contains(Block.Entry);
+    // Volatile code has no write trap and is compared with the guest bytes on entry only. If it can write to itself,
+    // check each instruction as it runs too.
+    Block.ForceFullSMCDetection |= VolatileBlockStores;
   }
 
   // now that multiblock has settled down, remove any branch masks we put down that didn't end the block
@@ -2298,6 +2337,8 @@ void Decoder::ResetDecodeState(FEXCore::Core::InternalThreadState* Thread, uint6
 
   EntryBlock = true;
   FinalInstruction = false;
+  VolatileBlockStores = false;
+  StopAtVolatileCode = !CTX->IsVolatileCode(PC);
 }
 
 } // namespace FEXCore::Frontend
