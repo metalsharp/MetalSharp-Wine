@@ -93,7 +93,6 @@ struct device_extension
 
     struct device_desc desc;
     BOOL unique_serial;
-    BOOL xinput_only;
     ULONG parent_hash[5];
     DWORD index;
 
@@ -183,7 +182,7 @@ static BOOL has_unique_serial_number(struct device_desc *desc)
 
     LIST_FOR_EACH_ENTRY(ext, &device_list, struct device_extension, entry)
     {
-        if (!ext->xinput_only && ext->desc.vid == desc->vid && ext->desc.pid == desc->pid && ext->desc.interface == desc->interface
+        if (ext->desc.vid == desc->vid && ext->desc.pid == desc->pid && ext->desc.interface == desc->interface
                 && !wcscmp(desc->serialnumber, ext->desc.serialnumber))
         {
             WARN("Found device with duplicate serial number %s.\n", debugstr_w(desc->serialnumber));
@@ -231,17 +230,6 @@ static WCHAR *get_device_id(DEVICE_OBJECT *device)
     DWORD pos = 0, len = 0, interface_len = 0, winebus_len = 18;
     const WCHAR *bus_str;
     WCHAR *dst;
-
-    /* The SDL report already has Wine's XInput layout. Publish just the private
-     * interface read by xinput, without winexinput's additional public IG pad.
-     * The actual Sony IOHID device owns the public HID interface. */
-    if (ext->xinput_only)
-    {
-        static const WCHAR format[] = L"WINEXINPUT\\VID_%04X&PID_%04X&SONY&XI_00";
-        if ((dst = ExAllocatePool(PagedPool, sizeof(format))))
-            swprintf(dst, ARRAY_SIZE(format), format, ext->desc.vid, ext->desc.pid);
-        return dst;
-    }
 
     assert(ext->desc.bus_type < BUS_TYPE_COUNT);
     bus_str = bus_type_str[ext->desc.bus_type];
@@ -309,12 +297,12 @@ static WCHAR *get_compatible_ids(DEVICE_OBJECT *device)
     }
 
     size = sizeof(hid_compat) + usb_len * sizeof(WCHAR);
-    if (ext->desc.is_gamepad && !ext->xinput_only) size += sizeof(xinput_compat);
+    if (ext->desc.is_gamepad) size += sizeof(xinput_compat);
 
     if ((dst = ExAllocatePool(PagedPool, size + sizeof(WCHAR))))
     {
         pos = dst;
-        if (ext->desc.is_gamepad && !ext->xinput_only)
+        if (ext->desc.is_gamepad)
         {
             memcpy(pos, xinput_compat, sizeof(xinput_compat));
             pos += sizeof(xinput_compat) / sizeof(WCHAR);
@@ -369,7 +357,7 @@ static void remove_pending_irps(DEVICE_OBJECT *device)
     }
 }
 
-static DEVICE_OBJECT *bus_create_hid_device(struct device_desc *desc, UINT64 unix_device, BOOL xinput_only)
+static DEVICE_OBJECT *bus_create_hid_device(struct device_desc *desc, UINT64 unix_device)
 {
     struct device_extension *ext, *next;
     DEVICE_OBJECT *device;
@@ -395,8 +383,7 @@ static DEVICE_OBJECT *bus_create_hid_device(struct device_desc *desc, UINT64 uni
     ext = (struct device_extension *)device->DeviceExtension;
     ext->device             = device;
     ext->desc               = *desc;
-    ext->xinput_only        = xinput_only;
-    ext->unique_serial      = !xinput_only && has_unique_serial_number(desc);
+    ext->unique_serial      = has_unique_serial_number(desc);
     ext->unix_device        = unix_device;
     list_init(&ext->reports);
 
@@ -526,7 +513,7 @@ static BOOL host_is_mac(void)
     return mac;
 }
 
-static BOOL is_hidraw_enabled(WORD vid, WORD pid, const USAGE_AND_PAGE *usages, UINT buttons, BOOL *sony_fallback)
+static BOOL is_hidraw_enabled(WORD vid, WORD pid, const USAGE_AND_PAGE *usages, UINT buttons)
 {
     char buffer[FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data[1024])];
     KEY_VALUE_PARTIAL_INFORMATION *info = (KEY_VALUE_PARTIAL_INFORMATION *)buffer;
@@ -560,11 +547,8 @@ static BOOL is_hidraw_enabled(WORD vid, WORD pid, const USAGE_AND_PAGE *usages, 
     if (usages->Usage != HID_USAGE_GENERIC_GAMEPAD && usages->Usage != HID_USAGE_GENERIC_JOYSTICK) return TRUE;
 
     if (options.disable_sdl && options.disable_input) prefer_hidraw = TRUE;
-    if (is_dualshock4_gamepad(vid, pid) || is_dualsense_gamepad(vid, pid))
-    {
-        prefer_hidraw = TRUE;
-        *sony_fallback = host_is_mac() && !options.disable_sdl && options.map_controllers;
-    }
+    if (is_dualshock4_gamepad(vid, pid)) prefer_hidraw = TRUE;
+    if (is_dualsense_gamepad(vid, pid)) prefer_hidraw = TRUE;
 
     switch (vid)
     {
@@ -625,11 +609,7 @@ static BOOL is_hidraw_enabled(WORD vid, WORD pid, const USAGE_AND_PAGE *usages, 
 
         while (size >= len * sizeof(WCHAR))
         {
-            if (!wcsnicmp(tmp, vidpid, len))
-            {
-                prefer_hidraw = TRUE;
-                *sony_fallback = FALSE;
-            }
+            if (!wcsnicmp(tmp, vidpid, len)) prefer_hidraw = TRUE;
             size -= (len + 1) * sizeof(WCHAR);
             tmp += len + 1;
         }
@@ -904,7 +884,7 @@ static void mouse_device_create(void)
     struct device_create_params params = {{0}};
 
     if (winebus_call(mouse_create, &params)) return;
-    bus_create_hid_device(&params.desc, params.device, FALSE);
+    bus_create_hid_device(&params.desc, params.device);
     IoInvalidateDeviceRelations(bus_pdo, BusRelations);
 }
 
@@ -913,7 +893,7 @@ static void keyboard_device_create(void)
     struct device_create_params params = {{0}};
 
     if (winebus_call(keyboard_create, &params)) return;
-    bus_create_hid_device(&params.desc, params.device, FALSE);
+    bus_create_hid_device(&params.desc, params.device);
     IoInvalidateDeviceRelations(bus_pdo, BusRelations);
 }
 
@@ -1045,15 +1025,11 @@ static DWORD CALLBACK bus_main_thread(void *args)
         {
             struct device_desc desc = event->device_created.desc;
             BOOL is_xusb = !wcscmp(desc.parent, L"/bus/xusb");
-            BOOL prefer_hidraw, sony_fallback = FALSE, xinput_only;
             USAGE_AND_PAGE usages;
             UINT buttons;
 
             usages = get_device_usages(event->device, &buttons);
-            prefer_hidraw = !bus.keep_devices && !is_xusb &&
-                            is_hidraw_enabled(desc.vid, desc.pid, &usages, buttons, &sony_fallback);
-            xinput_only = sony_fallback && bus.init_code == sdl_init && desc.is_gamepad;
-            if (!bus.keep_devices && !is_xusb && !xinput_only && !desc.is_hidraw != !prefer_hidraw)
+            if (!bus.keep_devices && !is_xusb && !desc.is_hidraw != !is_hidraw_enabled(desc.vid, desc.pid, &usages, buttons))
             {
                 struct device_remove_params params = {.device = event->device};
                 WARN("ignoring %shidraw device %04x:%04x with usages %04x:%04x\n", desc.is_hidraw ? "" : "non-",
@@ -1065,7 +1041,7 @@ static DWORD CALLBACK bus_main_thread(void *args)
             TRACE("creating %shidraw device %04x:%04x with usages %04x:%04x\n", desc.is_hidraw ? "" : "non-",
                   desc.vid, desc.pid, usages.UsagePage, usages.Usage);
 
-            device = bus_create_hid_device(&event->device_created.desc, event->device, xinput_only);
+            device = bus_create_hid_device(&event->device_created.desc, event->device);
             if (device) IoInvalidateDeviceRelations(bus_pdo, BusRelations);
             else
             {
