@@ -660,11 +660,13 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
         for (;;) {
           bool Fresh = false;
           for (auto CodePage : Thread->FrontendDecoder->GetDecodedBlockInfo()->CodePages) {
-            if (!Protected.contains(CodePage) && !Thread->LookupCache->HasCodeInPage(CodePage) &&
-                SyscallHandler->QueryGuestExecutableRange(Thread, CodePage).Writable) {
-              SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
-              Protected.insert(CodePage);
-              Fresh = true;
+            if (!Protected.contains(CodePage) && !Thread->LookupCache->HasCodeInPage(CodePage)) {
+              const auto PageRange = SyscallHandler->QueryGuestExecutableRange(Thread, CodePage);
+              if (PageRange.Writable && !PageRange.NeedsInlineSMCChecks) {
+                SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+                Protected.insert(CodePage);
+                Fresh = true;
+              }
             }
           }
           if (!Fresh) {
