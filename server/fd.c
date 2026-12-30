@@ -1953,6 +1953,19 @@ static int open_file_or_dir( const char *name, unsigned int access, int flags, m
     return fd;
 }
 
+/* The path of an open file, with links resolved as realpath() does. The system knows it, where realpath()
+ * asks for each part of the path. NULL if the file has other names too, any of which it could give. */
+static char *get_fd_path( int unix_fd, const struct stat *st )
+{
+#if defined(__APPLE__) && defined(F_GETPATH)
+    char path[PATH_MAX];
+
+    if (S_ISREG(st->st_mode) && st->st_nlink != 1) return NULL;
+    if (!fcntl( unix_fd, F_GETPATH, path ) && path[0] == '/') return strdup( path );
+#endif
+    return NULL;
+}
+
 /* open() wrapper that returns a struct fd with no fd user set */
 struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_name,
                     mode_t *mode, unsigned int access, unsigned int sharing,
@@ -2062,7 +2075,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
             goto error;
         }
 
-        if ((path = dup_fd_name( root, name )))
+        if (!(fd->unix_name = get_fd_path( fd->unix_fd, &st )) && (path = dup_fd_name( root, name )))
         {
             fd->unix_name = realpath( path, NULL );
             free( path );
