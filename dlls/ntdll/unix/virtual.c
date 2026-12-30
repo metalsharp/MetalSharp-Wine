@@ -2995,9 +2995,11 @@ static BOOL is_write_exec_disallowed( void *addr )
  */
 BOOL is_emulated_code( ULONG_PTR ptr )
 {
-    const UINT64 *map = arm64ec_view->base;
     ULONG_PTR page = ptr / page_size;
+    const UINT64 *map;
+
     if (!is_arm64ec() || ptr >= (ULONG_PTR)user_space_limit) return FALSE;
+    map = arm64ec_view->base;
     return !((map[page / 64] >> (page & 63)) & 1);
 }
 

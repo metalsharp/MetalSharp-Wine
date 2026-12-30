@@ -62,6 +62,9 @@ NTSYSAPI NTSTATUS ntdll_unmount_device( int fd, char *mount_point );
 
 #include <setjmp.h>
 
+/* The jump leaves a signal handler, and the return from the signal restores the mask. On macOS longjmp() would restore
+ * it for every thread of the process, so another one could take a signal while it holds a lock that keeps them out. */
+
 NTSYSAPI void ntdll_set_exception_jmp_buf( jmp_buf jmp );
 
 #define __TRY \
@@ -76,7 +79,7 @@ NTSYSAPI void ntdll_set_exception_jmp_buf( jmp_buf jmp );
              ntdll_set_exception_jmp_buf( NULL ); \
              break; \
          } else { \
-             if (setjmp( __jmp )) { \
+             if (_setjmp( __jmp )) { \
                  do {
 
 #define __ENDTRY \
