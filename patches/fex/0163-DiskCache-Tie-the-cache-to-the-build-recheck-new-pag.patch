@@ -1,0 +1,319 @@
+From bb0cdc482c22655fc54c66136601195dffb4d5b5 Mon Sep 17 00:00:00 2001
+From: Avery Felts <260091788+aaf2tbz@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 19:23:23 -0700
+Subject: [PATCH 163/163] DiskCache: Tie the cache to the build, recheck new pages and
+ write what is queued at exit
+
+- The folder's name now includes the build's hash. Another build may generate
+  other code even where nobody raised the format version.
+- A hit read the guest code before its pages were tracked, so a write by
+  another thread in between went unnoticed and the old code ran. Check the
+  code again once its pages are tracked for the first time.
+- A page that switched to inline checks between the compile and the store made
+  the block count as one that has them. Don't store such a block.
+- A process that ended dropped what its writer thread had queued. Give it up to
+  half a second to finish.
+---
+ FEXCore/Source/Interface/Context/Context.h    |  4 +++
+ FEXCore/Source/Interface/Core/Core.cpp        | 16 ++++++---
+ FEXCore/Source/Interface/Core/DiskCache.cpp   | 35 ++++++++++++++++++-
+ FEXCore/Source/Interface/Core/DiskCache.h     |  8 +++++
+ FEXCore/Source/Utils/WorkQueueThread.cpp      | 26 ++++++++++++--
+ FEXCore/include/FEXCore/Core/Context.h        |  4 +++
+ .../include/FEXCore/Utils/WorkQueueThread.h   | 10 ++++++
+ Source/Windows/ARM64EC/Module.cpp             |  1 +
+ Source/Windows/WOW64/Module.cpp               |  1 +
+ 9 files changed, 96 insertions(+), 9 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 6846b500970..6871ca64bd9 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -228,6 +228,10 @@ class ContextImpl final : public FEXCore::Context::Context, public CPU::SharedCo
+     CodeMapWriter = std::move(Writer);
+   }
+ 
++  void FinishDiskCacheWrites() override {
++    DiskCache.FinishWrites();
++  }
++
+   void FlushAndCloseCodeMap() override {
+     if (CodeMapWriter) {
+       CodeMapWriter.reset();
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 8c63fbef1f0..ba4c66b729d 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -1258,14 +1258,20 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
+       Hit = DiskCache.Lookup(Thread, Region, GuestRIP, DiskCacheGuestCodeKey);
+     }
+     if (Hit && !DiskCache.IsValidating()) {
++      // Load the code before its pages are tracked: that may start a new code buffer, whose lookup cache tracks no pages yet.
+       auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit->HostCode);
+-      if (LoadedCode.BlockBegin) {
+-        for (auto& CodePage : Hit->GuestPages) {
+-          if (Thread->LookupCache->AddBlockExecutableRange(Thread, Hit->EntryPointRIPs, CodePage, FEXCore::Utils::FEX_PAGE_SIZE)) {
+-            SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+-          }
++
++      bool NewPages = false;
++      for (auto& CodePage : Hit->GuestPages) {
++        if (Thread->LookupCache->AddBlockExecutableRange(Thread, Hit->EntryPointRIPs, CodePage, FEXCore::Utils::FEX_PAGE_SIZE)) {
++          SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
++          NewPages = true;
+         }
++      }
+ 
++      // Another thread may have written to a page that wasn't tracked yet since the lookup read it, which nothing would
++      // report, so check its code again. The loaded copy stays unused if it changed.
++      if (LoadedCode.BlockBegin && (!NewPages || DiskCache.GuestCodeUnchanged(*Hit))) {
+         LOGMAN_THROW_A_FMT(Hit->EntryPointRIPs.size() == Hit->EntryPointHostOffsets.size(), "Mismatched Disk Cache entrypoint pairs!");
+ 
+         uintptr_t CachedHostCode = 0;
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.cpp b/FEXCore/Source/Interface/Core/DiskCache.cpp
+index 0d79ed71c56..c5ad6460a90 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.cpp
++++ b/FEXCore/Source/Interface/Core/DiskCache.cpp
+@@ -19,6 +19,8 @@
+ #include <FEXCore/Utils/TypeDefines.h>
+ #include <FEXHeaderUtils/Filesystem.h>
+ 
++#include <git_version.h>
++
+ #include <cstdint>
+ #include <cstring>
+ #include <atomic>
+@@ -416,6 +418,12 @@ namespace DiskCache {
+     Initialized = false;
+   }
+ 
++  void DiskCache::FinishWrites() {
++    if (Writer) {
++      Writer->Finish(std::chrono::milliseconds(500));
++    }
++  }
++
+   void DiskCache::Reinit(FEXCore::Context::ContextImpl* CTX) {
+     Shutdown();
+     Init(CTX);
+@@ -433,10 +441,12 @@ namespace DiskCache {
+ 
+     const auto HostFeatureHash = CTX->HostFeatures.HashForCaching();
+ 
++    // GIT_HASH: another build of FEX may generate other code, also where nobody raised FormatVersion.
+     struct __attribute__((packed)) {
+       uint16_t FormatVersion;
+       uint64_t HostFeaturesHash;
+-    } MachineBucketData = {FormatVersion, HostFeatureHash.HostFeaturesHash};
++      std::array<uint8_t, 20> Build;
++    } MachineBucketData = {FormatVersion, HostFeatureHash.HostFeaturesHash, GIT_HASH};
+ 
+     fextl::vector<uint8_t> BucketBytes(sizeof(MachineBucketData) + (sizeof(uint8_t) * 2) + SerializedConfig.size());
+     memcpy(BucketBytes.data(), &MachineBucketData, sizeof(MachineBucketData));
+@@ -902,6 +912,9 @@ namespace DiskCache {
+     BlobOffset += Header.ThunkRelocCount * sizeof(BlobThunkRelocation);
+ 
+     HitData.GuestPages = {reinterpret_cast<uint64_t*>(HitData.Blob.data()), GuestPages.size()};
++    HitData.GuestRIP = GuestRIP;
++    HitData.GuestHash = Entry.GuestHash;
++    HitData.GuestExtents.assign(Entry.GuestExtents.begin(), Entry.GuestExtents.end());
+ 
+     for (auto& EntryPointRip : HitData.EntryPointRIPs) {
+       EntryPointRip += GuestRIP;
+@@ -914,6 +927,18 @@ namespace DiskCache {
+     return HitData;
+   }
+ 
++  bool DiskCache::GuestCodeUnchanged(const CodeHitData& Hit) {
++    XXH3_state_t HashState;
++    XXH3_128bits_reset(&HashState);
++    for (size_t i = 0; i < Hit.GuestExtents.size(); i += 2) {
++      if (!HashGuestCode(Hit.GuestRIP + Hit.GuestExtents[i], Hit.GuestExtents[i + 1],
++                         [&](const uint8_t* Data, size_t Size) { XXH3_128bits_update(&HashState, Data, Size); })) {
++        return false;
++      }
++    }
++    return XXH128_isEqual(XXH3_128bits_digest(&HashState), Hit.GuestHash);
++  }
++
+   void DiskCache::Validate(uint64_t GuestCodeKey, const CodeHitData& Hit, const CPU::CPUBackend::CompiledCode& CompiledCode,
+                            std::optional<ExecutableFileSectionInfo> Region) {
+     if (!Validation) {
+@@ -1282,6 +1307,14 @@ namespace DiskCache {
+         return false;
+       }
+     }
++    if (InlineSMC) {
++      // A page can become one that needs the checks after its code was compiled without them.
++      for (const auto& SubBlock : DecodedBlockInfo->Blocks) {
++        if (!SubBlock.ForceFullSMCDetection) {
++          return false;
++        }
++      }
++    }
+     uint64_t LookupKey =
+       MakeLookupKey(Thread, GuestCodeKey, RangeInfo.Writable, GuestRIP == CTX->GetMonoBackPatcherBlock().load(std::memory_order_relaxed), InlineSMC);
+ 
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index 44884af5464..962921b7607 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -120,6 +120,11 @@ namespace DiskCache {
+     std::span<uint64_t> EntryPointRIPs;
+     std::span<const uint32_t> EntryPointHostOffsets;
+ 
++    // What was looked up, to check the guest code once more after its pages are tracked
++    uint64_t GuestRIP;
++    XXH128_hash_t GuestHash;
++    fextl::vector<uint32_t> GuestExtents;
++
+     // the spans above point to memory owned by the Blob vec, so it's important this can't be copied
+     CodeHitData() = default;
+     CodeHitData(CodeHitData&&) = default;
+@@ -192,9 +197,12 @@ namespace DiskCache {
+     void Init(FEXCore::Context::ContextImpl* CTX);
+     void Shutdown();
+     void Reinit(FEXCore::Context::ContextImpl* CTX);
++    void FinishWrites();
+ 
+     std::optional<CodeHitData> Lookup(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP,
+                                       std::optional<uint64_t>& GuestCodeKey);
++    // Whether the guest code of a hit still is what was looked up
++    bool GuestCodeUnchanged(const CodeHitData& Hit);
+     void Validate(uint64_t GuestCodeKey, const CodeHitData& Hit, const CPU::CPUBackend::CompiledCode& CompiledCode,
+                   std::optional<ExecutableFileSectionInfo> Region);
+     bool Store(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP, uint64_t GuestCodeKey,
+diff --git a/FEXCore/Source/Utils/WorkQueueThread.cpp b/FEXCore/Source/Utils/WorkQueueThread.cpp
+index aba64081834..6ed13be3c8f 100644
+--- a/FEXCore/Source/Utils/WorkQueueThread.cpp
++++ b/FEXCore/Source/Utils/WorkQueueThread.cpp
+@@ -9,20 +9,38 @@ WorkQueueThread::WorkQueueThread(FEXCore::Threads::Flags ThreadFlags, const char
+ }
+ 
+ WorkQueueThread::~WorkQueueThread() {
++  if (Finished) {
++    return;
++  }
++
+   {
+     std::unique_lock lk {Mutex};
+     Stop = true;
+   }
+-  CV.notify_one();
++  CV.notify_all();
+ 
+   if (Thread && Thread->joinable()) {
+     Thread->join(nullptr);
+   }
+ }
+ 
++void WorkQueueThread::Finish(std::chrono::milliseconds Limit) {
++  Finished = true;
++
++  std::unique_lock lk {Mutex};
++  Stop = true;
++  Deadline = std::chrono::steady_clock::now() + Limit;
++  CV.notify_all();
++  // The item that is running when the time is up still ends, so allow a bit more.
++  CV.wait_for(lk, Limit + std::chrono::milliseconds(100), [this] { return Exited; });
++}
++
+ void WorkQueueThread::QueueWork(fextl::unique_ptr<WorkItem> Work) {
+   {
+     std::unique_lock lk {Mutex};
++    if (Stop) {
++      return;
++    }
+     Queue.push_back(std::move(Work));
+   }
+   CV.notify_one();
+@@ -36,9 +54,11 @@ void WorkQueueThread::ThreadProc() {
+       while (!(Stop || !Queue.empty())) {
+         CV.wait(lk);
+       }
+-      if (Queue.empty()) {
+-        // nothing to do? must be stopping
++      if (Queue.empty() || (Deadline && std::chrono::steady_clock::now() >= *Deadline)) {
++        // nothing to do, or no time left for it? must be stopping
+         LOGMAN_THROW_A_FMT(Stop, "WorkQueueThread wakes up empty but no Stop?");
++        Exited = true;
++        CV.notify_all();
+         return;
+       }
+ 
+diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
+index eb7081ea49f..d2173349d7e 100644
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -140,6 +140,10 @@ class Context {
+   virtual void SetCodeMapWriter(fextl::unique_ptr<CodeMapWriter>) = 0;
+   virtual void FlushAndCloseCodeMap() = 0;
+ 
++  // Writes what is still queued for the disk cache, for a short time at most, and stops writing to it. For a process
++  // that is about to end, before its other threads are gone.
++  virtual void FinishDiskCacheWrites() = 0;
++
+   FEX_DEFAULT_VISIBILITY virtual void ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer = true) = 0;
+   FEX_DEFAULT_VISIBILITY virtual void InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) = 0;
+   FEX_DEFAULT_VISIBILITY virtual void
+diff --git a/FEXCore/include/FEXCore/Utils/WorkQueueThread.h b/FEXCore/include/FEXCore/Utils/WorkQueueThread.h
+index 49a6da5316d..0621cda1e2c 100644
+--- a/FEXCore/include/FEXCore/Utils/WorkQueueThread.h
++++ b/FEXCore/include/FEXCore/Utils/WorkQueueThread.h
+@@ -5,8 +5,10 @@
+ #include <FEXCore/fextl/deque.h>
+ #include <FEXCore/fextl/memory.h>
+ 
++#include <chrono>
+ #include <condition_variable>
+ #include <mutex>
++#include <optional>
+ 
+ namespace FEXCore {
+ 
+@@ -23,6 +25,11 @@ class WorkQueueThread {
+ 
+   void QueueWork(fextl::unique_ptr<WorkItem> Work);
+ 
++  // For a process that is about to end: runs what is queued for at most Limit and drops the rest, as well as anything
++  // queued later. The system ends the thread together with the process, maybe while it holds the mutex, so neither this
++  // nor the destructor waits for it after that.
++  void Finish(std::chrono::milliseconds Limit);
++
+ private:
+   // static function for the ::Thread to refer to
+   static void* ThreadEntry(void* Self) {
+@@ -35,6 +42,9 @@ class WorkQueueThread {
+   std::condition_variable CV;
+   fextl::deque<fextl::unique_ptr<WorkItem>> Queue;
+   bool Stop = false;
++  bool Exited = false;
++  bool Finished = false;
++  std::optional<std::chrono::steady_clock::time_point> Deadline;
+ 
+   fextl::unique_ptr<FEXCore::Threads::Thread> Thread;
+ };
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index b1d8cb54b65..443fc5545d6 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1097,6 +1097,7 @@ NTSTATUS ProcessInit() {
+ 
+ void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {
+   if (!After && CTX) {
++    CTX->FinishDiskCacheWrites();
+     std::scoped_lock Lock(CTX->GetCodeInvalidationMutex());
+     CTX->FlushAndCloseCodeMap();
+   }
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index bdc6dcfcc85..e0947c25e98 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -681,6 +681,7 @@ void BTCpuProcessInit() {
+ 
+ void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {
+   if (!After && CTX) {
++    CTX->FinishDiskCacheWrites();
+     std::scoped_lock Lock(CTX->GetCodeInvalidationMutex());
+     CTX->FlushAndCloseCodeMap();
+   }

@@ -10,9 +10,14 @@ Both builds:
 - **A fault in a system call leaves other threads' signals alone** (0416, 0218; #364). It returned with `longjmp()`, which on macOS restores the signal mask of the whole process, so a thread could take a signal while it held a lock.
 - **Sound follows the default output device** (0418, 0217, by Adam Franke; #386): shared streams move to the new one. Not yet tried with a real change of device.
 - **Sound capture** reads in bounds after its buffer overflowed (0409, 0222, #380), and a server timeout far in the future no longer overflows (0414, 0221, by Piotr Caban, #390).
+- **Less work in the background** (#402, #403): the controller service looks for a new controller ten times a second rather than every millisecond (0423, 0223). Idle, it uses 0.5 ms of CPU per second rather than 13 on arm64, and 1 ms or less rather than 27 on x86_64.
+- **Opening a file** takes a third less time (0425, 0224).
+- **Controllers in a prefix whose first setup was cut short** (0427, 0226): none ever worked there. The next update of the prefix now repairs it.
 
 The arm64 build:
 
+- **Waits with msync** no longer block signals with system calls (0424). Setting an event and waiting for it takes 44 ns rather than 738 in 64-bit programs, and 114 rather than 858 in 32-bit ones.
+- **Memory that a program only reserves** no longer costs page table memory (0426; 0225 for x86_64). A 64-bit program with 100 waiting threads takes 54 MB rather than 74.
 - **System calls return to emulated code without a signal** (0407, 0408 and 0419, #371), which is slow on macOS.
 - **ARM64EC code uses acquire and release accesses** in `winnt.h` (0417, #377).
 - **Heap**: remote frees are batched and unused pages inside a heap are given back (0404 to 0406, #359 to #361), and 32-bit programs no longer lose bits of the 64-bit bitmaps (0412, #388).
@@ -23,6 +28,8 @@ The arm64 build:
   - A translation is reused when the same code comes back (0156, 0157, #374), and a page that a program keeps rewriting is checked inline rather than by faults (0158 and 0160, #382).
   - x64 export thunks start with a REX.W jump, as on Windows (0155, #373), and redundant barriers within a block are left out (0154, #362).
   - A swap across 16 bytes is translated rather than handled in an exception (0161, #396).
+  - A new thread sets its lookup tables up with fewer calls (0162, #404).
+  - The disk cache of translated code never uses another build's code, notices code that changes while it is looked up, and writes what is left when a program ends (0163, #404). It stays off by default, as 32-bit Steam didn't log on with it.
 
 The x86_64 build:
 
@@ -31,7 +38,7 @@ The x86_64 build:
 
 The parts:
 
-- **Mullion `33b18241`** (from `aaa41972`): upstream's work until 25 December (aaf2tbz/mullion#42) with ours on top, and Direct3D 9 accepts any SDK version, such as EverQuest's 31 (aaf2tbz/mullion#40, #306).
+- **Mullion `33b18241`** (from `aaa41972`): upstream's work until 29 December (aaf2tbz/mullion#42) with ours on top, and Direct3D 9 accepts any SDK version, such as EverQuest's 31 (aaf2tbz/mullion#40, #306).
   - Shader caches are built again once, and Macs with 16 GB or less report all their graphics memory unless `dxgi.maxDeviceMemory` is set.
   - `MULLION_D3D12_PARALLEL_RENDER`, `MULLION_D3D12_UPLOAD_CHECK`, `MULLION_D3D12_SPRITE_SHADERS` and `MULLION_PIPELINE_REPLAY_THREADS` are gone.
   - Not yet tried in a game.

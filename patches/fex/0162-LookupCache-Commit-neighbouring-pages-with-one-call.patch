@@ -1,0 +1,34 @@
+From 21e2356b7d72dea4cdbde2b0c79caa6bd41de9db Mon Sep 17 00:00:00 2001
+From: Avery Felts <260091788+aaf2tbz@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 19:23:23 -0700
+Subject: [PATCH 162/162] LookupCache: Commit neighbouring pages with one call
+
+A new thread committed the first pages of its lookup tables one by one, with
+16 system calls.
+---
+ FEXCore/Source/Interface/Core/LookupCache.h | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 1cacd8d720a..b805b811a09 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -579,10 +579,16 @@ class LookupCache {
+         continue;
+       }
+ 
+-      if (!FEXCore::Allocator::VirtualCommit(reinterpret_cast<void*>(PagePointer + Granule * CACHE_COMMIT_SIZE), CACHE_COMMIT_SIZE)) {
++      // Commit neighbouring granules with one call: a new thread commits its whole L1.
++      const auto First = Granule;
++      for (; Granule < End && !CommittedGranules[Granule]; ++Granule) {
++        CommittedGranules[Granule] = true;
++      }
++
++      if (!FEXCore::Allocator::VirtualCommit(reinterpret_cast<void*>(PagePointer + First * CACHE_COMMIT_SIZE),
++                                             (Granule - First) * CACHE_COMMIT_SIZE)) {
+         ERROR_AND_DIE_FMT("LookupCache: Failed to commit backing memory.");
+       }
+-      CommittedGranules[Granule] = true;
+     }
+   }
+ 
