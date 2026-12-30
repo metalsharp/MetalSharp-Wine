@@ -482,57 +482,55 @@ TEST(gpu_pipeline_archive_save_survives_cleanup) {
 
 namespace {
 
+// Program `variant`: each has a fragment shader of its own, and so a pipeline
+// of its own in an archive. (Blend states are not enough: with those of
+// GitHub's virtual GPU, several find one archived pipeline.)
+GLuint archiveVariantProgram(int variant) {
+    return gpu::program("#version 410 core\nin vec4 position;\nvoid main() { gl_Position = position; }\n",
+                        ("#version 410 core\nout vec4 o;\nvoid main() { o = vec4(" + std::to_string(variant) +
+                         ".0 / 256.0, 0.5, 0.75, 1.0); }\n").c_str());
+}
+
+void drawArchiveVariants(int first, int count) {
+    for (int i = first; i < first + count; ++i) {
+        const GLuint program = archiveVariantProgram(i);
+        glUseProgram(program);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glUseProgram(0);
+        glDeleteProgram(program);
+    }
+    glFinish();
+}
+
 void runShardedArchiveChild(const char* role) {
     gpu::Fixture fixture(64, 64, true, 41);
     CHECK(fixture.ok);
     if (!fixture.ok) return;
 
-    const char* vs = "#version 410 core\nlayout(location = 0) in vec4 p;\nvoid main() { gl_Position = p; }\n";
-    const char* fs = "#version 410 core\nout vec4 o;\nvoid main() { o = vec4(0.25, 0.5, 0.75, 1.0); }\n";
-    GLuint prog = gpu::program(vs, fs);
-    GLuint vao = 0, vbo = 0;
-    glGenVertexArrays(1, &vao);
-    glBindVertexArray(vao);
-    glGenBuffers(1, &vbo);
-    glBindBuffer(GL_ARRAY_BUFFER, vbo);
-    const float verts[12] = {-1, -1, 0, 1, 1, -1, 0, 1, 0, 1, 0, 1};
-    glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STATIC_DRAW);
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 16, nullptr);
-
-    static const GLenum kFactors[10] = {GL_ZERO,           GL_ONE,           GL_SRC_COLOR,     GL_ONE_MINUS_SRC_COLOR,
-                                        GL_DST_COLOR,      GL_ONE_MINUS_DST_COLOR, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
-                                        GL_DST_ALPHA,      GL_ONE_MINUS_DST_ALPHA};
-    auto drawVariant = [&](int idx) {
-        glBlendFunc(kFactors[idx % 10], kFactors[(idx / 10) % 10]);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
-    };
-
-    glUseProgram(prog);
-    glEnable(GL_BLEND);
+    const GLuint vao = gpu::quad();
 
     constexpr int kInitial = 70;  // > 2 shards at 32 pipelines/shard (s0, s1, s2)
     unsigned long long archivedBefore = 0;
     CHECK(wmgl_stats_counter("pipelinesArchived", &archivedBefore));
     if (!std::strcmp(role, "cold")) {
-        for (int i = 0; i < kInitial; ++i) drawVariant(i);
-        glFinish();
+        drawArchiveVariants(0, kInitial);
         unsigned long long archived = 0;
-        for (int i = 0; i < 600 && archived < archivedBefore + kInitial; ++i) {
+        // (A slow GPU's archiver takes a while to save a shard between them.)
+        for (int i = 0; i < 6000 && archived < archivedBefore + kInitial; ++i) {
             wmgl_stats_counter("pipelinesArchived", &archived);
             if (archived < archivedBefore + kInitial) usleep(10000);
         }
+        if (archived != archivedBefore + kInitial)
+            std::fprintf(stderr, "  %llu of %d pipelines archived\n", archived - archivedBefore, kInitial);
         CHECK_EQ(archived - archivedBefore, static_cast<unsigned long long>(kInitial));
     } else if (!std::strcmp(role, "warm-add")) {
         {
             gpu::Counters counters;
-            for (int i = 0; i < kInitial; ++i) drawVariant(i);
-            glFinish();
+            drawArchiveVariants(0, kInitial);
             CHECK_EQ(counters["pipelineArchiveHits"], static_cast<unsigned long long>(kInitial));
         }
         // One new pipeline goes to a fresh shard without rewriting existing shards.
-        drawVariant(kInitial);
-        glFinish();
+        drawArchiveVariants(kInitial, 1);
         unsigned long long archived = 0;
         for (int i = 0; i < 400 && archived <= archivedBefore; ++i) {
             wmgl_stats_counter("pipelinesArchived", &archived);
@@ -541,15 +539,11 @@ void runShardedArchiveChild(const char* role) {
         CHECK_EQ(archived - archivedBefore, 1ull);
     } else if (!std::strcmp(role, "warm-all")) {
         gpu::Counters counters;
-        for (int i = 0; i <= kInitial; ++i) drawVariant(i);
-        glFinish();
+        drawArchiveVariants(0, kInitial + 1);
         CHECK_EQ(counters["pipelineArchiveHits"], static_cast<unsigned long long>(kInitial + 1));
     }
 
-    glDisable(GL_BLEND);
-    glDeleteBuffers(1, &vbo);
     glDeleteVertexArrays(1, &vao);
-    glDeleteProgram(prog);
     CHECK_GL();
 }
 
@@ -629,7 +623,7 @@ TEST(gpu_pipeline_archive_sharding_and_reload) {
 namespace {
 
 // Role "<first> <count> <rounds> <hits>": draws with `count` pipelines from
-// the `first` on, `rounds` times, each with the program linked again and the
+// the `first` on, `rounds` times, each with the programs linked again and the
 // additions done; the last round finds at least `hits` in the archive.
 void runArchiveDrawChild(const char* role) {
     int first = 0, count = 0, rounds = 0, wantedHits = 0;
@@ -638,38 +632,32 @@ void runArchiveDrawChild(const char* role) {
     CHECK(fixture.ok);
     if (!fixture.ok) return;
     const GLuint vao = gpu::quad();
-    static const GLenum kFactors[10] = {GL_ZERO,      GL_ONE,
-                                        GL_SRC_COLOR, GL_ONE_MINUS_SRC_COLOR,
-                                        GL_DST_COLOR, GL_ONE_MINUS_DST_COLOR,
-                                        GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
-                                        GL_DST_ALPHA, GL_ONE_MINUS_DST_ALPHA};
-    glEnable(GL_BLEND);
     for (int round = 0; round < rounds; ++round) {
-        const GLuint prog = gpu::program("#version 410 core\nin vec2 position;\nvoid main() { gl_Position = vec4(position, 0.0, 1.0); }\n",
-                                         "#version 410 core\nout vec4 o;\nvoid main() { o = vec4(0.25, 0.5, 0.75, 1.0); }\n");
-        glUseProgram(prog);
         unsigned long long before = 0, hits = 0;
         wmgl_stats_counter("pipelinesArchived", &before);
         {
             gpu::Counters counters;
-            for (int i = first; i < first + count; ++i) {
-                glBlendFunc(kFactors[i % 10], kFactors[(i / 10) % 10]);
-                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-            }
-            glFinish();
+            drawArchiveVariants(first, count);
             hits = counters["pipelineArchiveHits"];
         }
-        // Every pipeline is added once at most: until the additions stop.
+        // Every pipeline is added once at most: until all of them are, which
+        // saving a shard between them can hold up, and then until the additions stop.
+        const unsigned long long wanted = round ? 0ull : static_cast<unsigned long long>(count) - hits;
         unsigned long long archived = before;
+        for (int i = 0; i < 6000 && archived < before + wanted; ++i) {
+            usleep(10000);
+            wmgl_stats_counter("pipelinesArchived", &archived);
+        }
         for (int i = 0, still = 0; i < 1000 && still < 50; ++i) {
             const unsigned long long last = archived;
             usleep(10000);
             wmgl_stats_counter("pipelinesArchived", &archived);
             still = archived == last ? still + 1 : 0;
         }
-        CHECK_EQ(archived - before, round ? 0ull : static_cast<unsigned long long>(count) - hits);
+        if (archived - before != wanted)
+            std::fprintf(stderr, "  round %d: %llu pipelines archived, not %llu\n", round, archived - before, wanted);
+        CHECK_EQ(archived - before, wanted);
         if (round == rounds - 1) CHECK(hits >= static_cast<unsigned long long>(wantedHits));
-        glDeleteProgram(prog);
     }
     glDeleteVertexArrays(1, &vao);
     CHECK_GL();
