@@ -1,0 +1,11 @@
+Microsoft's redistributables in this app are copyright (c) Microsoft Corporation. They are proprietary, and are
+included unmodified, as Microsoft published and signed them. Each comes under its own Microsoft terms:
+
+- Visual C++ 2015-2022 Redistributable (vc_redist.x64.exe, vc_redist.x86.exe, and the DLLs of the x64 one):
+  the license terms the installer shows, and https://visualstudio.microsoft.com/license-terms/
+- TrueType core fonts for the Web (andale32.exe and the ten beside it): the license in each installer,
+  also at https://corefonts.sourceforge.net/eula.htm
+- Microsoft Edge WebView2 Runtime bootstrapper (MicrosoftEdgeWebview2Setup.exe):
+  https://developer.microsoft.com/microsoft-edge/webview2/
+- DirectX Shader Compiler (dxcompiler.dll, dxil.dll): ../dxc/
+- d3dcompiler_47.dll, from the Windows SDK: ../windows-sdk/
