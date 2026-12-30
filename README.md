@@ -1,6 +1,6 @@
 <div align="center">
 
-<img width="80" height="80" alt="MetalSharp Wine" src="https://github.com/user-attachments/assets/87d1a9ab-a9dd-46d6-ad4b-db646ef07b7a" />
+<img src="docs/images/metalsharp-wine.svg" alt="" width="100%">
 
 # MetalSharp Wine
 
@@ -16,25 +16,19 @@ The open-source Wine behind [MetalSharp](https://github.com/metalsharp/MetalShar
 
 ---
 
-## General Overview; 
+MetalSharp Wine runs Windows games and programs on a Mac, with their graphics on Metal. It is Wine 12.0-rc1 with many changes of its own, and it aims to cover what other Wine builds for the Mac leave out.
 
-**Metalsharp Wine** has two versions: Arm64 Wine with FEX for MacOS 27+, and x86_64 Wine For MacOS 15+. They are both Wine 12.0-Rc1, heavily modified with many improvements to cover a large surface of applications. 
+| App | For | How it runs x86 programs |
+|---|---|---|
+| **arm64** | macOS 27 and later | [FEX](https://github.com/FEX-Emu/FEX), without Rosetta |
+| **x86_64** | macOS 15 and later | Rosetta 2 |
 
-> We attempt to cover graphics from the lowest available options to the highest available options: 
-
-**[MetalVulkan](https://github.com/metalsharp/MetalVulkan)**: Translates Vkd3d-Proton, Dxvk, & D7vk on a single lane using Metalsharps universal modified MoltenVK. D3D12 -> D3D3 graphics on a single lane. 
-
-**[WineMetalGL](https://github.com/metalsharp/WineMetalGL)**: Supports running games on OpenGL 1.0 -> 4.6, translated to Metal. 
-
-**[Mullion](https://github.com/dttdrv/mullion)**: A DXMT fork that supports D3D12/11/10 x86/x64 to Metal, on x86_64 and Arm64. 
-
-**D3DMetal**: Supports D3D12/11/10 x64 to Metal, on Arm64/x86_64. Includes Apple's `crossarchitecure.framework` as a toggle-on option. 
-
-___
-
-_MetalSharp Wine is a heavily developed research project meant to cover as much as possible that other Wine projects usually fail to cover / miss. The goal is to support the entire ecosystem of Windows programs._
-
-___
+| Graphics | What it runs on Metal |
+|---|---|
+| **[Mullion](https://github.com/dttdrv/mullion)** | Direct3D 10, 11 and 12, and Direct3D 9 in the arm64 app |
+| **[MetalVulkan](https://github.com/metalsharp/MetalVulkan)** | Vulkan, and Direct3D 3 to 12 through VKD3D-Proton, DXVK and d7vk |
+| **D3DMetal** | Direct3D 10, 11 and 12 in 64-bit programs. It is Apple's |
+| **[WineMetalGL](https://github.com/metalsharp/WineMetalGL)** | OpenGL 1.0 to 4.6 |
 
 ## Get started
 
@@ -74,6 +68,7 @@ ___
 | What changed in each release | [What's new](docs/CHANGES.md) |
 | What is included, and its limits | [Features](docs/FEATURES.md) |
 | How fast it is | [Performance](docs/PERFORMANCE.md) |
+| How it works | [Design](docs/STATUS.md) |
 | What the x86_64 app is made of | [The x86_64 build](docs/X86_64.md) |
 
 ## Work on it
@@ -82,7 +77,9 @@ ___
 |---|---|
 | Build both apps | [Building](docs/BUILDING.md) |
 | Send a change | [Contributing](CONTRIBUTING.md) |
+| See the results of Wine's own tests | [Conformance testing](docs/TESTING.md) |
 | Find where each part comes from | [Provenance](docs/PROVENANCE.md) |
+| Find a part's license | [Licenses](docs/LICENSES.md) |
 | Report a security problem | [Security](SECURITY.md) |
 
 ## License

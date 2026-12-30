@@ -1,3 +1,5 @@
+<img src="images/testing.svg" alt="" width="100%">
+
 # Conformance testing
 
 Generated 2026-10-22 by `scripts/summarize-tests.py` from the Wine 11.20 test suite, run with `scripts/run-winetest.sh` against the packaged `dist/` bundle. `aarch64` = native ARM64 test binaries; `x86_64` = x86_64 test binaries running through FEX (ARM64EC).
@@ -85,7 +87,7 @@ A unit is *clean* when it exits 0. *Crash/timeout* means the unit did not print 
 
 ## Where the failures come from
 
-Each remaining failure group was looked at and assigned to a cause.
+Each remaining failure group was looked at and assigned to a cause. [6.5](#65-core-modules-on-the-developer-id-app) fixed some of them later.
 
 **16K host pages.** These go away once the process runs with 4K pages (`WINE_4K_PAGES=1` with the entitlement, macOS 26+). Linux on 16K-page kernels sees the same failures.
 - ntdll `virtual`: guard size 0x4000 instead of 0x1000, RegionSize rounding, `STATUS_MAPPED_ALIGNMENT` for 4K-aligned section views.
@@ -105,7 +107,7 @@ Each remaining failure group was looked at and assigned to a cause.
 - OpenGL: the legacy macOS GL 2.1 context lacks entry points the test calls through a NULL pointer.
 - d3d9ex: hangs in the fullscreen display-mode change test (WM_DISPLAYCHANGE). That test changes the physical display mode.
 
-**Direct3D 10/11 through wined3d.** wined3d's OpenGL renderer on macOS only reaches feature level 9_3. With Vulkan available, the dxgi swapchain tests then fail to create a D3D10 device and dereference NULL. On macOS, D3D10/11 normally goes through DXMT (D3D11 to Metal) or DXVK on MoltenVK. Neither is part of this build yet.
+**Direct3D 10/11 through wined3d.** wined3d's OpenGL renderer on macOS only reaches feature level 9_3. With Vulkan available, the dxgi swapchain tests then fail to create a D3D10 device and dereference NULL. On macOS, D3D10/11 normally goes through DXMT (D3D11 to Metal) or DXVK on MoltenVK. The build these tests ran on had neither.
 
 ## Bugs found by these runs and fixed
 

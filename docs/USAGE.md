@@ -1,3 +1,5 @@
+<img src="images/usage.svg" alt="" width="100%">
+
 # Run a program
 
 How to run a Windows program from Terminal. For a store's games, start with its page in the [README](../README.md#play-games-from-a-store).
@@ -47,7 +49,7 @@ GRAPHICS_BACKEND=vkd3d "$WINE" Game.exe
 
 | `GRAPHICS_BACKEND` | Lane | Runs |
 |---|---|---|
-| `dxmt` | Mullion | Direct3D 10, 11 and 12 |
+| `dxmt` | Mullion | Direct3D 10, 11 and 12, and Direct3D 9 on the arm64 app |
 | `vkd3d` | VKD3D-Proton, with DXVK | Direct3D 12, and Direct3D 3 to 11 |
 | `dxvk` | DXVK | Direct3D 3 to 11 |
 | `d3dmetal` | Apple's D3DMetal | Direct3D 10, 11 and 12, in 64-bit programs |
@@ -55,7 +57,8 @@ GRAPHICS_BACKEND=vkd3d "$WINE" Game.exe
 
 - **Without `GRAPHICS_BACKEND`,** the arm64 app uses `dxmt` and the x86_64 app uses `wine`. On the x86_64 app, always set a lane for games.
 - **OpenGL games** use WineMetalGL (OpenGL 1.0 to 4.6) on any lane.
-- **Where to start:** `dxmt` for a newer game, and `vkd3d` for a Direct3D 9 or older one. If a game does not start or draws wrongly, try the others.
+- **Where to start:** `dxmt` for a newer game, and `vkd3d` for a Direct3D 8 or older one. Direct3D 9 games run on both in the arm64 app, and on `vkd3d` in the x86_64 app. If a game does not start or draws wrongly, try the others.
+- **What each lane runs on** is in [Features](FEATURES.md#graphics).
 
 ### The x86_64 app below macOS 27
 

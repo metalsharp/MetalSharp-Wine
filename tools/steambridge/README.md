@@ -1,3 +1,5 @@
+<img src="../../docs/images/steambridge.svg" alt="" width="100%">
+
 # steambridge: a LinuxHost game on the arm64 Steam
 
 A game under `wine -linuxhost` runs in another wineserver (an x86-64 Linux Wine in LKD) than the Steam client, which
@@ -22,7 +24,7 @@ Build (x86-64 MinGW):
 
 ## How it works
 
-Steam's handshake and stream are in `PROTOCOL.md`. In short:
+Steam's handshake and stream are in [`PROTOCOL.md`](PROTOCOL.md). In short:
 
 - **fake** poses as steam.exe in the game's wineserver:
   - `HKCU\Software\Valve\Steam\ActiveProcess` names it.
@@ -38,7 +40,7 @@ Steam's handshake and stream are in `PROTOCOL.md`. In short:
 - **steamclient64.dll loaded.** Steam answers the hello only from a process that has steamclient64.dll loaded, so host
   loads it.
 - **Signals as given.** Each side sets an event once per frame it writes, and the reader on the other side does a
-  blocking read when the event is set (`PROTOCOL.md`). The relay never sets an event by itself: it watches the
+  blocking read when the event is set ([`PROTOCOL.md`](PROTOCOL.md)). The relay never sets an event by itself: it watches the
   writer's event on each side and passes every signal over the socket, in order with the bytes. Signalling after each
   write, as the first version did, left Steam's shared IPC thread in a read on the game's pipe: Steam went stale and
   the game stalled at random points or never got its callbacks.

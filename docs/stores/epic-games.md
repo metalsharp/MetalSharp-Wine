@@ -1,3 +1,5 @@
+<img src="../images/epic-games.svg" alt="" width="100%">
+
 # Epic Games
 
 How to install the Epic Games Launcher and play its games with MetalSharp Wine.

@@ -1,6 +1,10 @@
+<img src="images/performance.svg" alt="" width="100%">
+
 # Performance
 
 Measured 2026-10-22 on Apple M4, macOS 27.2, with `scripts/run-bench.sh`. x86 code runs through FEX with software x86 memory-ordering emulation: no Rosetta, no hardware TSO. x86_64 uses ARM64EC; i386 uses WoW64 and needs the signed MetalSharp-Wine.app (4K pages, low 4G). Ratios are emulated time / native ARM64 time (lower is better).
+
+[Changes](CHANGES.md) has what each release made faster, with its numbers.
 
 ## Startup
 

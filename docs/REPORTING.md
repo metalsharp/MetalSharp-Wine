@@ -1,3 +1,5 @@
+<img src="images/reporting.svg" alt="" width="100%">
+
 # Report a problem
 
 ## Where to report it

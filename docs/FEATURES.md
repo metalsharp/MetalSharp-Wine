@@ -1,71 +1,110 @@
+<img src="images/features.svg" alt="" width="100%">
+
 # What's in MetalSharp Wine
 
-It runs ARM64, x86_64 and 32-bit x86 Windows programs, with Direct3D 9 through 12 and OpenGL 4.6 on Metal. Both builds need **macOS 15 or later**; i386 on the arm64 build needs **macOS 26.4 or later**.
+It runs ARM64, x86_64 and 32-bit x86 Windows programs, with their graphics on Metal. This page lists what comes with it. [Options](OPTIONS.md) has the settings, and [Design](STATUS.md) how it works.
 
-| Windows code | How it runs |
+- [Windows programs](#windows-programs)
+- [Graphics](#graphics)
+- [Upscaling, DLSS and frame pacing](#upscaling-dlss-and-frame-pacing)
+- [VR](#vr)
+- [Launchers and games](#launchers-and-games)
+- [Windows, full screen and input](#windows-full-screen-and-input)
+- [Sound and video](#sound-and-video)
+- [What every prefix gets](#what-every-prefix-gets)
+- [Tools and logs](#tools-and-logs)
+- [Limits](#limits)
+
+## Windows programs
+
+| Program | arm64 app | x86_64 app |
+|---|---|---|
+| ARM64 | Natively | No |
+| x86_64 | FEX, through ARM64EC. Wine's own DLLs stay native. Apple's CrossArchitecture instead with [`METALSHARP_CROSSARCHITECTURE=1`](OPTIONS.md#fex) | Rosetta 2 |
+| 32-bit x86 | FEX, through WoW64 | Rosetta 2, through WoW64 |
+
+- **System:** the arm64 app is for macOS 27 and later, and the x86_64 app for macOS 15 and later.
+- **msync,** WineForge's USync 6, makes synchronization fast. It is on in the arm64 app; `WINEMSYNC=1` turns it on in the x86_64 app.
+- **[The Linux engine](ANTI-CHEAT.md)** (arm64 app) runs games whose Easy Anti-Cheat supports Linux.
+
+## Graphics
+
+<img src="images/lanes.svg" alt="Direct3D 9 to 12 runs on Mullion, with Direct3D 9 in the arm64 app only. Direct3D 10 to 12 runs on Apple's D3DMetal in 64-bit programs. Direct3D 12 runs on VKD3D-Proton and Direct3D 3 to 11 on DXVK with d7vk, both on MoltenVK, as do Vulkan programs. OpenGL 1.0 to 4.6 runs on WineMetalGL, and OpenCL 3.1 on MetalCL. All of them draw with Metal." width="100%">
+
+A program's Direct3D runs on one lane, which [`GRAPHICS_BACKEND`](USAGE.md#graphics-lanes) picks.
+
+| Lane | Version | What it runs |
+|---|---|---|
+| **Mullion** (`dxmt`) | [aaf2tbz/mullion](https://github.com/aaf2tbz/mullion), a DXMT fork | Direct3D 12 in 64-bit programs, and 11 and 10 in 64-bit and 32-bit ones. The arm64 app also runs Direct3D 9 on it, 64-bit and 32-bit |
+| **VKD3D-Proton and DXVK** (`vkd3d`) | [MetalVulkan](https://github.com/metalsharp/MetalVulkan) 14.1 | Direct3D 12, with DXVK for Direct3D 3 to 11 |
+| **DXVK** (`dxvk`) | DXVK 3.2.1 with d7vk, from MetalVulkan 14.1 | Direct3D 3 to 11 |
+| **D3DMetal** (`d3dmetal`) | Game Porting Toolkit 4.0 beta 4; 3.0 in the x86_64 app below macOS 27 | Direct3D 10, 11 and 12 in 64-bit programs |
+| **Wine's own** (`wine`) | Wine 12.0-rc1 | Direct3D 1 to 11, on WineMetalGL |
+
+These work on every lane:
+
+| API | Runs on | Alternative |
+|---|---|---|
+| **OpenGL** 1.0 to 4.6 | WineMetalGL 4.10.0, with mesh shaders and bindless textures | Mesa's Zink (`SharpGL_Switch=1`), or Wine's own (`OPENGL_BACKEND=wine`) |
+| **Vulkan** 1.4 | MetalSharp's MoltenVK 1.4.3, which keeps compiled shaders between runs | Mesa's KosmicKrisp (`SharpVK_Switch=1`), on macOS 26 and later |
+| **OpenCL** 3.1 | MetalCL 1.4.0, for 64-bit and 32-bit programs | Wine's own, Apple's OpenCL 1.2 (`OPENCL_BACKEND=wine`) |
+
+> **MetalCL is missing from the arm64 app of 18.0,** which was built without it. OpenCL programs get Apple's OpenCL 1.2 there. The x86_64 app has it.
+
+On the VKD3D-Proton lane, Apple's Metal Shader Converter turns most shaders into Metal libraries directly, which skips a compile while the game runs. [Its options](OPTIONS.md#vkd3d--dxvk) can turn it off.
+
+## Upscaling, DLSS and frame pacing
+
+- **MetalFX upscaling** on every lane. The game sees a smaller display, and MetalFX scales its picture up.
+- **DLSS on MetalFX,** in games that come with it: Super Resolution, Ray Reconstruction and Frame Generation on Mullion and VKD3D-Proton, and Super Resolution on D3DMetal. The games are shown an NVIDIA GeForce RTX 4080.
+- **[Metal Reflex](OPTIONS.md#metal-reflex)** paces frames for low latency in Vulkan games, on DXVK and VKD3D-Proton, and on Mullion.
+
+## VR
+
+**[MetalVR](https://github.com/metalsharp/MetalVR) 0.4.0** has the OpenXR runtime for VR games on Mullion, a driver for SteamVR, and `metalvrd`, which sends the picture to a headset. The [MetalSharp](https://github.com/metalsharp/MetalSharp) app sets it up.
+
+## Launchers and games
+
+- **WineForge's launcher fixes:** Steam, Epic Games, EA app, Ubisoft Connect, Battle.net and Rockstar Games.
+- **Browser windows** of launchers and games: Chromium (CEF), and Edge WebView2, whose runtime is installed when a program needs it.
+- **[WFDXCompat](https://github.com/Alien4042x/WFDXCompat),** WineForge's Direct3D companion, for the Rockstar Games Launcher and for the videos of many Unity games on D3DMetal.
+- **`HideWineExports`** hides Wine from programs that refuse to run under it, such as Sony's PlayStation PC SDK.
+- **Steam's rules for each game,** from Valve's Proton.
+
+## Windows, full screen and input
+
+- **Native macOS full screen** from WineForge: a full screen game gets its own Space. The [Mac options](OPTIONS.md#mac-options-in-the-registry) include or leave out a game.
+- **All display modes** that Apple silicon reports are listed.
+- **A virtual desktop** is a frame you can move.
+- **Cmd-click** keeps the cursor in a window, or lets it go.
+- **Raw mouse input** through macOS's GCMouse, by Elvin Hayatov.
+- **Controllers** work with XInput and DirectInput. DualShock 4 and DualSense pads keep their own features too.
+- **`WINEMAC_FKEYS=windows`** makes the top row F1 to F12 while a Windows program is active.
+
+## Sound and video
+
+- **FFmpeg and GStreamer 1.26** play video in Media Foundation and DirectShow. The Mac's own decoder takes H.264, HEVC, MPEG-2, JPEG and ProRes.
+- **Sound follows the Mac's output device** when you change it.
+
+## What every prefix gets
+
+| Part | Version |
 |---|---|
-| ARM64 (aarch64) | natively |
-| x86_64 | FEX through ARM64EC (`libarm64ecfex.dll`); Wine's own DLLs are native ARM64X hybrids. With `METALSHARP_CROSSARCHITECTURE=1`, Apple's CrossArchitecture instead, on macOS 27 and later |
-| i386 | FEX through WoW64 (`libwow64fex.dll`), in the signed app (cross-architecture entitlement: low 4GB, 4K pages) |
+| .NET (Wine Mono) | 11.3.99 |
+| Web engine (Wine Gecko, arm64 app) | 2.47.4 |
+| Shader compilers: Microsoft's DXC and `d3dcompiler_47.dll` | DXC 1.9.2609 |
+| Fonts that match Arial, Times New Roman and Courier New | Liberation 2.1.5 |
+| Chinese, Japanese and Korean fonts | macOS's own |
 
-## Components
+## Tools and logs
 
-| Area | Details |
-|---|---|
-| Direct3D 10/11/12 | **Mullion** (DXMT fork, alpha 4: [dttdrv/mullion#297](https://github.com/dttdrv/mullion/pull/297)) on Metal, the default. ARM64X, so native ARM64 and x86_64 programs use one build; there's also an i386 build (D3D10/11). `GRAPHICS_BACKEND=wine` selects wined3d |
-| Direct3D 11 to 3 (opt-in) | **DXVK 3.2.1** from **MetalVulkan 14.1** ([metalsharp/MetalVulkan](https://github.com/metalsharp/MetalVulkan)'s `dxvk/`: DXVK ported to MoltenVK, with MetalFX and d7vk's ddraw), built as ARM64X and run by x86_64 programs as ARM64EC under FEX, and as i386 for 32-bit programs: `GRAPHICS_BACKEND=dxvk` |
-| Direct3D 12 (opt-in) | **VKD3D-Proton** from **MetalVulkan 14.1**, ARM64X, on MetalSharp's MoltenVK: `GRAPHICS_BACKEND=vkd3d` (x86_64 programs, and native ARM64 ones). The lane's DXGI, which presents its swap chains, and Direct3D 11 to 3 (D3D11On12 too, and 32-bit programs' Direct3D 9 to 3) are DXVK, the same build as the DXVK lane's, so one DXVK serves Direct3D 12 to 3. Apple's Metal Shader Converter turns its compute, vertex, mesh, amplification and pixel shaders, DXIL and DXBC (through DirectXShaderCompiler's dxilconv, `libdxbcconverter.dylib`), into Metal libraries directly; geometry and tessellation shaders and what only SPIR-V can emulate stay on SPIR-V (`METALSHARP_MSC=0` turns the converter off, `METALSHARP_MSC=compute` keeps it to compute, `METALSHARP_MSC_DXBC=0` keeps DXBC shaders on SPIR-V) |
-| Upscaling and DLSS | **MetalFX** upscaling from MetalSharp's MetalFX setting on every lane: Mullion, VKD3D-Proton, DXVK and WineMetalGL. The game is shown the display divided by the upscale factor, and its saved resolution follows the main display. **DLSS** in games that ship it, run on MetalFX: Super Resolution on the temporal scaler, Ray Reconstruction on the denoising scaler, and Frame Generation on the frame interpolator (Mullion and VKD3D-Proton). Each lane has its own NGX core and NVAPI, and `winemac.conf` sets the GPU a DLSS game sees |
-| Tracing | `MULLION_TRACE_<CATEGORY>=1` or `heavy` (Mullion: gpu, sync, resource, memory, shader, present, pass, api, cpu) and `METALSHARP_TRACE=<category>[+heavy]` (VKD3D-Proton and MoltenVK) write a log per game: `~/Library/Logs/Mullion/<exe>/mullion.log`, and `vkd3d.log` and `moltenvk.log` in `~/.metalsharp/logs/trace/<exe>/` |
-| Shader compilers | Microsoft's DXC 1.9 (`dxcompiler.dll`, `dxil.dll`; ARM64 and x86) and the ARM64 `d3dcompiler_47.dll` are installed into every prefix, for programs that compile HLSL at run time |
-| OpenGL | **WineMetalGL 4.10.0** (OpenGL 4.6 on Metal, with mesh shaders and bindless textures), the default, with MetalFX upscaling, a frame rate limit (`WINEMETALGL_MAX_FRAME_RATE`) and per-game settings in `winemetalgl.conf` beside a game's `.exe`. `SharpGL_Switch=1` uses Mesa's **Zink** (OpenGL on Vulkan, `lib/zink`) in its place. `OPENGL_BACKEND=wine` selects Wine's own, whose Vulkan renderer now runs at feature level 10 and above on MoltenVK |
-| OpenCL | **MetalCL 1.4.0** (OpenCL 3.1 on Metal), the default, for 64-bit and 32-bit programs. `OPENCL_BACKEND=wine` uses Wine's own (Apple's OpenCL 1.2), which is also what 64-bit programs get on macOS 15 |
-| Vulkan | MoltenVK 1.4.3 (MetalSharp build from MetalVulkan 14.1: the pipeline cache is saved during long compiles and keyed on the shader sources, and compiled Metal libraries and binary archives are cached). `SharpVK_Switch=1` uses Mesa's **KosmicKrisp** (Vulkan on Metal, macOS 26 and later) in its place, with transform feedback, sparse resources, shaders translated and compiled on background threads (a one-time-submit command buffer's draws wait 2 ms in all for programs still compiling, then those draws are left out of that frame: `MESA_KK_ASYNC_DRAWS=0` always waits; dispatches wait unless `MESA_KK_ASYNC_DISPATCHES=1`) and a Metal pipeline archive per program in `~/.cache/kosmickrisp` |
-| VR | **MetalVR 0.4.0**: the OpenXR runtime for VR games on Mullion (`lib/metalvr`) and `metalvrd`, which streams them to a headset; Steam's service survives SteamVR starting (gdi32's D3DKMT scheduling priority) |
-| Media | FFmpeg 8.0 (LGPL, VideoToolbox/AudioToolbox) and GStreamer 1.26, whose VideoToolbox decoder (`vtdec_hw`) decodes H.264, HEVC, MPEG-2, JPEG and ProRes video in hardware for Media Foundation and DirectShow. `GST_PLUGIN_FEATURE_RANK=vtdec_hw:NONE,vtdec:NONE` goes back to FFmpeg's software decoders |
-| .NET / HTML | Wine Mono 11.3.99, its main at c019b64ba8 (arm64, x86, x86_64) and Wine Gecko 2.47.4 (x86, x86_64) |
-| Sync | msync (shared-memory synchronization; on by default, `WINEMSYNC=0` turns it off) |
-| Fonts | Metric-compatible Arial, Times New Roman and Courier New files (renamed Liberation) in every prefix's `C:\windows\Fonts`. CJK Windows families are mapped to the macOS system fonts |
-| Controllers | winebus with SDL2 and IOHID (XInput and DirectInput) |
-| Tools | `innoextract` 1.9 (Inno Setup / GOG installers) and `cabextract` 1.11 |
-| Compatibility | WineForge's launcher fixes (Steam, Epic, EA, Ubisoft, Battle.net, Rockstar), PE patches and the native Steam bridge. Rockstar's launcher runs on Mullion with WFDXCompat's launcher companion. On D3DMetal, WFDXCompat's D3D11 frontend shares textures between devices through NT handles, which the videos of many Unity games need. `HideWineExports` hides Wine from programs that refuse to run under it (the PlayStation PC SDK in Sony's ports) |
-| Displays and windows | Display modes Apple silicon reports without the "safe" flag are listed. A hung window no longer stops other windows painting, and child windows owned by another process are drawn. Wine comes to the front when it shows a window. A virtual desktop (Windowed mode) is a frame you can move (`WINEMAC_DESKTOP_FRAME=0` turns it off), and `WINEMAC_FKEYS=windows` makes the top row F1-F12 while a program is active |
-| Fullscreen and mouse | WineForge's **native macOS fullscreen** (macOS 27: fullscreen games get their own Space, and cursor confinement survives switching apps). ELDEN RING and MetalFX games stay out of it (the `NativeFullscreen` Mac Driver option). `NativeFullscreenCaptioned` brings games that only have a window with a title bar into it. Fullscreen games keep the cursor in their window, and Cmd+left click toggles that for any window and **GCMouse raw input** (Elvin Hayatov's WineHQ MR !11799), with MetalSharp's fix-up: raw GCMouse moves the game hasn't read yet are summed, like ordinary mouse moves, instead of costing a wineserver round trip at every report of a high-polling-rate mouse (Wine patches 0038, 0039, 0065) |
-| App bundle | Developer ID signed, hardened and notarized, with the cross-architecture entitlement. Windows programs run in an inner loader bundle (`lib/wine/aarch64-unix/wine.app`) that carries the provisioning profile, so they get 4K pages and the low 4GB |
-| MetalSharp app payloads | `share/metalsharp/`: Goldberg, the Steam installer and wrapper, FNA/XNA, fnalibs, the FNA kickstart, Unity Mono runtimes, SDL3, shims, Terraria launchers, CEF hooks, `mullion.conf` and `winemac.conf`, compat rules, the host runtime, and Microsoft's unmodified VC++ 2015-2022 and core-fonts installers |
+- **`innoextract`** 1.9 unpacks Inno Setup and GOG installers. The arm64 app also has **`cabextract`** 1.11.
+- **[Logs](OPTIONS.md#logs)** for one game: Mullion, VKD3D-Proton, MoltenVK, WineMetalGL and Wine itself.
+- **For the MetalSharp app,** `share/metalsharp` has what it puts in a game's folder: FNA and XNA, Mono, a Steam emulator, Microsoft's installers and more. [Licenses](LICENSES.md#what-the-metalsharp-app-uses) lists it all.
 
-Results and design notes are in [`docs/STATUS.md`](STATUS.md); measured performance is in [`docs/PERFORMANCE.md`](PERFORMANCE.md).
+## Limits
 
-## How the Mac-specific problems are solved
-
-These are patches to Wine and FEX; see `docs/STATUS.md` for details.
-
-- **x18 / TEB.** Windows ARM64 keeps the thread pointer (TEB) in x18, and macOS clears it on every syscall. Measured result: the kernel preserves x18 only when the main executable's build-version SDK is 12.0 or older. The loader is therefore linked with `-platform_version macos 15.0 12.0`.
-- **4GB PAGEZERO.** Without an entitlement, nothing below 4GB can be mapped. KUSER_SHARED_DATA moves from 0x7ffe0000 to 0x17ffe0000.
-  - Wine publishes the new address (`__wine_user_shared_data`).
-  - ARM64 loads from the old address are emulated in the fault handler.
-  - FEX rebases constant-address loads at JIT time: 0.3 ns per read instead of 1.7 µs.
-- **16K pages and W^X.**
-  - Wine's ARM64 modules are linked with 64K sections. This fixes a winegcc bug that silently dropped the alignment for ARM64EC.
-  - x86 images never get host execute permission.
-  - Pages that really need write and execute switch between RX and RW on demand.
-  - Stores from code into its own page are emulated, as are LSE atomics and exclusive stores.
-  - Wine's `NtFlushInstructionCache` and FEX's code-write notifications keep JIT overhead to one fault per compiled block.
-- **CPU features.** macOS doesn't let EL0 read the ID registers, so Wine builds them from the `hw.optional.arm.FEAT_*` sysctls. FEX uses them to pick LSE, LRCPC, AFP and other fast paths.
-- **Startup.** dnsapi used to look up the host's own `.local` name through multicast DNS at every process start (5 seconds). A cold start went from 10.5s to about 0.6s.
-
-## Limitations
-
-**i386 (32-bit x86) programs** need the low 4GB of address space. On macOS 26.4 and later Apple's `com.apple.developer.cross-architecture-support` entitlement provides it. `scripts/sign-app.sh` builds `dist/MetalSharp-Wine.app` with that entitlement, using your Developer ID certificate and a provisioning profile for the bundle's App ID. In that bundle:
-- i386 works.
-- KUSER_SHARED_DATA is at its real address.
-- Every process runs with 4K pages, so none of the 16K workarounds are active.
-
-macOS only grants that entitlement to an executable whose own bundle embeds the provisioning profile; on release builds of macOS 27.2 a standalone executable that claims it is killed at launch. Every Windows process runs in Wine's inner loader, so `sign-app.sh` gives the inner loader a bundle of its own (`lib/wine/aarch64-unix/wine.app`, with the profile), and Wine runs it from there.
-
-The bundle is signed with the hardened runtime, as notarization requires. Wine maps Windows DLLs from disk as executable code, which the hardened runtime only allows through the `disable-executable-page-protection` entitlement. Without the entitlement, i386 would need a full guest address-translation layer.
-
-**Unsigned builds, or macOS 15 through 26.3:**
-- x86_64 and ARM64 programs work.
-- The page size is 16K, so 4K-granular memory tests in Wine's test suite fail, as they do on Linux with 16K pages.
-- Native ARM64 programs with 4K sections take the slower W^X emulation path.
+- **Anti-cheat with a Windows driver,** such as Riot Vanguard, does not run.
+- **32-bit programs** need the signed arm64 app from the releases. [Design](STATUS.md#32-bit-programs-and-the-signed-app) says why.
+- **D3DMetal** has no Ray Reconstruction, and no 32-bit programs.
+- **MetalCL has not been run on macOS 15,** so 64-bit programs keep Wine's own OpenCL there.

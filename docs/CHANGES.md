@@ -1,6 +1,10 @@
+<img src="images/changes.svg" alt="" width="100%">
+
 # Changes
 
 The [release notes](https://github.com/metalsharp/MetalSharp-Wine/releases) have the full list for each release.
+
+[18.0](#180) · [17.0](#170) · [16.0](#160) · [15.5](#155) · [15.0](#150) · [14.0](#140) · [13.0](#130) · [12.0](#120) · [11.12](#1112) · [11.0](#110) · [10.5](#105) · [10.0](#100) · [9.0](#90) · [8.0](#80) · [7.0](#70) · [6.5](#65) · [6.0](#60)
 
 ## 18.0
 

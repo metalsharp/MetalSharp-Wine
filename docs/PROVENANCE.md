@@ -1,6 +1,18 @@
-# Provenance and licenses
+<img src="images/provenance.svg" alt="" width="100%">
 
-MetalSharp Wine combines its own work with code from several projects. This file records where that code comes from, who wrote it, and the license it is under. The original copyright and license notices in each source file take precedence over this summary.
+# Provenance
+
+MetalSharp Wine combines its own work with code from several projects. This page records where that code comes from, who wrote it, and what we changed. [Licenses](LICENSES.md) lists every part and its license. The copyright and license notices in each source file come before this summary.
+
+- [WineForge](#wineforge)
+- [WineForge's Wine 11.22 (the x86_64 build)](#wineforges-wine-1122-the-x86_64-build)
+- [CrossOver](#crossover)
+- [Proton](#proton)
+- [Contributors to Wine's patches](#contributors-to-wines-patches)
+- [The Linux engine](#the-linux-engine)
+- [Upstream projects and our sources](#upstream-projects-and-our-sources)
+- [Apple's Metal Shader Converter](#apples-metal-shader-converter)
+- [Apple's D3DMetal](#apples-d3dmetal)
 
 ## WineForge
 
@@ -65,7 +77,7 @@ Some macOS display, painting and wined3d fixes come from the Wine in CodeWeavers
 | 0097 wined3d swapchain size | Hack 23854: a swapchain of at least 1x1 | Ported |
 | 0098 wined3d GL format check | Hack 18775: no framebuffer check for GL_RGB_422_APPLE cube maps | Ported |
 
-0099 (Wine brought to the front when it shows a window), 0100 (wined3d's Vulkan renderer at feature level 10 and above on MoltenVK) 0101 (a NativeFullscreen Mac Driver option for WineForge's native fullscreen, off for ELDEN RING) and 0102 (a game's saved resolution fitted to the main display after it changed) are MetalSharp Wine's own.
+Patches 0099 to 0102, which follow these, are MetalSharp Wine's own.
 
 ## Proton
 
@@ -79,13 +91,31 @@ Patches 0141–0143 and 0159–0161 come from the port of Valve's [Proton](https
 | 0159 anti-cheat runtime exports | Valve's Wine: the ntdll exports Valve's EasyAntiCheat and BattlEye runtimes import, ported to Wine 11.20 |
 | 0160–0161 loading the Linux module host | Written for the port's Linux module host |
 
-Patches 0144–0157 are fixes to MetalSharp Wine found by running Wine's test suite, 0158 set the version to 7.0, 0162 sets it to 6.5, the version that release ships as, 0163 fixes Steam's browser flags after Steam's November 2026 update, 0164 has Steam's web helper run SwiftShader for WebGL only, 0165 does the same for Ubisoft Connect's browser, 0166 for every Chromium browser, 0167 installs the Edge WebView2 Runtime for the programs that use it and keeps WebView2 off DirectComposition, and 0168 shows a child window drawn from another process than its parent's (Edge WebView2's) through a remote layer, leaving CrossOver's shared-memory surface (0091) for a child the driver gives none. 0169 adds the folders of a program's `AppDefaults` Mono key to the ones its assemblies are found in, 0170 moves Wine Mono to 11.3.99 (its main at `c019b64ba8`), and 0171 sets the version to 7.0.
+The Linux module host (0143 and 0160–0161) and the Easy Anti-Cheat half of 0142 were taken out again by later patches: Easy Anti-Cheat games run on the [Linux engine](#the-linux-engine). BattlEye's half of 0142 and the exports of 0159 stay.
 
-The Linux module host (patches 0143 and 0160–0161, `source/linuxhost`, `lib/linuxhost`) and the Easy Anti-Cheat half of patch 0142 are removed again (reverted in later patches): Easy Anti-Cheat games move to MetalSharp's Linux engine. BattlEye's half of 0142 and the exports of 0159 stay.
+## Contributors to Wine's patches
 
-## voile-lkd
+Every patch names its author. These are the people whose work is in `patches/wine` and `patches/wine-x86_64`, besides those above. The names are the ones on their commits.
 
-The Linux engine (`source/lkd`, `src/lkd`) is [Zagrios/voile-lkd](https://github.com/Zagrios/voile-lkd), Voile's Linux engine for [Obelisk](https://github.com/Zagrios/Obelisk), by Zagrios and its contributors, with its history up to `23911c4`. It is GPL-3.0; the parts it derives from keep their licenses, listed in its `NOTICE`: HyperLinux (Apache-2.0), FEX-Emu (MIT) and the Linux uapi headers (GPL-2.0 WITH Linux-syscall-note, as numeric ABI facts only). MetalSharp's commits on top of it are marked as such in the branch's history (GPL-3.0, section 5a) and listed in its `NOTICE`:
+| Author | Patches for arm64 | Patches for x86_64 | What they did |
+|---|---|---|---|
+| Zagrios | 0223–0250, 0252–0254, 0260 | | The Linux engine's display, sound and controller drivers, and Wine on an x86-64 Linux host with 16 KB pages |
+| k33bs | 0255–0257, 0261–0263 | | The Linux engine's foreground window, mouse and swapchains |
+| Logan | 0251 | | The Linux engine's microphone |
+| George Karangioules | 0258 | | The Linux engine's drivers in 32-bit programs |
+| ke7in-zz | 0259 | | The Linux engine's key window |
+| José Luis Huertas | 0376, 0404–0406, 0409–0413, 0420, 0422, 0433 | 0222, 0232 | The heap's memory use and speed, DualShock 4 and DualSense pads, sound capture, scrolling and OpenGL surfaces |
+| Mason | 0172, 0198–0204, 0275 | 0064–0071, 0080, 0107, 0111 | Programs that a game or launcher starts, missing Direct3D and debug help functions, and windows over a full screen game |
+| rescosta | 0407, 0408 | | Faster and more exact returns to translated code |
+| Radim Veselý | 0283 | | Keys that stay after a restart. The rest of Radim's work is under [WineForge](#wineforge) |
+| Broyojo | 0359 | | The Mac driver's functions for an arm64 DXMT |
+| Adam Franke | 0418 | 0217 | Sound that follows the output device |
+| Piotr Caban | 0414 | 0221 | A server timeout, from upstream Wine |
+| Elton John Quintos Espinoza | 0421 | | A memory leak in Apple's CrossArchitecture |
+
+## The Linux engine
+
+**voile-lkd** (`source/lkd`, `src/lkd`) is [Zagrios/voile-lkd](https://github.com/Zagrios/voile-lkd), the Linux engine of [Obelisk](https://github.com/Zagrios/Obelisk), by Zagrios and its contributors, with its history up to `23911c4`. It is GPL-3.0; the parts it derives from keep their licenses, listed in its `NOTICE`: HyperLinux (Apache-2.0), FEX-Emu (MIT) and the Linux uapi headers (GPL-2.0 WITH Linux-syscall-note, as numeric ABI facts only). MetalSharp's commits on top of it are marked as such in the branch's history (GPL-3.0, section 5a) and listed in its `NOTICE`:
 - Build: FEX's bundled fmt, and its FEX submodule's URL.
 - fexdarwin: thunk plugins for native libraries, a fresh host process at each guest `execve`, redirects at block entries, narrower self-modifying-code restarts, full code checks for chosen programs, and diagnostics.
 - wsd: a covered window's frames are retired as shown, so its game keeps running.
@@ -101,38 +131,41 @@ Its FEX (`source/fex-darwin`) is [Zagrios/FEX](https://github.com/Zagrios/FEX) a
 - **The Debian root** (`root.tar.xz`): Voile's Debian trixie root (`linux-sources.txt`), whose packages keep their own licenses (`usr/share/doc/*/copyright` inside it).
 - Mullion's native build, WineMetalGL's Linux engine module, and MetalVulkan's DXVK and VKD3D-Proton built as x86-64 and i386 PE: the same projects as the arm64 side's, under the same licenses.
 
-## Other upstream projects
+## Upstream projects and our sources
 
-| Project | Authors | License | Source of what we ship |
-| --- | --- | --- | --- |
-| [Wine](https://www.winehq.org/) | The Wine project | LGPL 2.1 or later | `source/wine` branch; `patches/wine/` against the upstream tag |
-| CrossOver macOS work | CodeWeavers | LGPL 2.1 or later (as part of Wine) | Same |
-| Wine (x86_64 build), on [WineForge](https://github.com/Alien4042x/WineForge)'s Wine 11.22 | The Wine project, Radim Vesely | LGPL 2.1 or later | `source/wine-x86_64` branch; `patches/wine-x86_64/` against WineForge `a05564cf`, then after the merge of WineForge `ce7ab1bc`; Wine 12.0-rc1 is merged in by patch 0112 |
-| [WFDXCompat](https://github.com/Alien4042x/WFDXCompat) | Radim Vesely | LGPL 2.1 or later | `source/wfdxcompat` branch |
-| Native Steam bridge (x86_64 build): `lsteamclient` and ntdll's bridge | Valve (Proton's `lsteamclient`), [NotProton](https://github.com/NotProtonNot/NotProton)'s macOS adaptations, WineForge contributors | `lsteamclient`: Valve's Steamworks SDK license (`share/licenses/lsteamclient`); ntdll's bridge: LGPL 2.1 or later | In `source/wine-x86_64`, from WineForge's Wine 11.22 |
-| [FEX](https://github.com/FEX-Emu/FEX) | FEX-Emu contributors | MIT | `source/fex` branch; `patches/fex/` |
-| [Mullion](https://github.com/dttdrv/mullion), based on [DXMT](https://github.com/3Shain/dxmt) | Feifan He for CodeWeavers, Mullion contributors | LGPL 2.1 or later | aaf2tbz/mullion, branch `metalsharp-2.1-main` |
-| [VKD3D-Proton](https://github.com/HansKristian-Work/vkd3d-proton) | Hans-Kristian Arntzen and contributors | LGPL 2.1 | metalsharp/VKD3D-Proton-MacOS |
-| [MoltenVK](https://github.com/KhronosGroup/MoltenVK), SPIRV-Cross | The Khronos Group, Brenwill Workshop and contributors | Apache 2.0 | metalsharp/VKD3D-Proton-MacOS (`sources/MoltenVK`) |
-| [DXVK](https://github.com/doitsujin/dxvk) | Philip Rebohle and contributors | zlib | Unmodified release |
-| WineMetalGL | MetalSharp | LGPL 3.0 | `source/winemetalgl` branch |
-| GStreamer, FreeType, GnuTLS, SDL2, FFmpeg and the other libraries in `deps/` | Their authors | Their own licenses | Unmodified upstream releases, but gst-plugins-bad's applemedia plugin, which `patches/gst-plugins-bad` cuts down to the VideoToolbox decoder |
-| DXC, d3dcompiler_47 | Microsoft | Microsoft redistribution terms | Unmodified redistributables |
-| Edge WebView2 Evergreen bootstrapper (`share/wine/webview2`) | Microsoft | Microsoft Edge WebView2 distribution terms | Unmodified; it downloads the WebView2 Runtime from Microsoft when a program needs it |
-| Metal Shader Converter library (`libmetalirconverter.dylib`, 4.0 beta 3) | Apple Inc. | Apple's Software License Agreement for Metal Shader Converter (proprietary) | Unmodified and Apple-signed, from metalsharp/VKD3D-Proton-MacOS's `deps-metal-shaderconverter-4.0b3` release |
-| D3DMetal (Game Porting Toolkit 4.0 beta 4, and 3.0 in the x86_64 build for macOS below 27) | Apple Inc. | Apple's Game Porting Toolkit license (proprietary, non-commercial distribution) | Unmodified and Apple-signed, from Apple's Game Porting Toolkit |
+Where the source of each part we build or change is. Unmodified libraries, fonts and payloads are in [Licenses](LICENSES.md), with their versions.
 
-### Apple's Metal Shader Converter
+| Project | Authors | Source of what we ship |
+| --- | --- | --- |
+| [Wine](https://www.winehq.org/), arm64 | The Wine project; CodeWeavers' macOS work | `source/wine`; `patches/wine` against `wine-11.20`, with Wine 11.22 and 12.0-rc1 merged in |
+| Wine, x86_64, on [WineForge](https://github.com/Alien4042x/WineForge)'s Wine 11.22 | The Wine project, Radim Vesely | `source/wine-x86_64`; `patches/wine-x86_64` against WineForge `a05564cf`, then after the merge of WineForge `ce7ab1bc`. Patch 0112 merges Wine 12.0-rc1 |
+| [WFDXCompat](https://github.com/Alien4042x/WFDXCompat) | Radim Vesely | `source/wfdxcompat` |
+| Native Steam bridge: `lsteamclient` and ntdll's bridge | Valve (Proton's `lsteamclient`), [NotProton](https://github.com/NotProtonNot/NotProton)'s macOS changes, WineForge's contributors | `source/wine` and `source/wine-x86_64`, from WineForge |
+| [FEX](https://github.com/FEX-Emu/FEX) | FEX-Emu's contributors | `source/fex`; `patches/fex` against FEX-2610 |
+| [Mullion](https://github.com/dttdrv/mullion), on [DXMT](https://github.com/3Shain/dxmt) | Feifan He for CodeWeavers, Mullion's contributors | [aaf2tbz/mullion](https://github.com/aaf2tbz/mullion), branch `metalsharp-2.1-main` |
+| [VKD3D-Proton](https://github.com/HansKristian-Work/vkd3d-proton) | Hans-Kristian Arntzen and contributors | [metalsharp/MetalVulkan](https://github.com/metalsharp/MetalVulkan), as patches |
+| [DXVK](https://github.com/doitsujin/dxvk) and [d7vk](https://github.com/WinterSnowfall/d7vk) | Philip Rebohle, WinterSnowfall and contributors | [metalsharp/MetalVulkan](https://github.com/metalsharp/MetalVulkan), `dxvk/` |
+| [MoltenVK](https://github.com/KhronosGroup/MoltenVK) and SPIRV-Cross | The Khronos Group, Brenwill Workshop and contributors | [metalsharp/MetalVulkan](https://github.com/metalsharp/MetalVulkan), as patches |
+| [WineMetalGL](https://github.com/metalsharp/WineMetalGL) | MetalSharp | Its repository; `source/winemetalgl` for the arm64 Wine module |
+| [MetalCL](https://github.com/metalsharp/MetalCL) | MetalSharp | Its repository, as released |
+| [MetalVR](https://github.com/metalsharp/MetalVR) | MetalSharp; ALVR's, OpenHMD's and OpenComposite's contributors | Its repository, with its patches to them |
+| D3DMetal pipeline cache, from [MacGameFix](https://github.com/MathiasKowoll/MacGameFix) | Mathias Kowoll, tlzxsun, MetalSharp | [`tools/d3dmetal-cache`](../tools/d3dmetal-cache) |
+| [Mesa](https://mesa3d.org)'s KosmicKrisp and Zink | Mesa's contributors | Its release, with `patches/mesa` |
+| [GStreamer](https://gstreamer.freedesktop.org) | GStreamer's contributors | Its release, with `patches/gst-plugins-bad` |
 
-`lib/libmetalirconverter.dylib` is Apple's Metal Shader Converter library. It is proprietary and the only closed-source component in the bundle. MoltenVK loads it at runtime to convert the DXIL shaders of the VKD3D-Proton lane (`GRAPHICS_BACKEND=vkd3d`) into Metal libraries, which skips compiling MSL text at run time ([MSC-BRIDGE-CONTRACT.md](MSC-BRIDGE-CONTRACT.md)). It is used for nothing else. `METALSHARP_MSC=0` turns it off, and if it is missing, shaders go through SPIR-V as before.
+A release's binaries are built from the commits that `main` pins at that release. Local debugging changes never go into one.
+
+## Apple's Metal Shader Converter
+
+`lib/libmetalirconverter.dylib` is Apple's Metal Shader Converter library. It is proprietary. MoltenVK loads it at runtime to convert the DXIL shaders of the VKD3D-Proton lane (`GRAPHICS_BACKEND=vkd3d`) into Metal libraries, which skips compiling MSL text at run time ([MSC-BRIDGE-CONTRACT.md](MSC-BRIDGE-CONTRACT.md)). It is used for nothing else. `METALSHARP_MSC=0` turns it off, and if it is missing, shaders go through SPIR-V as before.
 
 Apple's agreement, section 2B, allows installing, using, testing and distributing the library "for the sole purpose of shader conversion", which is what MoltenVK uses it for. The bundle ships only the library, as Apple published it:
 - **Unmodified:** section 2E forbids modifying or reverse engineering it. `scripts/package.sh` leaves it out of its rpath rewriting and re-signing, and `scripts/sign-app.sh` keeps Apple's signature on it.
 - **Apple hardware only, with its notices:** sections 2C and 2D limit it to Apple-branded systems, which is the only place MetalSharp Wine runs, and require its notices to be kept. Apple's agreement and acknowledgements ship in `share/licenses/metal-shaderconverter/`.
 
-Apple's agreement governs; the details are in VKD3D-Proton-MacOS's README, under third-party licenses.
+Apple's agreement governs. [MetalVulkan's page](https://github.com/metalsharp/MetalVulkan/blob/main/docs/metal-shader-converter.md) has the details.
 
-### Apple's D3DMetal
+## Apple's D3DMetal
 
 `MetalSharp-Wine-x86_64.app` carries D3DMetal from Apple's Game Porting Toolkit 4.0 beta 4: Apple's `external` folder, with `D3DMetal.framework`, and the x86_64 Wine modules (`d3d11`, `d3d12`, `dxgi`, `nvapi64`, `nvngx-on-metalfx` and the rest), in `share/metalsharp/runtime/d3dmetal-gptk4-beta4`, and Game Porting Toolkit 3.0's in `d3dmetal-gptk3`, for macOS below 27. `MetalSharp-Wine.app`, the arm64 build, carries the same Game Porting Toolkit 4.0 beta 4, the first with arm64 code, in `share/metalsharp/runtime/d3dmetal-gptk4-beta4` (`scripts/stage-d3dmetal.sh`): `D3DMetal.framework` and the rest of Apple's `external` folder, and the arm64 Wine modules. Apple's own x86_64 translation layer, CrossArchitecture, comes with it: x86 code runs through FEX, and a 64-bit program's in CrossArchitecture when it is started with `METALSHARP_CROSSARCHITECTURE=1`. Wine loads it from there, as Apple ships it. D3DMetal is proprietary and runs the `GRAPHICS_BACKEND=d3dmetal` lane only, on the arm64 side and, from the same copy, on the Linux engine.
 
@@ -144,7 +177,3 @@ Apple's Game Porting Toolkit license allows distributing it, with these conditio
 - **Notices kept (section 2A):** Apple's license and acknowledgements ship next to it and in `share/licenses/d3dmetal/`.
 
 Apple's license governs.
-
-Every bundle carries these licenses in `share/licenses/`, and next to each runtime in `lib/` (for example `lib/mullion/LICENSE` and `lib/wfdxcompat/LICENSE`; the x86_64 app has WFDXCompat's in `share/metalsharp/runtime/wfdxcompat/LICENSE`). Wine's `NOTICES.md`, with the notices of the third-party code Wine imports, is in `share/licenses/wine/`.
-
-A release's binaries are built from the commits of the branches above at the time of that release, and the modified LGPL components' source is published there. Local debugging changes that aren't committed never go into a release build.

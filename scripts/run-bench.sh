@@ -75,11 +75,12 @@ def head(first, cols): return row([first] + cols) + "\n" + row(["---"] * (len(co
 
 cpu = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip()
 osv = subprocess.run(["sw_vers", "-productVersion"], capture_output=True, text=True).stdout.strip()
-out = ["# Performance\n",
+out = ['<img src="images/performance.svg" alt="" width="100%">\n\n# Performance\n',
        f"Measured {datetime.date.today()} on {cpu}, macOS {osv}, with `scripts/run-bench.sh`. "
        "x86 code runs through FEX with software x86 memory-ordering emulation: no Rosetta, no hardware TSO. "
        "x86_64 uses ARM64EC; i386 uses WoW64 and needs the signed MetalSharp-Wine.app (4K pages, low 4G). "
-       "Ratios are emulated time / native ARM64 time (lower is better).\n"]
+       "Ratios are emulated time / native ARM64 time (lower is better).\n",
+       "[Changes](CHANGES.md) has what each release made faster, with its numbers.\n"]
 
 out.append("## Startup\n\n" + head("", [names[a] for a in archs]))
 out.append(row(["cold (wineserver + services start)"] + [read(f"{L}/cold-{a}").strip() + " ms" for a in archs]))

@@ -1,8 +1,10 @@
+<img src="images/options.svg" alt="" width="100%">
+
 # Options and environment variables
 
 Every option here is optional. Most games need only a [graphics lane](USAGE.md#graphics-lanes), and many need nothing.
 
-This page covers MetalSharp Wine 17.0. Options can change between releases.
+This page covers MetalSharp Wine 18.0. Options can change between releases.
 
 **Using the MetalSharp app?** Use its **Game Settings** instead. The variables on this page also go in **Game Settings > Advanced > Environment variables**. MetalSharp's own [list](https://github.com/metalsharp/MetalSharp/blob/main/docs/environment-variables.md) says which ones have a setting.
 
@@ -22,6 +24,7 @@ This page covers MetalSharp Wine 17.0. Options can change between releases.
 - [D3DMetal](#d3dmetal)
 - [OpenGL](#opengl)
 - [OpenCL](#opencl)
+- [Metal Reflex](#metal-reflex)
 - [MetalVR](#metalvr)
 - [FEX](#fex)
 - [Metal HUD](#metal-hud)
@@ -383,7 +386,7 @@ The full list is in [WineMetalGL's environment table](https://github.com/metalsh
 
 ## OpenCL
 
-[MetalCL](https://github.com/metalsharp/MetalCL) (OpenCL 3.1 on Metal) is the default, for 64-bit and 32-bit programs. On macOS 15, where MetalCL has not been run, 64-bit programs get Wine's own OpenCL unless `OPENCL_BACKEND=metalcl` is set.
+[MetalCL](https://github.com/metalsharp/MetalCL) (OpenCL 3.1 on Metal) is the default, for 64-bit and 32-bit programs. The arm64 app of 18.0 was built without it, so programs get Wine's own there. On macOS 15, where MetalCL has not been run, 64-bit programs get Wine's own OpenCL unless `OPENCL_BACKEND=metalcl` is set.
 
 | Variable | Values | What it does |
 |---|---|---|

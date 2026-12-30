@@ -1,3 +1,5 @@
+<img src="../images/gog.svg" alt="" width="100%">
+
 # GOG
 
 How to install and play GOG games with MetalSharp Wine. GOG's games have no copy protection, so they run without a launcher.

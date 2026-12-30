@@ -1,3 +1,5 @@
+<img src="images/msc-bridge.svg" alt="" width="100%">
+
 # Metal Shader Converter bridge: the VKD3D-Proton ↔ MoltenVK contract
 
 Version 2, 2026-10-27. Scope: D3D12 compute pipelines, SM 6.6 heap indexing, and graphics pipelines of a vertex and a
@@ -14,7 +16,7 @@ VKD3D-Proton is a Windows DLL that reaches MoltenVK only through standard Vulkan
 
 Metal Shader Converter (Apple, 4.0 beta 3) converts DXIL to a Metal library. Its headers (Apache 2.0) are in
 MoltenVK's patches (`MoltenVK/MoltenVK/MetalShaderConverter/`). The dylib is Apple-signed and shipped unmodified:
-VKD3D-Proton-MacOS's `scripts/fetch-metal-shaderconverter.sh` fetches it, with its license and acknowledgements,
+MetalVulkan's `scripts/fetch-metal-shaderconverter.sh` fetches it, with its license and acknowledgements,
 from that repository's `deps-metal-shaderconverter-4.0b3` release, and `scripts/package.sh` puts it in the app.
 
 ## Switch

@@ -1,3 +1,5 @@
+<img src="docs/images/code-of-conduct.svg" alt="" width="100%">
+
 # Contributor Covenant Code of Conduct
 
 ## Our Pledge
