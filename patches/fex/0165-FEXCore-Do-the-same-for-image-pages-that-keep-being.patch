@@ -1,0 +1,151 @@
+From 1fef302700f4f36a9c7056336088d2c0e875bde4 Mon Sep 17 00:00:00 2001
+From: rescosta <40706333+rescosta@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 22:25:50 -0300
+Subject: [PATCH 165/165] FEXCore: Do the same for image pages that keep being
+ rewritten.
+
+A page of an image that takes 16 write faults within a second is handled
+like rewritten private memory, one page at a time.
+
+Based on patches from ageofempires-android by Tarik Caramanico (MIT).
+---
+ FEXCore/Source/Interface/Context/Context.h    |  8 ++++--
+ FEXCore/Source/Interface/Core/Core.cpp        | 26 +++++++++++++++----
+ FEXCore/include/FEXCore/Core/Context.h        |  2 +-
+ Source/Windows/Common/InvalidationTracker.cpp |  9 +++++++
+ 4 files changed, 37 insertions(+), 8 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index e94857f46ed..37b57f7a3a6 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -166,9 +166,10 @@ class ContextImpl final : public FEXCore::Context::Context, public CPU::SharedCo
+   uint64_t GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
+ 
+   uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
+-  void AddVolatileCodeRegion(uint64_t Base, uint64_t Size) override;
++  void AddVolatileCodeRegion(uint64_t Base, uint64_t Size, bool CodePage = false) override;
+   void RemoveVolatileCode(uint64_t Base, uint64_t End) override;
+   bool IsVolatileCode(uint64_t Address, uint64_t Size = 1) const override;
++  int32_t VolatileRegionIndex(uint64_t Address) const;
+   uintptr_t CompileVolatileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP);
+   uintptr_t TryReuseBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst);
+   uint32_t ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs, uint64_t PSTATE) override;
+@@ -559,8 +560,11 @@ class ContextImpl final : public FEXCore::Context::Context, public CPU::SharedCo
+   struct VolatileCodeRegion {
+     std::atomic<uint64_t> Base;
+     std::atomic<uint64_t> End;
++    // A single page of otherwise ordinary code (an image page the guest keeps rewriting), compiled in
++    // bigger blocks than the slots of a private volatile region.
++    std::atomic<bool> CodePage;
+   };
+-  static constexpr uint32_t MaxVolatileCodeRegions = 4;
++  static constexpr uint32_t MaxVolatileCodeRegions = 64;
+   VolatileCodeRegion VolatileCodeRegions[MaxVolatileCodeRegions] {};
+   std::atomic<uint32_t> NumVolatileCodeRegions {0};
+   std::mutex VolatileCodeMutex;
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 33ea11dfe3c..f0cb3455533 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -1181,22 +1181,27 @@ bool ContextImpl::IsVolatileCode(uint64_t Address, uint64_t Size) const {
+   return false;
+ }
+ 
+-void ContextImpl::AddVolatileCodeRegion(uint64_t Base, uint64_t Size) {
++void ContextImpl::AddVolatileCodeRegion(uint64_t Base, uint64_t Size, bool CodePage) {
+   std::scoped_lock lk(VolatileCodeMutex);
+   if (IsVolatileCode(Base)) {
+     return;
+   }
+   const uint32_t N = NumVolatileCodeRegions.load(std::memory_order_relaxed);
+   uint32_t Slot = N;
++  uint32_t Private = 0;
+   for (uint32_t i = 0; i < N; i++) {
+     if (VolatileCodeRegions[i].Base == VolatileCodeRegions[i].End) {
+       Slot = std::min(Slot, i); // Left by RemoveVolatileCode
++    } else {
++      Private += !VolatileCodeRegions[i].CodePage;
+     }
+   }
+-  if (Slot >= MaxVolatileCodeRegions) {
++  // At most 4 private regions, the rest is for code pages.
++  if (Slot >= MaxVolatileCodeRegions || (!CodePage && Private >= 4)) {
+     return;
+   }
+   auto& Region = VolatileCodeRegions[Slot];
++  Region.CodePage = CodePage;
+   Region.Base = Base;
+   Region.End = Base + Size;
+   NumVolatileCodeRegions.store(std::max(N, Slot + 1), std::memory_order_release);
+@@ -1214,6 +1219,16 @@ void ContextImpl::RemoveVolatileCode(uint64_t Base, uint64_t End) {
+   }
+ }
+ 
++int32_t ContextImpl::VolatileRegionIndex(uint64_t Address) const {
++  const uint32_t N = NumVolatileCodeRegions.load(std::memory_order_acquire);
++  for (uint32_t i = 0; i < N; i++) {
++    if (Address >= VolatileCodeRegions[i].Base && Address < VolatileCodeRegions[i].End) {
++      return static_cast<int32_t>(i);
++    }
++  }
++  return -1;
++}
++
+ // The Target of a content-cache key for a block whose exit target is only known at run time. No direct
+ // jmp can produce it (it would be a jump to the last byte of the address space).
+ static constexpr uint64_t VolatileDynamicTarget = ~0ULL;
+@@ -1241,8 +1256,9 @@ uintptr_t ContextImpl::CompileVolatileBlock(FEXCore::Core::InternalThreadState*
+   // Ordinary code is compiled in multiblocks like any other code (loops stay inside one block). A block is identified by
+   // its RIP and the hash of the bytes of all its sub-blocks, which is checked again on every entry. A private region can
+   // also hold slots, code the guest writes and runs one instruction at a time: those are compiled as they are.
+-  bool Ordinary = false;
+-  uint64_t VolatileMaxInst = 2;
++  const int32_t RegionIndex = VolatileRegionIndex(GuestRIP);
++  bool Ordinary = RegionIndex >= 0 && VolatileCodeRegions[RegionIndex].CodePage;
++  uint64_t VolatileMaxInst = Ordinary ? 1000 : 2;
+   // Hardware breakpoints are compiled into the block like single-step checks are, and are not part of its bytes.
+   const bool TFSet = Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC] || SyscallHandler->HasGuestBreakpoints();
+ 
+@@ -1296,7 +1312,7 @@ uintptr_t ContextImpl::CompileVolatileBlock(FEXCore::Core::InternalThreadState*
+   Thread->FrontendDecoder->DecodeLoop(reinterpret_cast<const uint8_t*>(GuestRIP));
+   const auto* BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
+ 
+-  if (BlockInfo->Blocks.size() == 1 && BlockInfo->Blocks[0].NumInstructions == VolatileMaxInst) {
++  if (!Ordinary && BlockInfo->Blocks.size() == 1 && BlockInfo->Blocks[0].NumInstructions == VolatileMaxInst) {
+     const auto& Last = BlockInfo->Blocks[0].DecodedInstructions[VolatileMaxInst - 1];
+     if (BlockInfo->Blocks[0].BlockStatus == FEXCore::Frontend::Decoder::DecodedBlockStatus::SUCCESS && Last.TableInfo &&
+         !(Last.TableInfo->Flags & (FEXCore::X86Tables::InstFlags::FLAGS_SETS_RIP | FEXCore::X86Tables::InstFlags::FLAGS_BLOCK_END))) {
+diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
+index 1179dcec152..7bfa3ef4640 100644
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -86,7 +86,7 @@ class Context {
+ 
+   ///< Volatile code regions: guest memory that is rewritten and executed so often that it is not write-trapped and its
+   ///< blocks are never cached by address.
+-  FEX_DEFAULT_VISIBILITY virtual void AddVolatileCodeRegion(uint64_t Base, uint64_t Size) = 0;
++  FEX_DEFAULT_VISIBILITY virtual void AddVolatileCodeRegion(uint64_t Base, uint64_t Size, bool CodePage = false) = 0;
+   // The memory there is going away: what is mapped there next starts as ordinary code. Call with CodeInvalidationMutex held.
+   FEX_DEFAULT_VISIBILITY virtual void RemoveVolatileCode(uint64_t Base, uint64_t End) = 0;
+   FEX_DEFAULT_VISIBILITY virtual bool IsVolatileCode(uint64_t Address, uint64_t Size = 1) const = 0;
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 079fc6ae9c8..7d0c7fce450 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -473,6 +473,15 @@ void InvalidationTracker::DetectVolatileRegion(uint64_t FaultAddress) {
+     return;
+   }
+   if (Info.Type != MEM_PRIVATE) {
++    // A page of an image (or a mapping) that takes 16 write faults within one second becomes a volatile
++    // code page on its own: no write trap, its blocks compiled on every visit and cached by RIP and content.
++    CTX.AddVolatileCodeRegion(Page, FEXCore::Utils::FEX_PAGE_SIZE, true);
++    if (!CTX.IsVolatileCode(Page)) {
++      return;
++    }
++    LogMan::Msg::IFmt("Volatile code page: {:X}", Page);
++    // The fault handler already gave the guest its write permission back on this page.
++    InvalidateIntervalInternalLocked(Page, FEXCore::Utils::FEX_PAGE_SIZE);
+     return;
+   }
+   const uint64_t Base = reinterpret_cast<uint64_t>(Info.AllocationBase);
