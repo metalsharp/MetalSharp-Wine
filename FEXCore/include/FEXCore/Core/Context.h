@@ -86,7 +86,7 @@ public:
 
   ///< Volatile code regions: guest memory that is rewritten and executed so often that it is not write-trapped and its
   ///< blocks are never cached by address.
-  FEX_DEFAULT_VISIBILITY virtual void AddVolatileCodeRegion(uint64_t Base, uint64_t Size) = 0;
+  FEX_DEFAULT_VISIBILITY virtual void AddVolatileCodeRegion(uint64_t Base, uint64_t Size, bool CodePage = false) = 0;
   // The memory there is going away: what is mapped there next starts as ordinary code. Call with CodeInvalidationMutex held.
   FEX_DEFAULT_VISIBILITY virtual void RemoveVolatileCode(uint64_t Base, uint64_t End) = 0;
   FEX_DEFAULT_VISIBILITY virtual bool IsVolatileCode(uint64_t Address, uint64_t Size = 1) const = 0;

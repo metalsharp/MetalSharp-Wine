@@ -473,6 +473,15 @@ void InvalidationTracker::DetectVolatileRegion(uint64_t FaultAddress) {
     return;
   }
   if (Info.Type != MEM_PRIVATE) {
+    // A page of an image (or a mapping) that takes 16 write faults within one second becomes a volatile
+    // code page on its own: no write trap, its blocks compiled on every visit and cached by RIP and content.
+    CTX.AddVolatileCodeRegion(Page, FEXCore::Utils::FEX_PAGE_SIZE, true);
+    if (!CTX.IsVolatileCode(Page)) {
+      return;
+    }
+    LogMan::Msg::IFmt("Volatile code page: {:X}", Page);
+    // The fault handler already gave the guest its write permission back on this page.
+    InvalidateIntervalInternalLocked(Page, FEXCore::Utils::FEX_PAGE_SIZE);
     return;
   }
   const uint64_t Base = reinterpret_cast<uint64_t>(Info.AllocationBase);

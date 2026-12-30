@@ -166,9 +166,10 @@ public:
   uint64_t GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
 
   uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
-  void AddVolatileCodeRegion(uint64_t Base, uint64_t Size) override;
+  void AddVolatileCodeRegion(uint64_t Base, uint64_t Size, bool CodePage = false) override;
   void RemoveVolatileCode(uint64_t Base, uint64_t End) override;
   bool IsVolatileCode(uint64_t Address, uint64_t Size = 1) const override;
+  int32_t VolatileRegionIndex(uint64_t Address) const;
   uintptr_t CompileVolatileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP);
   uintptr_t TryReuseBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst);
   uint32_t ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs, uint64_t PSTATE) override;
@@ -559,8 +560,11 @@ private:
   struct VolatileCodeRegion {
     std::atomic<uint64_t> Base;
     std::atomic<uint64_t> End;
+    // A single page of otherwise ordinary code (an image page the guest keeps rewriting), compiled in
+    // bigger blocks than the slots of a private volatile region.
+    std::atomic<bool> CodePage;
   };
-  static constexpr uint32_t MaxVolatileCodeRegions = 4;
+  static constexpr uint32_t MaxVolatileCodeRegions = 64;
   VolatileCodeRegion VolatileCodeRegions[MaxVolatileCodeRegions] {};
   std::atomic<uint32_t> NumVolatileCodeRegions {0};
   std::mutex VolatileCodeMutex;

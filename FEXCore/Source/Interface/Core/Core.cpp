@@ -1181,22 +1181,27 @@ bool ContextImpl::IsVolatileCode(uint64_t Address, uint64_t Size) const {
   return false;
 }
 
-void ContextImpl::AddVolatileCodeRegion(uint64_t Base, uint64_t Size) {
+void ContextImpl::AddVolatileCodeRegion(uint64_t Base, uint64_t Size, bool CodePage) {
   std::scoped_lock lk(VolatileCodeMutex);
   if (IsVolatileCode(Base)) {
     return;
   }
   const uint32_t N = NumVolatileCodeRegions.load(std::memory_order_relaxed);
   uint32_t Slot = N;
+  uint32_t Private = 0;
   for (uint32_t i = 0; i < N; i++) {
     if (VolatileCodeRegions[i].Base == VolatileCodeRegions[i].End) {
       Slot = std::min(Slot, i); // Left by RemoveVolatileCode
+    } else {
+      Private += !VolatileCodeRegions[i].CodePage;
     }
   }
-  if (Slot >= MaxVolatileCodeRegions) {
+  // At most 4 private regions, the rest is for code pages.
+  if (Slot >= MaxVolatileCodeRegions || (!CodePage && Private >= 4)) {
     return;
   }
   auto& Region = VolatileCodeRegions[Slot];
+  Region.CodePage = CodePage;
   Region.Base = Base;
   Region.End = Base + Size;
   NumVolatileCodeRegions.store(std::max(N, Slot + 1), std::memory_order_release);
@@ -1212,6 +1217,16 @@ void ContextImpl::RemoveVolatileCode(uint64_t Base, uint64_t End) {
       Region.End = Region.Base.load();
     }
   }
+}
+
+int32_t ContextImpl::VolatileRegionIndex(uint64_t Address) const {
+  const uint32_t N = NumVolatileCodeRegions.load(std::memory_order_acquire);
+  for (uint32_t i = 0; i < N; i++) {
+    if (Address >= VolatileCodeRegions[i].Base && Address < VolatileCodeRegions[i].End) {
+      return static_cast<int32_t>(i);
+    }
+  }
+  return -1;
 }
 
 // The Target of a content-cache key for a block whose exit target is only known at run time. No direct
@@ -1241,8 +1256,9 @@ uintptr_t ContextImpl::CompileVolatileBlock(FEXCore::Core::InternalThreadState* 
   // Ordinary code is compiled in multiblocks like any other code (loops stay inside one block). A block is identified by
   // its RIP and the hash of the bytes of all its sub-blocks, which is checked again on every entry. A private region can
   // also hold slots, code the guest writes and runs one instruction at a time: those are compiled as they are.
-  bool Ordinary = false;
-  uint64_t VolatileMaxInst = 2;
+  const int32_t RegionIndex = VolatileRegionIndex(GuestRIP);
+  bool Ordinary = RegionIndex >= 0 && VolatileCodeRegions[RegionIndex].CodePage;
+  uint64_t VolatileMaxInst = Ordinary ? 1000 : 2;
   // Hardware breakpoints are compiled into the block like single-step checks are, and are not part of its bytes.
   const bool TFSet = Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC] || SyscallHandler->HasGuestBreakpoints();
 
@@ -1296,7 +1312,7 @@ uintptr_t ContextImpl::CompileVolatileBlock(FEXCore::Core::InternalThreadState* 
   Thread->FrontendDecoder->DecodeLoop(reinterpret_cast<const uint8_t*>(GuestRIP));
   const auto* BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
 
-  if (BlockInfo->Blocks.size() == 1 && BlockInfo->Blocks[0].NumInstructions == VolatileMaxInst) {
+  if (!Ordinary && BlockInfo->Blocks.size() == 1 && BlockInfo->Blocks[0].NumInstructions == VolatileMaxInst) {
     const auto& Last = BlockInfo->Blocks[0].DecodedInstructions[VolatileMaxInst - 1];
     if (BlockInfo->Blocks[0].BlockStatus == FEXCore::Frontend::Decoder::DecodedBlockStatus::SUCCESS && Last.TableInfo &&
         !(Last.TableInfo->Flags & (FEXCore::X86Tables::InstFlags::FLAGS_SETS_RIP | FEXCore::X86Tables::InstFlags::FLAGS_BLOCK_END))) {
