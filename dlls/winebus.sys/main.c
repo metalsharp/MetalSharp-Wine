@@ -1024,11 +1024,12 @@ static DWORD CALLBACK bus_main_thread(void *args)
         case BUS_EVENT_TYPE_DEVICE_CREATED:
         {
             struct device_desc desc = event->device_created.desc;
+            BOOL is_xusb = !wcscmp(desc.parent, L"/bus/xusb");
             USAGE_AND_PAGE usages;
             UINT buttons;
 
             usages = get_device_usages(event->device, &buttons);
-            if (!bus.keep_devices && !desc.is_hidraw != !is_hidraw_enabled(desc.vid, desc.pid, &usages, buttons))
+            if (!bus.keep_devices && !is_xusb && !desc.is_hidraw != !is_hidraw_enabled(desc.vid, desc.pid, &usages, buttons))
             {
                 struct device_remove_params params = {.device = event->device};
                 WARN("ignoring %shidraw device %04x:%04x with usages %04x:%04x\n", desc.is_hidraw ? "" : "non-",
