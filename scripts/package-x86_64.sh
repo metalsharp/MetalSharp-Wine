@@ -13,7 +13,7 @@
 #     vkd3d/{vkd3d-proton,dxvk}        ~/.metalsharp/vkd3d/...: the VKD3D lane, D3D12 to D3D8 on MoltenVK, whose
 #                                      WINEDLLPATH is vkd3d-proton/x86_64-windows then dxvk/x86_64-windows
 #     scripts/tools, shader-cache      ~/.metalsharp/scripts/tools, ~/.metalsharp/shader-cache
-#     steam/                           the Steam installer and CEF wrapper (metalsharp-steam)
+#     steam/                           the Steam installer (metalsharp-steam)
 #     assets/                          the asset bundle's other trees (gptk, sdl3, xna, unity-mono, prebuilt-launchers)
 #     graphics/{d3dmetal,external}     the graphics bundle's D3DMetal lane files
 #     bundle-manifest.tsv              the bundles release's manifest
@@ -307,6 +307,8 @@ cp -Rp "$WORK/metalsharp-scripts-tools/scripts/tools" "$M/scripts/tools"
 # a developer's test targets (game paths on the machine that made the bundle), which nothing in MetalSharp reads
 rm -f "$M/scripts/tools/configs/proof-targets.json"
 cp -Rp "$WORK/metalsharp-steam/steam" "$M/steam"
+# the CEF hooks and wrappers: kernelbase adds their arguments (launchers.c), and antivirus programs flag them
+rm -rf "$M/scripts/tools/cef" "$M/steam/"steamwebhelper*
 for d in gptk sdl3 xna unity-mono prebuilt-launchers; do [ -d "$AS/$d" ] && cp -Rp "$AS/$d" "$M/assets/$d"; done
 # the asset bundle's GPTK copy links its unix modules to ../../external, one level too far up
 for f in "$M/assets/gptk/x86_64-unix/"*; do
