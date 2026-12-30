@@ -396,8 +396,11 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
       return {false, 0};
     }
     if (!SMCDetectionDisabled && !InlineSMCIntervals.Query(PageBase).Enclosed) {
-      const uint32_t Count = ++RWXPageFaultCounts[PageBase];
-      if (Count >= kInlineSMCPromotionThreshold) {
+      auto& Faults = RWXPageFaultCounts[PageBase];
+      auto Place = Faults.Written[(Address - PageBase) / 16];
+      if (!Place) {
+        Place = true;
+      } else if (++Faults.Repeats >= kInlineSMCPromotionThreshold) {
         InlineSMCIntervals.Insert({PageBase, PageBase + FEXCore::Utils::FEX_PAGE_SIZE});
         RWXPageFaultCounts.erase(PageBase);
         LogMan::Msg::IFmt("Promoting thrashing RWX page {:X} to inline SMC checks", PageBase);

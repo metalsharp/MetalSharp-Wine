@@ -307,6 +307,7 @@ private:
 
     // Tuple is only valid if we have information about the Source of the Stack Data Node.
     // In it's valid then OpSize is the original source size and Ref is the original source node.
+    // An iInvalid size means that the source is a 64-bit integer.
     std::optional<StackMemberData> Source {};
   };
 
@@ -974,6 +975,18 @@ void X87StackOptimization::Run(IREmitter* Emit) {
         const auto* Op = IROp->C<IROp_ReadStackValue>();
         auto Offset = Op->StackLocation;
         Ref NewValue = LoadStackValue(Offset);
+
+        IREmit->ReplaceUsesWithAfter(CodeNode, NewValue, CodeNode);
+        break;
+      }
+
+      case OP_READSTACKINTEGER: {
+        const auto* Op = IROp->C<IROp_ReadStackInteger>();
+        Ref NewValue = CurrentIR.GetNode(Op->Converted);
+        const auto Value = MigrateToSlowPath_IfInvalid(Op->StackLocation);
+        if (!SlowPath && Value->Source && Value->Source->Size == OpSize::iInvalid) {
+          NewValue = Value->Source->Node;
+        }
 
         IREmit->ReplaceUsesWithAfter(CodeNode, NewValue, CodeNode);
         break;

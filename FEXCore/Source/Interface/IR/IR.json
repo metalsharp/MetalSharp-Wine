@@ -3034,6 +3034,7 @@
           "Tracks OriginalValue as the original value of X80Src. OriginalValue can be Invalid() in which case no tracking is done.",
           "Opsize is 128bit for F80 values, 64-bit for low precision.",
           "LoadSize the original load size, i.e. of size of OriginalValue.",
+          "With an iInvalid LoadSize, OriginalValue is the 64-bit integer X80Src was converted from (see ReadStackInteger).",
           "Float: 80-bit, 64-bit, 32-bit"
         ],
         "HasSideEffects": true,
@@ -3075,6 +3076,14 @@
       "FPR = ReadStackValue u8:$StackLocation": {
         "Desc": [
           "Reads a value off the stack at the offset"
+        ],
+        "DestSize": "OpSize::i128Bit",
+        "X87": true
+      },
+      "FPR = ReadStackInteger FPR:$Converted, u8:$StackLocation": {
+        "Desc": [
+          "Returns the 64-bit integer that the value at the offset was loaded from, where it is known.",
+          "Otherwise returns Converted, the value converted back to an integer."
         ],
         "DestSize": "OpSize::i128Bit",
         "X87": true

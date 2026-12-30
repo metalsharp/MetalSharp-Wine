@@ -99,7 +99,9 @@ void OpDispatchBuilder::FILDF64(OpcodeArgs) {
     Data = _Sbfe(OpSize::i64Bit, IR::OpSizeAsBits(ReadWidth), 0, Data);
   }
   auto ConvertedData = _Float_FromGPR_S(OpSize::i64Bit, ReadWidth == OpSize::i32Bit ? OpSize::i32Bit : OpSize::i64Bit, Data);
-  _PushStack(ConvertedData, Invalid(), OpSize::iInvalid);
+  // A double can't hold every 64-bit integer, and 32-bit programs copy them with FILD and FISTP: keep the integer, for FISTF64.
+  Ref Integer = ReadWidth == OpSize::i64Bit ? _VCastFromGPR(OpSize::i64Bit, OpSize::i64Bit, Data) : Invalid();
+  _PushStack(ConvertedData, Integer, OpSize::iInvalid);
 }
 
 void OpDispatchBuilder::FISTF64(OpcodeArgs, bool Truncate) {
@@ -134,6 +136,9 @@ void OpDispatchBuilder::FISTF64(OpcodeArgs, bool Truncate) {
     SaveNZCV();
     _TestZ(OpSize::i64Bit, InvalidFlag, Constant(0x1));
     data = _NZCVSelectV(OpSize::i64Bit, CondClass::EQ, data, MaxI);
+
+    // A value still as FILD loaded it is stored with all its bits.
+    data = _ReadStackInteger(data, 0);
 
     StoreResultFPR_WithOpSize(Op, Op->Dest, data, OpSize::i64Bit, OpSize::i8Bit);
   } else {
