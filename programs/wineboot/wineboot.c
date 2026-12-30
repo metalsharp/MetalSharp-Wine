@@ -1606,12 +1606,14 @@ static HANDLE start_rundll32( const WCHAR *inf_path, const WCHAR *install, WORD 
 }
 
 /* The services started before the prefix was updated. When another architecture's Wine ran in the prefix last,
- * its drivers were still in place then, and the ones of the root devices could not be loaded. */
-static void start_root_pnp_driver( const WCHAR *name )
+ * its drivers were still in place then, and the ones of the root devices could not be loaded.
+ * Returns FALSE if there is no such service. */
+static BOOL start_root_pnp_driver( const WCHAR *name )
 {
     SC_HANDLE manager, service;
+    BOOL exists = TRUE;
 
-    if (!(manager = OpenSCManagerW( NULL, NULL, SC_MANAGER_CONNECT ))) return;
+    if (!(manager = OpenSCManagerW( NULL, NULL, SC_MANAGER_CONNECT ))) return TRUE;
     if ((service = OpenServiceW( manager, name, SERVICE_START )))
     {
         if (StartServiceW( service, 0, NULL ))
@@ -1620,7 +1622,9 @@ static void start_root_pnp_driver( const WCHAR *name )
             WINE_WARN( "Failed to start %s, error %lu.\n", debugstr_w(name), GetLastError() );
         CloseServiceHandle( service );
     }
+    else exists = GetLastError() != ERROR_SERVICE_DOES_NOT_EXIST;
     CloseServiceHandle( manager );
+    return exists;
 }
 
 static void install_root_pnp_devices(void)
@@ -1652,11 +1656,18 @@ static void install_root_pnp_devices(void)
     {
         if (!SetupDiCreateDeviceInfoA( set, root_devices[i].name, &GUID_NULL, NULL, NULL, 0, &device))
         {
-            if (GetLastError() == ERROR_DEVINST_ALREADY_EXISTS)
-                start_root_pnp_driver( root_devices[i].service );
-            else
+            if (GetLastError() != ERROR_DEVINST_ALREADY_EXISTS)
+            {
                 WINE_ERR("Failed to create device %s, error %#lx.\n", debugstr_a(root_devices[i].name), GetLastError());
-            continue;
+                continue;
+            }
+            if (start_root_pnp_driver( root_devices[i].service )) continue;
+            /* An earlier setup ended between creating the device and installing its driver. */
+            if (!SetupDiOpenDeviceInfoA( set, root_devices[i].name, NULL, 0, &device ))
+            {
+                WINE_ERR("Failed to open device %s, error %#lx.\n", debugstr_a(root_devices[i].name), GetLastError());
+                continue;
+            }
         }
 
         if (!SetupDiSetDeviceRegistryPropertyA(set, &device, SPDRP_HARDWAREID,
