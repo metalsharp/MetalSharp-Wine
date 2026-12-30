@@ -1489,7 +1489,52 @@ static BOOL create_native_process( const WCHAR *app, WCHAR *cmdline, BOOL inheri
     return ret;
 }
 
-static BOOL start_services_process(void)
+static BOOL known_dlls_created;
+
+/* whether update_wineprefix() will find nothing to do */
+static BOOL prefix_is_current(void)
+{
+    static const WCHAR name[] = L"\\.update-timestamp";
+    const WCHAR *config_dir = _wgetenv( L"WINECONFIGDIR" );
+    WCHAR *inf_path, *file = NULL;
+    char buffer[100];
+    BOOL ret = FALSE;
+    struct stat st;
+    int fd, count;
+
+    if (!config_dir || !(inf_path = get_wine_inf_path())) return FALSE;
+    if ((fd = _wopen( inf_path, O_RDONLY )) == -1) goto done;
+    fstat( fd, &st );
+    close( fd );
+
+    if (!(file = malloc( wcslen(config_dir) * sizeof(WCHAR) + sizeof(name) ))) goto done;
+    lstrcpyW( file, config_dir );
+    lstrcatW( file, name );
+    if ((fd = _wopen( file, O_RDONLY )) == -1) goto done;
+    count = read( fd, buffer, sizeof(buffer) - 1 );
+    close( fd );
+    if (count <= 0) goto done;
+    buffer[count] = 0;
+    ret = (!strncmp( buffer, "disable", sizeof("disable")-1 ) || (unsigned long)st.st_mtime == strtoul( buffer, NULL, 10 )) &&
+          !prefix_needs_update();
+done:
+    free( inf_path );
+    free( file );
+    return ret;
+}
+
+/* Done while the services start, unless the prefix has to be created or updated first. What comes after needs shell32 and
+ * wininet, which take a while to load: user32 comes with them, and with it all fonts. */
+static void prepare_modules(void)
+{
+    if (!prefix_is_current()) return;
+    create_known_dlls();
+    known_dlls_created = TRUE;
+    LoadLibraryW( L"shell32.dll" );
+    LoadLibraryW( L"wininet.dll" );
+}
+
+static BOOL start_services_process( BOOL prepare )
 {
     static const WCHAR svcctl_started_event[] = SVCCTL_STARTED_EVENT;
     PROCESS_INFORMATION pi;
@@ -1505,6 +1550,8 @@ static BOOL start_services_process(void)
 
     wait_handles[0] = CreateEventW(NULL, TRUE, FALSE, svcctl_started_event);
     wait_handles[1] = pi.hProcess;
+
+    if (prepare) prepare_modules();
 
     /* wait for the event to become available or the process to exit */
     if ((WaitForMultipleObjects(2, wait_handles, FALSE, INFINITE)) == WAIT_OBJECT_0 + 1)
@@ -1992,12 +2039,12 @@ int __cdecl main( int argc, char *argv[] )
     if (init || (kill && !restart))
     {
         ProcessRunKeys( HKEY_LOCAL_MACHINE, L"RunServices", FALSE, FALSE );
-        start_services_process();
+        start_services_process( init && !update );
     }
     if (init || update) update_wineprefix( update );
 
     create_volatile_environment_registry_key();
-    create_known_dlls();
+    if (!known_dlls_created) create_known_dlls();
     initialize_internet();
     create_sqmclient_registry_key();
 
