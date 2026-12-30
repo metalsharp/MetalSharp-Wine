@@ -1439,6 +1439,29 @@ void main() { gl_Position = a[0]; }
     const std::string macroFn = "#version 430\n#define MAKE_MAIN() void main() { gl_Position = vec4(0.0); }\nMAKE_MAIN();\n";
     CHECK(compileTolerant(Stage::Vertex, macroFn, repaired).ok);
 
+    // A block whose keyword or name is a macro's keeps the semicolon it needs,
+    // as does a declaration that ends in one of several #if groups.
+    CHECK(compileTolerant(Stage::Vertex, R"(#version 430
+;
+#define UBO(name) uniform name
+#define NAME(name) name
+layout(std140) UBO(A) { vec4 a; };
+layout(std140) uniform NAME(B) { vec4 b; };
+uniform vec4 c
+#if 0
+;
+#else
+;
+#endif
+void main() { gl_Position = a + b + c; };
+)", repaired).ok);
+
+    // #line with a string number, as engines number their files.
+    const CompileResult numbered =
+        compileTolerant(Stage::Vertex, "#version 430\n#line 100 3\n;\nvoid main() { gl_Position = vec4(0.0); }\n", repaired);
+    CHECK(numbered.ok);
+    CHECK(numbered.log.find("WARNING: 3:100: 'extraneous semicolon'") != std::string::npos);
+
     // GLSL 4.60 allows empty global declarations without needing tolerance.
     const CompileResult glsl460 = compileTolerant(Stage::Vertex, "#version 460\n;\nvoid main() { gl_Position = vec4(0.0); }\n", repaired);
     CHECK(glsl460.ok);

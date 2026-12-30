@@ -418,7 +418,7 @@ CompileResult compileTolerant(Stage stage, const std::string& source, std::strin
         return result;
     }
     static const std::regex error(
-        "ERROR: 0:(\\d+): '([\\w ]+)' : +(undeclared identifier|redefinition|no matching overloaded function "
+        "ERROR: (\\d+:(\\d+)): '([\\w ]+)' : +(undeclared identifier|redefinition|no matching overloaded function "
         "found|argument must be compile-time constant|cannot initialize this type of qualifier|"
         "not supported for this version or the enabled extensions)");
     std::string current = source, notes;
@@ -427,21 +427,23 @@ CompileResult compileTolerant(Stage stage, const std::string& source, std::strin
     for (int tries = 0; tries < 16 && !result.ok; ++tries) {
         std::smatch m;
         if (!std::regex_search(result.log, m, error)) return first;
-        const int line = std::stoi(m[1]);
-        const std::string name = m[2], kind = m[3];
+        // The line, and with the number of its string ("#line 1 2"), as logs name it.
+        const int line = std::stoi(m[2]);
+        const std::string position = m[1], name = m[3], kind = m[4];
         std::string next = current;
         if (kind == "not supported for this version or the enabled extensions") {
             if (name != "extraneous semicolon") return first;
             next = withoutExtraneousSemicolons(current);
-            if (next == current) {
+            // The semicolon may come from a macro, and a block whose keyword
+            // or name does ("uniform NAME(Foo) { ... };") looks like a
+            // function, whose semicolon would go: then macros are expanded.
+            if (next == current || !compile(stage, next).ok) {
                 const std::string expanded = preprocess(stage, current);
-                if (!expanded.empty()) {
-                    const std::string stripped = withoutExtraneousSemicolons(expanded);
-                    if (stripped != expanded) next = stripped;
-                }
+                const std::string stripped = withoutExtraneousSemicolons(expanded);
+                if (stripped != expanded) next = stripped;
             }
             if (next != current)
-                notes += "WARNING: 0:" + std::to_string(line) +
+                notes += "WARNING: " + position +
                          ": 'extraneous semicolon' : empty declaration at global scope; ignored\n";
             else
                 return first;
@@ -449,25 +451,25 @@ CompileResult compileTolerant(Stage stage, const std::string& source, std::strin
         if (kind == "redefinition") {
             next = withoutBlockMemberRedeclaration(current, line, name);
             if (next != current)
-                notes += "WARNING: 0:" + std::to_string(line) + ": '" + name +
+                notes += "WARNING: " + position + ": '" + name +
                          "' : declared again as a uniform; the declaration in the uniform block is used\n";
         }
         if (kind == "cannot initialize this type of qualifier" && name == "out") {
             next = withOutputsSetInMain(current, line);
             if (next != current)
-                notes += "WARNING: 0:" + std::to_string(line) +
+                notes += "WARNING: " + position +
                          ": 'out' : initializer on a shader output; the output is set at the start of main()\n";
         }
         if (kind == "argument must be compile-time constant" && name == "texel offset") {
             next = withVariableTexelOffsets(current, line);
             if (next != current)
-                notes += "WARNING: 0:" + std::to_string(line) +
+                notes += "WARNING: " + position +
                          ": 'texel offset' : not a constant expression; the offset is applied to the coordinates\n";
         }
         if (next == current) {
             next = withoutUnreachableFunctions(current, line);
             if (next != current)
-                notes += "WARNING: 0:" + std::to_string(line) + ": '" + name + "' : " + kind +
+                notes += "WARNING: " + position + ": '" + name + "' : " + kind +
                          " in a function that is never called; the functions main() does not reach are left out\n";
         }
         if (next == current) return first;
