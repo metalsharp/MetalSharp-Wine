@@ -206,17 +206,30 @@ void DarwinSignalDelegator::SpillSRA(FEXCore::Core::InternalThreadState* Thread,
 
 void DarwinSignalDelegator::InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* CallingThread, uint64_t Start, uint64_t Len,
                                                      FEXCore::Context::CodeRangeInvalidationFn After) {
-  CodeEvents::Note(4, 0, Start, Len);
-  // Before any lock: a compilation that runs now must not record its bytes for ReviveTranslations.
-  FEXCore::Context::CodeInvalidations.Note(Start, Len);
+  InvalidateGuestCodeRanges(CallingThread, {&Start, 1}, Len, [&] {
+    if (After) {
+      After(Start, Len);
+    }
+  });
+}
+
+void DarwinSignalDelegator::InvalidateGuestCodeRanges(FEXCore::Core::InternalThreadState* CallingThread, std::span<const uint64_t> Starts,
+                                                      uint64_t Len, const std::function<void()>& After) {
+  for (const uint64_t Start : Starts) {
+    CodeEvents::Note(4, 0, Start, Len);
+    // Before any lock: a compilation that runs now must not record its bytes for ReviveTranslations.
+    FEXCore::Context::CodeInvalidations.Note(Start, Len);
+  }
   std::lock_guard<std::mutex> ThreadsLk(G->ThreadsLock);
   auto Lk = FEXCore::GuardSignalDeferringSectionWithFallback(G->CTX->GetCodeInvalidationMutex(), CallingThread);
-  G->CTX->InvalidateCodeBuffersCodeRange(Start, Len);
-  for (GuestThread* T : G->Threads) {
-    G->CTX->InvalidateThreadCachedCodeRange(T->State, Start, Len);
+  for (const uint64_t Start : Starts) {
+    G->CTX->InvalidateCodeBuffersCodeRange(Start, Len);
+    for (GuestThread* T : G->Threads) {
+      G->CTX->InvalidateThreadCachedCodeRange(T->State, Start, Len);
+    }
   }
   if (After) {
-    After(Start, Len);
+    After();
   }
 }
 

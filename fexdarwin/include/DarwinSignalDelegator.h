@@ -3,6 +3,8 @@
 
 #include "Host.h"
 
+#include <functional>
+#include <span>
 #include <FEXCore/Core/SignalDelegator.h>
 #include <csignal>
 
@@ -21,6 +23,10 @@ public:
   // Invalidate the translations of [Start, Start + Len) in every thread, then run After while the locks are held.
   void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* CallingThread, uint64_t Start, uint64_t Len,
                                 FEXCore::Context::CodeRangeInvalidationFn After = {});
+  // Several ranges of Len bytes in one step. After runs with the code invalidation lock held: no translation of them is left
+  // and none can be made before it returns.
+  void InvalidateGuestCodeRanges(FEXCore::Core::InternalThreadState* CallingThread, std::span<const uint64_t> Starts, uint64_t Len,
+                                 const std::function<void()>& After);
 
   // A synchronous fault in guest code, expressed the way the Linux kernel reports it to the guest.
   struct GuestFault {

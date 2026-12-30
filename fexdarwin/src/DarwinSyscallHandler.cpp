@@ -261,6 +261,12 @@ void DarwinSyscallHandler::PostCompile() {
   fexdarwin_lkd_guard_close_all();
 }
 
+bool DarwinSyscallHandler::DeliverSignalsAtBlockEntry(FEXCore::Core::CpuStateFrame* Frame) {
+  GuestThread* T = CurrentGuestThread;
+  if (!T || !T->KickRequested.load(std::memory_order_relaxed) || Frame->InSyscallInfo != 0) return false;
+  return LkdDeliverAtBlockEntry(T);
+}
+
 void DarwinSyscallHandler::MarkGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t Start, uint64_t Length) {
   CodeEvents::Note(3, 0, Start, Length);
   if (LkdEnabled()) {

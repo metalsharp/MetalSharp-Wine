@@ -25,6 +25,7 @@ public:
   bool GuardedCodeViews(uint64_t HostPage, const uint8_t* Views[4]) override;
   void PreCompile() override;
   void PostCompile() override;
+  bool DeliverSignalsAtBlockEntry(FEXCore::Core::CpuStateFrame* Frame) override;
 
   // Statistics for the benchmark and the README.
   std::atomic<uint64_t> SyscallCount {0};

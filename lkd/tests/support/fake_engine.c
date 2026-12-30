@@ -85,6 +85,11 @@ static void f_invalidate(uint64_t gva, uint64_t len)
     fake_invalidate_count++;
     ev(FAKE_EV_INVALIDATE);
 }
+static void f_invalidate_then(const uint64_t *gva, int n, uint64_t len, void (*then)(void *), void *arg)
+{
+    for (int i = 0; i < n; i++) f_invalidate(gva[i], len);
+    then(arg);
+}
 static int f_frame_build(lkd_task *t, const lkd_delivery *d)
 {
     (void)t;
@@ -127,6 +132,7 @@ const lkd_engine_ops fake_engine_ops = {
     .frame_build = f_frame_build, .frame_restore = f_frame_restore, .exec_image = f_exec,
     .fork_prepare = f_fork_prepare, .fork_parent = f_fork_parent, .fork_child = f_fork_child,
     .set_single_step = f_single_step,
+    .invalidate_code_then = f_invalidate_then,
 };
 
 static int init_rc = 1;

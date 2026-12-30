@@ -37,6 +37,7 @@ int64_t mm_local_rw(lkd_mm *mm, uint64_t gva, void *buf, uint64_t n, int write, 
     if (!mm) return -LX_ESRCH;
     struct mm_inval iv = { 0 };
     uint64_t done = 0;
+    int any_dropped = 0;
     mm_lock(mm);
     while (done < n) {
         uint64_t a = gva + done;
@@ -63,11 +64,10 @@ int64_t mm_local_rw(lkd_mm *mm, uint64_t gva, void *buf, uint64_t n, int write, 
             /* translated again in the meantime: unwatch now, invalidate once the locks are dropped */
             mm_unwatch_bit(hpg);
             mm_inval_add(&iv, hpg, hpg + mm_hps);
-            hp &= ~PROT_WRITE;
+            dropped = 1;
         }
-        /* A FOLL_FORCE unwatch leaves the host page read-only (watch.c): the VMA union may say RW (code and
-         * data in one 16 KiB page), so open it explicitly; mm_host_refresh restores the union afterwards. */
-        if (dropped && force) hp &= ~PROT_WRITE;
+        /* The unwatch leaves the host page read-only (watch.c): the VMA union may say RW, so open it explicitly. */
+        if (dropped) hp &= ~PROT_WRITE;
         int need_open = write ? !(hp & PROT_WRITE) : !(hp & PROT_READ);
         if (need_open && mm_temp_access(mm, a, a + c, write)) { mm_watch_unlock(); break; }
         /* The VMA check was done above (with FOLL_FORCE rules): copy with the fault recovery of lkd_user_*
@@ -77,6 +77,10 @@ int64_t mm_local_rw(lkd_mm *mm, uint64_t gva, void *buf, uint64_t n, int write, 
         int r = write ? lkd_user_write(a, (const char *)buf + done, c) : lkd_user_read(a, (char *)buf + done, c);
         lkd_set_current(cur);
         if (need_open) mm_host_refresh(mm, a, a + c);
+        /* its translations go below, once the locks are dropped: until then a guest store must fault, which drops them
+         * itself (mm_unwatch_for_write) */
+        any_dropped |= dropped;
+        if (dropped) mm_host_protect(hpg, mm_hps, mm_page_guarded(mm, hpg) ? PROT_NONE : mm_page_union(mm, hpg) & ~PROT_WRITE);
         mm_watch_unlock();
         if (r) break;
         if (write && (v->prot & LX_PROT_EXEC)) mm_inval_add(&iv, a, a + c);
@@ -84,6 +88,11 @@ int64_t mm_local_rw(lkd_mm *mm, uint64_t gva, void *buf, uint64_t n, int write, 
     }
     mm_unlock(mm);
     mm_inval_flush(&iv);
+    if (any_dropped) {
+        mm_lock(mm);
+        mm_host_refresh(mm, gva, gva + n);
+        mm_unlock(mm);
+    }
     return done ? (int64_t)done : -LX_EFAULT;
 }
 
