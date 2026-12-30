@@ -1,0 +1,53 @@
+From 4c6e25a6eff91eefd38ed54533f5c9eade9420f1 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Jos=C3=A9=20Luis=20Huertas?= <jhuertas@ingsw.com>
+Date: Tue, 29 Dec 2026 03:16:54 -0300
+Subject: [PATCH 222/222] winecoreaudio: keep the capture read offset in bounds after
+ overflow
+
+Use the wrapped write position when the ring fills, as suggested by rescosta in #369. Return E_OUTOFMEMORY if the temporary buffer for a split read cannot be allocated.
+---
+ dlls/winecoreaudio.drv/coreaudio.c | 17 ++++++-----------
+ 1 file changed, 6 insertions(+), 11 deletions(-)
+
+diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaudio.c
+index de4007938ef..99e2de06ec7 100644
+--- a/dlls/winecoreaudio.drv/coreaudio.c
++++ b/dlls/winecoreaudio.drv/coreaudio.c
+@@ -1802,13 +1802,6 @@ static NTSTATUS unix_get_device_period(void *args)
+     return STATUS_SUCCESS;
+ }
+ 
+-static UINT buf_ptr_diff(UINT left, UINT right, UINT bufsize)
+-{
+-    if(left <= right)
+-        return right - left;
+-    return bufsize - (left - right);
+-}
+-
+ /* place data from cap_buffer into provided AudioBufferList */
+ static OSStatus feed_cb(AudioConverterRef converter, UInt32 *nframes, AudioBufferList *data,
+                         AudioStreamPacketDescription **packets, void *user)
+@@ -1894,8 +1887,7 @@ static void capture_resample(struct coreaudio_stream *stream)
+         stream->wri_offs_frames += wanted_frames;
+         stream->wri_offs_frames %= stream->bufsize_frames;
+         if(stream->held_frames + wanted_frames > stream->bufsize_frames){
+-            stream->lcl_offs_frames += buf_ptr_diff(stream->lcl_offs_frames, stream->wri_offs_frames,
+-                                                    stream->bufsize_frames);
++            stream->lcl_offs_frames = stream->wri_offs_frames;
+             stream->held_frames = stream->bufsize_frames;
+         }else
+             stream->held_frames += wanted_frames;
+@@ -2250,8 +2242,11 @@ static NTSTATUS unix_get_capture_buffer(void *args)
+         chunk_bytes = chunk_frames * stream->fmt->nBlockAlign;
+         if(!stream->tmp_buffer){
+             size = stream->period_frames * stream->fmt->nBlockAlign;
+-            NtAllocateVirtualMemory(GetCurrentProcess(), (void **)&stream->tmp_buffer, zero_bits,
+-                                    &size, MEM_COMMIT, PAGE_READWRITE);
++            if(NtAllocateVirtualMemory(GetCurrentProcess(), (void **)&stream->tmp_buffer, zero_bits,
++                                       &size, MEM_COMMIT, PAGE_READWRITE)){
++                params->result = E_OUTOFMEMORY;
++                goto end;
++            }
+         }
+         *params->data = stream->tmp_buffer;
+         memcpy(*params->data, stream->local_buffer + stream->lcl_offs_frames * stream->fmt->nBlockAlign,

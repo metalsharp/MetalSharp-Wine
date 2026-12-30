@@ -1,0 +1,1711 @@
+From c5182a17ffdb957d4a21d4b494f9dbe2544021b2 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Jos=C3=A9=20Luis=20Huertas?= <jhuertas@ingsw.com>
+Date: Sun, 20 Dec 2026 14:41:34 -0300
+Subject: [PATCH 154/154] FEX: Eliminate redundant barriers within basic blocks
+
+---
+ FEXCore/Source/CMakeLists.txt                 |   1 +
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp     |   9 +
+ FEXCore/Source/Interface/Core/JIT/JITClass.h  |   9 +
+ .../Source/Interface/Core/JIT/MemoryOps.cpp   |  30 +-
+ FEXCore/Source/Interface/IR/PassManager.cpp   |   1 +
+ FEXCore/Source/Interface/IR/Passes.h          |   1 +
+ .../IR/Passes/RedundantBarrierElimination.cpp |  29 +
+ .../IR/Passes/RedundantBarrierElimination.h   | 781 ++++++++++++++++++
+ .../APITests/RedundantBarrierElimination.cpp  | 704 ++++++++++++++++
+ 9 files changed, 1559 insertions(+), 6 deletions(-)
+ create mode 100644 FEXCore/Source/Interface/IR/Passes/RedundantBarrierElimination.cpp
+ create mode 100644 FEXCore/Source/Interface/IR/Passes/RedundantBarrierElimination.h
+ create mode 100644 FEXCore/unittests/APITests/RedundantBarrierElimination.cpp
+
+diff --git a/FEXCore/Source/CMakeLists.txt b/FEXCore/Source/CMakeLists.txt
+index 117cc8ba470..49509368f8f 100644
+--- a/FEXCore/Source/CMakeLists.txt
++++ b/FEXCore/Source/CMakeLists.txt
+@@ -66,6 +66,7 @@ set(SRCS
+   Interface/IR/PassManager.cpp
+   Interface/IR/Passes/IRDumperPass.cpp
+   Interface/IR/Passes/IRValidation.cpp
++  Interface/IR/Passes/RedundantBarrierElimination.cpp
+   Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+   Interface/IR/Passes/RegisterAllocationPass.cpp
+   Interface/IR/Passes/x87StackOptimizationPass.cpp
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 0bd935012c5..5a56eba9ec3 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -704,6 +704,9 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
+ 
+   RAPass = Thread->PassManager->GetPass<IR::RegisterAllocationPass>("RA");
+ 
++  FEX_CONFIG_OPT(DisablePasses, O0);
++  DisableBarrierOpt = DisablePasses();
++
+   RAPass->AddRegisters(IR::RegClass::GPR, GeneralRegisters.size());
+   RAPass->AddRegisters(IR::RegClass::GPRFixed, StaticRegisters.size());
+   RAPass->AddRegisters(IR::RegClass::FPR, GeneralFPRegisters.size());
+@@ -1060,6 +1063,12 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+     },
+     BlockOrder, SuspendAnalysis);
+ 
++  if (!DisableBarrierOpt && CTX->IsVectorAtomicTSOEnabled()) {
++    (void)IR::AnalyzeVectorTSOBarriers(IR, BarrierAnalysis);
++  } else {
++    BarrierAnalysis.Clear();
++  }
++
+   // Prepare restart via long jump in case branch encoding fails.
+   // This uses UncheckedLongJump since we don't implement std::longjmp in WoA setups
+   switch (static_cast<RestartOptions::Control>(FEXCore::UncheckedLongJump::SetJump(ThreadState->RestartJump))) {
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index 3c8793f3ef5..ac20ef5c46a 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -14,6 +14,7 @@ tags: backend|arm64
+ #include "Interface/Core/JIT/SuspendAnalysis.h"
+ #include "Interface/IR/IR.h"
+ #include "Interface/IR/IntrusiveIRList.h"
++#include "Interface/IR/Passes/RedundantBarrierElimination.h"
+ #include "Interface/IR/RegisterAllocationData.h"
+ 
+ #include <FEXCore/Config/Config.h>
+@@ -176,6 +177,14 @@ class Arm64JITCore final : public CPUBackend, public Arm64Emitter {
+   MultiblockSuspendAnalysis SuspendAnalysis;
+ #endif
+ 
++  IR::BarrierAnalysisResult BarrierAnalysis;
++  bool DisableBarrierOpt {};
++
++  [[nodiscard]]
++  IR::VectorBarrierMode GetVectorBarrierMode(IR::Ref Node) const {
++    return BarrierAnalysis.GetMode(IR->GetID(Node));
++  }
++
+   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
+ 
+   static uint64_t ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record);
+diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+index fd3753c965d..d63b2132742 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -913,7 +913,7 @@ DEF_OP(LoadMemTSO) {
+     }
+     default: LOGMAN_MSG_A_FMT("Unhandled LoadMemTSO size: {}", OpSize); break;
+     }
+-    if (CTX->IsVectorAtomicTSOEnabled()) {
++    if (CTX->IsVectorAtomicTSOEnabled() && GetVectorBarrierMode(Node) != IR::VectorBarrierMode::Skip) {
+       // Half-barrier.
+       dmb(ARMEmitter::BarrierScope::ISHLD);
+     }
+@@ -1460,7 +1460,7 @@ DEF_OP(VLoadVectorElement) {
+   }
+ 
+   // Emit a half-barrier if TSO is enabled.
+-  if (CTX->IsVectorAtomicTSOEnabled()) {
++  if (CTX->IsVectorAtomicTSOEnabled() && GetVectorBarrierMode(Node) != IR::VectorBarrierMode::Skip) {
+     dmb(ARMEmitter::BarrierScope::ISHLD);
+   }
+ }
+@@ -1482,7 +1482,16 @@ DEF_OP(VStoreVectorElement) {
+ 
+   // Emit a half-barrier if TSO is enabled.
+   if (CTX->IsVectorAtomicTSOEnabled()) {
+-    dmb(ARMEmitter::BarrierScope::ISH);
++    switch (GetVectorBarrierMode(Node)) {
++    case IR::VectorBarrierMode::Default:
++      dmb(ARMEmitter::BarrierScope::ISH);
++      break;
++    case IR::VectorBarrierMode::WeakenToStore:
++      dmb(ARMEmitter::BarrierScope::ISHST);
++      break;
++    case IR::VectorBarrierMode::Skip:
++      break;
++    }
+   }
+ 
+   if (Is256Bit) {
+@@ -1541,7 +1550,7 @@ DEF_OP(VBroadcastFromMem) {
+   }
+ 
+   // Emit a half-barrier if TSO is enabled.
+-  if (CTX->IsVectorAtomicTSOEnabled()) {
++  if (CTX->IsVectorAtomicTSOEnabled() && GetVectorBarrierMode(Node) != IR::VectorBarrierMode::Skip) {
+     dmb(ARMEmitter::BarrierScope::ISHLD);
+   }
+ }
+@@ -1907,8 +1916,17 @@ DEF_OP(StoreMemTSO) {
+     }
+   } else {
+     if (CTX->IsVectorAtomicTSOEnabled()) {
+-      // Half-Barrier.
+-      dmb(ARMEmitter::BarrierScope::ISH);
++      switch (GetVectorBarrierMode(Node)) {
++      case IR::VectorBarrierMode::Default:
++        // Half-Barrier.
++        dmb(ARMEmitter::BarrierScope::ISH);
++        break;
++      case IR::VectorBarrierMode::WeakenToStore:
++        dmb(ARMEmitter::BarrierScope::ISHST);
++        break;
++      case IR::VectorBarrierMode::Skip:
++        break;
++      }
+     }
+     const auto Src = GetVReg(Op->Value);
+     const auto MemSrc = GenerateMemOperand(OpSize, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
+diff --git a/FEXCore/Source/Interface/IR/PassManager.cpp b/FEXCore/Source/Interface/IR/PassManager.cpp
+index 41341d4bceb..cb82999f298 100644
+--- a/FEXCore/Source/Interface/IR/PassManager.cpp
++++ b/FEXCore/Source/Interface/IR/PassManager.cpp
+@@ -75,6 +75,7 @@ void PassManager::AddDefaultPasses(Context::ContextImpl* ctx) {
+   if (!DisablePasses()) {
+     InsertPass(CreateX87StackOptimizationPass(ctx->HostFeatures, ctx->Config.Is64BitMode ? IR::OpSize::i64Bit : IR::OpSize::i32Bit));
+     InsertPass(CreateDeadFlagCalculationEliminination(ctx->HostFeatures.SupportsAPFLG));
++    InsertPass(CreateRedundantBarrierEliminationPass());
+   }
+ 
+   InsertPass(IR::CreateRegisterAllocationPass(&ctx->CPUID), "RA");
+diff --git a/FEXCore/Source/Interface/IR/Passes.h b/FEXCore/Source/Interface/IR/Passes.h
+index a50367ad9c6..2e6ce73bdac 100644
+--- a/FEXCore/Source/Interface/IR/Passes.h
++++ b/FEXCore/Source/Interface/IR/Passes.h
+@@ -12,6 +12,7 @@ namespace FEXCore::IR {
+ class Pass;
+ 
+ fextl::unique_ptr<Pass> CreateDeadFlagCalculationEliminination(bool APFLG);
++fextl::unique_ptr<Pass> CreateRedundantBarrierEliminationPass();
+ fextl::unique_ptr<Pass> CreateRegisterAllocationPass(const CPUIDEmu* CPUID);
+ fextl::unique_ptr<Pass> CreateX87StackOptimizationPass(const HostFeatures&, OpSize GPROpSize);
+ 
+diff --git a/FEXCore/Source/Interface/IR/Passes/RedundantBarrierElimination.cpp b/FEXCore/Source/Interface/IR/Passes/RedundantBarrierElimination.cpp
+new file mode 100644
+index 00000000000..d72fd8fa0fb
+--- /dev/null
++++ b/FEXCore/Source/Interface/IR/Passes/RedundantBarrierElimination.cpp
+@@ -0,0 +1,29 @@
++// SPDX-License-Identifier: MIT
++/*
++$info$
++tags: ir|opts
++desc: IR pass eliminating provably redundant x86->ARMv8 explicit memory fences
++$end_info$
++*/
++
++#include "Interface/IR/Passes/RedundantBarrierElimination.h"
++#include "Interface/IR/PassManager.h"
++#include "Interface/IR/Passes.h"
++
++#include <FEXCore/Utils/Profiler.h>
++
++namespace FEXCore::IR {
++
++class RedundantBarrierEliminationPass final : public Pass {
++public:
++  void Run(IREmitter* IREmit) override {
++    FEXCORE_PROFILE_SCOPED("PassManager::BarrierElim");
++    (void)EliminateRedundantExplicitFences(IREmit);
++  }
++};
++
++fextl::unique_ptr<Pass> CreateRedundantBarrierEliminationPass() {
++  return fextl::make_unique<RedundantBarrierEliminationPass>();
++}
++
++} // namespace FEXCore::IR
+diff --git a/FEXCore/Source/Interface/IR/Passes/RedundantBarrierElimination.h b/FEXCore/Source/Interface/IR/Passes/RedundantBarrierElimination.h
+new file mode 100644
+index 00000000000..5a6185a9660
+--- /dev/null
++++ b/FEXCore/Source/Interface/IR/Passes/RedundantBarrierElimination.h
+@@ -0,0 +1,781 @@
++// SPDX-License-Identifier: MIT
++/*
++$info$
++tags: ir|opts
++desc: Provably redundant x86->ARMv8 memory barrier elimination and vector-TSO half-barrier analysis
++      based on Chakraborty (2020), "On Architecture to Architecture Mapping for Concurrency" (arXiv:2009.03846v1).
++$end_info$
++*/
++#pragma once
++
++#include "Interface/IR/IR.h"
++#include "Interface/IR/IREmitter.h"
++#include "Interface/IR/IntrusiveIRList.h"
++
++#include <FEXCore/IR/IR.h>
++#include <FEXCore/fextl/vector.h>
++
++#include <cstdint>
++
++namespace FEXCore::IR {
++
++// Conservative classification of an IR instruction with respect to guest memory ordering.
++// Any unknown, atomic, non-temporal, cache-maintenance, trapping, or control-flow op is
++// classified as Opaque so barriers are never eliminated or weakened across it.
++enum class BarrierMemOpClass : uint8_t {
++  None,       // Pure register, thread-private context/spill, or metadata op (cannot access guest memory or trap).
++  GuestLoad,  // Pure guest memory load.
++  GuestStore, // Pure guest memory store.
++  FenceLoad,  // OP_FENCE(FenceType::Load)      -> ARM64 dmb ld
++  FenceStore, // OP_FENCE(FenceType::Store)     -> ARM64 dmb st
++  FenceFull,  // OP_FENCE(FenceType::LoadStore) -> ARM64 dmb sy
++  Opaque,     // Atomics, NT loads/stores, cache ops, Fence(Inst), syscalls, branches, trapping or unknown ops.
++};
++
++enum class VectorBarrierMode : uint8_t {
++  Default = 0,       // Emit the full default half-barrier (trailing dmb ishld / leading dmb ish).
++  WeakenToStore = 1, // For vector TSO stores only: weaken leading dmb ish -> dmb ishst (Chakraborty Thm 10/11).
++  Skip = 2,          // Provably redundant half-barrier: omit emission.
++};
++
++struct BarrierAnalysisResult {
++  fextl::vector<VectorBarrierMode> NodeModes;
++
++  void Clear() {
++    NodeModes.clear();
++  }
++
++  void Reset(uint32_t SSACount) {
++    NodeModes.assign(SSACount, VectorBarrierMode::Default);
++  }
++
++  [[nodiscard]]
++  VectorBarrierMode GetMode(NodeID ID) const {
++    if (ID.Value < NodeModes.size()) {
++      return NodeModes[ID.Value];
++    }
++    return VectorBarrierMode::Default;
++  }
++
++  void SetMode(NodeID ID, VectorBarrierMode Mode) {
++    if (ID.Value < NodeModes.size()) {
++      NodeModes[ID.Value] = Mode;
++    }
++  }
++};
++
++struct BarrierOptStats {
++  uint32_t EliminatedExplicitFences {};
++  uint32_t SkippedVectorLoadBarriers {};
++  uint32_t SkippedVectorStoreBarriers {};
++  uint32_t WeakenedVectorStoreBarriers {};
++};
++
++[[nodiscard]]
++inline BarrierMemOpClass ClassifyBarrierMemOp(const IROp_Header* IROp) {
++  switch (IROp->Op) {
++  // Explicit fences. FenceType::Inst (isb) is Opaque and never touched.
++  case OP_FENCE: {
++    const auto* Op = IROp->C<IROp_Fence>();
++    switch (Op->Fence) {
++    case FenceType::Load: return BarrierMemOpClass::FenceLoad;
++    case FenceType::Store: return BarrierMemOpClass::FenceStore;
++    case FenceType::LoadStore: return BarrierMemOpClass::FenceFull;
++    case FenceType::Inst:
++    default: return BarrierMemOpClass::Opaque;
++    }
++  }
++
++  // Pure guest memory loads (excluding non-temporal loads, which stay Opaque).
++  case OP_LOADMEM:
++  case OP_LOADMEMSEXT:
++  case OP_LOADMEMPAIR:
++  case OP_LOADMEMTSO:
++  case OP_VLOADVECTORMASKED:
++  case OP_VLOADVECTORGATHERMASKED:
++  case OP_VLOADVECTORGATHERMASKEDQPS:
++  case OP_VLOADVECTORELEMENT:
++  case OP_VBROADCASTFROMMEM:
++  case OP_POP:
++  case OP_POPTWO:
++  case OP_LOADMEMX87SVEOPTPREDICATE:
++    return BarrierMemOpClass::GuestLoad;
++
++  // Pure guest memory stores (excluding non-temporal stores, which stay Opaque).
++  case OP_STOREMEM:
++  case OP_STOREMEMPAIR:
++  case OP_STOREMEMTSO:
++  case OP_VSTOREVECTORELEMENT:
++  case OP_VSTOREVECTORMASKED:
++  case OP_PUSH:
++  case OP_PUSHTWO:
++  case OP_STOREMEMX87SVEOPTPREDICATE:
++    return BarrierMemOpClass::GuestStore;
++
++  // Strictly allowlisted memory-order-transparent ops:
++  // Block/metadata/RA hints, constants, thread-private guest CPU context/spills,
++  // and non-trapping register-only ALU/Vector/Conv/Crypto ops.
++  case OP_BEGINBLOCK:
++  case OP_ENDBLOCK:
++  case OP_GUESTOPCODE:
++  case OP_INVALIDATEFLAGS:
++  case OP_ALLOCATEGPR:
++  case OP_ALLOCATEFPR:
++  case OP_ALLOCATEGPRAFTER:
++  case OP_COPY:
++  case OP_LOADREGISTER:
++  case OP_LOADPF:
++  case OP_LOADAF:
++  case OP_STOREREGISTER:
++  case OP_STOREPF:
++  case OP_STOREAF:
++  case OP_LOADCONTEXT:
++  case OP_LOADCONTEXTPAIR:
++  case OP_STORECONTEXT:
++  case OP_STORECONTEXTPAIR:
++  case OP_LOADCONTEXTINDEXED:
++  case OP_STORECONTEXTINDEXED:
++  case OP_FORMCONTEXTADDRESS:
++  case OP_SPILLREGISTER:
++  case OP_FILLREGISTER:
++  case OP_LOADNZCV:
++  case OP_APFLGFROMCOMPARE:
++  case OP_LOADNZCVONLY:
++  case OP_STORENZCV:
++  case OP_STOREAPFLG:
++  case OP_LOADDF:
++  case OP_CONTEXTCLEAR:
++  case OP_ENTRYPOINTOFFSET:
++  case OP_INLINEENTRYPOINTOFFSET:
++  case OP_CONSTANT:
++  case OP_INLINECONSTANT:
++  case OP_NEG:
++  case OP_NOT:
++  case OP_POPCOUNT:
++  case OP_FINDLSB:
++  case OP_FINDMSB:
++  case OP_FINDTRAILINGZEROES:
++  case OP_COUNTLEADINGZEROES:
++  case OP_REV:
++  case OP_RBIT:
++  case OP_ADD:
++  case OP_ADC:
++  case OP_SBB:
++  case OP_ADDSHIFT:
++  case OP_ADDWITHFLAGS:
++  case OP_ADDNZCV:
++  case OP_SETSMALLNZV:
++  case OP_CARRYINVERT:
++  case OP_AXFLAG:
++  case OP_PARITY:
++  case OP_RMIFNZCV:
++  case OP_CONDADDNZCV:
++  case OP_CONDSUBNZCV:
++  case OP_ADCWITHFLAGS:
++  case OP_ADCZERO:
++  case OP_ADCZEROWITHFLAGS:
++  case OP_SBBWITHFLAGS:
++  case OP_ADCNZCV:
++  case OP_SBBNZCV:
++  case OP_SUB:
++  case OP_SUBSHIFT:
++  case OP_SUBWITHFLAGS:
++  case OP_CMPPAIRZ:
++  case OP_SUBNZCV:
++  case OP_OR:
++  case OP_ORLSHL:
++  case OP_ORLSHR:
++  case OP_ORNROR:
++  case OP_XOR:
++  case OP_XORSHIFT:
++  case OP_XORNSHIFT:
++  case OP_AND:
++  case OP_ANDSHIFT:
++  case OP_ANDWITHFLAGS:
++  case OP_ANDN:
++  case OP_TESTNZ:
++  case OP_TESTZ:
++  case OP_LSHL:
++  case OP_LSHR:
++  case OP_ASHR:
++  case OP_SHIFTFLAGS:
++  case OP_ROTATEFLAGS:
++  case OP_ROR:
++  case OP_MUL:
++  case OP_UMUL:
++  case OP_UMULL:
++  case OP_SMULL:
++  case OP_MULH:
++  case OP_UMULH:
++  case OP_BFI:
++  case OP_BFXIL:
++  case OP_BFE:
++  case OP_SBFE:
++  case OP_NZCVSELECT:
++  case OP_NZCVSELECTV:
++  case OP_NZCVSELECTINCREMENT:
++  case OP_SELECT:
++  case OP_MASKGENERATEFROMBITWIDTH:
++  case OP_EXTR:
++  case OP_PDEP:
++  case OP_PEXT:
++  case OP_VEXTRACTTOGPR:
++  case OP_FLOAT_TOGPR_S:
++  case OP_FLOAT_TOGPR_ZS:
++  case OP_FCMP:
++  // VectorScalar register-only ops
++  case OP_VFADDSCALARINSERT:
++  case OP_VFSUBSCALARINSERT:
++  case OP_VFMULSCALARINSERT:
++  case OP_VFDIVSCALARINSERT:
++  case OP_VFMINSCALARINSERT:
++  case OP_VFMAXSCALARINSERT:
++  case OP_VFSQRTSCALARINSERT:
++  case OP_VFRSQRTSCALARINSERT:
++  case OP_VFRECPSCALARINSERT:
++  case OP_VFTOFSCALARINSERT:
++  case OP_VSTOFVECTORINSERT:
++  case OP_VSTOFGPRINSERT:
++  case OP_VFTOISCALARINSERT:
++  case OP_VFCMPSCALARINSERT:
++  case OP_VFMLASCALARINSERT:
++  case OP_VFMLSSCALARINSERT:
++  case OP_VFNMLASCALARINSERT:
++  case OP_VFNMLSSCALARINSERT:
++  case OP_VFCOPYSIGN:
++  // Vector register-only ops
++  case OP_VMOV:
++  case OP_VECTORIMM:
++  case OP_LOADNAMEDVECTORCONSTANT:
++  case OP_LOADNAMEDVECTORINDEXEDCONSTANT:
++  case OP_VNEG:
++  case OP_VNOT:
++  case OP_VABS:
++  case OP_VPOPCOUNT:
++  case OP_VADDV:
++  case OP_VUMINV:
++  case OP_VUMAXV:
++  case OP_VFABS:
++  case OP_VFNEG:
++  case OP_VFRECP:
++  case OP_VFRECPPRECISION:
++  case OP_VFSQRT:
++  case OP_VFRSQRT:
++  case OP_VFRSQRTPRECISION:
++  case OP_VCMPEQZ:
++  case OP_VCMPGTZ:
++  case OP_VCMPLTZ:
++  case OP_VDUPELEMENT:
++  case OP_VSHLI:
++  case OP_VUSHRI:
++  case OP_VSSHRI:
++  case OP_VUSHRNI:
++  case OP_VUSHRNI2:
++  case OP_VRSHRN:
++  case OP_VRSHRNPAIR:
++  case OP_VSXTL:
++  case OP_VSXTL2:
++  case OP_VSSHLL:
++  case OP_VSSHLL2:
++  case OP_VUXTL:
++  case OP_VUXTL2:
++  case OP_VSQXTN:
++  case OP_VSQXTN2:
++  case OP_VSQXTNPAIR:
++  case OP_VSQXTUN:
++  case OP_VSQXTUN2:
++  case OP_VSQXTUNPAIR:
++  case OP_VSRSHR:
++  case OP_VSQSHL:
++  case OP_VREV32:
++  case OP_VREV64:
++  case OP_VADD:
++  case OP_VSUB:
++  case OP_VAND:
++  case OP_VANDN:
++  case OP_VORN:
++  case OP_VOR:
++  case OP_VXOR:
++  case OP_VXAR:
++  case OP_VUQADD:
++  case OP_VUQSUB:
++  case OP_VSQADD:
++  case OP_VSQSUB:
++  case OP_VADDP:
++  case OP_VURAVG:
++  case OP_VUMIN:
++  case OP_VUMAX:
++  case OP_VSMIN:
++  case OP_VSMAX:
++  case OP_VZIP:
++  case OP_VZIP2:
++  case OP_VUNZIP:
++  case OP_VUNZIP2:
++  case OP_VTRN:
++  case OP_VTRN2:
++  case OP_VFADD:
++  case OP_VFADDP:
++  case OP_VFADDV:
++  case OP_VFSUB:
++  case OP_VFMUL:
++  case OP_VFDIV:
++  case OP_VFMIN:
++  case OP_VFMAX:
++  case OP_VMUL:
++  case OP_VUMULL:
++  case OP_VSMULL:
++  case OP_VUMULL2:
++  case OP_VSMULL2:
++  case OP_VUSDOT:
++  case OP_VSDOT:
++  case OP_VSADDLP:
++  case OP_VSADALP:
++  case OP_VUMULH:
++  case OP_VSMULH:
++  case OP_VUABDL:
++  case OP_VUABDL2:
++  case OP_VUSHL:
++  case OP_VUSHR:
++  case OP_VSSHR:
++  case OP_VUSHLS:
++  case OP_VUSHRS:
++  case OP_VSSHRS:
++  case OP_VUSHRSWIDE:
++  case OP_VSSHRSWIDE:
++  case OP_VUSHLSWIDE:
++  case OP_VINSELEMENT:
++  case OP_VINSGPR:
++  case OP_VEXTR:
++  case OP_VCMPEQ:
++  case OP_VCMPGT:
++  case OP_VUCMPGT:
++  case OP_VFCMPEQ:
++  case OP_VFCMPNEQ:
++  case OP_VFCMPLT:
++  case OP_VFCMPGT:
++  case OP_VFCMPLE:
++  case OP_VFCMPORD:
++  case OP_VFCMPUNO:
++  case OP_VTBL1:
++  case OP_VTBL2:
++  case OP_VTBX1:
++  case OP_VBSL:
++  case OP_VPCMPESTRX:
++  case OP_VPCMPISTRX:
++  case OP_VFCADD:
++  case OP_VFMLA:
++  case OP_VFMLS:
++  case OP_VFNMLA:
++  case OP_VFNMLS:
++  case OP_VBLENDIMM:
++  // Conv register-only ops
++  case OP_VCASTFROMGPR:
++  case OP_VDUPFROMGPR:
++  case OP_VLOADTWOGPRS:
++  case OP_FLOAT_FROMGPR_S:
++  case OP_FLOAT_FTOF:
++  case OP_VECTOR_STOF:
++  case OP_VECTOR_FTOS:
++  case OP_VECTOR_FTOZS:
++  case OP_VECTOR_FTOF:
++  case OP_VFCVTL2:
++  case OP_VFCVTN2:
++  case OP_VECTOR_FTOI:
++  case OP_VECTOR_FTOISIZED:
++  case OP_VECTOR_F64TOI32:
++  // Crypto register-only ops
++  case OP_VAESIMC:
++  case OP_VAESENC:
++  case OP_VAESENCLAST:
++  case OP_VAESDEC:
++  case OP_VAESDECLAST:
++  case OP_VAESKEYGENASSIST:
++  case OP_VSHA1H:
++  case OP_VSHA1C:
++  case OP_VSHA1M:
++  case OP_VSHA1P:
++  case OP_VSHA1SU1:
++  case OP_VSHA256U0:
++  case OP_VSHA256U1:
++  case OP_VSHA256H:
++  case OP_VSHA256H2:
++  case OP_CRC32:
++  case OP_PCLMUL:
++    return BarrierMemOpClass::None;
++
++  // Everything else (including all atomics, CAS, CycleCounter, Div/UDiv, non-temporal ops,
++  // cache ops, MemSet/MemCpy, branches, exits, syscalls, breaks, F64/F80 fallbacks) is Opaque.
++  default:
++    return BarrierMemOpClass::Opaque;
++  }
++}
++
++[[nodiscard]]
++inline bool IsVectorTSOLoadOp(const IROp_Header* IROp) {
++  switch (IROp->Op) {
++  case OP_LOADMEMTSO:
++    return IROp->C<IROp_LoadMemTSO>()->Class != RegClass::GPR;
++  case OP_VLOADVECTORELEMENT:
++  case OP_VBROADCASTFROMMEM:
++    return true;
++  default:
++    return false;
++  }
++}
++
++[[nodiscard]]
++inline bool IsVectorTSOStoreOp(const IROp_Header* IROp) {
++  switch (IROp->Op) {
++  case OP_STOREMEMTSO:
++    return IROp->C<IROp_StoreMemTSO>()->Class != RegClass::GPR;
++  case OP_VSTOREVECTORELEMENT:
++    return true;
++  default:
++    return false;
++  }
++}
++
++namespace detail {
++
++struct SingleByteStoreKey {
++  bool Valid {};
++  NodeID AddrID {};
++  bool HasOffset {};
++  bool OffsetIsInlineConst {};
++  NodeID OffsetID {};
++  uint64_t OffsetConst {};
++  MemOffsetType OffsetType {MemOffsetType::SXTX};
++  uint8_t OffsetScale {1};
++
++  [[nodiscard]]
++  bool Matches(const SingleByteStoreKey& Other) const {
++    if (!Valid || !Other.Valid) {
++      return false;
++    }
++    if (AddrID != Other.AddrID || HasOffset != Other.HasOffset || OffsetType != Other.OffsetType ||
++        OffsetScale != Other.OffsetScale) {
++      return false;
++    }
++    if (!HasOffset) {
++      return true;
++    }
++    if (OffsetIsInlineConst && Other.OffsetIsInlineConst) {
++      return OffsetConst == Other.OffsetConst;
++    }
++    return !OffsetIsInlineConst && !Other.OffsetIsInlineConst && OffsetID == Other.OffsetID;
++  }
++};
++
++[[nodiscard]]
++inline SingleByteStoreKey ExtractSingleByteStoreKey(const IRListView* IR, const IROp_Header* IROp) {
++  SingleByteStoreKey Key {};
++  if (IROp->Op == OP_STOREMEMTSO) {
++    const auto* Op = IROp->C<IROp_StoreMemTSO>();
++    if (Op->Class == RegClass::GPR || IROp->Size != OpSize::i8Bit) {
++      return Key;
++    }
++    Key.Valid = true;
++    Key.AddrID = Op->Addr.ID();
++    Key.OffsetType = Op->OffsetType;
++    Key.OffsetScale = Op->OffsetScale;
++    if (!Op->Offset.IsInvalid()) {
++      Key.HasOffset = true;
++      const auto* OffHdr = IR->GetOp<IROp_Header>(Op->Offset);
++      if (OffHdr->Op == OP_INLINECONSTANT) {
++        Key.OffsetIsInlineConst = true;
++        Key.OffsetConst = OffHdr->C<IROp_InlineConstant>()->Constant;
++      } else {
++        Key.OffsetIsInlineConst = false;
++        Key.OffsetID = Op->Offset.ID();
++      }
++    }
++    return Key;
++  }
++  if (IROp->Op == OP_VSTOREVECTORELEMENT) {
++    const auto* Op = IROp->C<IROp_VStoreVectorElement>();
++    if (IROp->ElementSize != OpSize::i8Bit) {
++      return Key;
++    }
++    Key.Valid = true;
++    Key.AddrID = Op->Addr.ID();
++    Key.HasOffset = false;
++    return Key;
++  }
++  return Key;
++}
++
++} // namespace detail
++
++// Phase 1: Intra-block provably redundant explicit OP_FENCE elimination.
++// Sound under both ARMv8 weak memory model and x86-TSO without assuming Hardware TSO
++// and without weakening atomics or removing FenceType::Inst.
++inline BarrierOptStats EliminateRedundantExplicitFences(IREmitter* IREmit) {
++  BarrierOptStats Stats {};
++  auto CurrentIR = IREmit->ViewIR();
++  fextl::vector<Ref> ToRemove;
++
++  for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
++    ToRemove.clear();
++
++    // Conservative state at block entry: assume arbitrary loads and stores occurred
++    // before entering this block.
++    bool HasActiveFullFence = false;
++    bool HasActiveLoadFence = false;
++    bool HasActiveStoreFence = false;
++    // Fault-exact backward subsumption candidates: only kept while NO guest memory
++    // access or opaque/trapping instruction has intervened.
++    Ref PendingWeakLoadFence = nullptr;
++    Ref PendingWeakStoreFence = nullptr;
++
++    auto ResetAll = [&]() {
++      HasActiveFullFence = false;
++      HasActiveLoadFence = false;
++      HasActiveStoreFence = false;
++      PendingWeakLoadFence = nullptr;
++      PendingWeakStoreFence = nullptr;
++    };
++
++    for (auto [CodeNode, IROp] : CurrentIR.GetCode(BlockNode)) {
++      switch (ClassifyBarrierMemOp(IROp)) {
++      case BarrierMemOpClass::None:
++        break;
++
++      case BarrierMemOpClass::GuestLoad:
++        // A guest load invalidates active load/full fences and can fault, so it also
++        // stops backward subsumption of any earlier fence.
++        // Per Chakraborty Theorem 11, a load does NOT invalidate an active store fence
++        // (dmb st orders St -> St only).
++        HasActiveFullFence = false;
++        HasActiveLoadFence = false;
++        PendingWeakLoadFence = nullptr;
++        PendingWeakStoreFence = nullptr;
++        break;
++
++      case BarrierMemOpClass::GuestStore:
++        // A guest store invalidates active store/full fences and can fault, so it also
++        // stops backward subsumption of any earlier fence.
++        // Per Chakraborty Theorem 12, a store does NOT invalidate an active load fence
++        // (dmb ld orders Ld -> {Ld, St} only; no new load occurred).
++        HasActiveFullFence = false;
++        HasActiveStoreFence = false;
++        PendingWeakLoadFence = nullptr;
++        PendingWeakStoreFence = nullptr;
++        break;
++
++      case BarrierMemOpClass::FenceFull:
++        if (HasActiveFullFence) {
++          ToRemove.push_back(CodeNode);
++        } else {
++          if (PendingWeakLoadFence) {
++            ToRemove.push_back(PendingWeakLoadFence);
++          }
++          if (PendingWeakStoreFence) {
++            ToRemove.push_back(PendingWeakStoreFence);
++          }
++          HasActiveFullFence = true;
++          HasActiveLoadFence = true;
++          HasActiveStoreFence = true;
++          PendingWeakLoadFence = nullptr;
++          PendingWeakStoreFence = nullptr;
++        }
++        break;
++
++      case BarrierMemOpClass::FenceLoad:
++        if (HasActiveLoadFence) {
++          ToRemove.push_back(CodeNode);
++        } else {
++          HasActiveLoadFence = true;
++          PendingWeakLoadFence = CodeNode;
++        }
++        break;
++
++      case BarrierMemOpClass::FenceStore:
++        if (HasActiveStoreFence) {
++          ToRemove.push_back(CodeNode);
++        } else {
++          HasActiveStoreFence = true;
++          PendingWeakStoreFence = CodeNode;
++        }
++        break;
++
++      case BarrierMemOpClass::Opaque:
++        ResetAll();
++        break;
++      }
++    }
++
++    for (Ref Node : ToRemove) {
++      IREmit->Remove(Node);
++      ++Stats.EliminatedExplicitFences;
++    }
++  }
++
++  return Stats;
++}
++
++// Phase 2: Intra-block implicit vector-TSO half-barrier analysis for ARM64 JIT.
++// Invoked when Software Vector TSO is enabled (IsVectorAtomicTSOEnabled() == true).
++// Two-pass design (forward for leading store barriers, then backward for trailing load
++// barriers using finalized store barrier decisions) guarantees the two passes never
++// mutually eliminate the sole barrier between a load and a store.
++inline BarrierOptStats AnalyzeVectorTSOBarriers(const IRListView* IR, BarrierAnalysisResult& Out) {
++  BarrierOptStats Stats {};
++  Out.Reset(IR->GetSSACount());
++
++  fextl::vector<std::pair<OrderedNode*, const IROp_Header*>> BlockOps;
++
++  for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
++    BlockOps.clear();
++
++    // Pass 2A (forward): determine leading barrier mode for vector TSO stores.
++    bool FullBarrierNoMemOps = false;
++    bool FullBarrierNoLoads = false;
++    bool StoreFenceNoStores = false;
++    detail::SingleByteStoreKey LastSingleByteStore {};
++
++    auto ResetForward = [&]() {
++      FullBarrierNoMemOps = false;
++      FullBarrierNoLoads = false;
++      StoreFenceNoStores = false;
++      LastSingleByteStore = {};
++    };
++
++    for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
++      BlockOps.emplace_back(CodeNode, IROp);
++      const auto Class = ClassifyBarrierMemOp(IROp);
++
++      switch (Class) {
++      case BarrierMemOpClass::None:
++        break;
++
++      case BarrierMemOpClass::FenceFull:
++        FullBarrierNoMemOps = true;
++        FullBarrierNoLoads = true;
++        StoreFenceNoStores = true;
++        LastSingleByteStore = {};
++        break;
++
++      case BarrierMemOpClass::FenceStore:
++        // dmb st orders prior stores before subsequent stores, without ordering loads.
++        FullBarrierNoMemOps = false;
++        StoreFenceNoStores = true;
++        LastSingleByteStore = {};
++        break;
++
++      case BarrierMemOpClass::FenceLoad:
++        // dmb ld does not order prior stores against subsequent stores.
++        FullBarrierNoMemOps = false;
++        break;
++
++      case BarrierMemOpClass::GuestLoad:
++        // Any load requires a subsequent vector TSO store to keep a full leading dmb ish
++        // so that Ld -> St ordering is guaranteed even if the load's own trailing dmb ishld
++        // is skipped in Pass 2B.
++        ResetForward();
++        break;
++
++      case BarrierMemOpClass::GuestStore: {
++        if (IsVectorTSOStoreOp(IROp)) {
++          const auto NodeIDVal = IR->GetID(CodeNode);
++          const auto CurByteKey = detail::ExtractSingleByteStoreKey(IR, IROp);
++
++          if (FullBarrierNoMemOps) {
++            // Subsumed by preceding dmb sy with no intervening guest memory or opaque ops.
++            Out.SetMode(NodeIDVal, VectorBarrierMode::Skip);
++            ++Stats.SkippedVectorStoreBarriers;
++            FullBarrierNoMemOps = false;
++            StoreFenceNoStores = false;
++            LastSingleByteStore = CurByteKey;
++          } else if (FullBarrierNoLoads && StoreFenceNoStores) {
++            // Prior loads already ordered by earlier full barrier; prior stores already
++            // ordered by intervening dmb st.
++            Out.SetMode(NodeIDVal, VectorBarrierMode::Skip);
++            ++Stats.SkippedVectorStoreBarriers;
++            StoreFenceNoStores = false;
++            LastSingleByteStore = CurByteKey;
++          } else if (FullBarrierNoLoads && CurByteKey.Valid && LastSingleByteStore.Matches(CurByteKey)) {
++            // Single-byte same-SSA-address store immediately after same-address single-byte
++            // store with earlier full barrier active: ordered by ARMv8 po|loc (Chakraborty Thm 11).
++            Out.SetMode(NodeIDVal, VectorBarrierMode::Skip);
++            ++Stats.SkippedVectorStoreBarriers;
++          } else if (FullBarrierNoLoads) {
++            // No loads since earlier full barrier; only St -> St ordering is needed (Chakraborty Thm 10/11).
++            Out.SetMode(NodeIDVal, VectorBarrierMode::WeakenToStore);
++            ++Stats.WeakenedVectorStoreBarriers;
++            StoreFenceNoStores = false;
++            LastSingleByteStore = CurByteKey;
++          } else {
++            // Keep full leading dmb ish; this barrier now establishes FullBarrierNoLoads.
++            Out.SetMode(NodeIDVal, VectorBarrierMode::Default);
++            FullBarrierNoMemOps = false;
++            FullBarrierNoLoads = true;
++            StoreFenceNoStores = false;
++            LastSingleByteStore = CurByteKey;
++          }
++        } else {
++          // Non-vector guest store (e.g., GPR StoreMemTSO or StoreMem): not a full dmb ish,
++          // invalidates FullBarrierNoMemOps and StoreFenceNoStores, but preserves FullBarrierNoLoads
++          // because no load intervened.
++          FullBarrierNoMemOps = false;
++          StoreFenceNoStores = false;
++          LastSingleByteStore = {};
++        }
++        break;
++      }
++
++      case BarrierMemOpClass::Opaque:
++        ResetForward();
++        break;
++      }
++    }
++
++    // Pass 2B (backward): skip trailing dmb ishld on vector TSO loads when post-dominated
++    // within the same block (with only None ops in between) by a full dmb ish, dmb sy, or dmb ld.
++    bool HasPostDominatingLoadBarrier = false;
++
++    for (auto It = BlockOps.rbegin(); It != BlockOps.rend(); ++It) {
++      OrderedNode* CodeNode = It->first;
++      const IROp_Header* IROp = It->second;
++      const auto Class = ClassifyBarrierMemOp(IROp);
++
++      switch (Class) {
++      case BarrierMemOpClass::None:
++        break;
++
++      case BarrierMemOpClass::FenceFull:
++      case BarrierMemOpClass::FenceLoad:
++        HasPostDominatingLoadBarrier = true;
++        break;
++
++      case BarrierMemOpClass::GuestStore:
++        if (IsVectorTSOStoreOp(IROp) && Out.GetMode(IR->GetID(CodeNode)) == VectorBarrierMode::Default) {
++          // This store emits a leading dmb ish BEFORE accessing memory, so it post-dominates
++          // any immediately preceding vector TSO load without intervening memory/trapping ops.
++          HasPostDominatingLoadBarrier = true;
++        } else {
++          HasPostDominatingLoadBarrier = false;
++        }
++        break;
++
++      case BarrierMemOpClass::GuestLoad:
++        if (IsVectorTSOLoadOp(IROp) && HasPostDominatingLoadBarrier) {
++          Out.SetMode(IR->GetID(CodeNode), VectorBarrierMode::Skip);
++          ++Stats.SkippedVectorLoadBarriers;
++        }
++        // Any load itself accesses memory (and may fault), so it blocks post-domination
++        // for earlier loads (preserving Ld -> Ld ordering!).
++        HasPostDominatingLoadBarrier = false;
++        break;
++
++      case BarrierMemOpClass::FenceStore:
++      case BarrierMemOpClass::Opaque:
++        HasPostDominatingLoadBarrier = false;
++        break;
++      }
++    }
++  }
++
++  return Stats;
++}
++
++} // namespace FEXCore::IR
+diff --git a/FEXCore/unittests/APITests/RedundantBarrierElimination.cpp b/FEXCore/unittests/APITests/RedundantBarrierElimination.cpp
+new file mode 100644
+index 00000000000..6e6ffe0db43
+--- /dev/null
++++ b/FEXCore/unittests/APITests/RedundantBarrierElimination.cpp
+@@ -0,0 +1,704 @@
++// SPDX-License-Identifier: MIT
++#include "Interface/IR/IR.h"
++#include "Interface/IR/IREmitter.h"
++#include "Interface/IR/PassManager.h"
++#include "Interface/IR/Passes.h"
++#include "Interface/IR/Passes/RedundantBarrierElimination.h"
++
++#include <FEXCore/IR/IR.h>
++#include <FEXCore/Utils/ThreadPoolAllocator.h>
++
++#include <catch2/catch_test_macros.hpp>
++
++#include <atomic>
++#include <cstdint>
++#include <cstdlib>
++#include <thread>
++#include <vector>
++
++namespace {
++
++class TestPoolAllocator final : public FEXCore::Utils::IntrusivePooledAllocator {
++public:
++  void* Alloc(size_t Size) override {
++    return std::malloc(Size);
++  }
++  void Free(void* Ptr, size_t) override {
++    std::free(Ptr);
++  }
++};
++
++class TestIRBuilder final {
++public:
++  TestIRBuilder()
++    : Emit(Pool, /*SupportsTSOImm9=*/true) {
++    Emit.ReownOrClaimBuffer();
++    BeginHeader();
++  }
++
++  ~TestIRBuilder() {
++    Emit.DelayedDisownBuffer();
++  }
++
++  FEXCore::IR::IREmitter& IR() {
++    return Emit;
++  }
++
++  FEXCore::IR::Ref NewBlock() {
++    FEXCore::IR::Ref BlockNode {};
++    if (HasFirstBlock) {
++      auto Block = Emit.CreateNewCodeBlockAtEnd();
++      BlockNode = Block.Node;
++    } else {
++      auto Block = Emit.CreateCodeNode(/*EntryPoint=*/true);
++      Header->Blocks = Emit.WrapNode(Block.Node);
++      BlockNode = Block.Node;
++      HasFirstBlock = true;
++    }
++    Emit.SetCurrentCodeBlock(BlockNode);
++    return BlockNode;
++  }
++
++  void EndCurrentBlock(FEXCore::IR::Ref) {}
++
++  std::vector<FEXCore::IR::FenceType> CollectFences() {
++    std::vector<FEXCore::IR::FenceType> Fences;
++    auto View = Emit.ViewIR();
++    for (auto [BlockNode, BlockHeader] : View.GetBlocks()) {
++      for (auto [CodeNode, IROp] : View.GetCode(BlockNode)) {
++        if (IROp->Op == FEXCore::IR::OP_FENCE) {
++          Fences.push_back(IROp->C<FEXCore::IR::IROp_Fence>()->Fence);
++        }
++      }
++    }
++    return Fences;
++  }
++
++private:
++  void BeginHeader() {
++    auto HeaderPair = Emit._IRHeader(Emit.Invalid(), 0, 0, 0, 0);
++    Header = HeaderPair.first;
++  }
++
++  TestPoolAllocator Pool;
++  FEXCore::IR::IREmitter Emit;
++  FEXCore::IR::IROp_IRHeader* Header {};
++  bool HasFirstBlock {};
++};
++
++} // namespace
++
++TEST_CASE("RedundantBarrierElimination - Phase 1 explicit fence elimination") {
++  SECTION("Consecutive duplicate fences and weaker fences after LoadStore are eliminated") {
++    TestIRBuilder B;
++    auto Blk = B.NewBlock();
++    B.IR()._Fence(FEXCore::IR::FenceType::LoadStore);
++    B.IR()._Fence(FEXCore::IR::FenceType::LoadStore);
++    B.IR()._Fence(FEXCore::IR::FenceType::Load);
++    B.IR()._Fence(FEXCore::IR::FenceType::Store);
++    B.EndCurrentBlock(Blk);
++
++    const auto Stats = FEXCore::IR::EliminateRedundantExplicitFences(&B.IR());
++    CHECK(Stats.EliminatedExplicitFences == 3);
++    const auto Fences = B.CollectFences();
++    REQUIRE(Fences.size() == 1);
++    CHECK(Fences[0] == FEXCore::IR::FenceType::LoadStore);
++  }
++
++  SECTION("Pass interface (CreateRedundantBarrierEliminationPass) eliminates redundant fences and preserves valid IR") {
++    TestIRBuilder B;
++    auto Blk = B.NewBlock();
++    B.IR()._Fence(FEXCore::IR::FenceType::Load);
++    B.IR()._Fence(FEXCore::IR::FenceType::LoadStore);
++    B.IR()._Fence(FEXCore::IR::FenceType::Store);
++    B.IR()._ExitFunction(FEXCore::IR::OpSize::i64Bit, B.IR()._InlineConstant(0x1000), FEXCore::IR::BranchHint::None, B.IR().Invalid(),
++                         B.IR().Invalid());
++    B.EndCurrentBlock(Blk);
++
++    auto Pass = FEXCore::IR::CreateRedundantBarrierEliminationPass();
++    Pass->Run(&B.IR());
++
++    const auto Fences = B.CollectFences();
++    REQUIRE(Fences.size() == 1);
++    CHECK(Fences[0] == FEXCore::IR::FenceType::LoadStore);
++
++    auto Val = FEXCore::IR::Validation::CreateIRValidation();
++    Val->Run(&B.IR());
++  }
++
++  SECTION("Backward subsumption of weaker fence by LoadStore across pure register ALU") {
++    TestIRBuilder B;
++    auto Blk = B.NewBlock();
++    auto C1 = B.IR()._Constant(1);
++    auto C2 = B.IR()._Constant(2);
++    B.IR()._Fence(FEXCore::IR::FenceType::Load);
++    auto Sum = B.IR()._Add(FEXCore::IR::OpSize::i64Bit, C1, C2);
++    B.IR()._Fence(FEXCore::IR::FenceType::Store);
++    auto Xor = B.IR()._Xor(FEXCore::IR::OpSize::i64Bit, Sum, C1);
++    (void)Xor;
++    B.IR()._Fence(FEXCore::IR::FenceType::LoadStore);
++    B.EndCurrentBlock(Blk);
++
++    const auto Stats = FEXCore::IR::EliminateRedundantExplicitFences(&B.IR());
++    CHECK(Stats.EliminatedExplicitFences == 2);
++    const auto Fences = B.CollectFences();
++    REQUIRE(Fences.size() == 1);
++    CHECK(Fences[0] == FEXCore::IR::FenceType::LoadStore);
++  }
++
++  SECTION("Chakraborty Thm 11: Store fence followed by pure load and Store fence eliminates second") {
++    TestIRBuilder B;
++    auto Blk = B.NewBlock();
++    auto Addr = B.IR()._Constant(0x1000);
++    B.IR()._Fence(FEXCore::IR::FenceType::Store);
++    (void)B.IR()._LoadMem(FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit, Addr, B.IR().Invalid(), FEXCore::IR::OpSize::i8Bit,
++                          FEXCore::IR::MemOffsetType::SXTX, 1);
++    B.IR()._Fence(FEXCore::IR::FenceType::Store);
++    B.EndCurrentBlock(Blk);
++
++    const auto Stats = FEXCore::IR::EliminateRedundantExplicitFences(&B.IR());
++    CHECK(Stats.EliminatedExplicitFences == 1);
++    const auto Fences = B.CollectFences();
++    REQUIRE(Fences.size() == 1);
++    CHECK(Fences[0] == FEXCore::IR::FenceType::Store);
++  }
++
++  SECTION("Chakraborty Thm 12: Load fence followed by pure store and Load fence eliminates second") {
++    TestIRBuilder B;
++    auto Blk = B.NewBlock();
++    auto Addr = B.IR()._Constant(0x1000);
++    auto Val = B.IR()._Constant(42);
++    B.IR()._Fence(FEXCore::IR::FenceType::Load);
++    B.IR()._StoreMem(FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit, Val, Addr, B.IR().Invalid(), FEXCore::IR::OpSize::i8Bit,
++                     FEXCore::IR::MemOffsetType::SXTX, 1);
++    B.IR()._Fence(FEXCore::IR::FenceType::Load);
++    B.EndCurrentBlock(Blk);
++
++    const auto Stats = FEXCore::IR::EliminateRedundantExplicitFences(&B.IR());
++    CHECK(Stats.EliminatedExplicitFences == 1);
++    const auto Fences = B.CollectFences();
++    REQUIRE(Fences.size() == 1);
++    CHECK(Fences[0] == FEXCore::IR::FenceType::Load);
++  }
++
++  SECTION("Ordering preservation: SB, MP, LB, independent Load+Store fences, fault-exactness") {
++    // Store Buffering: Store; Fence(LoadStore); Load -> preserved
++    {
++      TestIRBuilder B;
++      auto Blk = B.NewBlock();
++      auto A1 = B.IR()._Constant(0x1000);
++      auto A2 = B.IR()._Constant(0x2000);
++      auto V = B.IR()._Constant(1);
++      B.IR()._StoreMem(FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit, V, A1, B.IR().Invalid(), FEXCore::IR::OpSize::i8Bit,
++                       FEXCore::IR::MemOffsetType::SXTX, 1);
++      B.IR()._Fence(FEXCore::IR::FenceType::LoadStore);
++      (void)B.IR()._LoadMem(FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit, A2, B.IR().Invalid(), FEXCore::IR::OpSize::i8Bit,
++                            FEXCore::IR::MemOffsetType::SXTX, 1);
++      B.EndCurrentBlock(Blk);
++
++      CHECK(FEXCore::IR::EliminateRedundantExplicitFences(&B.IR()).EliminatedExplicitFences == 0);
++      CHECK(B.CollectFences().size() == 1);
++    }
++
++    // Fence(Load); Fence(Store) -> neither subsumes the other
++    {
++      TestIRBuilder B;
++      auto Blk = B.NewBlock();
++      B.IR()._Fence(FEXCore::IR::FenceType::Load);
++      B.IR()._Fence(FEXCore::IR::FenceType::Store);
++      B.EndCurrentBlock(Blk);
++
++      CHECK(FEXCore::IR::EliminateRedundantExplicitFences(&B.IR()).EliminatedExplicitFences == 0);
++      CHECK(B.CollectFences().size() == 2);
++    }
++
++    // Fault-exactness: Fence(Store); GuestLoad; Fence(LoadStore) -> must keep Fence(Store) because GuestLoad may fault
++    {
++      TestIRBuilder B;
++      auto Blk = B.NewBlock();
++      auto A = B.IR()._Constant(0x1000);
++      B.IR()._Fence(FEXCore::IR::FenceType::Store);
++      (void)B.IR()._LoadMem(FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit, A, B.IR().Invalid(), FEXCore::IR::OpSize::i8Bit,
++                            FEXCore::IR::MemOffsetType::SXTX, 1);
++      B.IR()._Fence(FEXCore::IR::FenceType::LoadStore);
++      B.EndCurrentBlock(Blk);
++
++      CHECK(FEXCore::IR::EliminateRedundantExplicitFences(&B.IR()).EliminatedExplicitFences == 0);
++      CHECK(B.CollectFences().size() == 2);
++    }
++
++    // Fence(Load); GuestStore; Fence(LoadStore) -> must keep Fence(Load) to order prior loads before GuestStore
++    {
++      TestIRBuilder B;
++      auto Blk = B.NewBlock();
++      auto A = B.IR()._Constant(0x1000);
++      auto V = B.IR()._Constant(1);
++      B.IR()._Fence(FEXCore::IR::FenceType::Load);
++      B.IR()._StoreMem(FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit, V, A, B.IR().Invalid(), FEXCore::IR::OpSize::i8Bit,
++                       FEXCore::IR::MemOffsetType::SXTX, 1);
++      B.IR()._Fence(FEXCore::IR::FenceType::LoadStore);
++      B.EndCurrentBlock(Blk);
++
++      CHECK(FEXCore::IR::EliminateRedundantExplicitFences(&B.IR()).EliminatedExplicitFences == 0);
++      CHECK(B.CollectFences().size() == 2);
++    }
++  }
++
++  SECTION("Opaque boundaries: atomics, non-temporal stores, CycleCounter, Fence(Inst), cross-block") {
++    // Atomics are Opaque: fences around AtomicFetchAdd and CAS are never eliminated
++    {
++      TestIRBuilder B;
++      auto Blk = B.NewBlock();
++      auto A = B.IR()._Constant(0x1000);
++      auto V = B.IR()._Constant(1);
++      B.IR()._Fence(FEXCore::IR::FenceType::LoadStore);
++      (void)B.IR()._AtomicFetchAdd(FEXCore::IR::OpSize::i64Bit, V, A);
++      B.IR()._Fence(FEXCore::IR::FenceType::LoadStore);
++      (void)B.IR()._CAS(FEXCore::IR::OpSize::i64Bit, V, V, A);
++      B.IR()._Fence(FEXCore::IR::FenceType::LoadStore);
++      B.EndCurrentBlock(Blk);
++
++      CHECK(FEXCore::IR::EliminateRedundantExplicitFences(&B.IR()).EliminatedExplicitFences == 0);
++      CHECK(B.CollectFences().size() == 3);
++    }
++
++    // Non-temporal store + SFENCE preserved
++    {
++      TestIRBuilder B;
++      auto Blk = B.NewBlock();
++      auto A = B.IR()._Constant(0x1000);
++      auto V = B.IR()._VectorImm(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i8Bit, 0);
++      B.IR()._Fence(FEXCore::IR::FenceType::Store);
++      B.IR()._VStoreNonTemporal(FEXCore::IR::OpSize::i128Bit, V, A, 0);
++      B.IR()._Fence(FEXCore::IR::FenceType::Store);
++      B.EndCurrentBlock(Blk);
++
++      CHECK(FEXCore::IR::EliminateRedundantExplicitFences(&B.IR()).EliminatedExplicitFences == 0);
++      CHECK(B.CollectFences().size() == 2);
++    }
++
++    // CycleCounter (RDTSC) is Opaque
++    {
++      TestIRBuilder B;
++      auto Blk = B.NewBlock();
++      B.IR()._Fence(FEXCore::IR::FenceType::Load);
++      (void)B.IR()._CycleCounter(false);
++      B.IR()._Fence(FEXCore::IR::FenceType::Load);
++      B.EndCurrentBlock(Blk);
++
++      CHECK(FEXCore::IR::EliminateRedundantExplicitFences(&B.IR()).EliminatedExplicitFences == 0);
++      CHECK(B.CollectFences().size() == 2);
++    }
++
++    // Fence(Inst) is never eliminated and blocks elimination across it
++    {
++      TestIRBuilder B;
++      auto Blk = B.NewBlock();
++      B.IR()._Fence(FEXCore::IR::FenceType::LoadStore);
++      B.IR()._Fence(FEXCore::IR::FenceType::Inst);
++      B.IR()._Fence(FEXCore::IR::FenceType::LoadStore);
++      B.EndCurrentBlock(Blk);
++
++      CHECK(FEXCore::IR::EliminateRedundantExplicitFences(&B.IR()).EliminatedExplicitFences == 0);
++      CHECK(B.CollectFences().size() == 3);
++    }
++
++    // Cross-block: fences in separate blocks are kept conservatively
++    {
++      TestIRBuilder B;
++      auto Blk1 = B.NewBlock();
++      B.IR()._Fence(FEXCore::IR::FenceType::LoadStore);
++      auto Jmp = B.IR()._Jump();
++      B.EndCurrentBlock(Blk1);
++
++      auto Blk2 = B.NewBlock();
++      B.IR().SetJumpTarget(Jmp, Blk2);
++      B.IR()._Fence(FEXCore::IR::FenceType::LoadStore);
++      B.EndCurrentBlock(Blk2);
++
++      CHECK(FEXCore::IR::EliminateRedundantExplicitFences(&B.IR()).EliminatedExplicitFences == 0);
++      CHECK(B.CollectFences().size() == 2);
++    }
++  }
++}
++
++TEST_CASE("RedundantBarrierElimination - Phase 2 vector TSO half-barrier analysis") {
++  SECTION("LoadMemTSO(FPR) -> pure vector ALU -> StoreMemTSO(FPR) skips trailing dmb ishld") {
++    TestIRBuilder B;
++    auto Blk = B.NewBlock();
++    auto A1 = B.IR()._Constant(0x1000);
++    auto A2 = B.IR()._Constant(0x2000);
++    auto Ld = B.IR()._LoadMemTSO(FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit, A1, B.IR().Invalid(), FEXCore::IR::OpSize::i8Bit,
++                                 FEXCore::IR::MemOffsetType::SXTX, 1);
++    auto Computed = B.IR()._VFAdd(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i32Bit, Ld, Ld);
++    auto St = B.IR()._StoreMemTSO(FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit, Computed, A2, B.IR().Invalid(),
++                                  FEXCore::IR::OpSize::i8Bit, FEXCore::IR::MemOffsetType::SXTX, 1);
++    B.EndCurrentBlock(Blk);
++
++    auto View = B.IR().ViewIR();
++    FEXCore::IR::BarrierAnalysisResult Res;
++    const auto Stats = FEXCore::IR::AnalyzeVectorTSOBarriers(&View, Res);
++
++    CHECK(Stats.SkippedVectorLoadBarriers == 1);
++    CHECK(Stats.SkippedVectorStoreBarriers == 0);
++    CHECK(Stats.WeakenedVectorStoreBarriers == 0);
++    CHECK(Res.GetMode(View.GetID(Ld.Node)) == FEXCore::IR::VectorBarrierMode::Skip);
++    CHECK(Res.GetMode(View.GetID(St.Node)) == FEXCore::IR::VectorBarrierMode::Default);
++  }
++
++  SECTION("VLoadVectorElement -> VStoreVectorElement skips load barrier; Store -> Fence(Store) -> Store skips second store barrier") {
++    TestIRBuilder B;
++    auto Blk = B.NewBlock();
++    auto A1 = B.IR()._Constant(0x1000);
++    auto A2 = B.IR()._Constant(0x2000);
++    auto A3 = B.IR()._Constant(0x3000);
++    auto Init = B.IR()._VectorImm(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i8Bit, 0);
++    auto LdEl = B.IR()._VLoadVectorElement(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i32Bit, Init, 0, A1);
++    auto StEl1 = B.IR()._VStoreVectorElement(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i32Bit, LdEl, 0, A2);
++    B.IR()._Fence(FEXCore::IR::FenceType::Store);
++    auto StEl2 = B.IR()._VStoreVectorElement(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i32Bit, LdEl, 0, A3);
++    B.EndCurrentBlock(Blk);
++
++    auto View = B.IR().ViewIR();
++    FEXCore::IR::BarrierAnalysisResult Res;
++    const auto Stats = FEXCore::IR::AnalyzeVectorTSOBarriers(&View, Res);
++
++    CHECK(Stats.SkippedVectorLoadBarriers == 1);
++    CHECK(Stats.SkippedVectorStoreBarriers == 1);
++    CHECK(Res.GetMode(View.GetID(LdEl.Node)) == FEXCore::IR::VectorBarrierMode::Skip);
++    CHECK(Res.GetMode(View.GetID(StEl1.Node)) == FEXCore::IR::VectorBarrierMode::Default);
++    CHECK(Res.GetMode(View.GetID(StEl2.Node)) == FEXCore::IR::VectorBarrierMode::Skip);
++  }
++
++  SECTION("Chakraborty §2.7: LoadMemTSO(FPR); MFENCE; StoreMemTSO(FPR) reduces 3 barriers to 1") {
++    TestIRBuilder B;
++    auto Blk = B.NewBlock();
++    auto A1 = B.IR()._Constant(0x1000);
++    auto A2 = B.IR()._Constant(0x2000);
++    auto Ld = B.IR()._LoadMemTSO(FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit, A1, B.IR().Invalid(), FEXCore::IR::OpSize::i8Bit,
++                                 FEXCore::IR::MemOffsetType::SXTX, 1);
++    B.IR()._Fence(FEXCore::IR::FenceType::LoadStore);
++    auto St = B.IR()._StoreMemTSO(FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit, Ld, A2, B.IR().Invalid(),
++                                  FEXCore::IR::OpSize::i8Bit, FEXCore::IR::MemOffsetType::SXTX, 1);
++    B.EndCurrentBlock(Blk);
++
++    auto View = B.IR().ViewIR();
++    FEXCore::IR::BarrierAnalysisResult Res;
++    const auto Stats = FEXCore::IR::AnalyzeVectorTSOBarriers(&View, Res);
++
++    CHECK(Stats.SkippedVectorLoadBarriers == 1);
++    CHECK(Stats.SkippedVectorStoreBarriers == 1);
++    CHECK(Res.GetMode(View.GetID(Ld.Node)) == FEXCore::IR::VectorBarrierMode::Skip);
++    CHECK(Res.GetMode(View.GetID(St.Node)) == FEXCore::IR::VectorBarrierMode::Skip);
++  }
++
++  SECTION("Load -> Load -> Store keeps Ld1->Ld2 barrier and skips Ld2 trailing barrier") {
++    TestIRBuilder B;
++    auto Blk = B.NewBlock();
++    auto A1 = B.IR()._Constant(0x1000);
++    auto A2 = B.IR()._Constant(0x2000);
++    auto A3 = B.IR()._Constant(0x3000);
++    auto Ld1 = B.IR()._LoadMemTSO(FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit, A1, B.IR().Invalid(),
++                                  FEXCore::IR::OpSize::i8Bit, FEXCore::IR::MemOffsetType::SXTX, 1);
++    auto Ld2 = B.IR()._VBroadcastFromMem(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i32Bit, A2);
++    auto Sum = B.IR()._VAdd(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i32Bit, Ld1, Ld2);
++    auto St = B.IR()._StoreMemTSO(FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit, Sum, A3, B.IR().Invalid(),
++                                  FEXCore::IR::OpSize::i8Bit, FEXCore::IR::MemOffsetType::SXTX, 1);
++    B.EndCurrentBlock(Blk);
++
++    auto View = B.IR().ViewIR();
++    FEXCore::IR::BarrierAnalysisResult Res;
++    (void)FEXCore::IR::AnalyzeVectorTSOBarriers(&View, Res);
++
++    CHECK(Res.GetMode(View.GetID(Ld1.Node)) == FEXCore::IR::VectorBarrierMode::Default);
++    CHECK(Res.GetMode(View.GetID(Ld2.Node)) == FEXCore::IR::VectorBarrierMode::Skip);
++    CHECK(Res.GetMode(View.GetID(St.Node)) == FEXCore::IR::VectorBarrierMode::Default);
++  }
++
++  SECTION("Consecutive vector stores weaken subsequent dmb ish -> dmb ishst (Chakraborty Thm 10/11)") {
++    TestIRBuilder B;
++    auto Blk = B.NewBlock();
++    auto A1 = B.IR()._Constant(0x1000);
++    auto A2 = B.IR()._Constant(0x2000);
++    auto A3 = B.IR()._Constant(0x3000);
++    auto V = B.IR()._VectorImm(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i8Bit, 7);
++    auto St1 = B.IR()._StoreMemTSO(FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit, V, A1, B.IR().Invalid(),
++                                   FEXCore::IR::OpSize::i8Bit, FEXCore::IR::MemOffsetType::SXTX, 1);
++    auto St2 = B.IR()._StoreMemTSO(FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit, V, A2, B.IR().Invalid(),
++                                   FEXCore::IR::OpSize::i8Bit, FEXCore::IR::MemOffsetType::SXTX, 1);
++    auto St3 = B.IR()._VStoreVectorElement(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i32Bit, V, 0, A3);
++    B.EndCurrentBlock(Blk);
++
++    auto View = B.IR().ViewIR();
++    FEXCore::IR::BarrierAnalysisResult Res;
++    const auto Stats = FEXCore::IR::AnalyzeVectorTSOBarriers(&View, Res);
++
++    CHECK(Stats.WeakenedVectorStoreBarriers == 2);
++    CHECK(Res.GetMode(View.GetID(St1.Node)) == FEXCore::IR::VectorBarrierMode::Default);
++    CHECK(Res.GetMode(View.GetID(St2.Node)) == FEXCore::IR::VectorBarrierMode::WeakenToStore);
++    CHECK(Res.GetMode(View.GetID(St3.Node)) == FEXCore::IR::VectorBarrierMode::WeakenToStore);
++  }
++
++  SECTION("Same-address 8-bit stores skip second barrier, while 128-bit same-address only weakens") {
++    TestIRBuilder B;
++    auto Blk = B.NewBlock();
++    auto A1 = B.IR()._Constant(0x1000);
++    auto A2 = B.IR()._Constant(0x2000);
++    auto V = B.IR()._VectorImm(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i8Bit, 3);
++    auto B1 = B.IR()._StoreMemTSO(FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i8Bit, V, A1, B.IR().Invalid(),
++                                  FEXCore::IR::OpSize::i8Bit, FEXCore::IR::MemOffsetType::SXTX, 1);
++    auto B2 = B.IR()._StoreMemTSO(FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i8Bit, V, A1, B.IR().Invalid(),
++                                  FEXCore::IR::OpSize::i8Bit, FEXCore::IR::MemOffsetType::SXTX, 1);
++    auto Q1 = B.IR()._StoreMemTSO(FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit, V, A2, B.IR().Invalid(),
++                                  FEXCore::IR::OpSize::i8Bit, FEXCore::IR::MemOffsetType::SXTX, 1);
++    auto Q2 = B.IR()._StoreMemTSO(FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit, V, A2, B.IR().Invalid(),
++                                  FEXCore::IR::OpSize::i8Bit, FEXCore::IR::MemOffsetType::SXTX, 1);
++    B.EndCurrentBlock(Blk);
++
++    auto View = B.IR().ViewIR();
++    FEXCore::IR::BarrierAnalysisResult Res;
++    (void)FEXCore::IR::AnalyzeVectorTSOBarriers(&View, Res);
++
++    CHECK(Res.GetMode(View.GetID(B1.Node)) == FEXCore::IR::VectorBarrierMode::Default);
++    CHECK(Res.GetMode(View.GetID(B2.Node)) == FEXCore::IR::VectorBarrierMode::Skip);
++    CHECK(Res.GetMode(View.GetID(Q1.Node)) == FEXCore::IR::VectorBarrierMode::WeakenToStore);
++    CHECK(Res.GetMode(View.GetID(Q2.Node)) == FEXCore::IR::VectorBarrierMode::WeakenToStore);
++  }
++
++  SECTION("Safety boundaries: intervening load, atomic, Div, and GPR StoreMemTSO preserve full barriers") {
++    // Intervening load resets FullBarrierNoLoads
++    {
++      TestIRBuilder B;
++      auto Blk = B.NewBlock();
++      auto A1 = B.IR()._Constant(0x1000);
++      auto A2 = B.IR()._Constant(0x2000);
++      auto V = B.IR()._VectorImm(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i8Bit, 1);
++      auto St1 = B.IR()._StoreMemTSO(FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit, V, A1, B.IR().Invalid(),
++                                     FEXCore::IR::OpSize::i8Bit, FEXCore::IR::MemOffsetType::SXTX, 1);
++      auto Ld = B.IR()._LoadMemTSO(FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit, A2, B.IR().Invalid(),
++                                   FEXCore::IR::OpSize::i8Bit, FEXCore::IR::MemOffsetType::SXTX, 1);
++      auto St2 = B.IR()._StoreMemTSO(FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit, Ld, A1, B.IR().Invalid(),
++                                     FEXCore::IR::OpSize::i8Bit, FEXCore::IR::MemOffsetType::SXTX, 1);
++      B.EndCurrentBlock(Blk);
++
++      auto View = B.IR().ViewIR();
++      FEXCore::IR::BarrierAnalysisResult Res;
++      (void)FEXCore::IR::AnalyzeVectorTSOBarriers(&View, Res);
++
++      CHECK(Res.GetMode(View.GetID(St1.Node)) == FEXCore::IR::VectorBarrierMode::Default);
++      CHECK(Res.GetMode(View.GetID(Ld.Node)) == FEXCore::IR::VectorBarrierMode::Skip);
++      CHECK(Res.GetMode(View.GetID(St2.Node)) == FEXCore::IR::VectorBarrierMode::Default);
++    }
++
++    // Intervening atomic blocks both load-skip and store-weakening
++    {
++      TestIRBuilder B;
++      auto Blk = B.NewBlock();
++      auto A1 = B.IR()._Constant(0x1000);
++      auto V = B.IR()._Constant(1);
++      auto Ld = B.IR()._LoadMemTSO(FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit, A1, B.IR().Invalid(),
++                                   FEXCore::IR::OpSize::i8Bit, FEXCore::IR::MemOffsetType::SXTX, 1);
++      (void)B.IR()._AtomicFetchAdd(FEXCore::IR::OpSize::i64Bit, V, A1);
++      auto St = B.IR()._StoreMemTSO(FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit, Ld, A1, B.IR().Invalid(),
++                                    FEXCore::IR::OpSize::i8Bit, FEXCore::IR::MemOffsetType::SXTX, 1);
++      B.EndCurrentBlock(Blk);
++
++      auto View = B.IR().ViewIR();
++      FEXCore::IR::BarrierAnalysisResult Res;
++      (void)FEXCore::IR::AnalyzeVectorTSOBarriers(&View, Res);
++
++      CHECK(Res.GetMode(View.GetID(Ld.Node)) == FEXCore::IR::VectorBarrierMode::Default);
++      CHECK(Res.GetMode(View.GetID(St.Node)) == FEXCore::IR::VectorBarrierMode::Default);
++    }
++
++    // GPR StoreMemTSO (stlr) does NOT subsume vector load's trailing dmb ishld
++    {
++      TestIRBuilder B;
++      auto Blk = B.NewBlock();
++      auto A1 = B.IR()._Constant(0x1000);
++      auto V = B.IR()._Constant(1);
++      auto Ld = B.IR()._LoadMemTSO(FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit, A1, B.IR().Invalid(),
++                                   FEXCore::IR::OpSize::i8Bit, FEXCore::IR::MemOffsetType::SXTX, 1);
++      B.IR()._StoreMemTSO(FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit, V, A1, B.IR().Invalid(), FEXCore::IR::OpSize::i8Bit,
++                          FEXCore::IR::MemOffsetType::SXTX, 1);
++      B.EndCurrentBlock(Blk);
++
++      auto View = B.IR().ViewIR();
++      FEXCore::IR::BarrierAnalysisResult Res;
++      (void)FEXCore::IR::AnalyzeVectorTSOBarriers(&View, Res);
++
++      CHECK(Res.GetMode(View.GetID(Ld.Node)) == FEXCore::IR::VectorBarrierMode::Default);
++    }
++
++    // Trapping op (Div) stops load-skip
++    {
++      TestIRBuilder B;
++      auto Blk = B.NewBlock();
++      auto A1 = B.IR()._Constant(0x1000);
++      auto D1 = B.IR()._Constant(10);
++      auto D2 = B.IR()._Constant(2);
++      auto Ld = B.IR()._LoadMemTSO(FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit, A1, B.IR().Invalid(),
++                                   FEXCore::IR::OpSize::i8Bit, FEXCore::IR::MemOffsetType::SXTX, 1);
++      auto Q = B.IR()._AllocateGPR(false);
++      auto R = B.IR()._AllocateGPR(false);
++      (void)B.IR()._Div(FEXCore::IR::OpSize::i64Bit, D1, D1, D2, Q, R);
++      auto St = B.IR()._StoreMemTSO(FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit, Ld, A1, B.IR().Invalid(),
++                                    FEXCore::IR::OpSize::i8Bit, FEXCore::IR::MemOffsetType::SXTX, 1);
++      B.EndCurrentBlock(Blk);
++
++      auto View = B.IR().ViewIR();
++      FEXCore::IR::BarrierAnalysisResult Res;
++      (void)FEXCore::IR::AnalyzeVectorTSOBarriers(&View, Res);
++
++      CHECK(Res.GetMode(View.GetID(Ld.Node)) == FEXCore::IR::VectorBarrierMode::Default);
++      CHECK(Res.GetMode(View.GetID(St.Node)) == FEXCore::IR::VectorBarrierMode::Default);
++    }
++  }
++}
++
++#if defined(__aarch64__)
++TEST_CASE("RedundantBarrierElimination - ARM64 multithreaded ordering litmus checks") {
++  constexpr uint32_t Iterations = 100000;
++
++  SECTION("MP litmus: weakened dmb ishst between producer stores + dmb ishld between consumer loads") {
++    alignas(64) uint64_t Data = 0;
++    alignas(64) uint64_t Flag = 0;
++    std::atomic<uint32_t> Epoch {0};
++    std::atomic<uint32_t> Done {0};
++    uint64_t Forbidden = 0;
++
++    std::thread Consumer([&]() {
++      for (uint32_t i = 1; i <= Iterations; ++i) {
++        while (Epoch.load(std::memory_order_acquire) < i) {}
++        uint64_t f = 0;
++        uint64_t d = 0;
++        // Mirrors: LoadMemTSO(Flag) [ldr; dmb ishld] ; LoadMemTSO(Data) [ldr]
++        asm volatile(
++          "ldr %0, [%2]\n"
++          "dmb ishld\n"
++          "ldr %1, [%3]\n"
++          : "=&r"(f), "=&r"(d)
++          : "r"(&Flag), "r"(&Data)
++          : "memory");
++        if (f == 1 && d == 0) {
++          ++Forbidden;
++        }
++        Done.store(i, std::memory_order_release);
++      }
++    });
++
++    for (uint32_t i = 1; i <= Iterations; ++i) {
++      Data = 0;
++      Flag = 0;
++      asm volatile("dmb ish" ::: "memory");
++      Epoch.store(i, std::memory_order_release);
++      // Mirrors: StoreMemTSO(Data) [dmb ish; str] ; StoreMemTSO(Flag) [dmb ishst; str]
++      asm volatile(
++        "dmb ish\n"
++        "str %2, [%0]\n"
++        "dmb ishst\n"
++        "str %2, [%1]\n"
++        :
++        : "r"(&Data), "r"(&Flag), "r"(uint64_t {1})
++        : "memory");
++      while (Done.load(std::memory_order_acquire) < i) {}
++    }
++    Consumer.join();
++    CHECK(Forbidden == 0);
++  }
++
++  SECTION("SB litmus: preserved dmb sy prevents Store-Load reordering") {
++    alignas(64) uint64_t X = 0;
++    alignas(64) uint64_t Y = 0;
++    std::atomic<uint32_t> Epoch {0};
++    std::atomic<uint32_t> Done {0};
++    uint64_t R1 = 0;
++    uint64_t Forbidden = 0;
++
++    std::thread T1([&]() {
++      for (uint32_t i = 1; i <= Iterations; ++i) {
++        while (Epoch.load(std::memory_order_acquire) < i) {}
++        uint64_t r = 0;
++        // Mirrors: Store(Y, 1); Fence(LoadStore) [dmb sy]; Load(X)
++        asm volatile(
++          "str %2, [%1]\n"
++          "dmb sy\n"
++          "ldr %0, [%3]\n"
++          : "=&r"(r)
++          : "r"(&Y), "r"(uint64_t {1}), "r"(&X)
++          : "memory");
++        R1 = r;
++        Done.store(i, std::memory_order_release);
++      }
++    });
++
++    for (uint32_t i = 1; i <= Iterations; ++i) {
++      X = 0;
++      Y = 0;
++      asm volatile("dmb sy" ::: "memory");
++      Epoch.store(i, std::memory_order_release);
++      uint64_t R0 = 0;
++      asm volatile(
++        "str %2, [%1]\n"
++        "dmb sy\n"
++        "ldr %0, [%3]\n"
++        : "=&r"(R0)
++        : "r"(&X), "r"(uint64_t {1}), "r"(&Y)
++        : "memory");
++      while (Done.load(std::memory_order_acquire) < i) {}
++      if (R0 == 0 && R1 == 0) {
++        ++Forbidden;
++      }
++    }
++    T1.join();
++    CHECK(Forbidden == 0);
++  }
++
++  SECTION("LB litmus: skipped trailing dmb ishld + kept leading dmb ish preserves Load-Store ordering") {
++    alignas(64) uint64_t X = 0;
++    alignas(64) uint64_t Y = 0;
++    std::atomic<uint32_t> Epoch {0};
++    std::atomic<uint32_t> Done {0};
++    uint64_t R1 = 0;
++    uint64_t Forbidden = 0;
++
++    std::thread T1([&]() {
++      for (uint32_t i = 1; i <= Iterations; ++i) {
++        while (Epoch.load(std::memory_order_acquire) < i) {}
++        uint64_t r = 0;
++        // Mirrors: LoadMemTSO(Y) [Skip dmb ishld] ; StoreMemTSO(X) [Default dmb ish]
++        asm volatile(
++          "ldr %0, [%1]\n"
++          "dmb ish\n"
++          "str %3, [%2]\n"
++          : "=&r"(r)
++          : "r"(&Y), "r"(&X), "r"(uint64_t {1})
++          : "memory");
++        R1 = r;
++        Done.store(i, std::memory_order_release);
++      }
++    });
++
++    for (uint32_t i = 1; i <= Iterations; ++i) {
++      X = 0;
++      Y = 0;
++      asm volatile("dmb ish" ::: "memory");
++      Epoch.store(i, std::memory_order_release);
++      uint64_t R0 = 0;
++      asm volatile(
++        "ldr %0, [%1]\n"
++        "dmb ish\n"
++        "str %3, [%2]\n"
++        : "=&r"(R0)
++        : "r"(&X), "r"(&Y), "r"(uint64_t {1})
++        : "memory");
++      while (Done.load(std::memory_order_acquire) < i) {}
++      if (R0 == 1 && R1 == 1) {
++        ++Forbidden;
++      }
++    }
++    T1.join();
++    CHECK(Forbidden == 0);
++  }
++}
++#endif

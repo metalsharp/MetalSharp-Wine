@@ -1,0 +1,178 @@
+From 43b5e5a66f18a41a919b781998a1a57b1c9fed96 Mon Sep 17 00:00:00 2001
+From: Avery Felts <260091788+aaf2tbz@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 16:40:32 -0700
+Subject: [PATCH 220/220] ntdll: Arm execute breakpoints that another thread sets under
+ Rosetta.
+
+The debug registers are only kept by the thread itself, and NtSetContextThread
+returned success for another thread without setting them. They are now written
+to that thread's data, their pages are trapped, and NtGetContextThread reads
+them back.
+
+32-bit contexts are left as they were: a breakpoint's page is passed by
+stepping over its instructions, and Rosetta pushes the return address twice
+when it steps over a 32-bit call.
+---
+ dlls/ntdll/unix/signal_x86_64.c | 81 +++++++++++++++++++++++++++++++++
+ dlls/ntdll/unix/unix_private.h  |  1 +
+ dlls/ntdll/unix/virtual.c       | 25 ++++++++++
+ 3 files changed, 107 insertions(+)
+
+diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
+index 75049f50e72..4b1477caacb 100644
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -1193,9 +1193,74 @@ static BOOL bp_stepped( struct thread_data *data, ucontext_t *sigcontext )
+     EFL_sig(sigcontext) &= ~0x100;
+     return TRUE;
+ }
++
++struct virtual_debug_regs
++{
++    DWORD_PTR dr[4];
++    DWORD_PTR dr6;
++    DWORD_PTR dr7;
++};
++
++static void swap_virtual_debug_regs( struct thread_data *data, void *arg )
++{
++    struct virtual_debug_regs old, *regs = arg;
++    struct amd64_thread_data *amd64_data = amd64_thread_data( data );
++
++    memcpy( old.dr, &amd64_data->dr0, sizeof(old.dr) );
++    old.dr6 = amd64_data->dr6;
++    old.dr7 = amd64_data->dr7;
++    memcpy( &amd64_data->dr0, regs->dr, sizeof(regs->dr) );
++    amd64_data->dr6 = regs->dr6;
++    amd64_data->dr7 = regs->dr7;
++    *regs = old;
++}
++
++static void read_virtual_debug_regs( struct thread_data *data, void *arg )
++{
++    struct virtual_debug_regs *regs = arg;
++    struct amd64_thread_data *amd64_data = amd64_thread_data( data );
++
++    memcpy( regs->dr, &amd64_data->dr0, sizeof(regs->dr) );
++    regs->dr6 = amd64_data->dr6;
++    regs->dr7 = amd64_data->dr7;
++}
++
++/* calls func on the data of the thread with that handle, where it is one of this process */
++static BOOL call_on_thread_data( HANDLE handle, void (*func)( struct thread_data *, void * ), void *arg )
++{
++    THREAD_BASIC_INFORMATION info;
++
++    if (NtQueryInformationThread( handle, ThreadBasicInformation, &info, sizeof(info), NULL )) return FALSE;
++    if (HandleToULong( info.ClientId.UniqueProcess ) != GetCurrentProcessId()) return FALSE;
++    return virtual_call_on_thread_data( HandleToULong( info.ClientId.UniqueThread ), func, arg );
++}
++
++/* The debug registers of another thread of the process, whose copy is the only one there is. The breakpoint pages
++ * change after the registers, without the lock that keeps the thread's data: bp_update() needs it for itself. */
++static void set_thread_virtual_debug_regs( HANDLE handle, const struct virtual_debug_regs *new )
++{
++    struct virtual_debug_regs regs = *new;
++
++    if (!debug_registers_virtual()) return;
++    if (call_on_thread_data( handle, swap_virtual_debug_regs, &regs ))
++        bp_update( regs.dr, regs.dr7, new->dr, new->dr7 );
++}
++
++static BOOL get_thread_virtual_debug_regs( HANDLE handle, struct virtual_debug_regs *regs )
++{
++    return debug_registers_virtual() && call_on_thread_data( handle, read_virtual_debug_regs, regs );
++}
+ #else
++struct virtual_debug_regs
++{
++    DWORD_PTR dr[4];
++    DWORD_PTR dr6;
++    DWORD_PTR dr7;
++};
+ static BOOL debug_registers_virtual(void) { return FALSE; }
+ static void bp_update( const DWORD_PTR *old_dr, DWORD_PTR old_dr7, const DWORD_PTR *new_dr, DWORD_PTR new_dr7 ) {}
++static void set_thread_virtual_debug_regs( HANDLE handle, const struct virtual_debug_regs *new ) {}
++static BOOL get_thread_virtual_debug_regs( HANDLE handle, struct virtual_debug_regs *regs ) { return FALSE; }
+ #endif
+ 
+ /***********************************************************************
+@@ -1247,6 +1312,12 @@ NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
+             ret = STATUS_SUCCESS;
+         }
+ #endif
++        if (!ret && !self && (flags & CONTEXT_DEBUG_REGISTERS))
++        {
++            const struct virtual_debug_regs regs = {{ context->Dr0, context->Dr1, context->Dr2, context->Dr3 },
++                                                    context->Dr6, context->Dr7 };
++            set_thread_virtual_debug_regs( handle, &regs );
++        }
+         if (ret || !self) return ret;
+         if (flags & CONTEXT_DEBUG_REGISTERS)
+         {
+@@ -1332,7 +1403,17 @@ NTSTATUS WINAPI NtGetContextThread( HANDLE handle, CONTEXT *context )
+ 
+     if (!self)
+     {
++        struct virtual_debug_regs regs;
+         NTSTATUS ret = get_thread_context( handle, context, &self, IMAGE_FILE_MACHINE_AMD64 );
++        if (!ret && !self && (needed_flags & CONTEXT_DEBUG_REGISTERS) && get_thread_virtual_debug_regs( handle, &regs ))
++        {
++            context->Dr0 = regs.dr[0];
++            context->Dr1 = regs.dr[1];
++            context->Dr2 = regs.dr[2];
++            context->Dr3 = regs.dr[3];
++            context->Dr6 = regs.dr6;
++            context->Dr7 = regs.dr7;
++        }
+         if (ret || !self) return ret;
+     }
+ 
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index fc2e85b82d3..02ffaff7934 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -348,6 +348,7 @@ extern BOOL virtual_check_buffer_for_read( const void *ptr, SIZE_T size );
+ extern BOOL virtual_check_buffer_for_write( void *ptr, SIZE_T size );
+ extern SIZE_T virtual_uninterrupted_read_memory( const void *addr, void *buffer, SIZE_T size );
+ extern NTSTATUS virtual_uninterrupted_write_memory( void *addr, const void *buffer, SIZE_T size );
++extern BOOL virtual_call_on_thread_data( DWORD tid, void (*func)( struct thread_data *, void * ), void *arg );
+ extern void virtual_set_force_exec( BOOL enable );
+ extern void virtual_enable_write_exceptions( BOOL enable );
+ extern void virtual_fill_image_information( const struct pe_image_info *pe_info,
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index d03ebfc12cf..d6731c9e575 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -4350,6 +4350,31 @@ NTSTATUS WINAPI NtSetLdtEntries( ULONG sel1, ULONG entry1_low, ULONG entry1_high
+ #endif /* defined(__i386__) || defined(__x86_64__) */
+ 
+ 
++/***********************************************************************
++ *           virtual_call_on_thread_data
++ *
++ * Calls func on the data of a thread of this process, which can't go away meanwhile. func holds virtual_mutex, and must
++ * not take another lock.
++ */
++BOOL virtual_call_on_thread_data( DWORD tid, void (*func)( struct thread_data *, void * ), void *arg )
++{
++    struct thread_data *data;
++    sigset_t sigset;
++    BOOL ret = FALSE;
++
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    LIST_FOR_EACH_ENTRY( data, &teb_list, struct thread_data, entry )
++    {
++        if (data->tid != tid || !data->teb) continue;
++        func( data, arg );
++        ret = TRUE;
++        break;
++    }
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    return ret;
++}
++
++
+ /***********************************************************************
+  *           virtual_clear_tls_index
+  */
