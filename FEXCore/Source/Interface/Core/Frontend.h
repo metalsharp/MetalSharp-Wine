@@ -182,7 +182,11 @@ private:
   bool AllowTinyLeafInlining {true};
   fextl::set<uint64_t> ProtectedCodePages;
   bool EntryBlock {};
+  // The volatile block being decoded writes to memory other than its stack, or loops.
+  bool VolatileBlockNeedsChecks {};
   bool FinalInstruction {};
+  // A decode that does not start in volatile code stops before it (volatile code is compiled on its own).
+  bool StopAtVolatileCode {};
   uint64_t MaxInst {};
   void ResetDecodeState(FEXCore::Core::InternalThreadState* Thread, uint64_t PC);
   bool Paused {};

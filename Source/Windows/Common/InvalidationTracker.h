@@ -134,6 +134,20 @@ private:
   std::vector<SectionView> SectionViews; // Protected by IntervalsLock
   uint64_t NextSectionGroup {1};         // Protected by IntervalsLock
 
+  // Pages whose write permission FEX itself removed (and has not restored), recorded only when the page really was
+  // writable before the trap. Any guest protection change, untrap or free removes the record.
+  FEXCore::IntervalList<uint64_t> TrappedIntervals; // Protected by TrappedLock
+  std::mutex TrappedLock;
+  void RecordTrapped(uint64_t Address, uint64_t Size);
+  void ForgetTrapped(uint64_t Address, uint64_t Size);
+
+  // Volatile code region detection. NOTE: called with CodeInvalidationMutex held.
+  void DetectVolatileRegion(uint64_t FaultAddress);
+  uint64_t VolatileFaultPage[1024] {};
+  uint32_t VolatileFaultCount[1024] {};
+  // When the first of the counted faults on a page happened (cycle counter).
+  uint64_t VolatileFaultStart[1024] {};
+
   bool MonoBackpatcherDetectionPending {false};
   uint64_t MonoBase {0};
   uint64_t MonoEnd {0};

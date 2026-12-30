@@ -84,6 +84,13 @@ public:
   FEX_DEFAULT_VISIBILITY virtual bool IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
   FEX_DEFAULT_VISIBILITY virtual uint64_t GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
 
+  ///< Volatile code regions: guest memory that is rewritten and executed so often that it is not write-trapped and its
+  ///< blocks are never cached by address.
+  FEX_DEFAULT_VISIBILITY virtual void AddVolatileCodeRegion(uint64_t Base, uint64_t Size, bool CodePage = false) = 0;
+  // The memory there is going away: what is mapped there next starts as ordinary code. Call with CodeInvalidationMutex held.
+  FEX_DEFAULT_VISIBILITY virtual void RemoveVolatileCode(uint64_t Base, uint64_t End) = 0;
+  FEX_DEFAULT_VISIBILITY virtual bool IsVolatileCode(uint64_t Address, uint64_t Size = 1) const = 0;
+
   ///< State reconstruction helpers
   ///< Reconstructs the guest RIP from the passed in thread context and related Host PC.
   FEX_DEFAULT_VISIBILITY virtual uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;

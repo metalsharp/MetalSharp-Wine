@@ -159,11 +159,18 @@ public:
   [[nodiscard]]
   JITBlockInfo GetBlockInfoFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) const;
 
+  // Whether Tail is the volatile block this thread entered last, the one VolatileEntryRIP is about.
+  bool IsLastVolatileBlock(FEXCore::Core::InternalThreadState* Thread, const CPU::CPUBackend::JITCodeTail* Tail) const;
   bool IsAddressInCurrentBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t Address, uint64_t Size) override;
   bool IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
   uint64_t GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
 
   uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
+  void AddVolatileCodeRegion(uint64_t Base, uint64_t Size, bool CodePage = false) override;
+  void RemoveVolatileCode(uint64_t Base, uint64_t End) override;
+  bool IsVolatileCode(uint64_t Address, uint64_t Size = 1) const override;
+  int32_t VolatileRegionIndex(uint64_t Address) const;
+  uintptr_t CompileVolatileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP);
   uintptr_t TryReuseBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst);
   uint32_t ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs, uint64_t PSTATE) override;
   void SetFlagsFromCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, uint32_t EFLAGS) override;
@@ -553,6 +560,40 @@ private:
   bool MonoDetected = false;
   std::atomic<uint64_t> MonoBackpatcherBlock;
 
+  // Atomics: regions are added and removed with CodeInvalidationMutex held, but some readers don't hold it.
+  struct VolatileCodeRegion {
+    std::atomic<uint64_t> Base;
+    std::atomic<uint64_t> End;
+    // A single page of otherwise ordinary code (an image page the guest keeps rewriting), compiled in
+    // bigger blocks than the slots of a private volatile region.
+    std::atomic<bool> CodePage;
+  };
+  static constexpr uint32_t MaxVolatileCodeRegions = 64;
+  VolatileCodeRegion VolatileCodeRegions[MaxVolatileCodeRegions] {};
+  std::atomic<uint32_t> NumVolatileCodeRegions {0};
+  std::mutex VolatileCodeMutex;
+  struct VolatileCacheEntry {
+    const void* Buffer;
+    uint64_t Generation;
+    uint64_t Target;
+    uintptr_t Host;
+    uint8_t Len;
+    uint8_t Bytes[15];
+  };
+  fextl::vector<VolatileCacheEntry> VolatileCache;
+  std::shared_mutex VolatileCacheMutex;
+  // Volatile blocks of any shape, keyed by their guest RIP and the hash of the bytes they were compiled from.
+  struct VolatileRipEntry {
+    const void* Buffer;
+    uint64_t Generation;
+    uint64_t RIP;
+    uint64_t Hash;
+    uintptr_t Host;
+    // The guest byte ranges the block was decoded from (its sub-blocks, sorted by address).
+    fextl::vector<std::pair<uint64_t, uint32_t>> Ranges;
+  };
+  fextl::vector<VolatileRipEntry> VolatileRipCache;
+  std::shared_mutex VolatileRipMutex;
   struct ReuseEntry {
     uint64_t Hash;
     uintptr_t Host;
