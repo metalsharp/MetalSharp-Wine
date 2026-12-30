@@ -54,6 +54,12 @@ The parts:
 - **The CEF wrappers and hooks** are no longer in the apps (#368). Microsoft Defender quarantined two of them, which broke the app's signature.
 - **MetalVR `2867a478`** (from `49aebedc`, metalsharp/MetalVR#23 to metalsharp/MetalVR#27, by maerten): swapchain images are protected while Metal still reads them, the head pose is taken after the drawable, and several lighthouse tracking fixes.
 
+The Linux engine, for games with Easy Anti-Cheat:
+
+- **The anti-cheat launcher is found above the game too.** Unreal games keep `start_protected_game.exe` at the top of their install folder and the game in `Binaries/Win64` (Deceit 2), so the game started without it.
+- **No old code after a rewrite.** Two threads that wrote and ran code in the same 16 KB of memory could run the code from before the write, which crashes programs that unpack or generate code. A test with four threads ran old code in up to 9 % of its calls, and now in none.
+- **Pausing a thread that rewrites its own code** takes 0.2 ms. It took 5 seconds to more than 30.
+
 ## 17.0
 
 Both builds:
