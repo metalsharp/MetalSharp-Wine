@@ -64,6 +64,13 @@ public:
   // After every block compilation (the decoder has read the guest's code), on every path out of it.
   virtual void PostCompile() {}
 
+  // Darwin port: translated code has left for the dispatcher's C++ side at a block's entry, with the guest's whole state in
+  // Frame. The frontend may deliver a signal it holds for this thread here: it changes the state (a signal frame, a
+  // new RIP) and returns true, and the thread goes on from Frame's RIP. No FEXCore lock is held.
+  virtual bool DeliverSignalsAtBlockEntry(FEXCore::Core::CpuStateFrame* Frame) {
+    return false;
+  }
+
   virtual SourcecodeResolver* GetSourcecodeResolver() {
     return nullptr;
   }

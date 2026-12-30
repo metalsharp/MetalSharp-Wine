@@ -121,7 +121,7 @@ struct GuestToHostMap {
       .first->second;
   }
 
-  const BlockEntry* FindBlock(uint64_t Address, const LookupCacheReadLockToken&) {
+  const BlockEntry* FindBlock(uint64_t Address, const LookupCacheBaseLockToken&) {
     auto HostCode = BlockList.find(Address);
     if (HostCode == BlockList.end()) {
       return nullptr;
@@ -237,10 +237,12 @@ public:
           HostPtr = Entry->HostCode;
         }
       }
-    }
 
-    if (HostPtr && DynamicL1Cache()) {
-      UpdateDynamicL1Stats(Thread, Address, HostPtr);
+      // Darwin port: with the lock held, as it may resize L1 and store the entry again: after an invalidation the store
+      // would put a dropped translation back.
+      if (HostPtr && DynamicL1Cache()) {
+        UpdateDynamicL1Stats(Thread, Address, HostPtr);
+      }
     }
 
     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedCacheMissCount, 1);
@@ -344,32 +346,29 @@ public:
 
   // Invalidates L1/L2 for a given guest block
   void InvalidateCache(uint64_t Address, const LookupCacheWriteLockToken& lk) {
+    // Darwin port: L2 before L1, with a barrier between: the dispatcher copies L2 entries to L1 without a lock and looks
+    // at L2 again after its store (Dispatcher.cpp), so either it sees the entry gone or this sees what it stored.
+    if (!DisableL2Cache()) {
+      // Do full map
+      const uint64_t PageAddress = Address & (VirtualMemSize - 1);
+      const uintptr_t LocalPagePointer = reinterpret_cast<uintptr_t*>(PagePointer)[PageAddress >> 12];
+      if (LocalPagePointer) {
+        // Page exists, just set the offset to zero
+        auto& L2Entry = reinterpret_cast<LookupCacheEntry*>(LocalPagePointer)[PageAddress & 0x0FFF];
+        std::atomic_ref<uintptr_t>(L2Entry.GuestCode).store(0, std::memory_order_relaxed);
+        std::atomic_ref<uintptr_t>(L2Entry.HostCode).store(0, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+      }
+    }
+
     // Do L1
     auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
-    if (L1Entry.GuestCode == Address) {
-      L1Entry.GuestCode = 0;
+    std::atomic_ref<uintptr_t> L1Guest(L1Entry.GuestCode);
+    if (L1Guest.load(std::memory_order_relaxed) == Address) {
+      L1Guest.store(0, std::memory_order_relaxed);
       // Leave L1Entry.HostCode as is, so that concurrent lookups won't read a null pointer
       // This is a soft guarantee for cross thread invalidation, as atomics are not used
       // and it hasn't been thoroughly tested
-    }
-
-    if (!DisableL2Cache()) {
-      // Do full map
-      Address = Address & (VirtualMemSize - 1);
-      uint64_t PageOffset = Address & (0x0FFF);
-      Address >>= 12;
-
-      uintptr_t* Pointers = reinterpret_cast<uintptr_t*>(PagePointer);
-      uint64_t LocalPagePointer = Pointers[Address];
-      if (!LocalPagePointer) {
-        // Page for this code didn't even exist, nothing to do
-        return;
-      }
-
-      // Page exists, just set the offset to zero
-      auto BlockPointers = reinterpret_cast<LookupCacheEntry*>(LocalPagePointer);
-      BlockPointers[PageOffset].GuestCode = 0;
-      BlockPointers[PageOffset].HostCode = 0;
     }
   }
 

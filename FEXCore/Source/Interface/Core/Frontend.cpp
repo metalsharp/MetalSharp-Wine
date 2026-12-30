@@ -145,6 +145,23 @@ uint8_t Decoder::ReadByte() {
   return *Byte;
 }
 
+// Darwin port: with write tracking, a host page is write-protected before its bytes are decoded, not only after the block
+// is compiled. A page whose watch a store fault cleared stays writable until a translation from it is marked; a store
+// landing between the decoder's read and that mark faulted nowhere and asked for no invalidation, so the translation kept
+// the old bytes for good (V8 rewriting code on one thread while another compiles from the same page: Steam's web helper
+// jumped through stale code). Watched first, such a store faults, and its invalidation waits for this compilation
+// (CodeInvalidationMutex) and then drops what it made. This holds for every page a multiblock reaches, not only the
+// entry's. Watching is idempotent and cheap when the page is already watched.
+void Decoder::WatchCodePage(uint64_t Page) {
+  const uint64_t HostPage = Page & FEXCore::Utils::FEX_HOST_PAGE_MASK;
+  if (HostPage == WatchedPages[0] || HostPage == WatchedPages[1] || CTX->Config.SMCChecks != FEXCore::Config::CONFIG_SMC_MTRACK) {
+    return;
+  }
+  WatchedPages[1] = WatchedPages[0];
+  WatchedPages[0] = HostPage;
+  CTX->SyscallHandler->MarkGuestExecutableRange(Thread, HostPage, FEXCore::Utils::FEX_HOST_PAGE_SIZE);
+}
+
 // Darwin port: where the byte of guest code at Address is read without a fault, nullptr for the guest's own memory.
 const uint8_t* Decoder::GuardedByte(uint64_t Address) {
   const uint64_t Page = Address & FEXCore::Utils::FEX_HOST_PAGE_MASK;
@@ -1641,6 +1658,8 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
 
       auto OpMinPage = OpAddress & FEXCore::Utils::FEX_PAGE_MASK;
       auto OpMaxPage = OpMaxAddress & FEXCore::Utils::FEX_PAGE_MASK;
+      WatchCodePage(OpMinPage);
+      WatchCodePage(OpMaxPage);
 
       if (!EntryBlock && OpMinPage == OpMaxPage && PeekByte(0).value_or(0) == 0 && PeekByte(1).value_or(0) == 0) [[unlikely]] {
         // End the multiblock early if we hit 2 consecutive null bytes (add [rax], al) in the same page with the
@@ -1811,6 +1830,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   BlockInfo.Blocks.clear();
   VisitedBlocks.clear();
   GuardPage = ~0ULL; // the guest's mappings may have changed since the last decode
+  WatchedPages = {~0ULL, ~0ULL};
   // Reset internal state management
   Paused = false;
   BlockResume = -1;
