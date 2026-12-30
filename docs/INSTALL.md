@@ -55,7 +55,7 @@ export WINEPREFIX=~/Games/my-prefix
 
 ## What is already in a prefix
 
-.NET (Wine Mono), a web engine (Wine Gecko), fonts that match Arial, Times New Roman and Courier New, and Microsoft's shader compilers are set up in every prefix.
+.NET (Wine Mono), fonts that match Arial, Times New Roman and Courier New, and Microsoft's shader compilers are set up in every prefix. The arm64 app also sets up a web engine (Wine Gecko).
 
 If a program asks for the Visual C++ runtime, the arm64 app comes with Microsoft's installers:
 
