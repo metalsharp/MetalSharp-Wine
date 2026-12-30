@@ -579,10 +579,16 @@ private:
         continue;
       }
 
-      if (!FEXCore::Allocator::VirtualCommit(reinterpret_cast<void*>(PagePointer + Granule * CACHE_COMMIT_SIZE), CACHE_COMMIT_SIZE)) {
+      // Commit neighbouring granules with one call: a new thread commits its whole L1.
+      const auto First = Granule;
+      for (; Granule < End && !CommittedGranules[Granule]; ++Granule) {
+        CommittedGranules[Granule] = true;
+      }
+
+      if (!FEXCore::Allocator::VirtualCommit(reinterpret_cast<void*>(PagePointer + First * CACHE_COMMIT_SIZE),
+                                             (Granule - First) * CACHE_COMMIT_SIZE)) {
         ERROR_AND_DIE_FMT("LookupCache: Failed to commit backing memory.");
       }
-      CommittedGranules[Granule] = true;
     }
   }
 

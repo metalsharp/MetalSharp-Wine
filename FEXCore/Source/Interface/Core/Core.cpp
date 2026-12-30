@@ -1258,14 +1258,20 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
       Hit = DiskCache.Lookup(Thread, Region, GuestRIP, DiskCacheGuestCodeKey);
     }
     if (Hit && !DiskCache.IsValidating()) {
+      // Load the code before its pages are tracked: that may start a new code buffer, whose lookup cache tracks no pages yet.
       auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit->HostCode);
-      if (LoadedCode.BlockBegin) {
-        for (auto& CodePage : Hit->GuestPages) {
-          if (Thread->LookupCache->AddBlockExecutableRange(Thread, Hit->EntryPointRIPs, CodePage, FEXCore::Utils::FEX_PAGE_SIZE)) {
-            SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
-          }
-        }
 
+      bool NewPages = false;
+      for (auto& CodePage : Hit->GuestPages) {
+        if (Thread->LookupCache->AddBlockExecutableRange(Thread, Hit->EntryPointRIPs, CodePage, FEXCore::Utils::FEX_PAGE_SIZE)) {
+          SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+          NewPages = true;
+        }
+      }
+
+      // Another thread may have written to a page that wasn't tracked yet since the lookup read it, which nothing would
+      // report, so check its code again. The loaded copy stays unused if it changed.
+      if (LoadedCode.BlockBegin && (!NewPages || DiskCache.GuestCodeUnchanged(*Hit))) {
         LOGMAN_THROW_A_FMT(Hit->EntryPointRIPs.size() == Hit->EntryPointHostOffsets.size(), "Mismatched Disk Cache entrypoint pairs!");
 
         uintptr_t CachedHostCode = 0;

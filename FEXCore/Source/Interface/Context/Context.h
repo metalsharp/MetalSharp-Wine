@@ -228,6 +228,10 @@ public:
     CodeMapWriter = std::move(Writer);
   }
 
+  void FinishDiskCacheWrites() override {
+    DiskCache.FinishWrites();
+  }
+
   void FlushAndCloseCodeMap() override {
     if (CodeMapWriter) {
       CodeMapWriter.reset();

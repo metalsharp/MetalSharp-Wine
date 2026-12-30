@@ -681,6 +681,7 @@ void BTCpuProcessInit() {
 
 void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {
   if (!After && CTX) {
+    CTX->FinishDiskCacheWrites();
     std::scoped_lock Lock(CTX->GetCodeInvalidationMutex());
     CTX->FlushAndCloseCodeMap();
   }
