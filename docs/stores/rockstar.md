@@ -1,3 +1,5 @@
+<img src="../images/rockstar.svg" alt="" width="100%">
+
 # Rockstar Games Launcher
 
 How to install the Rockstar Games Launcher and play its games with MetalSharp Wine.

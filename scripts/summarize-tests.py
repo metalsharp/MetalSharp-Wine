@@ -6,7 +6,7 @@ import glob, os, re, sys, datetime
 root = sys.argv[1]
 logs = os.path.join(root, "logs", "winetest")
 out = []
-out.append("# Conformance testing\n")
+out.append('<img src="images/testing.svg" alt="" width="100%">\n\n# Conformance testing\n')
 out.append(f"Generated {datetime.date.today()} by `scripts/summarize-tests.py` from the Wine 11.20 test suite, "
            "run with `scripts/run-winetest.sh` against the packaged `dist/` bundle. "
            "`aarch64` = native ARM64 test binaries; `x86_64` = x86_64 test binaries running through FEX (ARM64EC).\n")
@@ -42,7 +42,7 @@ for arch in sorted(os.listdir(logs)):
     rate = 100.0 * (tot[3] - tot[4]) / max(tot[3], 1)
     out.append(f"| **total** | **{tot[0]}** | **{tot[1]}** | **{tot[2]}** | **{tot[3]:,}** | **{tot[4]:,}** | {rate:.3f}% of checks pass |\n")
 
-notes = os.path.join(root, "docs", "TESTING-notes.md")
+notes = os.path.join(root, "scripts", "testing-notes.md")
 if os.path.exists(notes): out.append(open(notes).read())
 open(os.path.join(root, "docs", "TESTING.md"), "w").write("\n".join(out) + "\n")
 print("\n".join(out))

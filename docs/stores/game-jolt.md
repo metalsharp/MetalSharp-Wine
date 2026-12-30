@@ -1,3 +1,5 @@
+<img src="../images/game-jolt.svg" alt="" width="100%">
+
 # Game Jolt, itch.io and other downloads
 
 How to play games that come as a download instead of through a store's launcher.

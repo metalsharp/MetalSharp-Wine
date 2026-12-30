@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 512" width="1280" height="512"><defs><linearGradient id="g" gradientUnits="userSpaceOnUse" x1="300" x2="1080"><stop offset="0" stop-color="#18b6ff"/><stop offset=".5" stop-color="#6d5cff"/><stop offset="1" stop-color="#ff4f7b"/></linearGradient></defs><rect width="1280" height="512" rx="22" fill="#0c0c13"/>
+<g font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="15" fill="#8b94a5" text-anchor="middle"><text x="170" y="40">What the program uses</text><text x="545" y="40">What runs it</text><text x="1165" y="40">Your Mac</text></g>
+<path d="M300 87H1080" stroke="url(#g)" stroke-width="2.5" fill="none"/>
+<path d="M300 149H1080" stroke="url(#g)" stroke-width="2.5" fill="none"/>
+<path d="M300 211H800" stroke="url(#g)" stroke-width="2.5" fill="none"/>
+<path d="M300 273H800" stroke="url(#g)" stroke-width="2.5" fill="none"/>
+<path d="M300 335H800" stroke="url(#g)" stroke-width="2.5" fill="none"/>
+<path d="M300 397H1080" stroke="url(#g)" stroke-width="2.5" fill="none"/>
+<path d="M300 459H1080" stroke="url(#g)" stroke-width="2.5" fill="none"/>
+<path d="M980 273H1080" stroke="url(#g)" stroke-width="2.5" fill="none"/><g font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif"><rect x="40" y="64" width="260" height="46" rx="11" fill="#141520" stroke="#8b94a5" stroke-opacity=".55" stroke-width="1.5"/>
+<text x="170" y="93" font-size="18" font-weight="500" fill="#e9ecf2" text-anchor="middle">Direct3D 9 to 12</text>
+<rect x="390" y="64" width="310" height="46" rx="11" fill="#1a1730" stroke="#9b7bff" stroke-opacity=".55" stroke-width="1.5"/>
+<text x="545" y="86" font-size="18" font-weight="650" fill="#fff" text-anchor="middle">Mullion</text>
+<text x="545" y="102" font-size="12" font-weight="400" fill="#aeb6c4" text-anchor="middle">Direct3D 9 in the arm64 app</text>
+<rect x="40" y="126" width="260" height="46" rx="11" fill="#141520" stroke="#8b94a5" stroke-opacity=".55" stroke-width="1.5"/>
+<text x="170" y="155" font-size="18" font-weight="500" fill="#e9ecf2" text-anchor="middle">Direct3D 10 to 12</text>
+<rect x="390" y="126" width="310" height="46" rx="11" fill="#1a1730" stroke="#9b7bff" stroke-opacity=".55" stroke-width="1.5"/>
+<text x="545" y="148" font-size="18" font-weight="650" fill="#fff" text-anchor="middle">D3DMetal</text>
+<text x="545" y="164" font-size="12" font-weight="400" fill="#aeb6c4" text-anchor="middle">Apple's, 64-bit programs</text>
+<rect x="40" y="188" width="260" height="46" rx="11" fill="#141520" stroke="#8b94a5" stroke-opacity=".55" stroke-width="1.5"/>
+<text x="170" y="217" font-size="18" font-weight="500" fill="#e9ecf2" text-anchor="middle">Direct3D 12</text>
+<rect x="390" y="188" width="310" height="46" rx="11" fill="#1a1730" stroke="#9b7bff" stroke-opacity=".55" stroke-width="1.5"/>
+<text x="545" y="217" font-size="18" font-weight="650" fill="#fff" text-anchor="middle">VKD3D-Proton</text>
+<rect x="40" y="250" width="260" height="46" rx="11" fill="#141520" stroke="#8b94a5" stroke-opacity=".55" stroke-width="1.5"/>
+<text x="170" y="279" font-size="18" font-weight="500" fill="#e9ecf2" text-anchor="middle">Direct3D 3 to 11</text>
+<rect x="390" y="250" width="310" height="46" rx="11" fill="#1a1730" stroke="#9b7bff" stroke-opacity=".55" stroke-width="1.5"/>
+<text x="545" y="272" font-size="18" font-weight="650" fill="#fff" text-anchor="middle">DXVK</text>
+<text x="545" y="288" font-size="12" font-weight="400" fill="#aeb6c4" text-anchor="middle">with d7vk</text>
+<rect x="40" y="312" width="260" height="46" rx="11" fill="#141520" stroke="#8b94a5" stroke-opacity=".55" stroke-width="1.5"/>
+<text x="170" y="341" font-size="18" font-weight="500" fill="#e9ecf2" text-anchor="middle">Vulkan</text>
+<rect x="40" y="374" width="260" height="46" rx="11" fill="#141520" stroke="#8b94a5" stroke-opacity=".55" stroke-width="1.5"/>
+<text x="170" y="403" font-size="18" font-weight="500" fill="#e9ecf2" text-anchor="middle">OpenGL 1.0 to 4.6</text>
+<rect x="390" y="374" width="310" height="46" rx="11" fill="#1a1730" stroke="#9b7bff" stroke-opacity=".55" stroke-width="1.5"/>
+<text x="545" y="403" font-size="18" font-weight="650" fill="#fff" text-anchor="middle">WineMetalGL</text>
+<rect x="40" y="436" width="260" height="46" rx="11" fill="#141520" stroke="#8b94a5" stroke-opacity=".55" stroke-width="1.5"/>
+<text x="170" y="465" font-size="18" font-weight="500" fill="#e9ecf2" text-anchor="middle">OpenCL 3.1</text>
+<rect x="390" y="436" width="310" height="46" rx="11" fill="#1a1730" stroke="#9b7bff" stroke-opacity=".55" stroke-width="1.5"/>
+<text x="545" y="465" font-size="18" font-weight="650" fill="#fff" text-anchor="middle">MetalCL</text>
+<rect x="800" y="188" width="180" height="170" rx="11" fill="#1a1730" stroke="#9b7bff" stroke-opacity=".55" stroke-width="1.5"/>
+<text x="890" y="279" font-size="18" font-weight="650" fill="#fff" text-anchor="middle">MoltenVK</text>
+<rect x="1080" y="64" width="170" height="418" rx="11" fill="#230f1c" stroke="#ff4f7b" stroke-opacity=".55" stroke-width="1.5"/>
+<text x="1165" y="282" font-size="28" font-weight="700" fill="#fff" text-anchor="middle">Metal</text></g></svg>

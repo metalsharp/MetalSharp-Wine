@@ -1,3 +1,5 @@
+<img src="../images/ea-app.svg" alt="" width="100%">
+
 # EA app
 
 How to install the EA app and play its games with MetalSharp Wine.

@@ -1,3 +1,5 @@
+<img src="../images/steam.svg" alt="" width="100%">
+
 # Steam
 
 How to install Windows Steam and play its games with MetalSharp Wine.

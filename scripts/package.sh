@@ -157,8 +157,9 @@ for p in $(ls $ROOT/deps/src); do
   done
   [[ $p == freetype ]] && cp $s/docs/FTL.TXT $s/docs/GPLv2.TXT $LIC/$p/ 2>/dev/null
 done
+bash ${0:A:h}/stage-licenses.sh arm64 $LIC
 cp $ROOT/README.md $D/README.md 2>/dev/null
-mkdir -p $D/share/doc/metalsharp && cp -R $ROOT/docs/*.md $ROOT/docs/stores $D/share/doc/metalsharp/ 2>/dev/null
+mkdir -p $D/share/doc/metalsharp && cp -R $ROOT/docs/*.md $ROOT/docs/stores $ROOT/docs/images $D/share/doc/metalsharp/ 2>/dev/null
 
 # Release archive + checksum (single-threaded xz, many minutes; NO_TARBALL=1 skips it when only the app is needed)
 [[ ${NO_TARBALL:-0} == 1 ]] && exit 0

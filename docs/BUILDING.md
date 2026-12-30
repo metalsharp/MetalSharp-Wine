@@ -1,4 +1,15 @@
+<img src="images/building.svg" alt="" width="100%">
+
 # Building MetalSharp Wine
+
+- [Source](#source)
+- [What you need](#what-you-need)
+- [Build the arm64 app](#build-the-arm64-app)
+- [What it takes from elsewhere](#what-it-takes-from-elsewhere)
+- [Each step's script](#each-steps-script)
+- [Signing and checks](#signing-and-checks)
+- [The x86_64 app](#the-x86_64-app)
+- [Testing the D3DMetal pipeline cache](#testing-the-d3dmetal-pipeline-cache)
 
 ## Source
 
@@ -8,7 +19,7 @@ The modified sources are kept in this repository as branches, and `main` links t
 |---|---|---|
 | `src/wine` | [`source/wine`](https://github.com/metalsharp/MetalSharp-Wine/tree/source/wine) | Wine 12.0-rc1 + WineForge + MetalSharp. `patches/wine` is the same work as patches against `wine-11.20`; the branch also merges Wine 11.22 and its macOS fixes (#64, #107), and Wine 12.0-rc1 (#203, patch 0285) |
 | `src/wine-x86_64` | [`source/wine-x86_64`](https://github.com/metalsharp/MetalSharp-Wine/tree/source/wine-x86_64) | **x86_64 build:** Wine 12.0-rc1 on WineForge's port of Wine 11.22, plus MetalSharp's commits. `scripts/fetch-sources.sh x86_64` fetches it ([`docs/X86_64.md`](X86_64.md)) |
-| `src/FEX` | [`source/fex`](https://github.com/metalsharp/MetalSharp-Wine/tree/source/fex) | FEX-2610 + MetalSharp (34 commits). It is not upstreamed |
+| `src/FEX` | [`source/fex`](https://github.com/metalsharp/MetalSharp-Wine/tree/source/fex) | FEX-2610 + MetalSharp's commits. They are not sent upstream |
 | `src/winemetalgl` | [`source/winemetalgl`](https://github.com/metalsharp/MetalSharp-Wine/tree/source/winemetalgl) | WineMetalGL's arm64 Wine module |
 | `src/wfdxcompat` | [`source/wfdxcompat`](https://github.com/metalsharp/MetalSharp-Wine/tree/source/wfdxcompat) | WineForge DXCompat, built ARM64EC: the Rockstar launcher companion for Mullion, and the D3D11 frontend for D3DMetal |
 | `src/lkd` | [`source/lkd`](https://github.com/metalsharp/MetalSharp-Wine/tree/source/lkd) | `wine -linuxhost`'s engine: [voile-lkd](https://github.com/Zagrios/voile-lkd) by Zagrios, with its history, and our commits (its build; fexdarwin's thunk plugins and host re-exec at execve). Its FEX comes from `source/fex-darwin`, Zagrios/FEX `2a17283` with FEX-Emu's history. It runs x86-64 Linux programs in native arm64 processes: LKD serves their Linux system calls and FEX translates their code. The Linux Wine it runs is `src/wine` built for x86-64 Linux (`build-wine-linuxhost.sh`) |
@@ -16,7 +27,7 @@ The modified sources are kept in this repository as branches, and `main` links t
 | `src/d3dmetal-native` | [`source/d3dmetal-native`](https://github.com/metalsharp/MetalSharp-Wine/tree/source/d3dmetal-native) | `wine -linuxhost`'s D3DMetal lane: UTM's [d3dmetal-native](https://github.com/utmapp/d3dmetal-native), which gives Neptune's render server Direct3D 11 and 12 from Apple's D3DMetal, and our commit for the arm64 D3DMetal of Game Porting Toolkit 4.0 beta 4 |
 | `src/mullion` | [aaf2tbz/mullion](https://github.com/aaf2tbz/mullion) `metalsharp-2.1-main` | Mullion (DXMT fork). Developed there and sent upstream to [dttdrv/mullion](https://github.com/dttdrv/mullion) as pull requests |
 | `src/metalvulkan` | [metalsharp/MetalVulkan](https://github.com/metalsharp/MetalVulkan) `main` | MetalVulkan: MetalSharp's MoltenVK (Vulkan 1.4 on Metal), and VKD3D-Proton (`GRAPHICS_BACKEND=vkd3d`, D3D12) and DXVK (`dxvk/`, with d7vk: DXGI and Direct3D 11 to 3) on it. VKD3D-Proton and MoltenVK are patches on the upstream projects; DXVK is in the repository, built as ARM64X and i386 for the dxvk lane and the vkd3d lane alike |
-| `src/metalvr` | [metalsharp/MetalVR](https://github.com/metalsharp/MetalVR) `main` | MetalVR: an OpenXR runtime for Windows VR games on Mullion's Direct3D 11 (`metalvr_openxr.dll`), and `metalvrd`, the native server that composes and encodes their frames and streams them to a headset through ALVR. `scripts/build-metalvr.sh` builds it with its own scripts and installs it ([its `docs/METALSHARP_WINE.md`](https://github.com/metalsharp/MetalVR/blob/main/docs/METALSHARP_WINE.md)). No release has carried it yet |
+| `src/metalvr` | [metalsharp/MetalVR](https://github.com/metalsharp/MetalVR) `main` | MetalVR: an OpenXR runtime for Windows VR games on Mullion's Direct3D 11 (`metalvr_openxr.dll`), and `metalvrd`, the native server that composes and encodes their frames and streams them to a headset through ALVR. `scripts/build-metalvr.sh` builds it with its own scripts and installs it ([its `docs/METALSHARP_WINE.md`](https://github.com/metalsharp/MetalVR/blob/main/docs/METALSHARP_WINE.md)). |
 
 The branches are full source trees with their upstream history (Wine's is large), which is why they are linked rather than merged into `main`. `legacy-1.x` holds the previous MetalSharp Wine (VKMT) history.
 
@@ -26,17 +37,18 @@ The same changes are in `patches/` as git patches against the upstream tags. `pa
 |---|---|
 | `scripts/` | Build, staging, test, audit, benchmark, packaging and signing scripts |
 | `patches/` | `wine/`, `fex/`, `mullion/`, `winemetalgl/`, `mesa/` (applied by `build-kosmickrisp.sh`), `gst-plugins-bad/` (GStreamer's VideoToolbox decoder, applied by `build-deps.sh` and `build-deps-x86_64.sh`), and `wine-x86_64/` (the x86_64 build, against WineForge `a05564cf`) |
-| `resources/` | The app icon (`MetalSharp-Wine.icon`, an Icon Composer document) |
+| `resources/` | The app icon (`MetalSharp-Wine.icon`, an Icon Composer document), and the license texts of what comes as binaries (`licenses/`) |
 | `tests/src/` | Smoke tests and benchmarks (native ARM64, x86_64 and i386) |
-| `docs/` | Status, testing, performance, the WineForge port plan, and provenance and licenses (`PROVENANCE.md`) |
+| `docs/` | These pages. `scripts/docs-images.py` draws their images |
 
-## Building
+## What you need
 
-You need:
 - Xcode 26 and its Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`).
 - A macOS 15 SDK (`MacOSX15.x.sdk`, from Xcode 16), as `MACOS15_SDK`. Packaging uses it to hold the payloads that were linked on a newer macOS to macOS 15, after checking they need nothing newer (`scripts/macos-floor.py`).
 - These Homebrew tools: cmake, ninja, meson, pkgconf, bison, flex, nasm, gettext, gperf, zstd, xz, osslsigncode and gh (signed in), plus llvm, spirv-llvm-translator and libclc for KosmicKrisp and Zink, and a Rust toolchain (`cargo`, from rustup) for MetalVR.
 - For an app that runs, a Developer ID certificate (`SIGN_IDENTITY`) and a provisioning profile with the cross-architecture entitlement (`PROFILE`, or the first one in `signing/`).
+
+## Build the arm64 app
 
 ```bash
 git clone --recurse-submodules https://github.com/metalsharp/MetalSharp-Wine.git
@@ -67,6 +79,8 @@ That builds `dist/MetalSharp-Wine.app`, with everything the release carries, in 
 
 It checks the tools, `MACOS15_SDK` and `src/` before it starts. Each step logs to `logs/build-all/<n>-<step>.log`. When one fails, the run stops and names its log, and `build-all.sh <step>` carries on from there. `SKIP="metalvr zink"` leaves steps out.
 
+## What it takes from elsewhere
+
 Some steps take what this repository does not build:
 - **Mullion's NGX core** (DLSS on MetalFX) has to carry Mullion's signature, so `build-mullion.sh` needs one of:
   - `MULLION_NGX_SIGNING_KEY_FILE`, the signing key.
@@ -74,6 +88,8 @@ Some steps take what this repository does not build:
 
   Without either, `build-all.sh` fetches the newest core Mullion's `sign-ngx` workflow signed for an `src/mullion` whose NGX sources are the same (`fetch-signed-ngx.sh`, from `aaf2tbz/mullion`'s draft releases, so `gh` must be signed in as a collaborator). That script says how to sign one when none matches. `MULLION_NGX_UNSIGNED=1` builds without DLSS.
 - **The MetalSharp app's payloads** (Goldberg, the Steam installer, FNA/XNA, Unity Mono, SDL3, the shims, the host runtime) come from MetalSharp's bundles in `downloads/metalsharp-bundles/extract` when they are there. Otherwise `fetch-metalsharp-assets.sh` takes them from a MetalSharp Wine release: from `fetch-metalsharp-assets.sh <MetalSharp-Wine.app>`, or, with no argument, from the 8.0 tarball (about 1 GB, checked against its SHA-256).
+
+## Each step's script
 
 WineMetalGL's `opengl32.dll` is installed as the builtin `opengl32` (`lib/wine`), as Mullion's DLLs are, so a prefix's System32 copy is WineMetalGL's. Wine's own is in `lib/wine-opengl`, for `OPENGL_BACKEND=wine`. Run `build-winemetalgl.sh` again after `build-wine.sh install`, which puts Wine's back.
 
@@ -102,9 +118,9 @@ Each step is also its own script:
 - `build-innoextract.sh` and `build-cabextract.sh`
 - `fetch-metalsharp-assets.sh`, `stage-metalsharp-assets.sh` and `stage-metalsharp-redist.sh`
 - `build-kosmickrisp.sh`, which fetches Mesa and applies `patches/mesa`, then `build-zink.sh`
-- `build-tests.sh`, `audit-macho.sh`, `package.sh`, `sign-app.sh`, `smoke-routes.sh`, `smoke-steam.sh` and `smoke-linuxhost.sh`
+- `build-tests.sh`, `audit-macho.sh`, `package.sh` (with `stage-licenses.sh`), `sign-app.sh`, `smoke-routes.sh`, `smoke-steam.sh` and `smoke-linuxhost.sh`
 
-**The x86_64 build** (`MetalSharp-Wine-x86_64.app`) has its own scripts, all named `*-x86_64.sh`: `build-wine-x86_64.sh`, `build-deps-x86_64.sh`, `build-mullion-x86_64.sh`, `build-winemetalgl-x86_64.sh` and `package-x86_64.sh`. The steps are in [`docs/X86_64.md`](X86_64.md).
+## Signing and checks
 
 `sign-app.sh` builds `MetalSharp-Wine.app` with the hardened runtime and compiles the icon (`actool`, from Xcode). It needs a Developer ID certificate and a provisioning profile with the cross-architecture entitlement.
 
@@ -113,6 +129,10 @@ Each step is also its own script:
 **`smoke-steam.sh <app> [Steam folder]`** starts Steam, logged out, in a new prefix three times and waits for its window. It reads an installed Windows Steam from `STEAM_DIR`, without its login, games or settings. `build-all.sh` needs `STEAM_DIR` when `SIGN_IDENTITY` is set, and skips the step for an ad hoc build without it.
 
 **`smoke-linuxhost.sh <app>`** (build-all.sh's `smoke-linuxhost` step) checks `wine -linuxhost` on the signed app, in a prefix of its own: the Linux Wine starts, and the programs in `tests/linuxhost` render and present a window through each route: Direct3D 11 and 12 through Neptune (on Mullion, and on D3DMetal on macOS 27 and later), OpenGL 4.6 through WineMetalGL, Vulkan through Venus, Direct3D 11 through DXVK and Direct3D 12 through VKD3D-Proton, plus a 32-bit program. Its first run unpacks the Debian root and makes the prefix (a few minutes).
+
+## The x86_64 app
+
+**The x86_64 build** (`MetalSharp-Wine-x86_64.app`) has its own scripts, all named `*-x86_64.sh`: `build-wine-x86_64.sh`, `build-deps-x86_64.sh`, `build-mullion-x86_64.sh`, `build-winemetalgl-x86_64.sh` and `package-x86_64.sh`. The steps are in [`docs/X86_64.md`](X86_64.md).
 
 ## Testing the D3DMetal pipeline cache
 

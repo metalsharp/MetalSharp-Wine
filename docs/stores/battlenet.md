@@ -1,3 +1,5 @@
+<img src="../images/battlenet.svg" alt="" width="100%">
+
 # Battle.net
 
 How to install Battle.net and play its games with MetalSharp Wine.

@@ -1,3 +1,5 @@
+<img src="images/anti-cheat.svg" alt="" width="100%">
+
 # Easy Anti-Cheat games
 
 Some games' anti-cheat runs on Windows and Linux, but not under Wine on macOS. Easy Anti-Cheat in Rocket League is one. `wine -linuxhost` runs such a game on MetalSharp Wine's **Linux engine**: a Wine built for x86-64 Linux that runs in native macOS processes, with no virtual machine. The anti-cheat then takes its Linux path, as it does under Proton.

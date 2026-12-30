@@ -1,3 +1,5 @@
+<img src="../../docs/images/steambridge-protocol.svg" alt="" width="100%">
+
 # Steam client IPC on Windows
 
 Notes for `steambridge`, from Steam build 1794536281 (`steamclient64.dll`, 26787480 bytes) under the arm64 MetalSharp

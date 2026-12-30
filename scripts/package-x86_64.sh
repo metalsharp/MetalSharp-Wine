@@ -479,6 +479,7 @@ if [ -n "${METALVR:-}" ]; then
   mkdir -p "$LIC/metalvr"
   cp -Rp "$METALVR/lib/metalvr/LICENSE" "$METALVR/lib/metalvr/LICENSE.ALVR" "$METALVR/lib/metalvr/OpenComposite" "$LIC/metalvr/"
 fi
+bash "$HERE/stage-licenses.sh" x86_64 "$LIC"
 chmod -R u+w "$LIC"
 cat > "$C/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

@@ -1,77 +1,79 @@
+<img src="docs/images/contributing.svg" alt="" width="100%">
+
 # Contributing to MetalSharp Wine
 
-Thanks for helping. MetalSharp Wine is Wine built as a native arm64 macOS app, with a FEX fork
-for x86_64 and i386 Windows programs; the [README](README.md) describes what it includes and
-[docs/STATUS.md](docs/STATUS.md) the design, the results and the open items.
+Thanks for helping. [Features](docs/FEATURES.md) lists what MetalSharp Wine includes, [Design](docs/STATUS.md) how it works and what is open, and [Building](docs/BUILDING.md) how to build it.
+
+- [Before you start](#before-you-start)
+- [Where changes go](#where-changes-go)
+- [Building and testing](#building-and-testing)
+- [Rules](#rules)
 
 ## Before you start
 
-- **Bugs and program reports**: open an issue with:
-  - `wine --version`, and the download you use (`MetalSharp-Wine.app` or the `.tar.xz` folder);
-  - the macOS version and Mac model;
-  - the program, its architecture (ARM64, x86_64 or 32-bit) and the graphics API it uses;
-  - a log of the failing run: `WINEDEBUG=+loaddll,+seh,err` is a good start, with any
-    backend switch you set (`GRAPHICS_BACKEND`, `OPENGL_BACKEND`).
+- **Bugs and program reports**: open an issue. [Report a problem](docs/REPORTING.md) says what to include and how to make a log.
 - **Security issues**: never in a public issue. See [SECURITY.md](SECURITY.md).
-- **Larger changes** (a new backend, a change to the loader policy, the signing or the
-  entitlements, a new bundled component): open an issue first, so the approach is agreed
-  before the work.
+- **Larger changes** (a new backend, a change to the loader policy, the signing or the entitlements, a new bundled component): open an issue first, so the approach is agreed before the work.
 - **Elsewhere:** some parts live in other repositories. Contribute those there:
-  - Mullion: [dttdrv/mullion](https://github.com/dttdrv/mullion).
-  - WineMetalGL: [metalsharp/WineMetalGL](https://github.com/metalsharp/WineMetalGL).
-  - The MetalSharp app (launching, Steam, bottles): [metalsharp/MetalSharp](https://github.com/metalsharp/MetalSharp).
+
+| Part | Repository |
+|---|---|
+| Mullion | [dttdrv/mullion](https://github.com/dttdrv/mullion) |
+| MetalVulkan: VKD3D-Proton, DXVK and MoltenVK | [metalsharp/MetalVulkan](https://github.com/metalsharp/MetalVulkan) |
+| WineMetalGL | [metalsharp/WineMetalGL](https://github.com/metalsharp/WineMetalGL) |
+| MetalCL | [metalsharp/MetalCL](https://github.com/metalsharp/MetalCL) |
+| MetalVR | [metalsharp/MetalVR](https://github.com/metalsharp/MetalVR) |
+| The MetalSharp app: its library, stores and settings | [metalsharp/MetalSharp](https://github.com/metalsharp/MetalSharp) |
 
 ## Where changes go
 
 | Change | Where |
 |---|---|
-| Wine | a commit on branch `source/wine` (`src/wine`), exported to `patches/wine` with `git format-patch` |
+| Wine, arm64 | a commit on branch `source/wine` (`src/wine`), exported to `patches/wine` with `git format-patch` |
+| Wine, x86_64 | the same on `source/wine-x86_64` (`src/wine-x86_64`) and `patches/wine-x86_64`. Most fixes belong in both |
 | FEX | a commit on branch `source/fex` (`src/FEX`), exported to `patches/fex`. The FEX fork is never sent upstream: FEX does not accept AI-assisted contributions |
 | WineMetalGL's arm64 Wine module | branch `source/winemetalgl`, and upstream as a pull request to WineMetalGL |
 | Build, packaging, signing, tests | `scripts/`, `tests/src/` on `main` |
 
-`main` pins every submodule in `src/` to the tip of the branch `.gitmodules` names for it, so
-`main` always names the commits a release is built from. Merge a change into its `source/*`
-branch first, then move the pin:
+`main` pins every submodule in `src/` to the tip of the branch `.gitmodules` names for it, so `main` always names the commits a release is built from. Merge a change into its `source/*` branch first, then move the pin:
 
-```sh
+```bash
 git config core.hooksPath .githooks   # once: the pre-commit hook moves pins as you commit
 python3 scripts/pins.py update        # or by hand: moves stale pins, writes the missing patches
 ```
 
-`scripts/pins.py update` moves each pin that is behind to its branch's tip and writes the patches
-of the commits that brings in to `patches/wine`, `patches/wine-x86_64` or `patches/fex`, staged
-for the commit. It leaves the checkouts alone (`git submodule update src/wine` moves one). A move
-of more than 60 commits, such as a rebase onto a new Wine release, needs its series re-exported
-by hand. CI's Script syntax check, which `main` requires, fails a pull request whose pins are
-behind or lack patches; the Pins workflow checks `main` every hour; and `build-all.sh` won't
-build from stale pins or from submodule checkouts that aren't at them.
+- **`scripts/pins.py update`** moves each pin that is behind to its branch's tip. It writes the patches of the commits that brings in to `patches/wine`, `patches/wine-x86_64` or `patches/fex`, staged for the commit. It leaves the checkouts alone (`git submodule update src/wine` moves one).
+- **A move of more than 60 commits,** such as a rebase onto a new Wine release, needs its series exported again by hand.
+- **The checks:** CI's Script syntax check, which `main` requires, fails a pull request whose pins are behind or lack patches. The Pins workflow checks `main` every hour. `build-all.sh` won't build from stale pins, or from submodule checkouts that aren't at them.
 
 ## Building and testing
 
 [Building](docs/BUILDING.md) has the steps:
 
-```sh
+```bash
 git clone --recurse-submodules https://github.com/metalsharp/MetalSharp-Wine.git
 zsh scripts/build-all.sh
 ```
 
-Before opening a pull request:
-- Build it.
-- Run the smoke tests for what you changed, from the unpackaged `install/` tree:
+Before you open a pull request:
 
-  ```sh
-  zsh scripts/build-tests.sh
-  install/bin/wine tests/bin/<test>-<arch>.exe
-  ```
+1. Build it.
+2. Run the smoke tests for what you changed, from the unpackaged `install/` tree, on every architecture they cover:
 
-  [docs/TESTING.md](docs/TESTING.md) lists the tests. Run each on every architecture it covers. 32-bit programs need the signed app, built by `scripts/sign-app.sh` with a Developer ID and the provisioning profile.
-- Wine's full conformance suites take hours. Run them only for changes to ntdll, the loader, wineserver or sync, and say which units you ran.
+   ```bash
+   zsh scripts/build-tests.sh
+   install/bin/wine tests/bin/<test>-<arch>.exe
+   ```
+
+   32-bit programs need the signed app, built by `scripts/sign-app.sh` with a Developer ID and the provisioning profile.
+3. Run Wine's [conformance tests](docs/TESTING.md) only for changes to ntdll, the loader, wineserver or sync, and say which units you ran. The full suites take hours.
 
 ## Rules
 
 - **Patches and branches stay in step:** `patches/` and the `source/*` branches describe the same commits.
-- **No Rosetta and no hardware TSO:** nothing may depend on either.
+- **No Rosetta and no hardware TSO** in the arm64 build: nothing in it may depend on either. The x86_64 build runs under Rosetta.
+- **Images:** `scripts/docs-images.py` draws the ones in `docs/images`. Change them there.
+- **A new component** goes in [Licenses](docs/LICENSES.md), and its license text in the app.
 - **Pinned downloads:** every dependency the scripts fetch is pinned to a version and checked against a SHA-256.
 - **Prefixes stay private:** no Wine prefixes, user registries or other personal data in commits.
 - **Licenses:** MetalSharp Wine's own material is AGPL-3.0 ([LICENSE](LICENSE)). Changes to Wine stay LGPL-2.1-or-later and changes to FEX stay MIT, like the code they change.

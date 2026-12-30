@@ -1,3 +1,5 @@
+<img src="../images/ubisoft-connect.svg" alt="" width="100%">
+
 # Ubisoft Connect
 
 How to install Ubisoft Connect and play its games with MetalSharp Wine.

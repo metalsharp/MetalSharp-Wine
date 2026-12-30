@@ -1,3 +1,5 @@
+<img src="https://raw.githubusercontent.com/metalsharp/MetalSharp-Wine/main/docs/images/linux-engine.svg" alt="" width="100%">
+
 # wine -linuxhost: notices
 
 `wine -linuxhost` (this folder, `Contents/lib/linuxhost`) is MetalSharp Wine's Linux engine. Most of it is the work of

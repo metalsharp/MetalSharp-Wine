@@ -1,0 +1,7 @@
+FMOD Engine and FMOD Studio runtime (libfmod.dylib, libfmodstudio.dylib)
+Copyright (c) Firelight Technologies Pty Ltd. All rights reserved.
+
+Audio engine: FMOD Studio by Firelight Technologies Pty Ltd.
+
+These two libraries are proprietary. They are not covered by MetalSharp Wine's license, and nothing here
+grants a right to them. Firelight Technologies' terms are at https://www.fmod.com/legal
