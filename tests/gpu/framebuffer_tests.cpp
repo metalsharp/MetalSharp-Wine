@@ -6,10 +6,16 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <mutex>
+#include <mach-o/dyld.h>
+#include <spawn.h>
+#include <string>
+#include <sys/wait.h>
 #include <thread>
 #include <vector>
 
 #include "gpu.h"
+
+extern char** environ;
 
 namespace {
 
@@ -1193,6 +1199,61 @@ TEST(gpu_window_surface_resize_fills_grown_area) {
     CHECK(gpu::near(gpu::readRGBA8(36, 10, 1, 1).data(), green));
     CHECK_GL();
 
+    wmgl_make_current(fixture.context, fixture.surface, fixture.surface);
+    wmgl_surface_destroy(win);
+}
+
+// WINEMETALGL_MAX_FRAME_RATE where the display cannot keep it: a layer that
+// is not on screen takes frames as fast as it can (issue #180). In a child
+// process, since the limit is read once.
+TEST(gpu_frame_rate_limit_of_a_layer_not_on_screen) {
+    constexpr char kChild[] = "WMGL_FRAME_LIMIT_CHILD=1";
+    constexpr int kLimit = 36;
+    if (!std::getenv("WMGL_FRAME_LIMIT_CHILD")) {
+        char exe[4096];
+        uint32_t size = sizeof(exe);
+        CHECK_EQ(_NSGetExecutablePath(exe, &size), 0);
+        std::string limit = "WINEMETALGL_MAX_FRAME_RATE=" + std::to_string(kLimit), child = kChild;
+        std::vector<char*> envp;
+        for (char** e = environ; e && *e; ++e)
+            if (std::strncmp(*e, "WINEMETALGL_MAX_FRAME_RATE=", 27) && std::strncmp(*e, "WMGL_GPU_FROM=", 14)) envp.push_back(*e);
+        envp.push_back(limit.data());
+        envp.push_back(child.data());
+        envp.push_back(nullptr);
+        char name[] = "gpu_frame_rate_limit_of_a_layer_not_on_screen";
+        char* argv[] = {exe, name, nullptr};
+        pid_t pid = 0;
+        CHECK_EQ(posix_spawn(&pid, exe, nullptr, nullptr, argv, envp.data()), 0);
+        int status = -1;
+        if (pid) waitpid(pid, &status, 0);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        return;
+    }
+    gpu::Fixture fixture;
+    CHECK(fixture.ok);
+    if (!fixture.ok) return;
+    void* layer = headlessMetalLayer();
+    if (!layer) return;
+    wmgl_surface* win = wmgl_surface_create_window(layer, 1, 64, 64);
+    CHECK(win && wmgl_make_current(fixture.context, win, win));
+    if (!win) return;
+    // Vsync at 144 Hz, which the limit divides: the display is to keep it.
+    wmgl_surface_flush(win, WMGL_FLUSH_INTERVAL, 64, 64, 1);
+    wmgl_surface_set_refresh(win, 1.0 / 144.0);
+    const auto swaps = [&](int n) {
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < n; ++i) {
+            glClear(GL_COLOR_BUFFER_BIT);
+            CHECK(wmgl_surface_swap(win) != 0);
+        }
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    };
+    swaps(12);  // it takes a few frames to see that none is shown
+    constexpr int kFrames = 24;
+    const double rate = kFrames / swaps(kFrames);
+    if (rate > kLimit * 1.1) std::fprintf(stderr, "  %.1f frames a second, limited to %d\n", rate, kLimit);
+    CHECK(rate <= kLimit * 1.1);
+    CHECK_GL();
     wmgl_make_current(fixture.context, fixture.surface, fixture.surface);
     wmgl_surface_destroy(win);
 }
