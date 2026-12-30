@@ -1,0 +1,106 @@
+From dfc28640c332ddc02ed5600b5b12a974eba93fc8 Mon Sep 17 00:00:00 2001
+From: rescosta <40706333+rescosta@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:08:26 -0300
+Subject: [PATCH 161/161] FEXCore: Swap across 16 bytes in the JIT, not through an
+ exception.
+
+---
+ .../Source/Interface/Config/Config.json.in    |  2 +-
+ .../Source/Interface/Core/JIT/AtomicOps.cpp   | 70 +++++++++++++++++++
+ 2 files changed, 71 insertions(+), 1 deletion(-)
+
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+index 7cf7447b96f..0a270a57fd3 100644
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -638,7 +638,7 @@
+       "StrictInProcessSplitLocks": {
+         "Type": "bool",
+         "Default": "false",
+-        "AffectsCodeGen": "false",
++        "AffectsCodeGen": "true",
+         "Desc": [
+           "Strict global lock when handling an unaligned atomic that crosses a 16-byte or cacheline granularity",
+           "This is required to ensure a split-lock doesn't tear inside the process"
+diff --git a/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp b/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
+index b3c99501438..10cd7b51f1e 100644
+--- a/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
+@@ -156,7 +156,77 @@ DEF_OP(AtomicSwap) {
+                                                           ARMEmitter::SubRegSize::i8Bit;
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
++    ARMEmitter::ForwardLabel Fits;
++    ARMEmitter::ForwardLabel Done;
++
++    // MetalSharp: a swap that crosses 16 bytes faults even with LSE2, and emulating it from the exception costs
++    // microseconds. Some programs do it tens of thousands of times a second, so do it here: one atomic update for each
++    // aligned half, upper first. Like the emulation, it can tear between the halves.
++    // A swap that also crosses a page keeps faulting: only one of the pages may be writable.
++    const bool SplitInline = !CTX->Config.StrictInProcessSplitLocks && OpSize != IR::OpSize::i8Bit;
++    if (SplitInline) {
++      const uint32_t Bytes = IR::OpSizeToSize(OpSize);
++
++      // No flags are touched: NZCV holds guest state.
++      add(ARMEmitter::Size::i64Bit, TMP1, MemSrc, Bytes - 1);
++      eor(ARMEmitter::Size::i64Bit, TMP1, TMP1, MemSrc);
++      (void)tbz(TMP1, 4, &Fits);
++      (void)tbnz(TMP1, 12, &Fits);
++
++      // The destination can be a guest register or one of the sources, so it is written last.
++      if (OpSize == IR::OpSize::i16Bit) {
++        add(ARMEmitter::Size::i64Bit, TMP1, MemSrc, 1);
++        lsr(ARMEmitter::Size::i32Bit, TMP2, Src, 8);
++        ldswpal(ARMEmitter::SubRegSize::i8Bit, TMP2, TMP2, TMP1);
++        ldswpal(ARMEmitter::SubRegSize::i8Bit, Src, TMP3, MemSrc);
++        orr(ARMEmitter::Size::i32Bit, GetReg(Node), TMP3, TMP2, ARMEmitter::ShiftType::LSL, 8);
++      } else {
++        // Variable shifts use the count modulo the operand size, so MemSrc * 8 is the bit offset in the lower half and its
++        // negation is the number of bits stored there. The offset is never zero here.
++        ARMEmitter::BackwardLabel UpperLoop;
++        ARMEmitter::BackwardLabel LowerLoop;
++
++        and_(ARMEmitter::Size::i64Bit, TMP1, MemSrc, ~uint64_t(Bytes - 1));
++        add(ARMEmitter::Size::i64Bit, TMP1, TMP1, Bytes);
++        (void)Bind(&UpperLoop);
++        ldaxr(SubEmitSize, TMP2, TMP1);
++        lsl(ARMEmitter::Size::i64Bit, TMP4, MemSrc, 3);
++        lsrv(EmitSize, TMP3, TMP2, TMP4);
++        lslv(EmitSize, TMP3, TMP3, TMP4);
++        neg(EmitSize, TMP4, TMP4);
++        lsrv(EmitSize, TMP4, Src, TMP4);
++        orr(EmitSize, TMP3, TMP3, TMP4);
++        stlxr(SubEmitSize, TMP4, TMP3, TMP1);
++        (void)cbnz(ARMEmitter::Size::i32Bit, TMP4, &UpperLoop);
++        fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP2);
++
++        sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, Bytes);
++        (void)Bind(&LowerLoop);
++        ldaxr(SubEmitSize, TMP2, TMP1);
++        lsl(ARMEmitter::Size::i64Bit, TMP4, MemSrc, 3);
++        neg(EmitSize, TMP4, TMP4);
++        lslv(EmitSize, TMP3, TMP2, TMP4);
++        lsrv(EmitSize, TMP3, TMP3, TMP4);
++        neg(EmitSize, TMP4, TMP4);
++        lslv(EmitSize, TMP4, Src, TMP4);
++        orr(EmitSize, TMP3, TMP3, TMP4);
++        stlxr(SubEmitSize, TMP4, TMP3, TMP1);
++        (void)cbnz(ARMEmitter::Size::i32Bit, TMP4, &LowerLoop);
++
++        lsl(ARMEmitter::Size::i64Bit, TMP4, MemSrc, 3);
++        lsrv(EmitSize, TMP2, TMP2, TMP4);
++        neg(EmitSize, TMP4, TMP4);
++        fmov(ARMEmitter::Size::i64Bit, TMP3, VTMP1.D());
++        lslv(EmitSize, TMP3, TMP3, TMP4);
++        orr(EmitSize, GetReg(Node), TMP2, TMP3);
++      }
++      (void)b(&Done);
++      (void)Bind(&Fits);
++    }
+     ldswpal(SubEmitSize, Src, GetReg(Node), MemSrc);
++    if (SplitInline) {
++      (void)Bind(&Done);
++    }
+   } else {
+     ARMEmitter::BackwardLabel LoopTop;
+     (void)Bind(&LoopTop);
