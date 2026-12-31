@@ -248,6 +248,8 @@ struct macdrv_win_data
     HWND                hwnd;                   /* hwnd that this private data belongs to */
     WineWindow         *cocoa_window;
     WineContentView    *client_view;
+    WineContentView    *top_content_subview;
+    WineContentView    *top_child_subview;
     struct window_rects rects;                  /* window rects in monitor DPI, relative to parent client area */
     HANDLE              drag_event;             /* event to signal that Cocoa-driven window dragging has ended */
     unsigned int        on_screen : 1;          /* is window ordered in? (minimized or not) */
@@ -270,6 +272,11 @@ struct macdrv_client_surface
     struct client_surface   client;
     WineContentView        *cocoa_view;
     WineMetalSwapChain_id   metal_swapchain;
+    RECT                    view_rect;
+    WineContentView        *view_parent;
+    WineWindow             *view_window;
+    bool                    view_attached;
+    bool                    view_retina_on;
 };
 
 extern struct macdrv_client_surface *impl_from_client_surface(struct client_surface *client);
