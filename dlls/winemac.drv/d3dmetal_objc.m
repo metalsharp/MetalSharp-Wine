@@ -44,25 +44,41 @@
      */
     - (id<CAMetalDrawable>) nextDrawable
     {
+        static Class wine_metal_view_class;
+        static Class wine_content_view_class;
+        static Class wine_window_class;
+        static dispatch_once_t once;
+
+        dispatch_once(&once, ^{
+            wine_metal_view_class = NSClassFromString(@"WineMetalView");
+            wine_content_view_class = NSClassFromString(@"WineContentView");
+            wine_window_class = NSClassFromString(@"WineWindow");
+        });
+
         /* CAMetalLayer's delegate is the WineMetalView that contains it (seems like that's always true
          * for an NSView backing layer).
          * That WineMetalView's parent is the client_surface->cocoa_view WineContentView, it has the
          * client_surface set on it as an associated object.
          */
-        if ([self.delegate isKindOfClass:NSClassFromString(@"WineMetalView")])
+        if ([self.delegate isKindOfClass:wine_metal_view_class])
         {
-            NSView* view = (NSView *)self.delegate;
-            if ([view.superview isKindOfClass:NSClassFromString(@"WineContentView")] &&
-                [view.window    isKindOfClass:NSClassFromString(@"WineWindow")])
+            NSView *view = (NSView *)self.delegate;
+            NSView *superview = view.superview;
+            NSWindow *window = view.window;
+            if ([superview isKindOfClass:wine_content_view_class] &&
+                [window    isKindOfClass:wine_window_class])
             {
-                void *client_surface = macdrv_get_view_d3dmetal_client_surface((WineContentView *)view.superview);
-                if (client_surface)
+                WineContentView *content_view = (WineContentView *)superview;
+                WineWindow *wine_window = (WineWindow *)window;
+                void *client_surface = macdrv_get_view_d3dmetal_client_surface(content_view);
+                if (client_surface &&
+                    macdrv_consume_view_d3dmetal_present_needed(content_view, wine_window))
                 {
-                    macdrv_event* event;
-                    event = macdrv_create_event(CLIENT_SURFACE_PRESENTED, (WineWindow*)view.window);
+                    macdrv_event *event;
+                    event = macdrv_create_event(CLIENT_SURFACE_PRESENTED, wine_window);
                     event->client_surface_presented.client_surface = client_surface;
 
-                    WineEventQueue *queue = [(WineWindow*)view.window queue];
+                    WineEventQueue *queue = [wine_window queue];
                     [queue postEvent:event];
                     macdrv_release_event(event);
                 }

@@ -80,6 +80,8 @@
     BOOL fakingClose;
 
     CAShapeLayer* contentViewMaskLayer;
+@public
+    uint32_t d3dmetal_state_gen;
 }
 
 @property (retain, readonly, nonatomic) WineEventQueue* queue;

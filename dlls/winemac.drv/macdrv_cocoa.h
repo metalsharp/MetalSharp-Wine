@@ -669,5 +669,8 @@ extern bool macdrv_d3dmetal_used;
 extern void macdrv_client_surface_presented(const macdrv_event *event);
 extern void *macdrv_get_view_d3dmetal_client_surface(WineContentView *view);
 extern void macdrv_set_view_d3dmetal_client_surface(WineContentView *view, void *client_surface);
+extern bool macdrv_consume_view_d3dmetal_present_needed(WineContentView *view, WineWindow *window);
+extern void macdrv_mark_view_d3dmetal_present_needed(WineContentView *view);
+extern void macdrv_bump_window_d3dmetal_state_gen(WineWindow *window);
 
 #endif  /* __WINE_MACDRV_COCOA_H */
