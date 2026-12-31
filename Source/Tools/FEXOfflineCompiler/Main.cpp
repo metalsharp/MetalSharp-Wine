@@ -30,14 +30,25 @@
 #include <fmt/printf.h>
 #include <libgen.h>
 
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <fstream>
 #include <optional>
 #include <ranges>
+#include <thread>
+#include <unordered_set>
 
 #ifndef _WIN32
 #include <sys/mman.h>
 #else
+#include <windows.h>
+#include <process.h>
 #include <Common/CPUFeatures.h>
 #include <Common/FEXUnixLib.h>
 #include <Common/Handle.h>
@@ -804,6 +815,144 @@ static void AggregateCodeMaps(const std::string& NewCodeMapDirectory, const std:
   }
 }
 
+#ifdef _WIN32
+struct OfflineCompileJob {
+  std::string ExecutablePath;
+  std::string FileIdArgument;
+  std::string MergedCodeMapPath;
+  std::string BinaryName;
+};
+
+static size_t DetermineMaxOfflineCompilerWorkers() {
+  constexpr size_t MinWorkers = 1;
+  constexpr size_t MaxWorkersHardCap = 4;
+
+  if (const char* EnvValue = std::getenv("FEX_OFFLINE_COMPILER_JOBS"); EnvValue && *EnvValue != '\0') {
+    size_t Parsed = 0;
+    const char* End = EnvValue + std::strlen(EnvValue);
+    const auto [ParseEnd, Error] = std::from_chars(EnvValue, End, Parsed);
+    if (Error == std::errc {} && ParseEnd == End && Parsed > 0) {
+      return std::clamp(Parsed, MinWorkers, MaxWorkersHardCap);
+    }
+  }
+
+  const unsigned HardwareThreads = std::thread::hardware_concurrency();
+  size_t MemoryCap = 2; // Conservative default when physical memory cannot be queried
+  MEMORYSTATUSEX MemoryStatus {};
+  MemoryStatus.dwLength = sizeof(MemoryStatus);
+  if (GlobalMemoryStatusEx(&MemoryStatus)) {
+    constexpr DWORDLONG SixteenGiB = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+    MemoryCap = MemoryStatus.ullTotalPhys <= SixteenGiB ? 2 : MaxWorkersHardCap;
+  }
+
+  return std::clamp<size_t>(HardwareThreads / 2, MinWorkers, MemoryCap);
+}
+
+static bool RunOfflineCompilerJobs(const std::vector<OfflineCompileJob>& Jobs, const fextl::string& OutputDirectory) {
+  if (Jobs.empty()) {
+    return true;
+  }
+
+  // Cap concurrent compiler processes to keep memory usage bounded while utilizing multiple cores.
+  const size_t MaxWorkers = DetermineMaxOfflineCompilerWorkers();
+
+  std::vector<HANDLE> ActiveHandles;
+  std::vector<std::string> ActiveBinaryNames;
+  ActiveHandles.reserve(MaxWorkers);
+  ActiveBinaryNames.reserve(MaxWorkers);
+
+  bool HasFatalFailure = false;
+
+  auto ReapOneWorker = [&]() -> bool {
+    const DWORD WaitResult = WaitForMultipleObjects(static_cast<DWORD>(ActiveHandles.size()), ActiveHandles.data(), FALSE, INFINITE);
+    const DWORD FinishedOffset = WaitResult - WAIT_OBJECT_0;
+    if (WaitResult != WAIT_FAILED && FinishedOffset < ActiveHandles.size()) {
+      const size_t FinishedIndex = static_cast<size_t>(FinishedOffset);
+      DWORD ExitCode = 1;
+      if (!GetExitCodeProcess(ActiveHandles[FinishedIndex], &ExitCode)) {
+        fmt::println("ERROR: Failed reading exit code for {} (err={})", ActiveBinaryNames[FinishedIndex], GetLastError());
+        HasFatalFailure = true;
+      } else if (ExitCode != 0) {
+        // Non-zero child exit includes benign skips (CHPE/ARM64, packed/missing/patched PEs);
+        // log without poisoning ProcessAll() exit status.
+        fmt::println("ERROR: Cache generation failed for {}", ActiveBinaryNames[FinishedIndex]);
+      }
+      CloseHandle(ActiveHandles[FinishedIndex]);
+      ActiveHandles.erase(ActiveHandles.begin() + static_cast<std::ptrdiff_t>(FinishedIndex));
+      ActiveBinaryNames.erase(ActiveBinaryNames.begin() + static_cast<std::ptrdiff_t>(FinishedIndex));
+      return true;
+    }
+
+    constexpr DWORD EmergencyWaitTimeoutMs = 5000;
+    constexpr DWORD PostTerminateWaitTimeoutMs = 1000;
+    HasFatalFailure = true;
+    fmt::println("ERROR: Failed waiting for offline compiler workers (result={:#x}, err={})", WaitResult, GetLastError());
+    for (size_t Index = 0; Index < ActiveHandles.size(); ++Index) {
+      HANDLE Handle = ActiveHandles[Index];
+      const DWORD SingleWaitResult = WaitForSingleObject(Handle, EmergencyWaitTimeoutMs);
+      if (SingleWaitResult == WAIT_OBJECT_0) {
+        DWORD ExitCode = 1;
+        if (!GetExitCodeProcess(Handle, &ExitCode) || ExitCode != 0) {
+          fmt::println("ERROR: Cache generation failed for {}", ActiveBinaryNames[Index]);
+        }
+      } else {
+        fmt::println("ERROR: Terminating unresponsive offline compiler worker for {} (wait={:#x}, err={})", ActiveBinaryNames[Index],
+                     SingleWaitResult, GetLastError());
+        TerminateProcess(Handle, 1);
+        (void)WaitForSingleObject(Handle, PostTerminateWaitTimeoutMs);
+      }
+      CloseHandle(Handle);
+    }
+    ActiveHandles.clear();
+    ActiveBinaryNames.clear();
+    return false;
+  };
+
+  std::fflush(stdout);
+  for (const auto& Job : Jobs) {
+    while (ActiveHandles.size() >= MaxWorkers) {
+      if (!ReapOneWorker()) {
+        return false;
+      }
+    }
+
+    const std::array<const char*, 7> GenerateArgs {
+      Job.ExecutablePath.c_str(), "generate", "--fileid", Job.FileIdArgument.c_str(), "--outdir", OutputDirectory.c_str(),
+      Job.MergedCodeMapPath.c_str(),
+    };
+    std::vector<std::string> QuotedArgs;
+    QuotedArgs.reserve(GenerateArgs.size());
+    for (const char* Argument : GenerateArgs) {
+      QuotedArgs.push_back(QuoteCommandLineArgument(Argument));
+    }
+    std::vector<const char*> SpawnArgs;
+    SpawnArgs.reserve(QuotedArgs.size() + 1);
+    for (const auto& Argument : QuotedArgs) {
+      SpawnArgs.push_back(Argument.c_str());
+    }
+    SpawnArgs.push_back(nullptr);
+
+    const intptr_t ProcessHandle = _spawnv(_P_NOWAIT, Job.ExecutablePath.c_str(), SpawnArgs.data());
+    if (ProcessHandle == -1) {
+      fmt::println("ERROR: Cache generation failed for {}", Job.BinaryName);
+      HasFatalFailure = true;
+      continue;
+    }
+
+    ActiveHandles.push_back(reinterpret_cast<HANDLE>(ProcessHandle));
+    ActiveBinaryNames.push_back(Job.BinaryName);
+  }
+
+  while (!ActiveHandles.empty()) {
+    if (!ReapOneWorker()) {
+      return false;
+    }
+  }
+
+  return !HasFatalFailure;
+}
+#endif
+
 static int ProcessAll() {
   auto CacheDirectory = FEX::Config::GetCacheDirectory();
   if (!CacheDirectory.empty() && CacheDirectory.back() != '/' && CacheDirectory.back() != '\\') {
@@ -819,6 +968,11 @@ static int ProcessAll() {
   // Generate caches
   fextl::string OutDir = CacheDirectory + "cache/";
   std::filesystem::create_directories(OutDir);
+
+#ifdef _WIN32
+  std::vector<OfflineCompileJob> PendingJobs;
+  std::unordered_set<std::string> ScheduledCaches;
+#endif
 
   // Iterate over all executables (.exe).
   // These determine the emulator configuration to use when compiling dependencies.
@@ -896,13 +1050,15 @@ static int ProcessAll() {
         continue;
       }
 
-      if (std::filesystem::last_write_time(GetCacheFilename(File), ec) > LastCodeMapUpdate && !ec) {
+      const auto CacheFilename = GetCacheFilename(File);
+      if (std::filesystem::last_write_time(CacheFilename, ec) > LastCodeMapUpdate && !ec) {
         fmt::println("  Cache up to date: {}", BinaryName);
         continue;
       }
 
       // TODO: Also check for matching FEX version from cache header
 
+#ifndef _WIN32
       fmt::println("  {} cache: {}", ec ? "Generating" : "Updating outdated", BinaryName);
 
       // Defer to GenerateCache
@@ -910,30 +1066,30 @@ static int ProcessAll() {
       std::vector<const char*> GenerateArgs {
         "generate", "--fileid", FileIdArg.c_str(), "--outdir", OutDir.c_str(), MergedCodeMapFilename.c_str(),
       };
-#ifndef _WIN32
       if (GenerateCache(GenerateArgs.size(), GenerateArgs.data()) != 0) {
         fmt::println("ERROR: Cache generation failed for {}", BinaryName);
       }
 #else
-      GenerateArgs.insert(GenerateArgs.begin(), SelfPath.c_str());
-      std::vector<std::string> QuotedArgs;
-      QuotedArgs.reserve(GenerateArgs.size());
-      for (auto* Arg : GenerateArgs) {
-        QuotedArgs.push_back(QuoteCommandLineArgument(Arg));
+      // Deduplicate by target cache path so shared dependencies across executables never race on "<cache>.new".
+      if (!ScheduledCaches.insert(CacheFilename).second) {
+        continue;
       }
-      std::vector<const char*> SpawnArgs;
-      SpawnArgs.reserve(QuotedArgs.size() + 1);
-      for (auto& Arg : QuotedArgs) {
-        SpawnArgs.push_back(Arg.c_str());
-      }
-      SpawnArgs.push_back(nullptr);
-      auto Status = _spawnv(_P_WAIT, SelfPath.c_str(), SpawnArgs.data());
-      if (Status) {
-        fmt::println("ERROR: Cache generation failed for {}", BinaryName);
-      }
+      fmt::println("  {} cache: {}", ec ? "Generating" : "Updating outdated", BinaryName);
+      PendingJobs.push_back(OfflineCompileJob {
+        .ExecutablePath = SelfPath,
+        .FileIdArgument = fmt::format("{:016x}", FileId),
+        .MergedCodeMapPath = MergedCodeMapFilename,
+        .BinaryName = std::string {BinaryName},
+      });
 #endif
     }
   }
+
+#ifdef _WIN32
+  if (!RunOfflineCompilerJobs(PendingJobs, OutDir)) {
+    return EXIT_FAILURE;
+  }
+#endif
 
   return 0;
 }
