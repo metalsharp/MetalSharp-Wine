@@ -5930,7 +5930,28 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
     else if (type & MEM_RESET)
     {
         if (!(view = find_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
-        else madvise( base, size, MADV_DONTNEED );
+        else
+        {
+#ifdef __APPLE__
+            /* XNU ignores MADV_DONTNEED for dirty anonymous pages and rounds unaligned
+             * ranges outward to the host page boundary (16 KB on Apple Silicon). Advise
+             * only whole host pages strictly contained in the requested range. */
+            char *reset_start = (char *)ROUND_ADDR( (char *)base + host_page_mask, host_page_mask );
+            char *reset_end = (char *)ROUND_ADDR( (char *)base + size, host_page_mask );
+            if (reset_end > reset_start)
+            {
+                SIZE_T reset_size = reset_end - reset_start;
+#ifdef MADV_FREE_REUSABLE
+                if (madvise( reset_start, reset_size, MADV_FREE_REUSABLE ) < 0)
+                    madvise( reset_start, reset_size, MADV_FREE );
+#else
+                madvise( reset_start, reset_size, MADV_FREE );
+#endif
+            }
+#else
+            madvise( base, size, MADV_DONTNEED );
+#endif
+        }
     }
     else  /* commit the pages */
     {
