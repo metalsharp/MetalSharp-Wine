@@ -63,6 +63,7 @@ extern sigset_t server_block_set;
 
 #define MSYNC_CACHE_BLOCK_SIZE  (65536 / sizeof(struct msync_cache_entry))
 #define MSYNC_CACHE_ENTRIES     128
+#define MSYNC_CACHE_STRIPES     64
 #define MSYNC_TICKS_PER_SEC     10000000LL
 #define MSYNC_SPIN_LIMIT        128
 /* Untimed semaphore and mutex waits hand over to the server after sleeping this long in process;
@@ -123,6 +124,12 @@ struct msync_cache_entry
     struct msync_fast_state state;
 };
 
+/* Shared state is mapped in fixed 64K granules, independent of the host page size: the
+ * wineserver may run with 16K pages while clients (x86_64 programs under FEX) run with 4K
+ * pages. Must match MSYNC_MAP_GRANULE in server/msync.c. */
+#define MSYNC_MAP_GRANULE       0x10000
+#define MSYNC_DIRECT_PAGES      (((MSYNC_DIRECT_MAX_SLOT + 1) * sizeof(struct msync_shared_state) + MSYNC_MAP_GRANULE - 1) / MSYNC_MAP_GRANULE)
+
 static struct msync_cache_entry *msync_cache[MSYNC_CACHE_ENTRIES];
 static unsigned char *msync_handle_kinds[MSYNC_CACHE_ENTRIES];
 static unsigned char msync_handle_kinds_initial[MSYNC_CACHE_BLOCK_SIZE];
@@ -130,11 +137,35 @@ static unsigned char *msync_signal_unsafe_indexes;
 static unsigned int msync_signal_unsafe_indexes_count;
 static void **msync_pages;
 static unsigned int msync_pages_count;
+static void *msync_direct_pages[MSYNC_DIRECT_PAGES];
+
+struct msync_aligned_lock
+{
 #ifdef __APPLE__
-static os_unfair_lock msync_cache_lock = OS_UNFAIR_LOCK_INIT;
+    os_unfair_lock lock;
 #else
-static pthread_mutex_t msync_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_t lock;
 #endif
+} __attribute__((aligned(128)));
+
+/* Lock hierarchy (strict DAG, never acquire in reverse):
+ *   msync_parked_lock -> msync_cache_stripes[stripe]
+ *   msync_pages_lock (standalone leaf lock) */
+static struct msync_aligned_lock msync_cache_stripes[MSYNC_CACHE_STRIPES]
+#ifndef __APPLE__
+    = { [0 ... MSYNC_CACHE_STRIPES - 1] = { PTHREAD_MUTEX_INITIALIZER } }
+#endif
+;
+static struct msync_aligned_lock msync_pages_lock
+#ifndef __APPLE__
+    = { PTHREAD_MUTEX_INITIALIZER }
+#endif
+;
+static struct msync_aligned_lock msync_parked_lock
+#ifndef __APPLE__
+    = { PTHREAD_MUTEX_INITIALIZER }
+#endif
+;
 static int do_msync_env_cached = -1;
 static int msync_shared_fd = -1;
 static __thread unsigned int msync_wait_slot_idx;
@@ -273,33 +304,90 @@ static void msync_leave_lock_scope(void)
     msync_leave_masked_scope();
 }
 
-static void lock_msync_cache_in_scope(void)
+static inline unsigned int msync_handle_stripe( HANDLE handle )
 {
+    return (wine_server_obj_handle( handle ) >> 2) & (MSYNC_CACHE_STRIPES - 1);
+}
+
+static void lock_msync_stripe_in_scope( HANDLE handle )
+{
+    struct msync_aligned_lock *stripe = &msync_cache_stripes[msync_handle_stripe( handle )];
 #ifdef __APPLE__
-    os_unfair_lock_lock( &msync_cache_lock );
+    os_unfair_lock_lock( &stripe->lock );
 #else
-    pthread_mutex_lock( &msync_cache_mutex );
+    pthread_mutex_lock( &stripe->lock );
 #endif
 }
 
-static void lock_msync_cache(void)
+static void unlock_msync_stripe_in_scope( HANDLE handle )
+{
+    struct msync_aligned_lock *stripe = &msync_cache_stripes[msync_handle_stripe( handle )];
+#ifdef __APPLE__
+    os_unfair_lock_unlock( &stripe->lock );
+#else
+    pthread_mutex_unlock( &stripe->lock );
+#endif
+}
+
+static void lock_msync_stripe( HANDLE handle )
 {
     msync_enter_lock_scope();
-    lock_msync_cache_in_scope();
+    lock_msync_stripe_in_scope( handle );
 }
 
-static void unlock_msync_cache_in_scope(void)
+static void unlock_msync_stripe( HANDLE handle )
+{
+    unlock_msync_stripe_in_scope( handle );
+    msync_leave_lock_scope();
+}
+
+static void lock_msync_pages_in_scope(void)
 {
 #ifdef __APPLE__
-    os_unfair_lock_unlock( &msync_cache_lock );
+    os_unfair_lock_lock( &msync_pages_lock.lock );
 #else
-    pthread_mutex_unlock( &msync_cache_mutex );
+    pthread_mutex_lock( &msync_pages_lock.lock );
 #endif
 }
 
-static void unlock_msync_cache(void)
+static void unlock_msync_pages_in_scope(void)
 {
-    unlock_msync_cache_in_scope();
+#ifdef __APPLE__
+    os_unfair_lock_unlock( &msync_pages_lock.lock );
+#else
+    pthread_mutex_unlock( &msync_pages_lock.lock );
+#endif
+}
+
+static void lock_msync_pages(void)
+{
+    msync_enter_lock_scope();
+    lock_msync_pages_in_scope();
+}
+
+static void unlock_msync_pages(void)
+{
+    unlock_msync_pages_in_scope();
+    msync_leave_lock_scope();
+}
+
+static void lock_msync_parked(void)
+{
+    msync_enter_lock_scope();
+#ifdef __APPLE__
+    os_unfair_lock_lock( &msync_parked_lock.lock );
+#else
+    pthread_mutex_lock( &msync_parked_lock.lock );
+#endif
+}
+
+static void unlock_msync_parked(void)
+{
+#ifdef __APPLE__
+    os_unfair_lock_unlock( &msync_parked_lock.lock );
+#else
+    pthread_mutex_unlock( &msync_parked_lock.lock );
+#endif
     msync_leave_lock_scope();
 }
 
@@ -316,11 +404,6 @@ int do_msync(void)
 
     return do_msync_env_cached;
 }
-
-/* Shared state is mapped in fixed 64K granules, independent of the host page size: the
- * wineserver may run with 16K pages while clients (x86_64 programs under FEX) run with 4K
- * pages. Must match MSYNC_MAP_GRANULE in server/msync.c. */
-#define MSYNC_MAP_GRANULE 0x10000
 
 static long get_page_size(void)
 {
@@ -363,13 +446,24 @@ static BOOL msync_supported_type( int type )
 static BOOL get_msync_cache_entry( HANDLE handle, struct msync_cache_entry **entry )
 {
     unsigned int block, idx;
+    struct msync_cache_entry *table, *expected;
 
     if (!msync_handle_to_index( handle, &block, &idx )) return FALSE;
-    if (!msync_cache[block])
-        msync_cache[block] = calloc( MSYNC_CACHE_BLOCK_SIZE, sizeof(**msync_cache) );
-    if (!msync_cache[block]) return FALSE;
+    table = __atomic_load_n( &msync_cache[block], __ATOMIC_ACQUIRE );
+    if (!table)
+    {
+        table = calloc( MSYNC_CACHE_BLOCK_SIZE, sizeof(*table) );
+        if (!table) return FALSE;
+        expected = NULL;
+        if (!__atomic_compare_exchange_n( &msync_cache[block], &expected, table, FALSE,
+                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ))
+        {
+            free( table );
+            table = expected;
+        }
+    }
 
-    *entry = &msync_cache[block][idx];
+    *entry = &table[idx];
     return TRUE;
 }
 
@@ -494,6 +588,8 @@ static struct msync_shared_state *map_msync_state( unsigned int shm_idx, int fd 
             return NULL;
         }
         msync_pages[page] = ptr;
+        if (page < ARRAY_SIZE(msync_direct_pages))
+            __atomic_store_n( &msync_direct_pages[page], ptr, __ATOMIC_RELEASE );
     }
 
     return (struct msync_shared_state *)((char *)msync_pages[page] + offset);
@@ -505,7 +601,7 @@ void msync_mark_local_event( HANDLE handle )
 
     if (!do_msync()) return;
 
-    lock_msync_cache();
+    lock_msync_stripe( handle );
     if (get_msync_cache_entry( handle, &entry ))
     {
         if (entry->handle && entry->handle != handle) memset( entry, 0, sizeof(*entry) );
@@ -514,7 +610,7 @@ void msync_mark_local_event( HANDLE handle )
         msync_set_handle_kind( handle, MSYNC_KIND_EVENT );
     }
     else TRACE( "fallback handle %p local event marker allocation failed\n", handle );
-    unlock_msync_cache();
+    unlock_msync_stripe( handle );
 }
 
 BOOL msync_handle_is_local_event( HANDLE handle )
@@ -538,7 +634,7 @@ void msync_mark_local_mutex( HANDLE handle )
 
     if (!do_msync()) return;
 
-    lock_msync_cache();
+    lock_msync_stripe( handle );
     if (get_msync_cache_entry( handle, &entry ))
     {
         if (entry->handle && entry->handle != handle) memset( entry, 0, sizeof(*entry) );
@@ -547,7 +643,7 @@ void msync_mark_local_mutex( HANDLE handle )
         msync_set_handle_kind( handle, MSYNC_KIND_MUTEX );
     }
     else TRACE( "fallback handle %p local mutex marker allocation failed\n", handle );
-    unlock_msync_cache();
+    unlock_msync_stripe( handle );
 }
 
 void msync_mark_local_semaphore( HANDLE handle )
@@ -556,7 +652,7 @@ void msync_mark_local_semaphore( HANDLE handle )
 
     if (!do_msync()) return;
 
-    lock_msync_cache();
+    lock_msync_stripe( handle );
     if (get_msync_cache_entry( handle, &entry ))
     {
         if (entry->handle && entry->handle != handle) memset( entry, 0, sizeof(*entry) );
@@ -565,12 +661,13 @@ void msync_mark_local_semaphore( HANDLE handle )
         msync_set_handle_kind( handle, MSYNC_KIND_SEMAPHORE );
     }
     else TRACE( "fallback handle %p local semaphore marker allocation failed\n", handle );
-    unlock_msync_cache();
+    unlock_msync_stripe( handle );
 }
 
 BOOL msync_get_cached_state( HANDLE handle, struct msync_fast_state *state )
 {
     unsigned int entry, idx;
+    struct msync_cache_entry *table;
     BOOL ret = FALSE;
 
     if (!do_msync()) return FALSE;
@@ -581,14 +678,14 @@ BOOL msync_get_cached_state( HANDLE handle, struct msync_fast_state *state )
         return FALSE;
     }
 
-    lock_msync_cache();
-    if (msync_cache[entry] && msync_cache[entry][idx].valid &&
-        msync_cache[entry][idx].handle == handle)
+    lock_msync_stripe( handle );
+    table = __atomic_load_n( &msync_cache[entry], __ATOMIC_ACQUIRE );
+    if (table && table[idx].valid && table[idx].handle == handle)
     {
-        if (state) *state = msync_cache[entry][idx].state;
+        if (state) *state = table[idx].state;
         ret = TRUE;
     }
-    unlock_msync_cache();
+    unlock_msync_stripe( handle );
 
     return ret;
 }
@@ -691,14 +788,17 @@ void msync_cache_inproc_sync( HANDLE handle, int type, unsigned int access, unsi
         return;
     }
 
-    lock_msync_cache();
+    lock_msync_pages();
     if (!(shared = map_msync_state( shm_idx, fd )))
     {
-        unlock_msync_cache();
+        unlock_msync_pages();
         return;
     }
-    if (msync_shared_fd < 0) msync_shared_fd = dup( fd );
+    if (__atomic_load_n( &msync_shared_fd, __ATOMIC_RELAXED ) < 0)
+        __atomic_store_n( &msync_shared_fd, dup( fd ), __ATOMIC_RELEASE );
+    unlock_msync_pages();
 
+    lock_msync_stripe( handle );
     if (get_msync_cache_entry( handle, &entry ))
     {
         if (entry->handle == handle)
@@ -723,7 +823,7 @@ void msync_cache_inproc_sync( HANDLE handle, int type, unsigned int access, unsi
         msync_set_handle_kind( handle, msync_type_to_kind( type ) );
     }
     else TRACE( "fallback handle %p shm_idx %u msync cache allocation failed\n", handle, shm_idx );
-    unlock_msync_cache();
+    unlock_msync_stripe( handle );
 }
 
 /* A parked msync wait holds no reference to its objects, and its handles are looked up again when it
@@ -731,7 +831,7 @@ void msync_cache_inproc_sync( HANDLE handle, int type, unsigned int access, unsi
  * changes nothing for it. NtWaitFor*Object(s) describe themselves with a msync_wait_ref; once their
  * msync wait parks, the ref is on this list, and closing one of its handles duplicates the handle
  * for it first (the server still has it then). The wait goes on with the duplicate and closes it
- * when it ends. Under msync_cache_lock. */
+ * when it ends. Under msync_parked_lock. */
 static __thread struct msync_wait_ref *msync_current_wait;
 static struct msync_wait_ref *msync_parked_waits;
 static HANDLE msync_orphaned_keeps[64];  /* of threads that died parked, closed by the next wait */
@@ -775,7 +875,7 @@ void msync_wait_end( struct msync_wait_ref *ref )
     {
         struct msync_wait_ref **ptr;
 
-        lock_msync_cache();
+        lock_msync_parked();
         for (ptr = &msync_parked_waits; *ptr; ptr = &(*ptr)->next)
         {
             if (*ptr != ref) continue;
@@ -786,7 +886,7 @@ void msync_wait_end( struct msync_wait_ref *ref )
         if (ref->kept)
             for (i = 0; i < ref->count; i++) if (ref->keep[i]) close[count++] = ref->keep[i];
         while (msync_orphaned_count) close[count++] = msync_orphaned_keeps[--msync_orphaned_count];
-        unlock_msync_cache();
+        unlock_msync_parked();
         for (i = 0; i < count; i++) NtClose( close[i] );
     }
     msync_current_wait = ref->outer;
@@ -805,11 +905,16 @@ static BOOL msync_park( DWORD count, const HANDLE *handles, struct msync_shared_
     if (ref->count != count) return TRUE;
     for (i = 0; i < count; i++) if (ref->handles[i] != handles[i]) return TRUE;
 
-    lock_msync_cache();
+    lock_msync_parked();
     for (i = 0; i < count; i++)
     {
-        if (get_msync_cache_entry( handles[i], &entry ) && entry->valid && entry->handle == handles[i] &&
-            entry->state.ptr == states[i]) continue;
+        BOOL valid;
+
+        lock_msync_stripe_in_scope( handles[i] );
+        valid = get_msync_cache_entry( handles[i], &entry ) && entry->valid &&
+                entry->handle == handles[i] && entry->state.ptr == states[i];
+        unlock_msync_stripe_in_scope( handles[i] );
+        if (valid) continue;
         TRACE( "fallback handle %p closed before the wait parked\n", handles[i] );
         ret = FALSE;
         break;
@@ -823,7 +928,7 @@ static BOOL msync_park( DWORD count, const HANDLE *handles, struct msync_shared_
         msync_parked_waits = ref;
         ref->parked = TRUE;
     }
-    unlock_msync_cache();
+    unlock_msync_parked();
     return ret;
 }
 
@@ -883,7 +988,7 @@ static void msync_keep_parked_objects( HANDLE handle, unsigned char kind )
         TRACE( "handle %p closed during a wait, which goes on with %p\n", handle, keep );
 
         more = FALSE;
-        lock_msync_cache();
+        lock_msync_parked();
         for (ref = msync_parked_waits; ref; ref = ref->next)
         {
             for (i = 0; i < ref->count; i++)
@@ -894,13 +999,15 @@ static void msync_keep_parked_objects( HANDLE handle, unsigned char kind )
                     more = TRUE;
                     continue;
                 }
+                lock_msync_stripe_in_scope( keep );
                 msync_mark_local_locked( keep, kind );
+                unlock_msync_stripe_in_scope( keep );
                 __atomic_store_n( &ref->keep[i], keep, __ATOMIC_RELEASE );
                 __atomic_fetch_add( &ref->kept, 1, __ATOMIC_RELEASE );
                 keep = 0;
             }
         }
-        unlock_msync_cache();
+        unlock_msync_parked();
 
         if (keep)  /* the wait ended meanwhile; nobody else knows this handle */
         {
@@ -924,7 +1031,7 @@ void msync_thread_exit(void)
     msync_current_wait = NULL;
     if (!__atomic_load_n( &msync_parked_waits, __ATOMIC_RELAXED )) return;
 
-    lock_msync_cache();
+    lock_msync_parked();
     for (ptr = &msync_parked_waits; *ptr;)
     {
         struct msync_wait_ref *ref = *ptr;
@@ -940,12 +1047,13 @@ void msync_thread_exit(void)
             if (ref->keep[i] && msync_orphaned_count < ARRAY_SIZE(msync_orphaned_keeps))
                 msync_orphaned_keeps[msync_orphaned_count++] = ref->keep[i];
     }
-    unlock_msync_cache();
+    unlock_msync_parked();
 }
 
 void msync_drop_handle( HANDLE handle )
 {
     unsigned int entry, idx;
+    struct msync_cache_entry *table;
     unsigned char kind;
     BOOL parked;
 
@@ -955,13 +1063,16 @@ void msync_drop_handle( HANDLE handle )
     kind = msync_get_handle_kind( handle );
     msync_set_handle_kind( handle, MSYNC_KIND_UNKNOWN );
 
-    lock_msync_cache();
-    if (msync_cache[entry] && msync_cache[entry][idx].handle == handle)
+    lock_msync_parked();
+    lock_msync_stripe_in_scope( handle );
+    table = __atomic_load_n( &msync_cache[entry], __ATOMIC_ACQUIRE );
+    if (table && table[idx].handle == handle)
     {
-        memset( &msync_cache[entry][idx], 0, sizeof(msync_cache[entry][idx]) );
+        memset( &table[idx], 0, sizeof(table[idx]) );
     }
+    unlock_msync_stripe_in_scope( handle );
     parked = msync_parked_on_locked( handle );
-    unlock_msync_cache();
+    unlock_msync_parked();
 
     if (parked) msync_keep_parked_objects( handle, kind );
 }
@@ -1232,7 +1343,24 @@ static int msync_set_event_state( struct msync_shared_state *state, unsigned int
     return previous;
 }
 
-/* Called under the cache lock. A cached page was already bounds-checked by
+/* Lock-free fast lookup for mapped direct event owner pages. Mapped pages live
+ * for the client lifetime, and msync_direct_pages is fixed-size (never reallocated). */
+static struct msync_shared_state *map_direct_event_owner_fast( unsigned int idx )
+{
+    unsigned int page, offset;
+    long size = get_page_size();
+    void *page_ptr;
+
+    if (!idx || idx > MSYNC_DIRECT_MAX_SLOT || size <= 0) return NULL;
+    page = (idx * sizeof(struct msync_shared_state)) / size;
+    offset = (idx * sizeof(struct msync_shared_state)) % size;
+    if (page < ARRAY_SIZE(msync_direct_pages) &&
+        (page_ptr = __atomic_load_n( &msync_direct_pages[page], __ATOMIC_ACQUIRE )))
+        return (struct msync_shared_state *)((char *)page_ptr + offset);
+    return NULL;
+}
+
+/* Called under msync_pages_lock. A cached page was already bounds-checked by
  * map_msync_state() and remains mapped for the client lifetime. Slot identity
  * and generation are still checked under the Event lock before publication. */
 static struct msync_shared_state *map_direct_event_owner( unsigned int idx )
@@ -1245,7 +1373,7 @@ static struct msync_shared_state *map_direct_event_owner( unsigned int idx )
     offset = (idx * sizeof(struct msync_shared_state)) % size;
     if (page < msync_pages_count && msync_pages[page])
         return (struct msync_shared_state *)((char *)msync_pages[page] + offset);
-    return map_msync_state( idx, msync_shared_fd );
+    return map_msync_state( idx, __atomic_load_n( &msync_shared_fd, __ATOMIC_ACQUIRE ) );
 }
 
 static NTSTATUS msync_set_event_in_scope( HANDLE handle, LONG *prev_state )
@@ -1257,10 +1385,10 @@ static NTSTATUS msync_set_event_in_scope( HANDLE handle, LONG *prev_state )
     int previous;
     NTSTATUS ret;
 
-    lock_msync_cache_in_scope();
+    lock_msync_stripe_in_scope( handle );
     if ((ret = get_local_event_state_locked( handle, EVENT_MODIFY_STATE, &entry )))
     {
-        unlock_msync_cache_in_scope();
+        unlock_msync_stripe_in_scope( handle );
         return ret;
     }
     state = entry->state.ptr;
@@ -1268,23 +1396,26 @@ static NTSTATUS msync_set_event_in_scope( HANDLE handle, LONG *prev_state )
     shm_idx = entry->state.shm_idx;
     if (!msync_entry_signal_hotpath_enabled( "event set", handle, entry ))
     {
-        unlock_msync_cache_in_scope();
+        unlock_msync_stripe_in_scope( handle );
         return STATUS_NOT_IMPLEMENTED;
     }
     if (msync_has_server_waiters( state ))
     {
         TRACE( "fallback event set handle %p has server waiters\n", handle );
-        unlock_msync_cache_in_scope();
+        unlock_msync_stripe_in_scope( handle );
         return STATUS_NOT_IMPLEMENTED;
     }
     direct_protocol = !!(state->type & MSYNC_EVENT_DIRECT_PROTOCOL);
     if (direct_protocol) owner = __atomic_load_n( &state->refcount, __ATOMIC_SEQ_CST ) >> 1;
-    if (owner && !(direct_slot = map_direct_event_owner( owner )))
+    unlock_msync_stripe_in_scope( handle );
+
+    if (owner && !(direct_slot = map_direct_event_owner_fast( owner )))
     {
-        unlock_msync_cache_in_scope();
-        return STATUS_NOT_IMPLEMENTED;
+        lock_msync_pages_in_scope();
+        direct_slot = map_direct_event_owner( owner );
+        unlock_msync_pages_in_scope();
+        if (!direct_slot) return STATUS_NOT_IMPLEMENTED;
     }
-    unlock_msync_cache_in_scope();
 
     if (!msync_lock_state_in_scope( state, INPROC_SYNC_EVENT ))
     {
@@ -1360,26 +1491,26 @@ NTSTATUS msync_reset_event( HANDLE handle, LONG *prev_state )
     if (!do_msync()) return STATUS_NOT_IMPLEMENTED;
     if (!msync_handle_kind_matches( handle, MSYNC_KIND_EVENT )) return STATUS_NOT_IMPLEMENTED;
 
-    lock_msync_cache();
+    lock_msync_stripe( handle );
     if ((ret = get_local_event_state_locked( handle, EVENT_MODIFY_STATE, &entry )))
     {
-        unlock_msync_cache();
+        unlock_msync_stripe( handle );
         return ret;
     }
     state = entry->state.ptr;
     generation = entry->state.generation;
     if (!msync_entry_signal_hotpath_enabled( "event reset", handle, entry ))
     {
-        unlock_msync_cache();
+        unlock_msync_stripe( handle );
         return STATUS_NOT_IMPLEMENTED;
     }
     if (msync_has_server_waiters( state ))
     {
         TRACE( "fallback event reset handle %p has server waiters\n", handle );
-        unlock_msync_cache();
+        unlock_msync_stripe( handle );
         return STATUS_NOT_IMPLEMENTED;
     }
-    unlock_msync_cache();
+    unlock_msync_stripe( handle );
 
     if (!msync_lock_state( state, INPROC_SYNC_EVENT ))
     {
@@ -1408,14 +1539,14 @@ NTSTATUS msync_query_event( HANDLE handle, EVENT_BASIC_INFORMATION *info )
 
     if (!do_msync()) return STATUS_NOT_IMPLEMENTED;
 
-    lock_msync_cache();
+    lock_msync_stripe( handle );
     if (!(ret = get_local_event_state_locked( handle, EVENT_QUERY_STATE, &entry )))
     {
         state = entry->state.ptr;
         snapshot.EventType = state->high ? NotificationEvent : SynchronizationEvent;
         snapshot.EventState = msync_atomic_load( &state->low );
     }
-    unlock_msync_cache();
+    unlock_msync_stripe( handle );
 
     if (!ret)
     {
@@ -1434,10 +1565,10 @@ static NTSTATUS msync_release_mutex_in_scope( HANDLE handle, int tid, LONG *prev
     BOOL wake;
     NTSTATUS ret;
 
-    lock_msync_cache_in_scope();
+    lock_msync_stripe_in_scope( handle );
     if ((ret = get_local_mutex_state_locked( handle, 0, &entry )))
     {
-        unlock_msync_cache_in_scope();
+        unlock_msync_stripe_in_scope( handle );
         return ret;
     }
     state = entry->state.ptr;
@@ -1446,10 +1577,10 @@ static NTSTATUS msync_release_mutex_in_scope( HANDLE handle, int tid, LONG *prev
     if (msync_has_server_waiters( state ))
     {
         TRACE( "fallback mutex release handle %p has server waiters\n", handle );
-        unlock_msync_cache_in_scope();
+        unlock_msync_stripe_in_scope( handle );
         return STATUS_NOT_IMPLEMENTED;
     }
-    unlock_msync_cache_in_scope();
+    unlock_msync_stripe_in_scope( handle );
 
     if (!msync_lock_state_in_scope( state, INPROC_SYNC_MUTEX ))
     {
@@ -1508,7 +1639,8 @@ NTSTATUS msync_release_mutex( HANDLE handle, LONG *prev_count )
 NTSTATUS msync_query_mutex( HANDLE handle, MUTANT_BASIC_INFORMATION *info )
 {
     struct msync_cache_entry *entry;
-    struct msync_shared_state *state;
+    struct msync_shared_state *state = NULL;
+    unsigned int generation = 0;
     int owner, count;
     MUTANT_BASIC_INFORMATION snapshot;
     NTSTATUS ret;
@@ -1516,12 +1648,23 @@ NTSTATUS msync_query_mutex( HANDLE handle, MUTANT_BASIC_INFORMATION *info )
     if (!do_msync()) return STATUS_NOT_IMPLEMENTED;
     if (!msync_handle_kind_matches( handle, MSYNC_KIND_MUTEX )) return STATUS_NOT_IMPLEMENTED;
 
-    lock_msync_cache();
+    lock_msync_stripe( handle );
     if (!(ret = get_local_mutex_state_locked( handle, MUTANT_QUERY_STATE, &entry )))
     {
         state = entry->state.ptr;
+        generation = entry->state.generation;
+    }
+    unlock_msync_stripe( handle );
+
+    if (!ret)
+    {
         if (!msync_lock_state( state, INPROC_SYNC_MUTEX ))
             ret = STATUS_NOT_IMPLEMENTED;
+        else if (__atomic_load_n( &state->generation, __ATOMIC_SEQ_CST ) != generation)
+        {
+            msync_unlock_state( state );
+            ret = STATUS_NOT_IMPLEMENTED;
+        }
         else
         {
             owner = __atomic_load_n( &state->low, __ATOMIC_SEQ_CST );
@@ -1532,7 +1675,6 @@ NTSTATUS msync_query_mutex( HANDLE handle, MUTANT_BASIC_INFORMATION *info )
             msync_unlock_state( state );
         }
     }
-    unlock_msync_cache();
 
     if (!ret)
     {
@@ -1593,10 +1735,10 @@ static NTSTATUS msync_release_semaphore_in_scope( HANDLE handle, ULONG count, UL
     int old_count;
     NTSTATUS ret;
 
-    lock_msync_cache_in_scope();
+    lock_msync_stripe_in_scope( handle );
     if ((ret = get_local_semaphore_state_locked( handle, SEMAPHORE_MODIFY_STATE, &entry )))
     {
-        unlock_msync_cache_in_scope();
+        unlock_msync_stripe_in_scope( handle );
         return ret;
     }
     state = entry->state.ptr;
@@ -1604,16 +1746,16 @@ static NTSTATUS msync_release_semaphore_in_scope( HANDLE handle, ULONG count, UL
     shm_idx = entry->state.shm_idx;
     if (!msync_entry_signal_hotpath_enabled( "semaphore release", handle, entry ))
     {
-        unlock_msync_cache_in_scope();
+        unlock_msync_stripe_in_scope( handle );
         return STATUS_NOT_IMPLEMENTED;
     }
     if (msync_has_server_waiters( state ))
     {
         TRACE( "fallback semaphore release handle %p has server waiters\n", handle );
-        unlock_msync_cache_in_scope();
+        unlock_msync_stripe_in_scope( handle );
         return STATUS_NOT_IMPLEMENTED;
     }
-    unlock_msync_cache_in_scope();
+    unlock_msync_stripe_in_scope( handle );
 
     if (!msync_lock_state_in_scope( state, INPROC_SYNC_SEMAPHORE ))
     {
@@ -1926,11 +2068,11 @@ static void msync_refresh_cache_generation_in_scope( HANDLE handle, struct msync
 {
     struct msync_cache_entry *entry;
 
-    lock_msync_cache_in_scope();
+    lock_msync_stripe_in_scope( handle );
     if (get_msync_cache_entry( handle, &entry ) && entry->handle == handle &&
         entry->valid && entry->state.ptr == state)
         entry->state.generation = __atomic_load_n( &state->generation, __ATOMIC_SEQ_CST );
-    unlock_msync_cache_in_scope();
+    unlock_msync_stripe_in_scope( handle );
 }
 
 static void msync_refresh_cache_generation( HANDLE handle, struct msync_shared_state *state )
@@ -2009,10 +2151,10 @@ static NTSTATUS msync_try_wait_event_in_scope( HANDLE handle, unsigned char kind
     unsigned int generation, event_idx;
     NTSTATUS ret;
 
-    lock_msync_cache_in_scope();
+    lock_msync_stripe_in_scope( handle );
     if ((ret = get_local_event_state_locked( handle, SYNCHRONIZE, &entry )))
     {
-        unlock_msync_cache_in_scope();
+        unlock_msync_stripe_in_scope( handle );
         if (ret == STATUS_NOT_IMPLEMENTED && kind == MSYNC_KIND_EVENT)
             return STATUS_NOT_IMPLEMENTED;
         return ret;
@@ -2022,21 +2164,21 @@ static NTSTATUS msync_try_wait_event_in_scope( HANDLE handle, unsigned char kind
     event_idx = entry->state.shm_idx;
     if (!msync_entry_signal_hotpath_enabled( "event wait", handle, entry ))
     {
-        unlock_msync_cache_in_scope();
+        unlock_msync_stripe_in_scope( handle );
         return STATUS_NOT_IMPLEMENTED;
     }
     if (msync_has_server_waiters( state ))
     {
         TRACE( "fallback event wait handle %p has server waiters\n", handle );
-        unlock_msync_cache_in_scope();
+        unlock_msync_stripe_in_scope( handle );
         return STATUS_NOT_IMPLEMENTED;
     }
     if (!msync_address_wait_supported())
     {
-        unlock_msync_cache_in_scope();
+        unlock_msync_stripe_in_scope( handle );
         return STATUS_NOT_IMPLEMENTED;
     }
-    unlock_msync_cache_in_scope();
+    unlock_msync_stripe_in_scope( handle );
 
     *state_out = state;
     *generation_out = generation;
@@ -2120,10 +2262,10 @@ static NTSTATUS msync_try_wait_mutex_in_scope( HANDLE handle, unsigned char kind
     unsigned int generation;
     NTSTATUS ret;
 
-    lock_msync_cache_in_scope();
+    lock_msync_stripe_in_scope( handle );
     if ((ret = get_local_mutex_state_locked( handle, SYNCHRONIZE, &entry )))
     {
-        unlock_msync_cache_in_scope();
+        unlock_msync_stripe_in_scope( handle );
         if (ret == STATUS_NOT_IMPLEMENTED && kind == MSYNC_KIND_MUTEX)
             return STATUS_NOT_IMPLEMENTED;
         return ret;
@@ -2133,15 +2275,15 @@ static NTSTATUS msync_try_wait_mutex_in_scope( HANDLE handle, unsigned char kind
     if (msync_has_server_waiters( state ))
     {
         TRACE( "fallback mutex wait handle %p has server waiters\n", handle );
-        unlock_msync_cache_in_scope();
+        unlock_msync_stripe_in_scope( handle );
         return STATUS_NOT_IMPLEMENTED;
     }
     if (!msync_address_wait_supported())
     {
-        unlock_msync_cache_in_scope();
+        unlock_msync_stripe_in_scope( handle );
         return STATUS_NOT_IMPLEMENTED;
     }
-    unlock_msync_cache_in_scope();
+    unlock_msync_stripe_in_scope( handle );
 
     *state_out = state;
     *generation_out = generation;
@@ -2251,10 +2393,10 @@ static NTSTATUS msync_try_wait_semaphore_in_scope( HANDLE handle, unsigned char 
     unsigned int generation;
     NTSTATUS ret;
 
-    lock_msync_cache_in_scope();
+    lock_msync_stripe_in_scope( handle );
     if ((ret = get_local_semaphore_state_locked( handle, SYNCHRONIZE, &entry )))
     {
-        unlock_msync_cache_in_scope();
+        unlock_msync_stripe_in_scope( handle );
         if (ret == STATUS_NOT_IMPLEMENTED && kind == MSYNC_KIND_SEMAPHORE)
             return STATUS_NOT_IMPLEMENTED;
         return ret;
@@ -2263,21 +2405,21 @@ static NTSTATUS msync_try_wait_semaphore_in_scope( HANDLE handle, unsigned char 
     generation = entry->state.generation;
     if (!msync_entry_signal_hotpath_enabled( "semaphore wait", handle, entry ))
     {
-        unlock_msync_cache_in_scope();
+        unlock_msync_stripe_in_scope( handle );
         return STATUS_NOT_IMPLEMENTED;
     }
     if (msync_has_server_waiters( state ))
     {
         TRACE( "fallback semaphore wait handle %p has server waiters\n", handle );
-        unlock_msync_cache_in_scope();
+        unlock_msync_stripe_in_scope( handle );
         return STATUS_NOT_IMPLEMENTED;
     }
     if (!msync_address_wait_supported())
     {
-        unlock_msync_cache_in_scope();
+        unlock_msync_stripe_in_scope( handle );
         return STATUS_NOT_IMPLEMENTED;
     }
-    unlock_msync_cache_in_scope();
+    unlock_msync_stripe_in_scope( handle );
 
     *state_out = state;
     *generation_out = generation;
@@ -2371,9 +2513,11 @@ NTSTATUS msync_wait_semaphore( HANDLE handle, BOOLEAN alertable, const LARGE_INT
 static NTSTATUS get_msync_wait_slot(void)
 {
     NTSTATUS ret = STATUS_SUCCESS;
+    int shared_fd;
 
     if (msync_wait_slot) return STATUS_SUCCESS;
-    if (msync_shared_fd < 0)
+    shared_fd = __atomic_load_n( &msync_shared_fd, __ATOMIC_ACQUIRE );
+    if (shared_fd < 0)
     {
         TRACE( "fallback multiple wait no shared fd for wait slot\n" );
         return STATUS_NOT_IMPLEMENTED;
@@ -2389,9 +2533,9 @@ static NTSTATUS get_msync_wait_slot(void)
     if (ret) return STATUS_NOT_IMPLEMENTED;
     if (!msync_wait_slot_idx) return STATUS_NOT_IMPLEMENTED;
 
-    lock_msync_cache();
-    msync_wait_slot = map_msync_state( msync_wait_slot_idx, msync_shared_fd );
-    unlock_msync_cache();
+    lock_msync_pages();
+    msync_wait_slot = map_msync_state( msync_wait_slot_idx, shared_fd );
+    unlock_msync_pages();
 
     return msync_wait_slot ? STATUS_SUCCESS : STATUS_NOT_IMPLEMENTED;
 }
@@ -2666,12 +2810,12 @@ static NTSTATUS msync_try_wait_multiple_in_scope( DWORD count, const HANDLE *han
     DWORD i;
     NTSTATUS ret;
 
-    lock_msync_cache_in_scope();
     for (i = 0; i < count; i++)
     {
         struct msync_shared_state *state;
         unsigned char kind = msync_get_handle_kind( handles[i] );
 
+        lock_msync_stripe_in_scope( handles[i] );
         switch (kind)
         {
         case MSYNC_KIND_EVENT:
@@ -2690,7 +2834,7 @@ static NTSTATUS msync_try_wait_multiple_in_scope( DWORD count, const HANDLE *han
         }
         if (ret)
         {
-            unlock_msync_cache_in_scope();
+            unlock_msync_stripe_in_scope( handles[i] );
             if (ret == STATUS_NOT_IMPLEMENTED)
                 return STATUS_NOT_IMPLEMENTED;
             return ret;
@@ -2704,14 +2848,14 @@ static NTSTATUS msync_try_wait_multiple_in_scope( DWORD count, const HANDLE *han
             else
             {
                 TRACE( "fallback multiple wait handle %p has stale generation\n", handles[i] );
-                unlock_msync_cache_in_scope();
+                unlock_msync_stripe_in_scope( handles[i] );
                 return STATUS_NOT_IMPLEMENTED;
             }
         }
         if (type == WaitAll ? msync_has_wine_server_waiters( state ) : msync_has_server_waiters( state ))
         {
             TRACE( "fallback multiple wait handle %p has server waiters\n", handles[i] );
-            unlock_msync_cache_in_scope();
+            unlock_msync_stripe_in_scope( handles[i] );
             return STATUS_NOT_IMPLEMENTED;
         }
         states[i] = state;
@@ -2719,8 +2863,8 @@ static NTSTATUS msync_try_wait_multiple_in_scope( DWORD count, const HANDLE *han
         generations[i] = entry->state.generation;
         types[i] = entry->state.type;
         if (types[i] == INPROC_SYNC_EVENT) *has_event_out = TRUE;
+        unlock_msync_stripe_in_scope( handles[i] );
     }
-    unlock_msync_cache_in_scope();
 
     *wait_result_out = type == WaitAll
         ? try_wait_all_local_in_scope( states, shm_idxs, generations, types, count )
