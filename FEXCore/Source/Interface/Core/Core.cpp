@@ -158,6 +158,8 @@ static bool HashGuestRange(uint64_t& H, uint64_t Entry, uint64_t Size) {
 // Returns 0 if the code can't be read (any more), like HashRanges below.
 static uint64_t HashDecodedBlocks(const FEXCore::Frontend::Decoder::DecodedBlockInformation* BlockInfo) {
   uint64_t H = 0x9E3779B97F4A7C15ULL ^ BlockInfo->Blocks.size();
+  // Writable code stores the x87 stack more often.
+  HashMix(H, BlockInfo->WritableCode);
   for (const auto& Block : BlockInfo->Blocks) {
     if (!HashGuestRange(H, Block.Entry, Block.Size)) {
       return 0;
@@ -801,6 +803,11 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
         // cannot fault or leave the block; anything else sees them in NZCV.
         const bool SideEffects = Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo);
         Thread->OpDispatcher->FlushRegisterCache(true, false, !SideEffects);
+
+        // Code that can't be written can't be abandoned for a write to itself either, so most code pays nothing for this.
+        if (BlockInfo->WritableCode && Thread->OpDispatcher->CanWriteMemory(TableInfo, DecodedInfo)) {
+          Thread->OpDispatcher->SyncX87ForRestart();
+        }
 
         if (ExtendedDebugInfo || SideEffects) {
           Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP);
