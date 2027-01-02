@@ -306,6 +306,26 @@ public:
     return CanHaveSideEffects;
   }
 
+  static bool CanWriteMemory(const FEXCore::X86Tables::X86InstInfo* TableInfo, FEXCore::X86Tables::DecodedOp Op) {
+    if (TableInfo && (TableInfo->Flags & (X86Tables::InstFlags::FLAGS_DEBUG_MEM_ACCESS | X86Tables::InstFlags::FLAGS_MEM_OFFSET |
+                                          X86Tables::InstFlags::FLAGS_CALL))) {
+      // Memory accesses the destination operand doesn't show: string instructions, pushes, absolute addresses.
+      return true;
+    }
+
+    return Op->Dest.IsGPRDirect() || Op->Dest.IsGPRIndirect() || Op->Dest.IsRIPRelative() || Op->Dest.IsSIB();
+  }
+
+  // MetalSharp: a write to the page of the running block abandons the block at the last _GuestOpcode marker and runs the
+  // instruction again on its own. Values the x87 pass still holds in registers (a push, the new top) would be lost there,
+  // as it only stores them at the end of the block. Call before the marker of an instruction that can write.
+  void SyncX87ForRestart() {
+    // In MMX state the stack has been stored already, and this must not switch the state.
+    if (CurrentHeader->HasX87 && MMXState == MMXState_X87) {
+      _SyncStackToSlow();
+    }
+  }
+
   template<typename F>
   void ForeachDirection(F&& Routine) {
     // Otherwise, prepare to branch.

@@ -2105,6 +2105,8 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
         BlockIt->ForceFullSMCDetection = true;
       }
 
+      BlockInfo.WritableCode |= ExecutableRangeWritable;
+
       if (HitInlineSMCCheckRange) {
         BlockIt->ForceFullSMCDetection = true;
       }
@@ -2285,6 +2287,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   ProtectedCodePages.clear();
   BlockInfo.TotalInstructionCount = 0;
   BlockInfo.HasNonDiskCacheableInline = false;
+  BlockInfo.WritableCode = false;
   BlockInfo.Blocks.clear();
   BlockInfo.InlinedLeaves.clear();
   VisitedBlocks.clear();
